@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_frame_timeline.h"
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
@@ -156,6 +157,13 @@ void KSynchronizationObject::NotifyAvailable(KernelCore& kernel, Result result) 
     // If we're not signaled, we've nothing to notify.
     if (!this->IsSignaled(kernel)) {
         return;
+    }
+
+    if (Common::FrameTimeline::enabled) [[unlikely]] {
+        KThread* const current = GetCurrentThreadPointer(kernel);
+        Common::FrameTimeline::Record(Common::FrameTimeline::Ev::Signal, reinterpret_cast<u64>(this),
+                                      reinterpret_cast<u64>(this->GetTypeName()),
+                                      current != nullptr ? current->GetThreadId() : 0);
     }
 
     // Iterate over each thread.

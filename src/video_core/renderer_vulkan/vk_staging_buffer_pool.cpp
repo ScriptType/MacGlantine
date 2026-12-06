@@ -39,6 +39,12 @@ constexpr VkDeviceSize MAX_STREAM_BUFFER_SIZE = 128_MiB;
 constexpr VkDeviceSize MAX_STREAM_BUFFER_SIZE = 256_MiB;
 #endif
 
+// Unused space after the end of the stream buffer. Constant buffers are bound from it and the
+// shaders declare each one at its full 64 KiB, so Metal checks 64 KiB from the binding offset
+// against the end of the buffer ("argument c3[0] ... has space for 26624 bytes, but argument has a
+// length(65536)"). The tail is never handed out, so every binding has the full 64 KiB behind it.
+constexpr VkDeviceSize STREAM_BUFFER_TAIL = 64_KiB;
+
 size_t GetStreamBufferSize(const Device& device) {
     if (!device.HasDebuggingToolAttached()) {
         return MAX_STREAM_BUFFER_SIZE;
@@ -74,9 +80,12 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .size = stream_buffer_size,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .size = stream_buffer_size + STREAM_BUFFER_TAIL,
+        // TRANSFER_DST: direct memory copies pending GPU writes into uniform snapshots.
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, // shadow-bound vertex buffers
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
@@ -107,6 +116,17 @@ StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool
     return GetStagingBuffer(size, usage, deferred);
 }
 
+StagingBufferRef StagingBufferPool::RequestUniform(size_t size) {
+    StagingBufferRef ref =
+        size <= region_size
+            ? GetStreamBuffer(size, STREAM_BUFFER_TAIL)
+            : GetStagingBuffer((std::max)(size, size_t{STREAM_BUFFER_TAIL}), MemoryUsage::Upload);
+    // The requested bytes only (the padding stays behind them in the buffer): callers compare the
+    // span's size with what they asked for (ShadowUpload's reuse check).
+    ref.mapped_span = ref.mapped_span.first(size);
+    return ref;
+}
+
 void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
     auto& entries = GetCache(ref.usage)[ref.log2_level].entries;
     const auto is_this_one = [&ref](const StagingBuffer& entry) {
@@ -127,29 +147,32 @@ void StagingBufferPool::TickFrame() {
     ReleaseCache(MemoryUsage::Download);
 }
 
-StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
-    if (AreRegionsActive(Region(free_iterator) + 1,
-                         (std::min)(Region(iterator + size) + 1, NUM_SYNCS))) {
-        // Avoid waiting for the previous usages to be free
-        return GetStagingBuffer(size, MemoryUsage::Upload);
-    }
+StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size, size_t spill_min) {
     const u64 current_tick = scheduler.CurrentTick();
+    // The regions the cursor has left since the last mark were written in this tick or before:
+    // marked now, as a request handed out would, before the wrap check reads region 0's tick.
     std::fill(sync_ticks.begin() + Region(used_iterator), sync_ticks.begin() + Region(iterator),
               current_tick);
     used_iterator = iterator;
+    const bool wraps = iterator + size >= stream_buffer_size;
+    // Asked before the cursor moves: once it is back at the start, the region it is in counts as
+    // checked (free_iterator), and later requests would be handed space in it unchecked, over
+    // data whose copies have not run yet. A busy start leaves the cursor at the end, so the next
+    // request that wraps asks again.
+    if ((wraps && AreRegionsActive(0, Region(size) + 1)) ||
+        AreRegionsActive(Region(free_iterator) + 1,
+                         (std::min)(Region(iterator + size) + 1, NUM_SYNCS))) {
+        // Avoid waiting for the previous usages to be free
+        return GetStagingBuffer((std::max)(size, spill_min), MemoryUsage::Upload);
+    }
     free_iterator = (std::max)(free_iterator, iterator + size);
 
-    if (iterator + size >= stream_buffer_size) {
+    if (wraps) {
         std::fill(sync_ticks.begin() + Region(used_iterator), sync_ticks.begin() + NUM_SYNCS,
                   current_tick);
         used_iterator = 0;
         iterator = 0;
         free_iterator = size;
-
-        if (AreRegionsActive(0, Region(size) + 1)) {
-            // Avoid waiting for the previous usages to be free
-            return GetStagingBuffer(size, MemoryUsage::Upload);
-        }
     }
     const size_t offset = iterator;
     iterator = Common::AlignUp(iterator + size, MAX_ALIGNMENT);
@@ -165,9 +188,10 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
 }
 
 bool StagingBufferPool::AreRegionsActive(size_t region_begin, size_t region_end) const {
-    const u64 gpu_tick = scheduler.GetMasterSemaphore().KnownGpuTick();
+    // Slices are handed out (and their ticks noted) before the work reading them is recorded:
+    // lifted past a submit in between (Scheduler::RecordedTick).
     return std::any_of(sync_ticks.begin() + region_begin, sync_ticks.begin() + region_end,
-                       [gpu_tick](u64 sync_tick) { return gpu_tick < sync_tick; });
+                       [this](u64 sync_tick) { return !scheduler.IsFreeRecorded(sync_tick); });
 };
 
 StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage usage,
@@ -184,7 +208,7 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
     StagingBuffers& cache_level = GetCache(usage)[Common::Log2Ceil(size)];
 
     const auto is_free = [this](const StagingBuffer& entry) {
-        return !entry.deferred && scheduler.IsFree(entry.tick);
+        return !entry.deferred && scheduler.IsFreeRecorded(entry.tick);
     };
     auto& entries = cache_level.entries;
     const auto hint_it = entries.begin() + cache_level.iterate_index;
@@ -203,13 +227,14 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
 }
 
 StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {
-    auto const log2_size = Common::Log2Ceil<u32>(u32(size));
+    const u32 log2_size = static_cast<u32>(Common::Log2Ceil<u64>(u64{size}));
     VkBufferCreateInfo buffer_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
         .size = 1ULL << log2_size,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -270,7 +295,7 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     const size_t old_size = entries.size();
 
     const auto is_deletable = [this](const StagingBuffer& entry) {
-        return scheduler.IsFree(entry.tick);
+        return scheduler.IsFreeRecorded(entry.tick);
     };
     const size_t begin_offset = staging.delete_index;
     const size_t end_offset = (std::min)(begin_offset + deletions_per_tick, old_size);

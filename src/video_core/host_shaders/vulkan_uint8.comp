@@ -15,11 +15,15 @@ layout (std430, set = 0, binding = 1) writeonly buffer OutputBuffer {
     uint16_t output_indexes[];
 };
 
+layout (push_constant) uniform PushConstants {
+    uint remap_restart; // 1: primitive restart is on, 0xFF becomes the 16-bit restart index
+};
+
 uint AssembleIndex(uint id) {
     // Most primitive restart indices are 0xFF
     // Hardcode this to 0xFF for now
     uint index = uint(input_indexes[id]);
-    return index == 0xFF ? 0xFFFF : index;
+    return (remap_restart != 0 && index == 0xFF) ? 0xFFFF : index;
 }
 
 void main() {

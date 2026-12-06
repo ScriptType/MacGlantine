@@ -24,6 +24,8 @@ enum class Errno : u32 {
     PIPE = 32,
     MSGSIZE = 90,
     AFNOSUPPORT = 97,
+    ADDRNOTAVAIL = 99,
+    NETUNREACH = 101,
     CONNABORTED = 103,
     CONNRESET = 104,
     NOTCONN = 107,

@@ -26,7 +26,6 @@ struct LaunchParams {
     u16 port = Network::DefaultRoomPort;
     bool use_multiplayer = false;
     bool fullscreen = false;
-    bool force_null_render = false;
     bool force_single_core = false;
     // print
     bool print_version = false;

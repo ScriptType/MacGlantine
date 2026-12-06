@@ -24,6 +24,7 @@
 #include "video_core/host_shaders/queries_prefix_scan_sum_comp_spv.h"
 #include "video_core/host_shaders/queries_prefix_scan_sum_nosubgroups_comp_spv.h"
 #include "video_core/host_shaders/resolve_conditional_render_comp_spv.h"
+#include "video_core/host_shaders/native_dispatch_comp_spv.h"
 #include "video_core/host_shaders/vulkan_quad_indexed_comp_spv.h"
 #include "video_core/host_shaders/vulkan_uint8_comp_spv.h"
 #include "video_core/host_shaders/block_linear_unswizzle_3d_bcn_comp_spv.h"
@@ -245,6 +246,10 @@ struct QueriesPrefixScanPushConstants {
 
 struct ConditionalRenderingResolvePushConstants {
     u32 compare_to_zero;
+    u32 compare_value;
+    u32 value_low;
+    u32 value_high;
+    u32 invert;
 };
 } // Anonymous namespace
 
@@ -324,19 +329,66 @@ ComputePass::ComputePass(const Device& device_, Scheduler& scheduler, Descriptor
 
 ComputePass::~ComputePass() = default;
 
+NativeDispatchPass::NativeDispatchPass(const Device& device_, Scheduler& scheduler_,
+                                      DescriptorPool& descriptor_pool,
+                                      ComputePassDescriptorQueue& descriptor_queue_)
+    : ComputePass(device_, scheduler_, descriptor_pool, INPUT_OUTPUT_DESCRIPTOR_SET_BINDINGS,
+                  INPUT_OUTPUT_DESCRIPTOR_UPDATE_TEMPLATE, INPUT_OUTPUT_BANK_INFO,
+                  COMPUTE_PUSH_CONSTANT_RANGE<sizeof(u32) * 4>, NATIVE_DISPATCH_COMP_SPV),
+      scheduler{scheduler_}, descriptor_queue{descriptor_queue_} {}
+
+void NativeDispatchPass::Normalize(VkBuffer source, u32 source_offset, VkBuffer destination,
+                                   const std::array<u32, 3>& limits) {
+    const u32 aligned = Common::AlignDown(source_offset, u32(device.GetStorageBufferAlignment()));
+    descriptor_queue.Acquire(scheduler, 2);
+    descriptor_queue.AddBuffer(source, aligned, source_offset - aligned + 12);
+    descriptor_queue.AddBuffer(destination, 0, 12);
+    const void* descriptor_data = descriptor_queue.UpdateData();
+    const std::array<u32, 4> constants{(source_offset - aligned) / 4,
+                                      limits[0], limits[1], limits[2]};
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::GuestCompute);
+    if (scheduler.DepRecording()) [[unlikely]] {
+        scheduler.DepAttachBuffers({{source, aligned, u64{source_offset} + 12, false},
+                                    {destination, 0, 12, true}});
+    }
+    scheduler.Record([this, descriptor_data, constants](vk::CommandBuffer cmdbuf) {
+        static constexpr VkMemoryBarrier read{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        static constexpr VkMemoryBarrier written{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+        };
+        const VkDescriptorSet set = descriptor_allocator.Commit();
+        device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptor_data);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, read);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+        cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
+        cmdbuf.Dispatch(1, 1, 1);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, written);
+    });
+}
+
 Uint8Pass::Uint8Pass(const Device& device_, Scheduler& scheduler_, DescriptorPool& descriptor_pool,
                      StagingBufferPool& staging_buffer_pool_,
                      ComputePassDescriptorQueue& compute_pass_descriptor_queue_)
     : ComputePass(device_, scheduler_, descriptor_pool, INPUT_OUTPUT_DESCRIPTOR_SET_BINDINGS,
-                  INPUT_OUTPUT_DESCRIPTOR_UPDATE_TEMPLATE, INPUT_OUTPUT_BANK_INFO, {},
-                  VULKAN_UINT8_COMP_SPV),
+                  INPUT_OUTPUT_DESCRIPTOR_UPDATE_TEMPLATE, INPUT_OUTPUT_BANK_INFO,
+                  COMPUTE_PUSH_CONSTANT_RANGE<sizeof(u32)>, VULKAN_UINT8_COMP_SPV),
       scheduler{scheduler_}, staging_buffer_pool{staging_buffer_pool_},
       compute_pass_descriptor_queue{compute_pass_descriptor_queue_} {}
 
 Uint8Pass::~Uint8Pass() = default;
 
 std::pair<VkBuffer, VkDeviceSize> Uint8Pass::Assemble(u32 num_vertices, VkBuffer src_buffer,
-                                                      u32 src_offset) {
+                                                      u32 src_offset, bool restart) {
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::Uint8Pass);
     const u32 staging_size = static_cast<u32>(num_vertices * sizeof(u16));
     const auto staging = staging_buffer_pool.Request(staging_size, MemoryUsage::DeviceLocal);
 
@@ -344,20 +396,27 @@ std::pair<VkBuffer, VkDeviceSize> Uint8Pass::Assemble(u32 num_vertices, VkBuffer
     compute_pass_descriptor_queue.AddBuffer(src_buffer, src_offset, num_vertices);
     compute_pass_descriptor_queue.AddBuffer(staging.buffer, staging.offset, staging_size);
     const void* const descriptor_data{compute_pass_descriptor_queue.UpdateData()};
+    if (scheduler.DepRecording()) [[unlikely]] {
+        scheduler.DepAttachBuffers({{src_buffer, src_offset, u64{src_offset} + num_vertices, false},
+                                    {staging.buffer, staging.offset, staging.offset + staging_size,
+                                     true}});
+    }
 
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, descriptor_data, num_vertices](vk::CommandBuffer cmdbuf) {
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::IndexCompute);
+    scheduler.Record([this, descriptor_data, num_vertices, restart](vk::CommandBuffer cmdbuf) {
         static constexpr u32 DISPATCH_SIZE = 1024;
+        const u32 remap_restart = restart ? 1u : 0u;
         static constexpr VkMemoryBarrier WRITE_BARRIER{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .pNext = nullptr,
             .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+            .dstAccessMask = VK_ACCESS_INDEX_READ_BIT,
         };
         const VkDescriptorSet set = descriptor_allocator.Commit();
         device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptor_data);
         cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
         cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+        cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, remap_restart);
         cmdbuf.Dispatch(Common::DivCeil(num_vertices, DISPATCH_SIZE), 1, 1);
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, WRITE_BARRIER);
@@ -380,6 +439,7 @@ QuadIndexedPass::~QuadIndexedPass() = default;
 std::pair<VkBuffer, VkDeviceSize> QuadIndexedPass::Assemble(
     Tegra::Engines::Maxwell3D::Regs::IndexFormat index_format, u32 num_vertices, u32 base_vertex,
     VkBuffer src_buffer, u32 src_offset, bool is_strip) {
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::QuadPass);
     const u32 index_shift = [index_format] {
         switch (index_format) {
         case Tegra::Engines::Maxwell3D::Regs::IndexFormat::UnsignedByte:
@@ -402,8 +462,13 @@ std::pair<VkBuffer, VkDeviceSize> QuadIndexedPass::Assemble(
     compute_pass_descriptor_queue.AddBuffer(src_buffer, src_offset, input_size);
     compute_pass_descriptor_queue.AddBuffer(staging.buffer, staging.offset, staging_size);
     const void* const descriptor_data{compute_pass_descriptor_queue.UpdateData()};
+    if (scheduler.DepRecording()) [[unlikely]] {
+        scheduler.DepAttachBuffers({{src_buffer, src_offset, u64{src_offset} + input_size, false},
+                                    {staging.buffer, staging.offset, staging.offset + staging_size,
+                                     true}});
+    }
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::IndexCompute);
     scheduler.Record([this, descriptor_data, num_tri_vertices, base_vertex, index_shift,
                       is_strip](vk::CommandBuffer cmdbuf) {
         static constexpr u32 DISPATCH_SIZE = 1024;
@@ -436,48 +501,79 @@ ConditionalRenderingResolvePass::ConditionalRenderingResolvePass(
                   RESOLVE_CONDITIONAL_RENDER_COMP_SPV),
       scheduler{scheduler_}, compute_pass_descriptor_queue{compute_pass_descriptor_queue_} {}
 
-void ConditionalRenderingResolvePass::Resolve(VkBuffer dst_buffer, VkBuffer src_buffer,
-                                              u32 src_offset, bool compare_to_zero) {
+void ConditionalRenderingResolvePass::Resolve(VkBuffer dst_buffer, u32 dst_offset,
+                                              VkBuffer src_buffer, u32 src_offset,
+                                              bool compare_to_zero,
+                                              std::optional<u64> compare_value, bool invert,
+                                              bool hoisted) {
     if (!device.IsExtConditionalRendering()) {
         return;
     }
-    const size_t compare_size = compare_to_zero ? 8 : 24;
+    const size_t compare_size = compare_to_zero || compare_value ? 8 : 24;
 
     compute_pass_descriptor_queue.Acquire(scheduler, 2);
     compute_pass_descriptor_queue.AddBuffer(src_buffer, src_offset, compare_size);
-    compute_pass_descriptor_queue.AddBuffer(dst_buffer, 0, sizeof(u32));
+    compute_pass_descriptor_queue.AddBuffer(dst_buffer, dst_offset, sizeof(u32));
     const void* const descriptor_data{compute_pass_descriptor_queue.UpdateData()};
+    if (scheduler.DepRecording()) [[unlikely]] {
+        scheduler.DepAttachBuffers({{src_buffer, src_offset, src_offset + compare_size, false},
+                                    {dst_buffer, dst_offset, dst_offset + sizeof(u32), true}});
+    }
 
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, descriptor_data, compare_to_zero](vk::CommandBuffer cmdbuf) {
+    const u64 value = compare_value.value_or(0);
+    const ConditionalRenderingResolvePushConstants uniforms{
+        .compare_to_zero = compare_to_zero ? 1U : 0U,
+        .compare_value = compare_value.has_value() ? 1U : 0U,
+        .value_low = static_cast<u32>(value),
+        .value_high = static_cast<u32>(value >> 32),
+        .invert = invert ? 1U : 0U,
+    };
+    // Hoisted: the readers (predicate, the flag copies into draw arguments) follow in this upload
+    // command buffer or in later ones, in submission order after the write barrier.
+    const auto record = [this, descriptor_data, uniforms, hoisted](vk::CommandBuffer cmdbuf) {
         static constexpr VkMemoryBarrier read_barrier{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
         };
         static constexpr VkMemoryBarrier write_barrier{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .pNext = nullptr,
             .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT,
-        };
-        const ConditionalRenderingResolvePushConstants uniforms{
-            .compare_to_zero = compare_to_zero ? 1U : 0U,
+            .dstAccessMask = VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT |
+                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
         };
         const VkDescriptorSet set = descriptor_allocator.Commit();
         device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptor_data);
 
         cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, read_barrier);
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, read_barrier);
         cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
         cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
         cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, uniforms);
         cmdbuf.Dispatch(1, 1, 1);
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, 0,
+        // Also orders the later writes of the source (report copies, query resolves; hoisted:
+        // graphics shader writes too, the main command buffer's leading barrier only chains
+        // from transfers) after this read, which a hoisted dispatch runs ahead of.
+        const VkPipelineStageFlags later_stages =
+            VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT |
+            (hoisted ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VkPipelineStageFlags{});
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, later_stages, 0,
                                write_barrier);
-    });
+    };
+    if (hoisted) {
+        scheduler.RecordWithUploadBuffer([sched = &scheduler, record](vk::CommandBuffer) {
+            record(sched->EnsureUploadCmdbuf());
+        });
+        return;
+    }
+    if (scheduler.IsRenderPassActive()) {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CondResolveBreaks);
+    }
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Query);
+    scheduler.Record([record](vk::CommandBuffer cmdbuf) { record(cmdbuf); });
 }
 
 QueriesPrefixScanPass::QueriesPrefixScanPass(
@@ -517,10 +613,15 @@ void QueriesPrefixScanPass::Run(VkBuffer accumulation_buffer, VkBuffer dst_buffe
         compute_pass_descriptor_queue.AddBuffer(dst_buffer, 0, number_of_sums * sizeof(u64));
         compute_pass_descriptor_queue.AddBuffer(accumulation_buffer, 0, sizeof(u64));
         const void* const descriptor_data{compute_pass_descriptor_queue.UpdateData()};
+        if (scheduler.DepRecording()) [[unlikely]] {
+            scheduler.DepAttachBuffers({{src_buffer, 0, number_of_sums * sizeof(u64), false},
+                                        {dst_buffer, 0, number_of_sums * sizeof(u64), true},
+                                        {accumulation_buffer, 0, sizeof(u64), true}});
+        }
         size_t used_offset = offset;
         offset += runs_to_do;
 
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Query);
         scheduler.Record([this, descriptor_data, min_accumulation_limit, max_accumulation_limit,
                           runs_to_do, used_offset, conditional_access](vk::CommandBuffer cmdbuf) {
             static constexpr VkMemoryBarrier read_barrier{
@@ -551,7 +652,7 @@ void QueriesPrefixScanPass::Run(VkBuffer accumulation_buffer, VkBuffer dst_buffe
             cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, uniforms);
             cmdbuf.Dispatch(1, 1, 1);
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, write_barrier);
+                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, write_barrier);
         });
     }
 }
@@ -591,7 +692,9 @@ void ASTCDecoderPass::AssembleLayers(Image& image, const StagingBufferRef& map,
         .aspect_mask = image.AspectMask(),
         .initialized = image.ExchangeInitialization(),
         .level_view = [&image](s32 host_level) { return image.StorageImageView(host_level); },
-        .wait = true,
+        // No submit: layer uploads may run while a draw is being set up; the texture cache's
+        // staging accounting decides when to submit or wait.
+        .wait = false,
         .layers = layers,
         .layer_view = [&image](s32 host_level, u32 layer) {
             return image.StorageImageLayerView(host_level, layer);
@@ -610,7 +713,8 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
         VideoCore::Surface::DefaultBlockWidth(info.format),
         VideoCore::Surface::DefaultBlockHeight(info.format),
     };
-    scheduler.RequestOutsideRenderPassOperationContext();
+    VideoCommon::Nx2Perf::BreakSite nx2_site{VideoCommon::Nx2Perf::Counter::SiteTexDecode};
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Texture);
     const VkPipeline vk_pipeline = *pipeline;
     const VkImageAspectFlags aspect_mask = target.aspect_mask;
     const VkImage vk_image = target.image;
@@ -744,12 +848,11 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
                        vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, image_barrier);
     });
     // Each decode ends with the GPU thread waiting for the host GPU to go idle. Measured here
-    // (count and time per 5 s); EDEN_NX2_ASTC_FLUSH=1 submits without waiting instead, =0 always
-    // waits. Switch 2 textures only submit by default: Mario Kart World streams them while it
-    // draws, and each wait (20-50 ms) stalled the frame. The decoded image is used after the
-    // barrier above on the same queue either way, as the BCn transcode path does without waiting.
-    static const char* const flush_setting = std::getenv("EDEN_NX2_ASTC_FLUSH");
-    const bool flush_only = flush_setting != nullptr ? flush_setting[0] == '1' : info.native_tiling;
+    // (count and time per 5 s). Switch 2 textures only submit: Mario Kart World streams them
+    // while it draws, and each wait (20-50 ms) stalled the frame. The decoded image is used after
+    // the barrier above on the same queue either way, as the BCn transcode path does without
+    // waiting.
+    const bool flush_only = info.native_tiling;
     if (!target.wait) {
         return;
     }
@@ -789,7 +892,8 @@ BcEncoderPass::~BcEncoderPass() = default;
 void BcEncoderPass::Encode(VkImageView source, u32 width, u32 height, u32 layers, bool bc3,
                            VkBuffer buffer, VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
                            VkDeviceSize out_offset) {
-    scheduler.RequestOutsideRenderPassOperationContext();
+    VideoCommon::Nx2Perf::BreakSite nx2_site{VideoCommon::Nx2Perf::Counter::SiteTexDecode};
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Texture);
     compute_pass_descriptor_queue.Acquire(scheduler, 2);
     compute_pass_descriptor_queue.AddImage(source);
     compute_pass_descriptor_queue.AddBuffer(buffer, buffer_offset, buffer_size);
@@ -916,7 +1020,8 @@ void BlockLinearUnswizzle3DPass::Unswizzle(
     const u32 blocks_x = (image.info.size.width  + 3) / 4;
     const u32 blocks_y = (image.info.size.height + 3) / 4;
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    VideoCommon::Nx2Perf::BreakSite nx2_site{VideoCommon::Nx2Perf::Counter::SiteTexDecode};
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Texture);
     for (u32 z_offset = 0; z_offset < z_count; z_offset += MAX_BATCH_SLICES) {
         const u32 current_chunk_slices = (std::min)(MAX_BATCH_SLICES, z_count - z_offset);
         const u32 current_z_start = z_start + z_offset;

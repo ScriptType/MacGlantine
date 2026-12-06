@@ -17,6 +17,7 @@
 #include <fmt/ranges.h>
 #include "common/assert.h"
 #include "common/logging.h"
+#include "common/nx2_frame_timeline.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/ipc.h"
@@ -26,6 +27,7 @@
 #include "core/hle/service/nx2_stub_interface.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/reporter.h"
+#include "video_core/nx2_bind_diag.h"
 
 namespace Service {
 
@@ -76,15 +78,30 @@ void ServiceFrameworkBase::ReportUnimplementedFunction(HLERequestContext& ctx,
     const bool auto_stub = Settings::values.use_auto_stub || env_auto_stub ||
                            std::string_view{service_name}.starts_with(Nx2StubPrefix) ||
                            (caller != nullptr && caller->IsSwitch2());
+    // Callers read the reply words they expect without checking how many were written, so a
+    // result-only reply hands them the request's leftover words as data (upstream c26cfaeac4: an
+    // HDR output format, a device id). The auto stub replies with zeroed words after the result.
+    const auto reply_auto_stub = [&ctx] {
+        constexpr u32 ZeroedWords = 32;
+        IPC::ResponseBuilder rb{ctx, 2 + ZeroedWords};
+        rb.Push(ResultSuccess);
+        for (u32 i = 0; i < ZeroedWords; ++i) {
+            rb.Push<u32>(0);
+        }
+    };
     // Auto-stubbed commands are reported once each: title 1 polls nx2:camera 29 every frame
     // (~47 calls a second), and every report wrote a Critical line, which flushes the log file.
     if (auto_stub) {
+        const u32 command = ctx.GetCommand();
+        VideoCommon::Nx2Diag::NoteKey(
+            VideoCommon::Nx2Diag::Counter::IpcAutoStubCalls,
+            std::hash<std::string_view>{}(service_name) * 31 + command,
+            [&] { return fmt::format("{}#{}", service_name, command); });
         static std::mutex reported_mutex;
         static std::set<std::pair<std::string, u32>> reported;
         std::scoped_lock lk{reported_mutex};
         if (!reported.emplace(service_name, ctx.GetCommand()).second) {
-            IPC::ResponseBuilder rb{ctx, 2};
-            rb.Push(ResultSuccess);
+            reply_auto_stub();
             return;
         }
     }
@@ -104,8 +121,7 @@ void ServiceFrameworkBase::ReportUnimplementedFunction(HLERequestContext& ctx,
     UNIMPLEMENTED_MSG("Unknown / unimplemented {}", fmt::to_string(buf));
     if (auto_stub) {
         LOG_WARNING(Service, "Using auto stub fallback (repeats of this command are not logged)");
-        IPC::ResponseBuilder rb{ctx, 2};
-        rb.Push(ResultSuccess);
+        reply_auto_stub();
     }
 }
 
@@ -157,10 +173,6 @@ namespace {
 // EDEN_NX2_IPC_SUMMARY: every 5 s, log how often each service command ran and with which result
 // since the last summary (finds a game polling something that never becomes ready).
 void CountRequest(const std::string& service, u32 command, u32 type, u32 result) {
-    static const bool enabled = std::getenv("EDEN_NX2_IPC_SUMMARY") != nullptr;
-    if (!enabled) {
-        return;
-    }
     static std::mutex mutex;
     static std::map<std::tuple<std::string, u32, u32, u32>, u32> counts;
     static auto last = std::chrono::steady_clock::now();
@@ -191,6 +203,10 @@ Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
                                                HLERequestContext& ctx) {
     const auto guard = LockService();
     SCOPE_EXIT {
+        static const bool ipc_summary = std::getenv("EDEN_NX2_IPC_SUMMARY") != nullptr;
+        if (!ipc_summary) {
+            return;
+        }
         const auto* cmd_buf = ctx.CommandBuffer();
         u32 result_word = 0;
         const u32 type = static_cast<u32>(ctx.GetCommandType());
@@ -208,6 +224,19 @@ Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
     };
 
     Result result = ResultSuccess;
+
+    namespace Tl = Common::FrameTimeline;
+    const u64 timeline_client = Tl::enabled ? ctx.GetThread().GetThreadId() : 0;
+    if (Tl::enabled) [[unlikely]] {
+        Tl::Record(Tl::Ev::HleBegin, reinterpret_cast<u64>(service_name), ctx.GetCommand(),
+                   timeline_client);
+    }
+    SCOPE_EXIT {
+        if (Tl::enabled) [[unlikely]] {
+            Tl::Record(Tl::Ev::HleEnd, reinterpret_cast<u64>(service_name), ctx.GetCommand(),
+                       timeline_client);
+        }
+    };
 
     switch (ctx.GetCommandType()) {
     case IPC::CommandType::Close:

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -15,6 +16,7 @@
 #include "common/windows/timer_resolution.h"
 #endif
 
+#include "common/nx2_sched_class.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
@@ -45,9 +47,9 @@ std::shared_ptr<EventType> CreateEvent(std::string name, TimedCallback&& callbac
 struct CoreTiming::Event {
     s64 time;
     u64 fifo_order;
+    EventType* raw_type; ///< For UnscheduleEvent / RescheduleEvent's match, no weak_ptr lock.
     std::weak_ptr<EventType> type;
     s64 reschedule_time;
-    heap_t::handle_type handle{};
 
     // Sort by time, unless the times are the same, in which case sort by
     // the order added to the queue
@@ -75,12 +77,15 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
             Common::SetCurrentThreadName("HostTiming");
             Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
             Common::SetCurrentThreadToPerformanceCores();
+            auto* const sched_slot = Common::SchedClass::Register(
+                Common::SchedClass::Role::HostTiming, "HostTiming");
             on_thread_init();
             has_started = true;
 
             // base frequency in MHz: 1ns (10^-9) = 1GHz (10^9)
             while (!stop_token.stop_requested()) {
                 while (!paused && !stop_token.stop_requested()) {
+                    Common::SchedClass::Tick(sched_slot);
                     paused_set = false;
                     if (auto const next_time = Advance(); next_time) {
                         // There are more events left in the queue, wait until the next event.
@@ -110,12 +115,13 @@ void CoreTiming::ClearPendingEvents() {
 }
 
 void CoreTiming::Pause(bool is_paused) {
+    if (!is_paused) {
+        // Store the boundary before clearing paused: the timer thread runs Advance as soon as
+        // it reads paused == false, and that (sequentially consistent) load makes it visible.
+        pause_end_time.store(GetGlobalTimeNs().count(), std::memory_order_relaxed);
+    }
     paused = is_paused;
     pause_event.Set();
-
-    if (!is_paused) {
-        pause_end_time = GetGlobalTimeNs().count();
-    }
 }
 
 void CoreTiming::SyncPause(bool is_paused) {
@@ -132,10 +138,6 @@ void CoreTiming::SyncPause(bool is_paused) {
         while (paused_set != is_paused)
             ;
     }
-
-    if (!is_paused) {
-        pause_end_time = GetGlobalTimeNs().count();
-    }
 }
 
 bool CoreTiming::IsRunning() const {
@@ -147,16 +149,35 @@ bool CoreTiming::HasPendingEvents() const {
     return !(wait_set && event_queue.empty());
 }
 
+void CoreTiming::PushEvent(Event&& new_event) {
+    event_queue.push_back(std::move(new_event));
+    std::push_heap(event_queue.begin(), event_queue.end(), std::greater<>{});
+}
+
 void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                                const std::shared_ptr<EventType>& event_type, bool absolute_time) {
     {
         std::scoped_lock scope{basic_lock};
         const auto next_time{absolute_time ? ns_into_future : GetGlobalTimeNs() + ns_into_future};
-
-        auto h{event_queue.emplace(Event{next_time.count(), event_fifo_id++, event_type, 0})};
-        (*h).handle = h;
+        PushEvent(Event{next_time.count(), event_fifo_id++, event_type.get(), event_type, 0});
     }
+    event.Set();
+}
 
+void CoreTiming::RescheduleEvent(std::chrono::nanoseconds ns_into_future,
+                                 const std::shared_ptr<EventType>& event_type,
+                                 bool absolute_time) {
+    {
+        std::scoped_lock scope{basic_lock};
+        const auto next_time{absolute_time ? ns_into_future : GetGlobalTimeNs() + ns_into_future};
+        // As UnscheduleEvent then ScheduleEvent, under one lock.
+        if (std::erase_if(event_queue,
+                          [&](const Event& e) { return e.raw_type == event_type.get(); }) > 0) {
+            std::make_heap(event_queue.begin(), event_queue.end(), std::greater<>{});
+        }
+        event_type->sequence_number++;
+        PushEvent(Event{next_time.count(), event_fifo_id++, event_type.get(), event_type, 0});
+    }
     event.Set();
 }
 
@@ -167,12 +188,9 @@ void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
     {
         std::scoped_lock scope{basic_lock};
         const auto next_time{absolute_time ? start_time : GetGlobalTimeNs() + start_time};
-
-        auto h{event_queue.emplace(
-            Event{next_time.count(), event_fifo_id++, event_type, resched_time.count()})};
-        (*h).handle = h;
+        PushEvent(Event{next_time.count(), event_fifo_id++, event_type.get(), event_type,
+                               resched_time.count()});
     }
-
     event.Set();
 }
 
@@ -181,16 +199,9 @@ void CoreTiming::UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
     {
         std::scoped_lock lk{basic_lock};
 
-        std::vector<heap_t::handle_type> to_remove;
-        for (auto itr = event_queue.begin(); itr != event_queue.end(); itr++) {
-            const Event& e = *itr;
-            if (e.type.lock().get() == event_type.get()) {
-                to_remove.push_back(itr->handle);
-            }
-        }
-
-        for (auto& h : to_remove) {
-            event_queue.erase(h);
+        if (std::erase_if(event_queue,
+                          [&](const Event& e) { return e.raw_type == event_type.get(); }) > 0) {
+            std::make_heap(event_queue.begin(), event_queue.end(), std::greater<>{});
         }
 
         event_type->sequence_number++;
@@ -225,8 +236,10 @@ void CoreTiming::ResetTicks() {
 
 u64 CoreTiming::GetClockTicks() const {
     u64 fres = is_multicore ? Common::g_wall_clock.GetCNTPCT() : Common::g_wall_clock.CPUTickToGuestCNTPCT(cpu_ticks);
+    // Switch 2 SDKs convert ticks with a fixed 31.25 MHz, so a scaled counter speeds up every
+    // tick-based time (1.7x on Boost, 2x on Overclock).
     if (const u32 target = CpuClockTargetMhz(Settings::values.cpu_clock.GetValue());
-        target != CPU_CLOCK_BASE_MHZ) {
+        target != CPU_CLOCK_BASE_MHZ && !Settings::CurrentProgramIsSwitch2()) {
         fres = fres * target / CPU_CLOCK_BASE_MHZ;
     }
     if (::Settings::values.sync_core_speed.GetValue()) {
@@ -235,6 +248,13 @@ u64 CoreTiming::GetClockTicks() const {
         return u64(ticks / speed_limit);
     }
     return fres;
+}
+
+bool CoreTiming::ClockTicksAreWallClock() const {
+    return is_multicore &&
+           (CpuClockTargetMhz(Settings::values.cpu_clock.GetValue()) == CPU_CLOCK_BASE_MHZ ||
+            Settings::CurrentProgramIsSwitch2()) &&
+           !::Settings::values.sync_core_speed.GetValue();
 }
 
 u64 CoreTiming::GetGPUTicks() const {
@@ -247,16 +267,18 @@ std::optional<s64> CoreTiming::Advance() {
     std::scoped_lock lock{advance_lock, basic_lock};
     global_timer = GetGlobalTimeNs().count();
 
-    while (!event_queue.empty() && event_queue.top().time <= global_timer) {
-        const Event& evt = event_queue.top();
+    while (!event_queue.empty() && event_queue.front().time <= global_timer) {
+        // Popped first: an event whose type is gone is dropped here (our `else pop`), a looping
+        // one is pushed again after its callback.
+        std::pop_heap(event_queue.begin(), event_queue.end(), std::greater<>{});
+        const Event evt = std::move(event_queue.back());
+        event_queue.pop_back();
 
         if (const auto event_type{evt.type.lock()}) {
             const auto evt_time = evt.time;
             const auto evt_sequence_num = event_type->sequence_number;
 
             if (evt.reschedule_time == 0) {
-                event_queue.pop();
-
                 basic_lock.unlock();
 
                 event_type->callback(
@@ -266,13 +288,19 @@ std::optional<s64> CoreTiming::Advance() {
             } else {
                 basic_lock.unlock();
 
-                const auto new_schedule_time{event_type->callback(
-                    evt_time, std::chrono::nanoseconds{GetGlobalTimeNs().count() - evt_time})};
+                // Time spent paused is not lateness: a callback that makes up for being late (the
+                // sysmix pump) would otherwise wait out the pause again after it.
+                const s64 now = GetGlobalTimeNs().count();
+                const s64 paused_until = pause_end_time.load(std::memory_order_relaxed);
+                const s64 late = evt_time < paused_until ? (std::min)(now - evt_time, now - paused_until)
+                                                         : now - evt_time;
+                const auto new_schedule_time{
+                    event_type->callback(evt_time, std::chrono::nanoseconds{late})};
 
                 basic_lock.lock();
 
                 if (evt_sequence_num != event_type->sequence_number) {
-                    // Heap handle is invalidated after external modification.
+                    // Unscheduled or rescheduled during its callback: not pushed again.
                     continue;
                 }
 
@@ -282,23 +310,23 @@ std::optional<s64> CoreTiming::Advance() {
 
                 // If this event was scheduled into a pause, its time now is going to be way
                 // behind. Re-set this event to continue from the end of the pause.
-                auto next_time{evt.time + next_schedule_time};
-                if (evt.time < pause_end_time) {
-                    next_time = pause_end_time + next_schedule_time;
+                auto next_time{evt_time + next_schedule_time};
+                const s64 last_pause_end = pause_end_time.load(std::memory_order_relaxed);
+                if (evt_time < last_pause_end) {
+                    next_time = last_pause_end + next_schedule_time;
                 }
 
-                event_queue.update(evt.handle, Event{next_time, event_fifo_id++, evt.type,
-                                                     next_schedule_time, evt.handle});
+                event_queue.push_back(Event{next_time, event_fifo_id++, event_type.get(),
+                                            evt.type, next_schedule_time});
+                std::push_heap(event_queue.begin(), event_queue.end(), std::greater<>{});
             }
-        } else {
-            event_queue.pop();
         }
 
         global_timer = GetGlobalTimeNs().count();
     }
 
     if (!event_queue.empty()) {
-        return event_queue.top().time;
+        return event_queue.front().time;
     } else {
         return std::nullopt;
     }

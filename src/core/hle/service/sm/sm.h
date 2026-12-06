@@ -78,6 +78,9 @@ public:
             using namespace std::literals::chrono_literals;
             while (it == registered_services.end()) {
                 l.unlock();
+                // A host service startup waiting here while services close would wait forever
+                // (the guest processes that register are gone) and hold up the shutdown.
+                kernel.AbandonHostServiceStartupIfClosed();
                 Kernel::Svc::SleepThread(
                     kernel.System(),
                     std::chrono::duration_cast<std::chrono::nanoseconds>(100ms).count());

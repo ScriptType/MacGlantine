@@ -23,6 +23,9 @@ inline u64 NativeProgramKey(std::span<const Instruction> source) {
 inline std::vector<u8> EncodeProgramOverride(std::span<const Instruction> source,
                                             const LoweredProgram& program) {
     if (!program || program.source_size != source.size_bytes() || program.source_instruction_offsets.size() != source.size()) return {};
+    // The format has no room for LoweredProgram::indirect_barred: a decoded override would get a
+    // fully permissive address map, so such a program is not encoded (fails closed).
+    if (!program.indirect_barred.empty()) return {};
     const std::array<u32, 6> header{0x4e454445, 0x3230564f,
         static_cast<u32>(source.size_bytes()), static_cast<u32>(program.instructions.size()),
         program.required_texture_buffer, static_cast<u32>(program.source_instruction_offsets.size())};

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -45,10 +46,18 @@ public:
 
 private:
     void AutoTimestamp(std::stop_token stop_token);
+    /// Writes a copy of the database. Called with save_mutex held from the change being saved
+    /// through the write, so saves land in the order of their changes; `mutex` guards the
+    /// database alone, so GetPlayTime never waits on file I/O.
     void Save();
 
+    std::mutex save_mutex;
+    /// The game list reads play times on its scan thread while the UI edits them.
+    mutable std::mutex mutex;
     PlayTimeDatabase database;
     u64 running_program_id{};
+    /// Set under save_mutex once this instance changes the database.
+    bool modified = false;
     std::jthread play_time_thread;
 };
 

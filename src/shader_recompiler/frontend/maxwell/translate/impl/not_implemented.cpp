@@ -15,14 +15,6 @@ namespace Shader::Maxwell {
     throw NotImplementedException("Instruction {} is not implemented", opcode);
 }
 
-void TranslatorVisitor::ATOM_cas(u64) {
-    ThrowNotImplemented(Opcode::ATOM_cas);
-}
-
-void TranslatorVisitor::ATOMS_cas(u64) {
-    ThrowNotImplemented(Opcode::ATOMS_cas);
-}
-
 void TranslatorVisitor::B2R(u64) {
     ThrowNotImplemented(Opcode::B2R);
 }
@@ -201,6 +193,7 @@ void TranslatorVisitor::R2B(u64) {
 
 void TranslatorVisitor::RAM(u64) {
     LOG_WARNING(Shader, "(STUBBED) RAM Instruction");
+    NoteDegraded(Degraded::StubbedInstruction);
 }
 
 void TranslatorVisitor::RET(u64) {
@@ -213,6 +206,7 @@ void TranslatorVisitor::RTT(u64) {
 
 void TranslatorVisitor::SAM(u64) {
     LOG_WARNING(Shader, "(STUBBED) SAM Instruction");
+    NoteDegraded(Degraded::StubbedInstruction);
 }
 
 void TranslatorVisitor::SETCRSPTR(u64) {

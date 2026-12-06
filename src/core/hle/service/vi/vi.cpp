@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/thread.h"
 #include "core/core.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/vi/application_root_service.h"
@@ -15,6 +16,8 @@
 namespace Service::VI {
 
 void LoopProcess(Core::System& system, std::stop_token token) {
+    // On the frame path: a guest present waits on these requests.
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     const auto container = std::make_shared<Container>(system);
 
     auto server_manager = std::make_unique<ServerManager>(system);

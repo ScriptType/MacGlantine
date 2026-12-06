@@ -7,7 +7,16 @@
 #include <thread>
 
 #include <ranges>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#include <os/clock.h>
+#include <os/os_sync_wait_on_address.h>
+#endif
+#include "common/nx2_frame_timeline.h"
 #include "common/settings.h"
+#include "common/thread.h"
+#include "video_core/gpu_split.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -40,6 +49,26 @@ MasterSemaphore::MasterSemaphore(const Device& device_) : device(device_) {
     };
     semaphore = device.GetLogical().CreateSemaphore(semaphore_ci);
 
+    if (Common::FrameTimeline::enabled) {
+        // EDEN_NX2_FRAME_TIMELINE: stamp each tick's completion as the host GPU reaches it.
+        timeline_thread = std::jthread([this](std::stop_token stop_token) {
+            Common::SetCurrentThreadName("VkTickObserver");
+            u64 next = 1;
+            while (!stop_token.stop_requested()) {
+                if (semaphore.Wait(next, 10'000'000)) {
+                    const u64 reached = semaphore.GetCounter();
+                    Common::FrameTimeline::Record(Common::FrameTimeline::Ev::VkTickDone, reached,
+                                                  next);
+                    next = reached + 1;
+                }
+            }
+        });
+    }
+
+    // P1 wake: the tick waits sleep in an address wait (WaitSubmit, WaitGpu) on the current tick
+    // or the GPU progress generation, which this pump raises at each completion.
+    pump_thread = std::jthread([this](std::stop_token token) { PumpThread(token); });
+
     if (!Settings::values.renderer_debug) {
         return;
     }
@@ -58,6 +87,129 @@ MasterSemaphore::MasterSemaphore(const Device& device_) : device(device_) {
 
 MasterSemaphore::~MasterSemaphore() = default;
 
+namespace {
+#ifdef __APPLE__
+/// The mach absolute time of steady_clock `deadline` (both clocks read together, so a
+/// preemption before the wait does not move it).
+u64 MachDeadline(std::chrono::steady_clock::time_point deadline) {
+    static const mach_timebase_info_data_t timebase = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    const auto now = std::chrono::steady_clock::now();
+    const u64 mach_now = mach_absolute_time();
+    const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+    const u64 ns = static_cast<u64>((std::max)(left.count(), std::chrono::nanoseconds::rep{1}));
+    return mach_now + ns * timebase.denom / timebase.numer;
+}
+#endif
+} // namespace
+
+u64 MasterSemaphore::NextTick() noexcept {
+    // The submission stamp first, so a waiter the wake below runs at once finds it (one recorder:
+    // the tick is the current one; restamped should it not be).
+    u64 stamped = 0;
+    if (VideoCommon::Nx2Perf::enabled) {
+        stamped = current_tick.load(std::memory_order_relaxed);
+        VideoCommon::Nx2Perf::StampTick(VideoCommon::Nx2Perf::submit_stamps, stamped,
+                                        VideoCommon::Nx2Perf::WakeStamp());
+    }
+    // seq_cst with the sleepers' load below, and WaitSubmit's increment before its look: either
+    // the waiter sees the new tick, or this sees the waiter (no lost wake).
+    const u64 tick = current_tick.fetch_add(1, std::memory_order_seq_cst);
+#ifdef __APPLE__
+    if (submit_sleepers.load(std::memory_order_seq_cst) != 0) {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::WkSubmitWakes);
+        os_sync_wake_by_address_all(static_cast<void*>(&current_tick), sizeof(current_tick),
+                                    OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }
+#endif
+    if (VideoCommon::Nx2Perf::enabled && tick != stamped) {
+        VideoCommon::Nx2Perf::StampTick(VideoCommon::Nx2Perf::submit_stamps, tick,
+                                        VideoCommon::Nx2Perf::WakeStamp());
+    }
+    return tick;
+}
+
+void MasterSemaphore::WaitSubmit(u64 seen, std::chrono::nanoseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+#ifdef __APPLE__
+    if (semaphore) {
+        submit_sleepers.fetch_add(1, std::memory_order_seq_cst);
+        if (current_tick.load(std::memory_order_seq_cst) == seen) {
+            // Woken, timed out, the tick moved before the kernel's look, or EINTR: the caller
+            // looks again either way.
+            os_sync_wait_on_address_with_deadline(static_cast<void*>(&current_tick), seen,
+                                                  sizeof(current_tick),
+                                                  OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                                  OS_CLOCK_MACH_ABSOLUTE_TIME,
+                                                  MachDeadline(deadline));
+        }
+        submit_sleepers.fetch_sub(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
+    (void)seen;
+    std::this_thread::sleep_until(deadline);
+}
+
+void MasterSemaphore::WaitGpu(u32 seen, std::chrono::nanoseconds timeout) {
+    WaitGpu(seen, std::chrono::steady_clock::now() + timeout);
+}
+
+void MasterSemaphore::WaitGpu(u32 seen, std::chrono::steady_clock::time_point deadline) {
+#ifdef __APPLE__
+    if (semaphore) {
+        gpu_sleepers.fetch_add(1, std::memory_order_seq_cst);
+        if (gpu_generation.load(std::memory_order_seq_cst) == seen) {
+            os_sync_wait_on_address_with_deadline(static_cast<void*>(&gpu_generation), seen,
+                                                  sizeof(gpu_generation),
+                                                  OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                                  OS_CLOCK_MACH_ABSOLUTE_TIME,
+                                                  MachDeadline(deadline));
+        }
+        gpu_sleepers.fetch_sub(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
+    (void)seen;
+    std::this_thread::sleep_until(deadline);
+}
+
+void MasterSemaphore::PumpThread(std::stop_token token) {
+    namespace Perf = VideoCommon::Nx2Perf;
+    Common::SetCurrentThreadName("VkGpuPump");
+    u64 observed = gpu_tick.load(std::memory_order_acquire);
+    while (!token.stop_requested()) {
+        // The next tick, submitted or not (a host wait may come before the signal's submit);
+        // bounded so a stop request is seen.
+        try {
+            if (!semaphore.Wait(observed + 1, 10'000'000)) {
+                continue;
+            }
+            const u64 reached = semaphore.GetCounter();
+            if (Perf::wake_stamps) {
+                const u64 stamp = Perf::WakeStamp();
+                const u64 first = (std::max)(observed + 1, reached > Perf::TickStampMask
+                                                               ? reached - Perf::TickStampMask
+                                                               : u64{1});
+                for (u64 tick = first; tick <= reached; ++tick) {
+                    Perf::StampTick(Perf::complete_stamps, tick, stamp);
+                }
+            }
+            observed = (std::max)(observed, reached);
+            Perf::Add(Perf::Counter::WkPumpWakes);
+            Refresh(); // raises gpu_tick, wakes WaitGpu's sleepers
+        } catch (const vk::Exception& exception) {
+            // Device lost (reported by the submit and wait paths); the pumped waits refresh
+            // themselves, so they only lose their wake-ups.
+            LOG_ERROR(Render_Vulkan, "wake: completion pump stopped: {}", exception.what());
+            return;
+        }
+    }
+}
+
 void MasterSemaphore::Refresh() {
     if (!semaphore) {
         // If we don't support timeline semaphores, there's nothing to refresh
@@ -72,8 +224,24 @@ void MasterSemaphore::Refresh() {
         if (counter < this_tick) {
             return;
         }
-    } while (!gpu_tick.compare_exchange_weak(this_tick, counter, std::memory_order_release,
+    } while (!gpu_tick.compare_exchange_weak(this_tick, counter, std::memory_order_seq_cst,
                                              std::memory_order_relaxed));
+    if (counter != this_tick) {
+        WakeGpuWaiters();
+    }
+}
+
+void MasterSemaphore::WakeGpuWaiters() {
+    // seq_cst with WaitGpu's increment before its look at the generation: either it sees the
+    // raised generation, or this sees it (no lost wake).
+    gpu_generation.fetch_add(1, std::memory_order_seq_cst);
+#ifdef __APPLE__
+    if (gpu_sleepers.load(std::memory_order_seq_cst) != 0) {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::WkGpuWakes);
+        os_sync_wake_by_address_all(static_cast<void*>(&gpu_generation), sizeof(gpu_generation),
+                                    OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }
+#endif
 }
 
 void MasterSemaphore::Wait(u64 tick) {
@@ -83,6 +251,9 @@ void MasterSemaphore::Wait(u64 tick) {
             return;
         }
 
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SemWaits);
+        VideoCommon::Nx2Perf::ScopedUs nx2_wait{VideoCommon::Nx2Perf::Counter::SemWaitUs};
+        VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
         u64 last_tick = gpu_tick.load(std::memory_order_relaxed);
         while (gpu_tick.load(std::memory_order_acquire) < tick) {
             gpu_tick.wait(last_tick, std::memory_order_acquire);
@@ -104,10 +275,56 @@ void MasterSemaphore::Wait(u64 tick) {
     }
 
     // If none of the above is hit, fallback to a regular wait
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SemWaits);
+    VideoCommon::Nx2Perf::ScopedUs nx2_wait{VideoCommon::Nx2Perf::Counter::SemWaitUs};
+    VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
+    namespace Tl = Common::FrameTimeline;
+    Tl::Record(Tl::Ev::HostBlockBegin, static_cast<u64>(Tl::HostBlock::VkWait), tick);
     while (!semaphore.Wait(tick)) {
     }
+    Tl::Record(Tl::Ev::HostBlockEnd, static_cast<u64>(Tl::HostBlock::VkWait), tick);
 
     Refresh();
+}
+
+bool MasterSemaphore::WaitGpuTick(u64 tick, std::chrono::steady_clock::time_point deadline,
+                                  bool pumped) {
+    if (IsFree(tick)) {
+        return true;
+    }
+    if (!semaphore) {
+        Wait(tick); // the wait thread advances gpu_tick: no timeout to give
+        return true;
+    }
+    Refresh();
+    if (IsFree(tick)) {
+        return true;
+    }
+    VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
+    if (pumped && pump_thread.joinable()) {
+        // The pump's Refresh at each completion raises the GPU progress generation; wait on it
+        // to the exact deadline (KK rounds a timeline wait's timeout up to whole milliseconds),
+        // in 1 ms slices.
+        for (;;) {
+            Refresh(); // the semaphore's own value decides, the pump only wakes
+            const u32 seen = GpuGeneration();
+            if (IsFree(tick)) {
+                return true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            WaitGpu(seen, (std::min)(deadline, now + std::chrono::milliseconds{1}));
+        }
+    }
+    const auto left = deadline - std::chrono::steady_clock::now();
+    const bool reached =
+        left.count() > 0 &&
+        semaphore.Wait(tick, static_cast<u64>(
+                                 std::chrono::duration_cast<std::chrono::nanoseconds>(left).count()));
+    Refresh();
+    return reached;
 }
 
 VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
@@ -129,6 +346,8 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
                                               VkSemaphore signal_semaphore,
                                               VkSemaphore wait_semaphore, u64 host_tick) {
     const VkSemaphore timeline_semaphore = *semaphore;
+    // A null upload command buffer: no upload used it (Scheduler::EnsureUploadCmdbuf), left out.
+    const u32 first_cmdbuf = *upload_cmdbuf == VK_NULL_HANDLE ? 1 : 0;
 
     if (device.HasSynchronization2()) {
         const std::array<VkCommandBufferSubmitInfo, 2> cmdbuffer_infos{{
@@ -170,24 +389,43 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
             num_signal_semaphores = 2;
         }
 
-        const u32 num_wait_semaphores = wait_semaphore ? 1 : 0;
-        const VkSemaphoreSubmitInfo wait_info{
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .pNext = nullptr,
-            .semaphore = wait_semaphore,
-            .value = 0,
-            .stageMask = static_cast<VkPipelineStageFlags2>(wait_stage_mask),
-            .deviceIndex = 0,
-        };
+        // EDEN_NX2_SERIAL_SUBMITS=1 (experiment): every submission waits on the GPU for the one
+        // before it to complete (no overlap between command buffers).
+        static const bool serial = [] {
+            const char* value = std::getenv("EDEN_NX2_SERIAL_SUBMITS");
+            return value != nullptr && value[0] == '1';
+        }();
+        std::array<VkSemaphoreSubmitInfo, 2> wait_infos{{
+            {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                .pNext = nullptr,
+                .semaphore = wait_semaphore,
+                .value = 0,
+                .stageMask = static_cast<VkPipelineStageFlags2>(wait_stage_mask),
+                .deviceIndex = 0,
+            },
+            {},
+        }};
+        u32 num_wait_semaphores = wait_semaphore ? 1 : 0;
+        if (serial && host_tick > 1) {
+            wait_infos[num_wait_semaphores++] = VkSemaphoreSubmitInfo{
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                .pNext = nullptr,
+                .semaphore = timeline_semaphore,
+                .value = host_tick - 1,
+                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .deviceIndex = 0,
+            };
+        }
 
         const VkSubmitInfo2 submit_info2{
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
             .pNext = nullptr,
             .flags = 0,
             .waitSemaphoreInfoCount = num_wait_semaphores,
-            .pWaitSemaphoreInfos = num_wait_semaphores ? &wait_info : nullptr,
-            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()),
-            .pCommandBufferInfos = cmdbuffer_infos.data(),
+            .pWaitSemaphoreInfos = num_wait_semaphores ? wait_infos.data() : nullptr,
+            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()) - first_cmdbuf,
+            .pCommandBufferInfos = cmdbuffer_infos.data() + first_cmdbuf,
             .signalSemaphoreInfoCount = num_signal_semaphores,
             .pSignalSemaphoreInfos = signal_infos.data(),
         };
@@ -223,8 +461,8 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
         .waitSemaphoreCount = num_wait_semaphores,
         .pWaitSemaphores = p_wait_sems,
         .pWaitDstStageMask = p_wait_masks,
-        .commandBufferCount = static_cast<u32>(cmdbuffers.size()),
-        .pCommandBuffers = cmdbuffers.data(),
+        .commandBufferCount = static_cast<u32>(cmdbuffers.size()) - first_cmdbuf,
+        .pCommandBuffers = cmdbuffers.data() + first_cmdbuf,
         .signalSemaphoreCount = num_signal_semaphores,
         .pSignalSemaphores = p_signal_sems,
     };
@@ -236,6 +474,8 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
                                            vk::CommandBuffer& upload_cmdbuf,
                                            VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                                            u64 host_tick) {
+    // A null upload command buffer: no upload used it (Scheduler::EnsureUploadCmdbuf), left out.
+    const u32 first_cmdbuf = *upload_cmdbuf == VK_NULL_HANDLE ? 1 : 0;
     if (device.HasSynchronization2()) {
         const std::array<VkCommandBufferSubmitInfo, 2> cmdbuffer_infos{{
             {
@@ -278,8 +518,8 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
             .flags = 0,
             .waitSemaphoreInfoCount = num_wait_semaphores,
             .pWaitSemaphoreInfos = num_wait_semaphores ? &wait_info : nullptr,
-            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()),
-            .pCommandBufferInfos = cmdbuffer_infos.data(),
+            .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()) - first_cmdbuf,
+            .pCommandBufferInfos = cmdbuffer_infos.data() + first_cmdbuf,
             .signalSemaphoreInfoCount = num_signal_semaphores,
             .pSignalSemaphoreInfos = num_signal_semaphores ? &signal_info : nullptr,
         };
@@ -313,8 +553,8 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
         .waitSemaphoreCount = num_wait_semaphores,
         .pWaitSemaphores = p_wait_sems,
         .pWaitDstStageMask = p_wait_masks,
-        .commandBufferCount = static_cast<u32>(cmdbuffers.size()),
-        .pCommandBuffers = cmdbuffers.data(),
+        .commandBufferCount = static_cast<u32>(cmdbuffers.size()) - first_cmdbuf,
+        .pCommandBuffers = cmdbuffers.data() + first_cmdbuf,
         .signalSemaphoreCount = num_signal_semaphores,
         .pSignalSemaphores = p_signal_sems,
     };

@@ -28,12 +28,14 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/decode_bc.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/samples_helper.h"
+#include "video_core/nx2_ubo_tags.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/textures/astc.h"
 #include "video_core/textures/bcn.h"
@@ -581,39 +583,40 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
 
 } // Anonymous namespace
 
-u32 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept {
+u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept {
     if (info.type == ImageType::Buffer) {
-        return info.size.width * BytesPerBlock(info.format);
+        return u64{info.size.width} * BytesPerBlock(info.format);
     }
     if (info.type == ImageType::Linear) {
-        return info.pitch * Common::DivCeil(info.size.height, DefaultBlockHeight(info.format));
+        return u64{info.pitch} * Common::DivCeil(info.size.height, DefaultBlockHeight(info.format));
     }
     if (info.resources.layers > 1) {
         ASSERT(info.layer_stride != 0);
-        return info.layer_stride * info.resources.layers;
+        return u64{info.layer_stride} * static_cast<u32>(info.resources.layers);
     } else {
         return CalculateLayerSize(info);
     }
 }
 
-u32 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
+u64 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
     if (info.type == ImageType::Buffer) {
-        return info.size.width * BytesPerBlock(info.format);
+        return u64{info.size.width} * BytesPerBlock(info.format);
     }
     if (info.type == ImageType::Linear) {
-        return info.pitch * Common::DivCeil(info.size.height, DefaultBlockHeight(info.format));
+        return u64{info.pitch} * Common::DivCeil(info.size.height, DefaultBlockHeight(info.format));
     }
     const Extent2D tile_size = DefaultBlockSize(info.format);
-    return NumBlocksPerLayer(info, tile_size) * info.resources.layers * BytesPerBlock(info.format);
+    return u64{NumBlocksPerLayer(info, tile_size)} * static_cast<u32>(info.resources.layers) *
+           BytesPerBlock(info.format);
 }
 
 bool AstcDataLooksOpaque(std::span<const u8> data) noexcept {
     return Tegra::Texture::ASTC::IsOpaque(data);
 }
 
-u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
+u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
     if (info.type == ImageType::Buffer) {
-        return info.size.width * BytesPerBlock(info.format);
+        return u64{info.size.width} * BytesPerBlock(info.format);
     }
     static constexpr Extent2D TILE_SIZE{1, 1};
     if (IsPixelFormatASTC(info.format) &&
@@ -624,16 +627,17 @@ u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
                 ? 2
                 : 1;
         // NumBlocksPerLayer doesn't account for this correctly, so we have to do it manually.
-        u32 output_size = 0;
+        u64 output_size = 0;
         for (s32 i = 0; i < info.resources.levels; i++) {
             const auto mip_size = AdjustMipSize(info.size, i);
-            const u32 plane_dim =
-                Common::AlignUp(mip_size.width, 4U) * Common::AlignUp(mip_size.height, 4U);
-            output_size += (plane_dim * info.size.depth * info.resources.layers) / bpp_div;
+            const u64 plane_dim =
+                u64{Common::AlignUp(mip_size.width, 4U)} * Common::AlignUp(mip_size.height, 4U);
+            output_size +=
+                (plane_dim * info.size.depth * static_cast<u32>(info.resources.layers)) / bpp_div;
         }
         return output_size;
     }
-    return NumBlocksPerLayer(info, TILE_SIZE) * info.resources.layers *
+    return u64{NumBlocksPerLayer(info, TILE_SIZE)} * static_cast<u32>(info.resources.layers) *
            ConvertedBytesPerBlock(info.format);
 }
 
@@ -858,7 +862,11 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
                                                                    const ImageInfo& info,
                                                                    std::span<const u8> input,
                                                                    std::span<u8> output) {
+    const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexLayoutNs, Nx2Perf::enabled}; // copycensus
     const size_t guest_size_bytes = input.size_bytes();
+    Nx2Perf::Add(info.type == ImageType::Linear ? Nx2Perf::Counter::CcTexLinearBytes
+                                                : Nx2Perf::Counter::CcTexDeswizzleBytes,
+                 guest_size_bytes);
     const u32 bpp_log2 = BytesPerBlockLog2(info.format);
     const Extent2D tile_size = DefaultBlockSize(info.format);
     const Extent3D size = info.size;
@@ -891,7 +899,7 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
     const u32 layer_stride =
         info.layer_stride != 0 ? info.layer_stride : CalculateLayerStride(info);
     size_t guest_offset = 0;
-    u32 host_offset = 0;
+    size_t host_offset = 0;
     boost::container::small_vector<BufferImageCopy, 16> copies(num_levels);
 
     for (s32 level = 0; level < num_levels; ++level) {
@@ -934,6 +942,7 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
 boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
     std::span<const std::pair<u64, u64>> dirty_ranges, std::vector<u8>& output) {
+    const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexLayoutNs, Nx2Perf::enabled}; // copycensus
     boost::container::small_vector<BufferImageCopy, 16> copies;
     if (info.type != ImageType::e2D || info.size.depth != 1 || info.block.depth != 0 ||
         info.num_samples != 1 || dirty_ranges.empty()) {
@@ -1012,6 +1021,7 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
                     // A run of consecutive blocks is laid out like an image that many GOBs wide.
                     const u32 run_tiles = (last - first) * gob_tiles;
                     const size_t guest_bytes = size_t{last - first} * block_bytes;
+                    Nx2Perf::Add(Nx2Perf::Counter::CcTexDeswizzleBytes, guest_bytes);
                     run.resize(guest_bytes);
                     gpu_memory.ReadBlockUnsafe(gpu_addr + segment_begin + u64{band} * band_bytes +
                                                    u64{first} * block_bytes,
@@ -1080,7 +1090,9 @@ void ConvertedLayout(const ImageInfo& info, std::span<BufferImageCopy> copies) {
 
 void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8> output,
                   std::span<BufferImageCopy> copies) {
-    u32 output_offset = 0;
+    const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexConvertNs, Nx2Perf::enabled}; // copycensus
+    Nx2Perf::Add(Nx2Perf::Counter::CcTexConvertBytes, input.size_bytes());
+    size_t output_offset = 0;
     Common::ScratchBuffer<u8> decode_scratch;
 
     const Extent2D tile_size = DefaultBlockSize(info.format);
@@ -1105,8 +1117,8 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
                 copy.image_subresource.num_layers * copy.image_extent.depth, tile_size.width,
                 tile_size.height, output.subspan(output_offset));
 
-            output_offset += copy.image_extent.width * copy.image_extent.height *
-                             copy.image_subresource.num_layers *
+            output_offset += size_t{copy.image_extent.width} * copy.image_extent.height *
+                             static_cast<u32>(copy.image_subresource.num_layers) *
                              BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
         } else if (astc) {
             // BC1 uses 0.5 bytes per texel
@@ -1117,10 +1129,10 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
                 bc1 ? Tegra::Texture::BCN::CompressBC1 : Tegra::Texture::BCN::CompressBC3;
             const auto bpp_div = bc1 ? 2 : 1;
 
-            const u32 plane_dim = copy.image_extent.width * copy.image_extent.height;
-            const u32 level_size = plane_dim * copy.image_extent.depth *
-                                   copy.image_subresource.num_layers *
-                                   BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
+            const size_t plane_dim = size_t{copy.image_extent.width} * copy.image_extent.height;
+            const size_t level_size = plane_dim * copy.image_extent.depth *
+                                      static_cast<u32>(copy.image_subresource.num_layers) *
+                                      BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
             decode_scratch.resize_destructive(level_size);
 
             Tegra::Texture::ASTC::Decompress(
@@ -1132,17 +1144,17 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
                      copy.image_subresource.num_layers * copy.image_extent.depth,
                      output.subspan(output_offset));
 
-            const u32 aligned_plane_dim = Common::AlignUp(copy.image_extent.width, 4) *
-                                          Common::AlignUp(copy.image_extent.height, 4);
+            const size_t aligned_plane_dim = size_t{Common::AlignUp(copy.image_extent.width, 4)} *
+                                             Common::AlignUp(copy.image_extent.height, 4);
 
-            copy.buffer_size =
-                (aligned_plane_dim * copy.image_extent.depth * copy.image_subresource.num_layers) /
-                bpp_div;
-            output_offset += static_cast<u32>(copy.buffer_size);
+            copy.buffer_size = (aligned_plane_dim * copy.image_extent.depth *
+                                static_cast<u32>(copy.image_subresource.num_layers)) /
+                               bpp_div;
+            output_offset += copy.buffer_size;
         } else {
             DecompressBCn(input_offset, output.subspan(output_offset), copy, info.format);
-            output_offset += copy.image_extent.width * copy.image_extent.height *
-                             copy.image_subresource.num_layers *
+            output_offset += size_t{copy.image_extent.width} * copy.image_extent.height *
+                             static_cast<u32>(copy.image_subresource.num_layers) *
                              ConvertedBytesPerBlock(info.format);
         }
 
@@ -1176,13 +1188,14 @@ boost::container::small_vector<BufferImageCopy, 16> FullDownloadCopies(const Ima
     const s32 num_levels = info.resources.levels;
     const Extent2D tile_size = DefaultBlockSize(info.format);
 
-    u32 host_offset = 0;
+    size_t host_offset = 0;
 
     boost::container::small_vector<BufferImageCopy, 16> copies(num_levels);
     for (s32 level = 0; level < num_levels; ++level) {
         const Extent3D level_size = AdjustMipSize(size, level);
         const u32 num_blocks_per_layer = NumBlocks(level_size, tile_size);
-        const u32 host_bytes_per_level = num_blocks_per_layer * bytes_per_block * num_layers;
+        const size_t host_bytes_per_level =
+            size_t{num_blocks_per_layer} * bytes_per_block * static_cast<u32>(num_layers);
         copies[level] = BufferImageCopy{
             .buffer_offset = host_offset,
             .buffer_size = host_bytes_per_level,
@@ -1249,14 +1262,30 @@ boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(const I
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
                   Common::ScratchBuffer<u8>& tmp_buffer) {
+    const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexSwizzleNs, Nx2Perf::enabled}; // copycensus
     const bool is_pitch_linear = info.type == ImageType::Linear;
     for (const BufferImageCopy& copy : copies) {
+        Nx2Perf::Add(Nx2Perf::Counter::CcTexSwizzleBytes, copy.buffer_size);
         if (is_pitch_linear) {
             SwizzlePitchLinearImage(gpu_memory, gpu_addr, info, copy, memory);
         } else {
             SwizzleBlockLinearImage(gpu_memory, gpu_addr, info, copy, memory, tmp_buffer);
         }
     }
+    // Guest memory changed with no packet of the draw prep front saying so (EDEN_NX2_UBO_TAGS).
+    if (Nx2Perf::ubo_tags != Nx2Perf::AbMode::Off) {
+        UboTags::guest_writebacks.fetch_add(1, std::memory_order_release);
+    }
+}
+
+bool ScaledImageFits(const ImageInfo& info, const Settings::ResolutionScalingInfo& resolution,
+                     u32 max_extent) noexcept {
+    const auto [samples_x, samples_y] = SamplesLog2(info.num_samples);
+    const u32 width = resolution.ScaleUp(info.size.width) >> samples_x;
+    const u32 height =
+        (info.type == ImageType::e2D ? resolution.ScaleUp(info.size.height) : info.size.height) >>
+        samples_y;
+    return width <= max_extent && height <= max_extent;
 }
 
 bool IsBlockLinearSizeCompatible(const ImageInfo& lhs, const ImageInfo& rhs, u32 lhs_level,
@@ -1453,13 +1482,13 @@ void DeduceBlitImages(ImageInfo& dst_info, ImageInfo& src_info, const ImageBase*
     }
 }
 
-u32 MapSizeBytes(const ImageBase& image) {
+u64 MapSizeBytes(const ImageBase& image) {
     if (True(image.flags & ImageFlagBits::AcceleratedUpload) && image.host_level_offset != 0) {
         // Each layer's mip chain from host_level_offset on (see UploadImageContents).
         const auto uploads = FullUploadSwizzles(image.info);
         const u32 tail = image.info.layer_stride -
                          static_cast<u32>(uploads[image.host_level_offset].buffer_offset);
-        return tail * image.info.resources.layers;
+        return u64{tail} * static_cast<u32>(image.info.resources.layers);
     }
     if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
         return image.guest_size_bytes;

@@ -6,9 +6,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <list>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "common/polyfill_thread.h"
@@ -51,6 +53,12 @@ public:
     Result ManageDeferral(Kernel::KEvent** out_event);
 
     Result LoopProcess();
+    /// Instead of LoopProcess, when the kernel refuses to run the server: stops the additional
+    /// host threads, so nothing serves requests, and the destructor waits for no loop.
+    void SkipLoop();
+    /// Ends the loop and joins the host threads, keeping the object (its ports and sessions)
+    /// alive; the destructor then only frees. Called by the thread that also destroys it.
+    void Stop();
     void StartAdditionalHostThreads(const char* name, size_t num_threads);
 
     static void RunServer(std::unique_ptr<ServerManager>&& server);
@@ -93,8 +101,11 @@ private:
 
     // Host state tracking
     Common::Event m_stopped{};
+    std::string m_first_name{}; ///< The first service registered, for Stop's log
     std::vector<std::jthread> m_threads{};
     std::stop_source m_stop_source{};
+    std::atomic<bool> m_loop_skipped{};
+    bool m_stop_done{}; ///< Stop ran
 };
 
 } // namespace Service

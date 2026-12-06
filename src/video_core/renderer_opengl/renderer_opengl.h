@@ -41,7 +41,8 @@ public:
                             std::unique_ptr<Core::Frontend::GraphicsContext> context_);
     ~RendererOpenGL() override;
 
-    void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
+    void Composite(std::span<const Tegra::FramebufferConfig> framebuffers,
+                   const VideoCore::FrameCapture* capture) override;
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 
@@ -58,7 +59,8 @@ private:
 
     void RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
                         const Layout::FramebufferLayout& layout, void* dst);
-    void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
+    void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers,
+                          const VideoCore::FrameCapture* capture);
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
 
     std::vector<Tegra::FramebufferConfig> applet_capture_layers;

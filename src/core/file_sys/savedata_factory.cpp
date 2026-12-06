@@ -156,9 +156,10 @@ SaveDataSize SaveDataFactory::ReadSaveDataSize(SaveDataType type, u64 title_id,
                                                u128 user_id) const {
     const auto path =
         GetFullPath(program_id, dir, SaveDataSpaceId::User, type, title_id, user_id, 0);
-    const auto relative_dir = GetOrCreateDirectoryRelative(dir, path);
-
-    const auto size_file = relative_dir->GetFile(GetSaveDataSizeFileName());
+    // A lookup does not create the folder (a user without a size file stays without a folder).
+    const auto relative_dir = dir->GetDirectoryRelative(path);
+    const auto size_file =
+        relative_dir == nullptr ? nullptr : relative_dir->GetFile(GetSaveDataSizeFileName());
     if (size_file == nullptr || size_file->GetSize() < sizeof(SaveDataSize)) {
         return {0, 0};
     }

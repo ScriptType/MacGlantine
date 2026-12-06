@@ -7,15 +7,20 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <utility>
 
 #include "common/assert.h"
+#include "common/fiber_tls.h"
 #include "common/logging.h"
+#include "common/nx2_direct_hook.h"
 #include "common/scope_exit.h"
 #include "common/thread.h"
 #include "common/thread_worker.h"
@@ -44,6 +49,9 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/kernel.h"
+#ifdef HAS_HYPERVISOR
+#include "core/arm/hypervisor/hv_vm.h"
+#endif
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/result.h"
 #include "core/hle/service/server_manager.h"
@@ -79,10 +87,16 @@ struct KernelCore::Impl {
     // And we have the guarantee that the data won't move out of the way so we can safely
     // take a reference to it. This isn't always universally true but this is "global" data
     // so it will be statically given a TLS slot anyways.
+    //
+    // Only reach it through Tls(): a guest thread's fiber can resume on another host thread, and
+    // an address the compiler kept across the switch would be the old thread's.
     static inline thread_local ThreadLocalData tls_data = {};
+    static ThreadLocalData& Tls() {
+        return *Common::FiberSafeTls([] { return &tls_data; });
+    }
 
     explicit Impl(Core::System& system_, KernelCore& kernel_) : system{system_} {
-        tls_data.lock = true;
+        Tls().lock = true;
     }
 
     void SetMulticore(bool is_multi) {
@@ -90,6 +104,26 @@ struct KernelCore::Impl {
     }
 
     void Initialize(KernelCore& kernel) {
+        // A new session's guest mapping counts (direct guest memory's alias check): whatever the
+        // last session left (an application process that was never finalized) is dropped.
+        u32 active = 0;
+        const u64 counted = Common::Nx2Direct::ResetMapRefs(&active);
+        LOG_INFO(Kernel, "nx2direct: guest mapping counts reset (epoch {}), {} backing pages were "
+                         "still counted",
+                 Common::Nx2Direct::g_map_refs_epoch.load(), counted);
+        if (active != 0) {
+            LOG_CRITICAL(Kernel, "nx2direct: {} guest mapping operations of the last session were "
+                                 "still in progress at the count reset",
+                         active);
+        }
+
+        // Servers may run again, for this session's processes. Until here every server that
+        // starts is refused (stopped at once), also after the last CloseServices of a shutdown.
+        {
+            std::scoped_lock lk{server_lock};
+            services_closed = false;
+        }
+
         hardware_timer.emplace(kernel);
         hardware_timer->Initialize();
 
@@ -121,13 +155,20 @@ struct KernelCore::Impl {
     }
 
     void TerminateAllProcesses() {
-        std::scoped_lock lk{process_list_lock};
-        for (auto& process : process_list) {
+        // Terminate outside the lock: waiting for a process's threads with the lock held deadlocked
+        // against AM's service thread, which blocks its emulated core on this lock in RemoveProcess
+        // while destroying its applets at shutdown (hang on closing). RemoveProcess then finds
+        // nothing to erase, and each process keeps the reference closed below.
+        std::vector<KProcess*> processes;
+        {
+            std::scoped_lock lk{process_list_lock};
+            processes.assign(process_list.begin(), process_list.end());
+            process_list.clear();
+        }
+        for (KProcess* const process : processes) {
             process->Terminate(system.Kernel());
             process->Close(system.Kernel());
-            process = nullptr;
         }
-        process_list.clear();
     }
 
     void Shutdown(KernelCore& kernel) {
@@ -136,7 +177,12 @@ struct KernelCore::Impl {
             is_shutting_down.store(false, std::memory_order_relaxed);
         };
 
-        CloseServices();
+        // A guard after System::ShutdownMainProcess's drains (cheap once drained): the exit
+        // worker's last Close of a finished thread must not race the teardown below. A task
+        // still running after 30 s ends the process (KWorkerTaskManager::Drain).
+        worker_task_manager.Drain();
+
+        DestroyServices();
 
         if (application_process) {
             // A process still referenced here is never finalized, so its memory stays mapped in
@@ -145,6 +191,11 @@ struct KernelCore::Impl {
             // process with 55-60 references). Detach the process from the arena, so a late
             // finalize can't unmap the next game's memory, and clear the arena.
             const u32 references = application_process->GetReferenceCount();
+#ifdef HAS_HYPERVISOR
+            // A process that is never finalized never detaches itself either (KProcess::Finalize):
+            // the VM must not stay attached and ready on its page table into the next session.
+            Core::Hv::Vm::Get().Detach(application_process->GetPageTable().GetImpl());
+#endif
             application_process->GetPageTable().GetImpl().fastmem_arena = nullptr;
             application_process->Close(system.Kernel());
             application_process = nullptr;
@@ -217,12 +268,54 @@ struct KernelCore::Impl {
 
         hardware_timer->Finalize();
         hardware_timer.reset();
+
+        // After the GPU (System shuts it down first) and every process close above: the pages
+        // still held for GPU work close before the next session replaces the memory manager.
+        if (memory_manager) {
+            memory_manager->DrainDeferredAtShutdown();
+        }
     }
 
     void CloseServices() {
-        // Ensures all servers gracefully shutdown.
-        std::scoped_lock lk{server_lock};
-        server_managers.clear();
+        // Stops all servers (their loops end, their host threads are joined) but keeps the objects:
+        // service startups on the guest cores, still running until those stop, reach them (glue's
+        // time manager holds psc's time:m, whose SetupSAndP registers services on psc's server).
+        // DestroyServices frees them after the cores stopped, while sm still exists. They are
+        // stopped without the server lock held: the services on guest cores all run on core 3, so
+        // one still starting would block that core on the lock in RunServer, and the servers
+        // waited on here could never stop (a close while the boot shader cache loads starts the
+        // guest cores just then). Servers that start from now on are refused. Only the shutting-down thread stops or destroys servers,
+        // so the objects listed here stay alive outside the lock.
+        std::vector<Service::ServerManager*> managers;
+        {
+            std::scoped_lock lk{server_lock};
+            services_closed = true;
+            for (auto& manager : server_managers) {
+                managers.push_back(manager.get());
+            }
+            for (auto& refused : refused_servers) {
+                managers.push_back(refused.get());
+            }
+        }
+        for (auto* manager : managers) {
+            manager->Stop();
+        }
+    }
+
+    void DestroyServices() {
+        // Stops what CloseServices has not (servers refused since), then frees every server.
+        CloseServices();
+        std::vector<std::unique_ptr<Service::ServerManager>> managers;
+        {
+            std::scoped_lock lk{server_lock};
+            managers = std::move(server_managers);
+            server_managers.clear();
+            for (auto& refused : refused_servers) {
+                managers.push_back(std::move(refused));
+            }
+            refused_servers.clear();
+        }
+        managers.clear();
     }
 
     void InitializePhysicalCores() {
@@ -274,6 +367,11 @@ struct KernelCore::Impl {
             {
                 KScopedSchedulerLock lock(kernel);
                 global_scheduler_context->PreemptThreads(kernel);
+            }
+            // Pages held for GPU work that completed return without waiting for the next
+            // allocation (direct guest memory; one atomic load when none is held).
+            if (memory_manager) {
+                memory_manager->DrainDeferred(true); // never parks on a pool lock here
             }
             return std::nullopt;
         });
@@ -381,17 +479,17 @@ struct KernelCore::Impl {
     /// Sets the host thread ID for the caller.
     u32 SetHostThreadId(std::size_t core_id) {
         // This should only be called during core init.
-        ASSERT(tls_data.host_thread_id == UINT8_MAX);
+        ASSERT(Tls().host_thread_id == UINT8_MAX);
 
         // The first four slots are reserved for CPU core threads
         ASSERT(core_id < Core::Hardware::NUM_CPU_CORES);
-        tls_data.host_thread_id = u8(core_id);
-        return tls_data.host_thread_id;
+        Tls().host_thread_id = u8(core_id);
+        return Tls().host_thread_id;
     }
 
     /// Gets the host thread ID for the caller
     u32 GetHostThreadId() const {
-        return tls_data.host_thread_id;
+        return Tls().host_thread_id;
     }
 
     // Gets the dummy KThread for the caller, allocating a new one if this is the first time
@@ -418,7 +516,7 @@ struct KernelCore::Impl {
 
     /// Registers a new host thread by allocating a host thread ID for it
     void RegisterHostThread(KThread* existing_thread) {
-        (void)GetHostDummyThread(tls_data, existing_thread);
+        (void)GetHostDummyThread(Tls(), existing_thread);
     }
 
     [[nodiscard]] u32 GetCurrentHostThreadID() {
@@ -430,11 +528,11 @@ struct KernelCore::Impl {
 
     // Forces singlecore
     bool IsPhantomModeForSingleCore() const {
-        return tls_data.is_phantom_mode_for_singlecore;
+        return Tls().is_phantom_mode_for_singlecore;
     }
     void SetIsPhantomModeForSingleCore(bool value) {
         ASSERT(!is_multicore);
-        tls_data.is_phantom_mode_for_singlecore = value;
+        Tls().is_phantom_mode_for_singlecore = value;
     }
 
     bool IsShuttingDown() const {
@@ -446,7 +544,7 @@ struct KernelCore::Impl {
     }
 
     void SetCurrentEmuThread(KThread* thread) {
-        tls_data.current_thread = thread;
+        Tls().current_thread = thread;
     }
 
     void DeriveInitialMemoryLayout() {
@@ -812,6 +910,15 @@ struct KernelCore::Impl {
 
     std::mutex server_lock;
     std::vector<std::unique_ptr<Service::ServerManager>> server_managers;
+    /// Host service startups still running (KernelCore::BeginHostServiceStartup).
+    std::mutex startup_mutex;
+    std::condition_variable startup_cv;
+    u32 host_startups{};
+    bool services_closed{}; ///< Set once CloseServices ran, guarded by server_lock
+    /// Servers refused while services close, kept until DestroyServices: their handlers stay
+    /// reachable through sm (glue's time manager calls psc's time:m, which registers services on
+    /// its server). Guarded by server_lock.
+    std::vector<std::unique_ptr<Service::ServerManager>> refused_servers;
 
     std::array<std::optional<Kernel::PhysicalCore>, Core::Hardware::NUM_CPU_CORES> cores;
 
@@ -879,6 +986,60 @@ void KernelCore::Shutdown() {
 
 void KernelCore::CloseServices() {
     impl->CloseServices();
+}
+
+void KernelCore::DestroyServices() {
+    impl->DestroyServices();
+}
+
+namespace {
+/// This thread is a counted host service startup that has not ended yet.
+thread_local bool t_host_service_startup{};
+} // Anonymous namespace
+
+void KernelCore::BeginHostServiceStartup() {
+    std::scoped_lock lk{impl->startup_mutex};
+    ++impl->host_startups;
+}
+
+void KernelCore::MarkHostServiceStartupThread() {
+    t_host_service_startup = true;
+}
+
+void KernelCore::EndHostServiceStartup() {
+    if (!std::exchange(t_host_service_startup, false)) {
+        return;
+    }
+    {
+        std::scoped_lock lk{impl->startup_mutex};
+        --impl->host_startups;
+    }
+    impl->startup_cv.notify_all();
+}
+
+void KernelCore::AbandonHostServiceStartupIfClosed() {
+    if (!t_host_service_startup) {
+        return;
+    }
+    {
+        std::scoped_lock lk{impl->server_lock};
+        if (!impl->services_closed) {
+            return;
+        }
+    }
+    // Waiting for a service that no stopped process will register any more: end the count and
+    // park for good. The thread holds no sm lock here, and never runs service code again, so
+    // nothing it obtained (an unpublished server, handlers) is used after the servers are freed.
+    LOG_WARNING(Kernel, "A host service startup waits for a service during shutdown; parking it");
+    EndHostServiceStartup();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::hours{24});
+    }
+}
+
+void KernelCore::WaitHostServiceStartups() {
+    std::unique_lock lk{impl->startup_mutex};
+    impl->startup_cv.wait(lk, [this] { return impl->host_startups == 0; });
 }
 
 const KResourceLimit* KernelCore::GetSystemResourceLimit() const {
@@ -1016,13 +1177,25 @@ void KernelCore::UnregisterInUseObject(KAutoObject* object) {
 void KernelCore::RunServer(std::unique_ptr<Service::ServerManager>&& server_manager) {
     auto* manager = server_manager.get();
 
+    bool refused = false;
     {
         std::scoped_lock lk{impl->server_lock};
-        if (impl->is_shutting_down) {
-            return;
+        if (impl->is_shutting_down || impl->services_closed) {
+            refused = true;
+        } else {
+            impl->server_managers.emplace_back(std::move(server_manager));
         }
+    }
 
-        impl->server_managers.emplace_back(std::move(server_manager));
+    if (refused) {
+        // Services are closing: this server never runs. It is stopped before the kernel can see
+        // it (SkipLoop joins its host threads, so not under the lock): a CloseServices running
+        // meanwhile then never sees a server still being stopped. The kernel keeps it until
+        // DestroyServices.
+        manager->SkipLoop();
+        std::scoped_lock lk{impl->server_lock};
+        impl->refused_servers.emplace_back(std::move(server_manager));
+        return;
     }
 
     manager->LoopProcess();
@@ -1084,6 +1257,11 @@ static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std
         // Close the thread.
         // This will free the process if it is the last reference.
         thread->Close(kernel);
+
+        // A counted host service startup ends here, after its thread and process are finalized,
+        // so WaitHostServiceStartups covers that too (no-op for other threads and for a parked
+        // startup, which ended its count already).
+        kernel.EndHostServiceStartup();
     });
 }
 
@@ -1156,7 +1334,7 @@ u32 KernelCore::GetCurrentHostThreadID() const {
 }
 
 KThread* KernelCore::GetCurrentEmuThread() const {
-    return impl->GetCurrentEmuThread(Impl::tls_data);
+    return impl->GetCurrentEmuThread(Impl::Tls());
 }
 
 void KernelCore::SetCurrentEmuThread(KThread* thread) {
@@ -1266,6 +1444,10 @@ void KernelCore::SuspendEmulation(bool suspended) {
     while (!TryWait()) {
         // ...
     }
+}
+
+void KernelCore::DrainExitWorker() {
+    impl->worker_task_manager.Drain();
 }
 
 void KernelCore::ShutdownCores() {

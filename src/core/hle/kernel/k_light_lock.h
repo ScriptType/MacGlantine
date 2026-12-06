@@ -15,11 +15,16 @@ class KLightLock {
 public:
     explicit KLightLock(KernelCore& kernel) : m_kernel{kernel} {}
 
-    void Lock();
+    /// Not inlined, like LockSlowPath: the diagnostic's return addresses name Lock's caller.
+    [[gnu::noinline]] void Lock();
+
+    /// Takes the lock only when it is free (never waits). Unlock releases it as usual.
+    bool TryLock();
 
     void Unlock();
 
-    bool LockSlowPath(uintptr_t owner, uintptr_t cur_thread);
+    /// Not inlined: its diagnostic names Lock's caller by return address.
+    [[gnu::noinline]] bool LockSlowPath(uintptr_t owner, uintptr_t cur_thread);
 
     void UnlockSlowPath(uintptr_t cur_thread);
 

@@ -38,8 +38,9 @@ EmuWindow_SDL3::EmuWindow_SDL3(InputCommon::InputSubsystem* input_subsystem_, Co
     titlebar_timer = SDL_AddTimer(2000, [](void *userdata, SDL_TimerID, Uint32) -> Uint32 {
         auto* this_ = (EmuWindow_SDL3*)userdata;
         auto const results = this_->system.GetAndResetPerfStats();
-        auto const title = fmt::format("{} | {}-{} | FPS: {:.0f} ({:.0f}%)", Common::g_build_fullname, Common::g_scm_branch, Common::g_scm_desc, results.average_game_fps, results.emulation_speed * 100.0f);
-        SDL_SetWindowTitle(this_->render_window, title.c_str());
+        auto* const title = new std::string(fmt::format("{} | {}-{} | FPS: {:.0f} ({:.0f}%)", Common::g_build_fullname, Common::g_scm_branch, Common::g_scm_desc, results.average_game_fps, results.emulation_speed * 100.0f));
+        // AppKit throws when a title is set off the main thread: ApplyPendingTitle sets it.
+        delete this_->pending_title.exchange(title);
         return 2000;
     }, this);
     mouse_timer = SDL_AddTimer(100, [](void *userdata, SDL_TimerID, Uint32) -> Uint32 {
@@ -54,10 +55,28 @@ EmuWindow_SDL3::EmuWindow_SDL3(InputCommon::InputSubsystem* input_subsystem_, Co
 
 EmuWindow_SDL3::~EmuWindow_SDL3() {
     SDL_RemoveTimer(titlebar_timer);
+    delete pending_title.exchange(nullptr);
     SDL_RemoveTimer(mouse_timer);
     system.HIDCore().UnloadInputDevices();
     input_subsystem->Shutdown();
     SDL_Quit();
+}
+
+void EmuWindow_SDL3::ApplyPendingTitle() {
+    if (std::string* const title = pending_title.exchange(nullptr)) {
+        if (!renderer_name.empty()) {
+            *title += fmt::format(" ({})", renderer_name);
+        }
+        SDL_SetWindowTitle(render_window, title->c_str());
+        delete title;
+    }
+}
+
+void EmuWindow_SDL3::SetRendererName(std::string name) {
+    renderer_name = std::move(name);
+    const std::string title = fmt::format("{} | {}-{} ({})", Common::g_build_fullname,
+                                          Common::g_scm_branch, Common::g_scm_desc, renderer_name);
+    SDL_SetWindowTitle(render_window, title.c_str());
 }
 
 InputCommon::MouseButton EmuWindow_SDL3::SDLButtonToMouseButton(u32 button) const {
@@ -267,7 +286,7 @@ void EmuWindow_SDL3::SetWindowIcon() {
 #else
     SDL_IOStream* const yuzu_icon_stream = SDL_IOFromConstMem((void*)yuzu_icon, yuzu_icon_size);
     if (yuzu_icon_stream == nullptr) {
-        LOG_WARNING(Frontend, "Failed to create Eden icon stream.");
+        LOG_WARNING(Frontend, "Failed to create the window icon stream.");
         return;
     }
     SDL_Surface* const window_icon = SDL_LoadBMP_IO(yuzu_icon_stream, true);

@@ -158,10 +158,17 @@ ENUM(GpuUnswizzle, VeryLow, Low, Normal, Medium, High)
 ENUM(GpuUnswizzleChunk, VeryLow, Low, Normal, Medium, High)
 ENUM(TemperatureUnits, Celsius, Fahrenheit)
 ENUM(ExtendedDynamicState, Disabled, EDS1, EDS2, EDS3);
+ENUM(StorageReadThrottle, Off, Mbps100, Mbps40);
 ENUM(GpuLogLevel, Off, Errors, Standard, Verbose, All)
 ENUM(GameListMode, TreeView, GridView, CarouselView);
 ENUM(SpeedMode, Standard, Turbo, Slow);
 ENUM(FrameGenType, Lsfg, Fsr3);
+// Native shell HUD over the game window (UISettings, read by the Swift shell).
+ENUM(HudPerformance, Off, Fps, FpsFrameTime, Detailed);
+ENUM(HudShaders, Off, Dot, Pill, Detailed);
+ENUM(HudPosition, TopLeft, Top, TopRight, Left, Right, BottomLeft, Bottom, BottomRight);
+ENUM(HudSize, Small, Medium, Large);
+ENUM(GameBarPosition, Top, Bottom);
 
 template <typename Type>
 inline std::string_view CanonicalizeEnum(Type id) {

@@ -47,13 +47,24 @@ public:
 
     [[nodiscard]] bool Exists(const std::string& section, const std::string& key) const;
 
+    /// False when a WriteToIni failed since the last ResetWriteStatus (the file on disk is
+    /// then older than the values in memory).
+    bool LastWriteSucceeded() const {
+        return last_write_ok;
+    }
+    void ResetWriteStatus() {
+        last_write_ok = true;
+    }
+
 protected:
     explicit Config(ConfigType config_type = ConfigType::GlobalConfig);
 
     void Initialize(const std::string& config_name = "config");
     void Initialize(std::optional<std::string> config_path);
 
-    void WriteToIni() const;
+    /// False when the file could not be written; the previous file is then unchanged.
+    bool WriteToIni() const;
+
 
     void SetUpIni();
     [[nodiscard]] bool IsCustomConfig() const;
@@ -221,6 +232,12 @@ protected:
     std::unique_ptr<CSimpleIniA> config;
     std::string config_loc;
     const bool global;
+    mutable bool last_write_ok = true;
+    bool write_suppressed = false; ///< SaveAllValues: only the last WriteToIni writes
+    /// An explicit config file (glantine-cli -c, the harness): read only, never written back. A build
+    /// with other setting defaults would otherwise rewrite the shared file (`\default` flags) and
+    /// change what other builds read from it.
+    bool read_only = false;
 
 private:
     void WritePreparedSetting(const std::string& key, const std::string& adjusted_value,

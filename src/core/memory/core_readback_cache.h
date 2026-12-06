@@ -1,8 +1,6 @@
 #pragma once
 
 #include <array>
-#include <cstdlib>
-#include <cstring>
 
 #include "core/memory/readback_cache.h"
 
@@ -12,14 +10,6 @@ template <size_t SetBits>
 class CoreReadbackCacheImpl {
     static_assert(SetBits > 0 && SetBits < 63);
 public:
-    static bool Enabled() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("EDEN_NX2_CORE_READBACK_CACHE");
-            return value == nullptr || std::strcmp(value, "1") == 0;
-        }();
-        return enabled;
-    }
-
     bool CanReuse(HostReadbackCache::Page page, size_t aliases, u64 generation,
                   u64 offset, size_t size) {
         if (page.owner == nullptr || aliases != 1 || generation == 0 ||

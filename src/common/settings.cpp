@@ -10,13 +10,17 @@
 #include <exception>
 #include <stdexcept>
 #endif
+#include <algorithm>
 #include <compare>
 #include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <deque>
+#include <vector>
 #include <fmt/core.h>
 
 #include "common/settings_enums.h"
@@ -29,6 +33,14 @@
 
 #if defined(__linux__ ) && defined(ARCHITECTURE_arm64)
 #include <unistd.h>
+#endif
+
+#ifdef _WIN32
+#include <stdlib.h>
+#define NX2_ENVIRON _environ
+#else
+extern char** environ;
+#define NX2_ENVIRON environ
 #endif
 
 namespace Settings {
@@ -133,7 +145,7 @@ void LogSettings() {
             }
         }
     }
-    LOG_INFO(Config, "Eden Configuration:");
+    LOG_INFO(Config, "MacGlantine Configuration:");
     for (auto const& e : settings_list)
         LOG_INFO(Config, "{}", e);
 #define LOG_PATH(NAME) \
@@ -145,6 +157,38 @@ void LogSettings() {
     LOG_PATH(SaveDir);
     LOG_PATH(SDMCDir);
 #undef LOG_PATH
+}
+
+void LogNx2Config() {
+    // One stderr line beside the nx2perf lines, the same from the GUI and the CLI: runs are
+    // compared by it, so a switch the GUI missed or a setting the harness config differs in shows
+    // up in the log instead of in the numbers.
+    std::string line = fmt::format(
+        "nx2cfg reactive={} async_present={} hot_waits={} cpu_accuracy={} gpu_accuracy={} "
+        "docked={} resolution={} read_throttle={}",
+        values.use_reactive_flushing.Canonicalize(), values.async_presentation.Canonicalize(),
+        values.gpu_hot_waits.Canonicalize(),
+        values.cpu_accuracy.Canonicalize(), values.gpu_accuracy.Canonicalize(),
+        values.use_docked_mode.Canonicalize(), values.resolution_setup.Canonicalize(),
+        values.storage_read_throttle.Canonicalize());
+    std::vector<std::string> switches;
+    for (char** env = NX2_ENVIRON; env != nullptr && *env != nullptr; ++env) {
+        const std::string_view entry{*env};
+        // The re-exec marker exists only in the GUI; leaving it out keeps the lines comparable.
+        if (entry.starts_with("EDEN_NX2_SWITCHES_APPLIED=")) {
+            continue;
+        }
+        if (entry.starts_with("EDEN_") || entry.starts_with("MESA_") || entry.starts_with("KK_") ||
+            entry.starts_with("MTL_")) {
+            switches.emplace_back(entry);
+        }
+    }
+    std::sort(switches.begin(), switches.end());
+    for (const auto& entry : switches) {
+        line += ' ';
+        line += entry;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 bool GetDebugKnobAt(u8 i) {

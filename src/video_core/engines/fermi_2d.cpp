@@ -4,12 +4,15 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstdlib>
 #include "common/assert.h"
 #include "common/logging.h"
+#include "video_core/draw_prep.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/surface.h"
 #include "video_core/textures/decoders.h"
@@ -60,6 +63,11 @@ void Fermi2D::ConsumeSinkImpl(Core::System& system) {
 }
 
 void Fermi2D::Blit() {
+    if (prep != nullptr) [[unlikely]] {
+        // Draw prep: the blit runs on the back with these registers (a mirror engine).
+        prep->Blit(*this);
+        return;
+    }
     if (static const u64 trace_destination = [] {
             const char* value = std::getenv("EDEN_NX2_TRACE_DST");
             return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ULL;
@@ -86,13 +94,31 @@ void Fermi2D::Blit() {
     UNIMPLEMENTED_IF_MSG(regs.operation != Operation::SrcCopy, "Operation is not copy");
     UNIMPLEMENTED_IF_MSG(regs.src.layer != 0, "Source layer is not zero");
     UNIMPLEMENTED_IF_MSG(regs.dst.layer != 0, "Destination layer is not zero");
-    UNIMPLEMENTED_IF_MSG(regs.src.depth != 1, "Source depth is not one");
     UNIMPLEMENTED_IF_MSG(regs.clip_enable != 0, "Clipped blit enabled");
 
     const auto& args = regs.pixels_from_memory;
     constexpr s64 null_derivative = 1ULL << 32;
     Surface src = regs.src;
-    const auto bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));
+    // The byte size below drives the delegation decision and the pitch alignment arithmetic, and
+    // the software blitter copies rows with it: guessing 4 bytes for an undecodable format makes
+    // a pitch linear copy read past the end of the source. Skip the blit instead.
+    // The destination's too: the accelerated path builds its image with a guessed format, the
+    // software blitter writes rows with its byte size.
+    const auto src_pixel_format =
+        VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(src.format);
+    const bool dst_decodable =
+        VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(regs.dst.format).has_value();
+    if (!src_pixel_format || !dst_decodable) {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SwBlitRefused);
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_CRITICAL(HW_GPU, "Fermi2D: undecodable {} format {:#x}, blit skipped",
+                         src_pixel_format ? "destination" : "source",
+                         static_cast<u32>(src_pixel_format ? regs.dst.format : src.format));
+        }
+        return;
+    }
+    const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);
     const bool delegate_to_gpu = src.width > 512 && src.height > 512 && bytes_per_pixel <= 8 &&
                                  src.format != regs.dst.format;
 
@@ -133,7 +159,8 @@ void Fermi2D::Blit() {
 
     memory_manager.FlushCaching();
     if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config)) {
-        sw_blitter->Blit(src, regs.dst, config);
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SwBlitFallback);
+        sw_blitter->Blit(src, regs.dst, config); // false: refused (sw_blit_refused, logged there)
     }
 }
 

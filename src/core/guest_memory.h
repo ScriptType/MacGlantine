@@ -3,16 +3,43 @@
 
 #pragma once
 
+#include <atomic>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "common/assert.h"
 #include "common/scratch_buffer.h"
 
 namespace Core::Memory {
+
+/// Read traps (Memory::RasterizerArmReadTraps) by configuration: no reactive flushing, not NCE
+/// (they need a fastmem arena as well).
+bool ReadTrapsConfigured();
+
+/// Writers of guest backing whose caches only hear of it later (Tegra::MemoryManager's
+/// accumulated invalidations) count here until then: a transfer copies no GPU bytes back meanwhile.
+std::atomic<u32>& DeferredBackingWrites();
+
+/// Writers of guest backing that don't go through Memory's rasterizer path (GPU-side writes:
+/// inline, DMA, query and semaphore values, downloads; kernel copies) count themselves in for the
+/// write (BackingWriteScope). A transfer copying GPU bytes back excludes them: it fails if one is
+/// in, and one arriving meanwhile waits the microseconds of the copy. No per-thread state, so a
+/// guest fiber that yields inside a scope and resumes on another host thread is fine (it only
+/// keeps transfers from copying back for that long); scopes are still kept to the write itself.
+bool TryExcludeBackingWrites();
+void EndBackingWriteExclusion();
+
+class BackingWriteScope {
+public:
+    BackingWriteScope();
+    ~BackingWriteScope();
+    BackingWriteScope(const BackingWriteScope&) = delete;
+    BackingWriteScope& operator=(const BackingWriteScope&) = delete;
+};
 
 enum GuestMemoryFlags : u32 {
     Read = 1 << 0,
@@ -127,6 +154,12 @@ public:
         if (this->TrySetSpan()) {
             if constexpr (FLAGS & GuestMemoryFlags::Safe && M::HAS_FLUSH_INVALIDATION) {
                 m_memory->FlushRegion(m_addr, this->size_bytes());
+            } else if constexpr (!(FLAGS & GuestMemoryFlags::Safe) &&
+                                 requires { m_memory->NoteUnsafeSpanRead(m_addr, m_size); }) {
+                // Read in place without a flush (the dlpages tripwire counts its gap pages).
+                if (M::GapProbeOn()) [[unlikely]] {
+                    m_memory->NoteUnsafeSpanRead(m_addr, this->size_bytes());
+                }
             }
         } else {
             if (backup) {
@@ -217,6 +250,13 @@ public:
             }
         }
     }
+
+private:
+    struct NoBackingWrite {};
+    /// The span may point straight into guest backing: writing it is a backing write.
+    [[no_unique_address]] std::conditional_t<(FLAGS & GuestMemoryFlags::Write) != 0,
+                                             BackingWriteScope, NoBackingWrite>
+        m_backing_write;
 };
 
 } // namespace Core::Memory

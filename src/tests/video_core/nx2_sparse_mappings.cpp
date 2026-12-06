@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -31,7 +33,8 @@ public:
                 events.push_back({create ? 's' : 'd', gpu, 0, size});
             },
             [this](u64 gpu, u64 cpu, u64 size) { events.push_back({'b', gpu, cpu, size}); },
-            [this](u64 gpu, u64 size) { events.push_back({'v', gpu, 0, size}); });
+            [this](u64 gpu, u64 size) { events.push_back({'v', gpu, 0, size}); },
+            [this](u64 gpu, u64 cpu, u64 size) { events.push_back({'t', gpu, cpu, size}); });
     }
 
     ~Recorder() {
@@ -78,7 +81,8 @@ TEST_CASE("Nx2 destroyed memory retires its backing before the CPU address is re
     CHECK(registry.DeviceAddressOf(0x1200000) == u64{0x9000000});
 }
 
-TEST_CASE("Nx2 destroyed memory retains backing until its last GPU alias and image lease retire",
+TEST_CASE("Nx2 destroyed memory leaves no GPU alias mapped into it and retains backing until its "
+          "image lease retires",
           "[nx2_mapping]") {
     CleanRegistry clean;
     auto& registry = Nx2GpuMemoryRegistry::Get();
@@ -91,13 +95,17 @@ TEST_CASE("Nx2 destroyed memory retains backing until its last GPU alias and ima
     REQUIRE(lease);
     registry.RecordDeviceRange(0x1300000, 0x3000, 0xa000000);
     events.clear();
-    registry.Unregister(0x1300000, 0x3000);
-    CHECK(events == std::vector<Event>{{'u', 0x1300000, 0, 0x2000}});
+    // The alias at another GPU address goes with the memory (upstream bcb37c49f7: the game reuses
+    // the memory as heap at once); the lease keeps its page and the backing.
+    std::vector<std::pair<u64, u64>> others;
+    registry.Unregister(0x1300000, 0x3000, &others);
+    CHECK(events == std::vector<Event>{{'u', 0x1300000, 0, 0x2000}, {'u', 0x1400000, 0, 0x1000}});
+    CHECK(others == std::vector<std::pair<u64, u64>>{{0x1400000, 0x1000}});
     CHECK(registry.DeviceAddressOf(0x1300000) == u64{0xa000000});
 
     events.clear();
     registry.Unmap(0x1400000, 0x1000);
-    CHECK(events == std::vector<Event>{{'u', 0x1400000, 0, 0x1000}});
+    CHECK(events.empty());
     events.clear();
     registry.ReleaseNative(*lease);
     CHECK(events == std::vector<Event>{{'u', 0x1302000, 0, 0x1000},
@@ -234,4 +242,72 @@ TEST_CASE("Nx2 remapped GPU ranges replace their backing", "[nx2_mapping]") {
     events.clear();
     registry.ReleaseBacking(0x1100000, 0x1000);
     CHECK(events.empty());
+}
+
+TEST_CASE("Nx2 sparse tiles re-point a region's pages and are replayed as they are now",
+          "[nx2_mapping]") {
+    CleanRegistry clean;
+    auto& registry = Nx2GpuMemoryRegistry::Get();
+    std::vector<Event> events;
+    {
+        Recorder recorder{events};
+        REQUIRE(registry.CreateSparse(0x400000, 0x40000));
+        // A block the GPU wrote, then the game starts mapping tiles: the block gives its memory up.
+        registry.BackSparse(0x400000, 0x9000000, 0x10000);
+        events.clear();
+        REQUIRE(registry.MapSparseTile(0x400000, 0, 0x10000));
+        CHECK(events == std::vector<Event>{{'t', 0x400000, 0, 0x10000}});
+
+        events.clear();
+        REQUIRE(registry.MapSparseTile(0x404000, 0x1200000, 0x8000));
+        REQUIRE(registry.MapSparseTile(0x420000, 0x1300000, 0x4000));
+        // An unmap in the middle of the first tile leaves its two ends.
+        REQUIRE(registry.MapSparseTile(0x406000, 0, 0x2000));
+        CHECK(events == std::vector<Event>{{'t', 0x404000, 0x1200000, 0x8000},
+                                           {'t', 0x420000, 0x1300000, 0x4000},
+                                           {'t', 0x406000, 0, 0x2000}});
+        // Outside any region: refused, nothing told.
+        events.clear();
+        CHECK_FALSE(registry.MapSparseTile(0x500000, 0x1400000, 0x1000));
+        CHECK_FALSE(registry.MapSparseTile(0x43f000, 0x1400000, 0x2000));
+        CHECK(events.empty());
+    }
+    // A later address space gets the region and the tiles as they are now, and no block.
+    events.clear();
+    Recorder late{events};
+    CHECK(events == std::vector<Event>{{'s', 0x400000, 0, 0x40000},
+                                       {'t', 0x404000, 0x1200000, 0x2000},
+                                       {'t', 0x408000, 0x1204000, 0x4000},
+                                       {'t', 0x420000, 0x1300000, 0x4000}});
+}
+
+TEST_CASE("Nx2 destroyed memory leaves no sparse tile mapped into it", "[nx2_mapping]") {
+    CleanRegistry clean;
+    auto& registry = Nx2GpuMemoryRegistry::Get();
+    std::vector<Event> events;
+    Recorder recorder{events};
+    REQUIRE(registry.CreateSparse(0x400000, 0x40000));
+    registry.Register(0x1200000, 0x10000);
+    registry.Register(0x1300000, 0x10000);
+    // Two tiles of the first memory (its middle and its end), one of the second.
+    REQUIRE(registry.MapSparseTile(0x404000, 0x1204000, 0x8000));
+    REQUIRE(registry.MapSparseTile(0x410000, 0x120e000, 0x2000));
+    REQUIRE(registry.MapSparseTile(0x420000, 0x1300000, 0x4000));
+
+    events.clear();
+    std::vector<std::pair<u64, u64>> others;
+    registry.Unregister(0x1200000, 0x10000, &others);
+    CHECK(std::ranges::count(events, Event{'t', 0x404000, 0, 0x8000}) == 1);
+    CHECK(std::ranges::count(events, Event{'t', 0x410000, 0, 0x2000}) == 1);
+    CHECK(std::ranges::count_if(events, [](const Event& event) {
+              return event.kind == 't' && event.gpu == 0x420000;
+          }) == 0);
+    CHECK(std::ranges::count(others, std::pair<u64, u64>{0x404000, 0x8000}) == 1);
+    CHECK(std::ranges::count(others, std::pair<u64, u64>{0x410000, 0x2000}) == 1);
+
+    // A later address space gets only the tile that is left.
+    events.clear();
+    Recorder late{events};
+    CHECK(std::ranges::count_if(events, [](const Event& event) { return event.kind == 't'; }) == 1);
+    CHECK(std::ranges::count(events, Event{'t', 0x420000, 0x1300000, 0x4000}) == 1);
 }

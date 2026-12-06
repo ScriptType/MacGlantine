@@ -23,6 +23,16 @@ class GraphicsContext;
 
 namespace VideoCore {
 
+/// A screenshot of one composite (EDEN_NX2_FRAME_CAPTURE), passed to that Composite call itself:
+/// taken by its RenderScreenshot, or dropped when it skips (window not shown), never moved to
+/// another frame. The callback runs on a detached thread once `bits` holds the pixels (its
+/// argument: rows bottom-up).
+struct FrameCapture {
+    void* bits;
+    std::function<void(bool)> callback;
+    Layout::FramebufferLayout layout;
+};
+
 struct RendererSettings {
     // Screenshot
     std::atomic<bool> screenshot_requested{false};
@@ -41,8 +51,10 @@ public:
                           std::unique_ptr<Core::Frontend::GraphicsContext> context);
     virtual ~RendererBase();
 
-    /// Finalize rendering the guest frame and draw into the presentation texture
-    virtual void Composite(std::span<const Tegra::FramebufferConfig> layers) = 0;
+    /// Finalize rendering the guest frame and draw into the presentation texture. `capture`
+    /// (nullable): a screenshot of exactly this composite (EDEN_NX2_FRAME_CAPTURE).
+    virtual void Composite(std::span<const Tegra::FramebufferConfig> layers,
+                           const FrameCapture* capture) = 0;
 
     /// Get the tiled applet layer capture buffer
     virtual std::vector<u8> GetAppletCaptureBuffer() = 0;

@@ -50,6 +50,16 @@ add_library(
     error.h
     fiber.cpp
     fiber.h
+    fiber_tls.h
+    nx2_frame_timeline.cpp
+    nx2_sched_class.cpp
+    nx2_sched_class.h
+    nx2_direct_hook.h
+    nx2_env.h
+    nx2_switch_registry.inc
+    nx2_switches.cpp
+    nx2_switches.h
+    nx2_frame_timeline.h
     fixed_point.h
     free_region_manager.h
     fs/file.cpp
@@ -84,6 +94,7 @@ add_library(
     overflow.h
     page_table.cpp
     page_table.h
+    paged_scalar.h
     param_package.cpp
     param_package.h
     parent_of_member.h
@@ -112,6 +123,8 @@ add_library(
     sparse_large_vector.h
     stb.cpp
     stb.h
+    display_clock.cpp
+    display_clock.h
     steady_clock.cpp
     steady_clock.h
     stream.cpp
@@ -138,6 +151,7 @@ add_library(
     uuid.cpp
     uuid.h
     vector_math.h
+    web_result.h
     zbic_compression.cpp
     zbic_compression.h
     zstd_compression.cpp
@@ -150,9 +164,13 @@ add_library(
     net/net.h net/net.cpp
     container/unordered_map.h container/unordered_set.h)
 
+# Built with -fprofile-use (dist.profdata, clang -O2 and up), the bundled ZBIC decoder reports "Data
+# corruption detected" on Ocarina of Time's main NSO, which decodes without the profile. The
+# instrumented build (-fprofile-generate, pgo/pgogen-dist.sh) fails the same way, so it is neither
+# instrumented nor optimized with the profile.
 set_source_files_properties(zbic_compression.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${ZBIC_INCLUDE_DIR}"
-    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wno-unused-function;-Wno-missing-declarations;-Wno-shadow>;$<$<CXX_COMPILER_ID:MSVC>:/wd4505;/wd5245>")
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wno-unused-function;-Wno-missing-declarations;-Wno-shadow>;$<$<CXX_COMPILER_ID:AppleClang,Clang>:-fno-profile-instr-use;-fno-profile-generate>;$<$<CXX_COMPILER_ID:MSVC>:/wd4505;/wd5245>")
 
 if(WIN32)
     target_sources(common PRIVATE windows/timer_resolution.cpp
@@ -162,23 +180,6 @@ endif()
 
 if(NOT WIN32)
     target_sources(common PRIVATE signal_chain.cpp signal_chain.h)
-endif()
-
-if(ANDROID)
-    target_sources(
-        common
-        PUBLIC fs/fs_android.cpp
-        fs/fs_android.h
-        android/android_common.cpp
-        android/android_common.h
-        android/id_cache.cpp
-        android/id_cache.h
-        android/multiplayer/multiplayer.cpp
-        android/multiplayer/multiplayer.h
-        android/applets/software_keyboard.cpp
-        android/applets/software_keyboard.h
-        android/applets/web_browser.cpp
-        android/applets/web_browser.h)
 endif()
 
 if(ARCHITECTURE_x86_64)
@@ -248,15 +249,25 @@ endif()
 
 target_link_libraries(common PUBLIC fmt::fmt stb::headers Threads::Threads)
 target_link_libraries(common PRIVATE lz4::lz4 zstd::zstd)
+if (APPLE)
+    target_link_libraries(common PRIVATE "-framework CoreVideo" "-framework CoreGraphics")
+endif()
 
 # Please refer to src/common/demangle.cpp
 if (WIN32)
     target_link_libraries(common PRIVATE LLVM::Demangle)
 endif()
 
-if(ANDROID)
-    # For ASharedMemory_create
-    target_link_libraries(common PRIVATE android)
-endif()
-
 create_target_directory_groups(common)
+
+# Switch registry check (not part of the build): every EDEN_*/MESA_KK_* name the code reads is in
+# nx2_switch_registry.jsonl, every row has a reader and nx2_switch_registry.inc is up to date.
+# cmake --build build --target nx2_switch_registry_check
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    add_custom_target(nx2_switch_registry_check
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/nx2/switch_registry.py check
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMENT "Checking the switch registry against the code"
+        VERBATIM)
+endif()

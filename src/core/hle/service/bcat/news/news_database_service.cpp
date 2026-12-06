@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "core/hle/service/bcat/news/news_database_service.h"
-#include "core/hle/service/bcat/news/builtin_news.h"
 #include "core/hle/service/bcat/news/news_storage.h"
 #include "core/hle/service/cmif_serialization.h"
 
@@ -62,7 +61,6 @@ INewsDatabaseService::INewsDatabaseService(Core::System& system_)
 INewsDatabaseService::~INewsDatabaseService() = default;
 
 Result INewsDatabaseService::Count(Out<s32> out_count, InBuffer<BufferAttr_HipcPointer> where) {
-    EnsureBuiltinNewsLoaded();
     *out_count = static_cast<s32>(NewsStorage::Instance().ListAll().size());
     R_SUCCEED();
 }
@@ -70,7 +68,6 @@ Result INewsDatabaseService::Count(Out<s32> out_count, InBuffer<BufferAttr_HipcP
 Result INewsDatabaseService::CountWithKey(Out<s32> out_count,
                                           InBuffer<BufferAttr_HipcPointer> key,
                                           InBuffer<BufferAttr_HipcPointer> where) {
-    EnsureBuiltinNewsLoaded();
     *out_count = static_cast<s32>(NewsStorage::Instance().ListAll().size());
     R_SUCCEED();
 }
@@ -127,8 +124,6 @@ Result INewsDatabaseService::GetListV1(Out<s32> out_count,
                                        InBuffer<BufferAttr_HipcPointer> where,
                                        InBuffer<BufferAttr_HipcPointer> order,
                                        s32 offset) {
-    EnsureBuiltinNewsLoaded();
-
     auto record_size = sizeof(NewsRecordV1);
 
     if (out_buffer.size() < record_size) {
@@ -166,7 +161,6 @@ Result INewsDatabaseService::GetList(Out<s32> out_count,
                                      InBuffer<BufferAttr_HipcPointer> where,
                                      InBuffer<BufferAttr_HipcPointer> order,
                                      s32 offset) {
-    EnsureBuiltinNewsLoaded();
     NewsStorage::Instance().ResetOpenCounter();
 
     auto record_size = sizeof(NewsRecord);

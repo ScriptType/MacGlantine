@@ -26,6 +26,7 @@
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/memory.h"
+#include "video_core/nx2_bind_diag.h"
 
 namespace Service {
 
@@ -69,6 +70,10 @@ Result SessionRequestManager::CompleteSyncRequest(Kernel::KServerSession* server
             result = this->SessionHandler().HandleSyncRequest(*server_session, context);
         }
     } else {
+        VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::IpcInvalidSession, [&] {
+            return fmt::format("session without a handler: command {} answered with success",
+                               context.GetCommand());
+        });
         ASSERT_MSG(false, "Session handler is invalid, stubbing response!");
         IPC::ResponseBuilder rb(context, 2);
         rb.Push(ResultSuccess);
@@ -445,6 +450,23 @@ std::size_t HLERequestContext::WriteBufferC(const void* buffer, std::size_t size
 
     memory.WriteBlock(BufferDescriptorC()[buffer_index].Address(), buffer, size);
     return size;
+}
+
+void HLERequestContext::ReadWriteBufferContents(std::span<u8> out, bool buffer_b,
+                                                std::size_t buffer_index) const {
+    if (buffer_b) {
+        if (buffer_index < BufferDescriptorB().size()) {
+            const auto& descriptor = BufferDescriptorB()[buffer_index];
+            memory.ReadBlock(descriptor.Address(), out.data(),
+                             (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
+        }
+        return;
+    }
+    if (buffer_index < BufferDescriptorC().size()) {
+        const auto& descriptor = BufferDescriptorC()[buffer_index];
+        memory.ReadBlock(descriptor.Address(), out.data(),
+                         (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
+    }
 }
 
 std::size_t HLERequestContext::GetReadBufferSize(std::size_t buffer_index) const {

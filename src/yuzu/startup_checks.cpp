@@ -20,21 +20,30 @@
 #include <unistd.h>
 #endif
 
+#include <cstdlib>
+#include <stdexcept>
+
 #include <fmt/core.h>
 #include "video_core/vulkan_common/vulkan_instance.h"
 #include "video_core/vulkan_common/vulkan_library.h"
 #include "yuzu/startup_checks.h"
 
 void CheckVulkan() {
-    // Just start the Vulkan loader, this will crash if something is wrong
+    // Start the loader and pick the device as a game would (this process may crash doing so).
+    // The driver lines go to stderr, which the parent logs: this process has no log.
+    Vulkan::ReportDriverToStderr();
     try {
         Vulkan::vk::InstanceDispatch dld;
         const auto library = Vulkan::OpenLibrary();
         const Vulkan::vk::Instance instance =
             Vulkan::CreateInstance(*library, dld, VK_API_VERSION_1_1);
-
+        static_cast<void>(Vulkan::SelectPhysicalDevice(instance, dld));
     } catch (const Vulkan::vk::Exception& exception) {
         fmt::print(stderr, "Failed to initialize Vulkan: {}\n", exception.what());
+        // The parent reads a nonzero exit as a broken driver.
+        std::exit(1);
+    } catch (const std::runtime_error&) {
+        std::exit(1); // No device; the reason is already on stderr.
     }
 }
 
@@ -71,7 +80,53 @@ bool CheckEnvVars(bool* is_child) {
     return false;
 }
 
-bool StartupChecks(const char* arg0, bool* has_broken_vulkan, bool perform_vulkan_check) {
+#ifndef _WIN32
+namespace {
+// Runs CheckVulkan in a child process. Its stderr (the driver lines, the failure) comes back
+// through a pipe into `report`. True when the child ran the check and exited with 0.
+bool RunVulkanCheck(const char* arg0, std::string* report) {
+    int report_pipe[2];
+    if (pipe(report_pipe) == -1) {
+        *report = fmt::format("The driver check could not start (pipe: errno {}).\n", errno);
+        return false;
+    }
+    const pid_t pid = SpawnChild(arg0, report_pipe[1]);
+    close(report_pipe[1]);
+    if (pid == -1) {
+        close(report_pipe[0]);
+        *report = "The driver check could not start (fork failed).\n";
+        return false;
+    }
+    char buffer[512];
+    for (;;) {
+        const ssize_t read_size = read(report_pipe[0], buffer, sizeof(buffer));
+        if (read_size > 0) {
+            report->append(buffer, static_cast<size_t>(read_size));
+        } else if (read_size == 0 || errno != EINTR) {
+            break;
+        }
+    }
+    close(report_pipe[0]);
+
+    int status;
+    int r_val;
+    do {
+        r_val = waitpid(pid, &status, 0);
+    } while (r_val == -1 && errno == EINTR);
+    if (r_val == -1) {
+        *report += fmt::format("The driver check's result is unknown (waitpid: errno {}).\n", errno);
+        return false;
+    }
+    if (WIFSIGNALED(status)) {
+        *report += fmt::format("The driver check crashed (signal {}).\n", WTERMSIG(status));
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+} // Anonymous namespace
+#endif
+
+bool StartupChecks(const char* arg0, bool* has_broken_vulkan, std::string* vulkan_report,
+                   bool perform_vulkan_check) {
 #ifdef _WIN32
     // Set the startup variable for child processes
     const bool env_var_set = SetEnvironmentVariableA(STARTUP_CHECK_ENV_VAR, ENV_VAR_ENABLED_TEXT);
@@ -123,21 +178,12 @@ bool StartupChecks(const char* arg0, bool* has_broken_vulkan, bool perform_vulka
     }
 
     if (perform_vulkan_check) {
-        const pid_t pid = SpawnChild(arg0);
-        if (pid == -1) {
-            return false;
+        // A check that could not run or ended unclearly counts as a broken driver too.
+        *has_broken_vulkan = !RunVulkanCheck(arg0, vulkan_report);
+        if (*has_broken_vulkan) {
+            fmt::print(stderr, "The graphics driver failed the startup check:\n{}",
+                       *vulkan_report);
         }
-
-        // Get exit code from child process
-        int status;
-        const int r_val = waitpid(pid, &status, 0);
-        if (r_val == -1) {
-            const int err = errno;
-            fmt::print(stderr, "wait failed with error {}\n", err);
-            return false;
-        }
-        // Vulkan is broken if the child crashed (return value is not zero)
-        *has_broken_vulkan = (status != 0);
     }
 
     const int env_var_cleared = unsetenv(STARTUP_CHECK_ENV_VAR);
@@ -180,7 +226,7 @@ bool SpawnChild(const char* arg0, PROCESS_INFORMATION* pi, int flags) {
     return true;
 }
 #else
-pid_t SpawnChild(const char* arg0) {
+pid_t SpawnChild(const char* arg0, int stderr_fd) {
     const pid_t pid = fork();
 
     if (pid == -1) {
@@ -190,10 +236,14 @@ pid_t SpawnChild(const char* arg0) {
         return pid;
     } else if (pid == 0) {
         // child
+        if (dup2(stderr_fd, STDERR_FILENO) == -1) {
+            _exit(127);
+        }
+        close(stderr_fd);
         execlp(arg0, arg0, nullptr);
         const int err = errno;
         fmt::print(stderr, "execl failed with error {}\n", err);
-        _exit(0);
+        _exit(127); // The parent must not read a check that never ran as a pass.
     }
 
     return pid;

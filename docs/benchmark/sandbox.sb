@@ -1,0 +1,21 @@
+;; SPDX-FileCopyrightText: 2026 MacGlantine contributors
+;; SPDX-License-Identifier: GPL-3.0-or-later
+;;
+;; Benchmark sandbox (run.zsh: sandbox-exec -f sandbox.sb -D REALHOME=... -D DATA=... -D RUN=... -D CACHE=... -D APP=...).
+;; The same profile for both apps, so it biases neither.
+;; - no IP networking in or out, except loopback (both emulators open a UDP input client to 127.0.0.1:26760 at start
+;;   and abort when the socket call is refused); unix sockets and XPC/Mach stay (Metal, logging, the window server);
+;; - no writes under your home folder or under /Volumes, except the run's data copy, run directory and cache directory;
+;; - the app bundle is read-only to the process. macOS's own Metal shader cache (/var/folders) stays writable.
+;; In SBPL the more specific operation wins, then the last matching rule: the allows below override the denies.
+(version 1)
+(allow default)
+(deny network-outbound (remote ip))
+(deny network-inbound (local ip))
+(deny network-bind (local ip))
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-bind (local ip "localhost:*"))
+(deny file-write* (subpath (param "REALHOME")) (subpath "/Volumes"))
+(allow file-write* (subpath (param "DATA")) (subpath (param "RUN")) (subpath (param "CACHE")))
+(deny file-write* (subpath (param "APP")))

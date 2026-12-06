@@ -89,15 +89,21 @@ public:
         return ssa_reg_values[RegIndex(reg)];
     }
 
-    /// Number of other fixed-count variables the SSA pass stores in blocks
-    /// (predicates, the four condition flags and the indirect branch variable).
-    static constexpr size_t NUM_SSA_VALUES = NUM_USER_PREDS + 5;
-
-    void SetSsaValue(size_t index, const Value& value) noexcept {
-        ssa_values[index] = value;
+    void SetSsaPredValue(IR::Pred pred, const Value& value) noexcept {
+        ssa_pred_values[PredIndex(pred)] = value;
     }
-    const Value& SsaValue(size_t index) const noexcept {
-        return ssa_values[index];
+    const Value& SsaPredValue(IR::Pred pred) const noexcept {
+        return ssa_pred_values[PredIndex(pred)];
+    }
+
+    /// The SSA pass's other fixed-count variables, stored in blocks like registers and predicates.
+    enum class SsaVariable : u32 { ZeroFlag, SignFlag, CarryFlag, OverflowFlag, IndirectBranch };
+
+    void SetSsaValue(SsaVariable variable, const Value& value) noexcept {
+        ssa_values[static_cast<size_t>(variable)] = value;
+    }
+    const Value& SsaValue(SsaVariable variable) const noexcept {
+        return ssa_values[static_cast<size_t>(variable)];
     }
 
     void SsaSeal() noexcept {
@@ -193,8 +199,10 @@ private:
 
     /// Intrusively store the value of a register in the block.
     std::array<Value, NUM_REGS> ssa_reg_values;
+    /// Intrusively store the value of a predicate in the block.
+    std::array<Value, NUM_USER_PREDS> ssa_pred_values;
     /// Intrusively store the value of the other fixed-count SSA variables in the block.
-    std::array<Value, NUM_SSA_VALUES> ssa_values;
+    std::array<Value, static_cast<size_t>(SsaVariable::IndirectBranch) + 1> ssa_values;
     /// Intrusively store if the block is sealed in the SSA pass.
     bool is_ssa_sealed{false};
 

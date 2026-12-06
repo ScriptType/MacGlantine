@@ -8,6 +8,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 #include <signal.h>
 #include <unistd.h>
 #include <span>
@@ -22,6 +23,13 @@ namespace Core {
 namespace Memory {
 class Memory;
 }
+
+struct SimdStoreLane {
+    size_t offset;
+    size_t size;
+};
+
+std::optional<SimdStoreLane> DecodeSimdStoreLane(bool Q, u32 opcode, bool S, u32 size);
 
 class InterpreterVisitor final : public VisitorBase {
 public:
@@ -97,7 +105,13 @@ public:
     bool LDR_reg_fpsimd(Imm<2> size, Imm<1> opc_1, Reg Rm, Imm<3> option, bool S, Reg Rn,
                         Vec Vt) override;
 
+    bool ST1_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn, Vec Vt) override;
+    bool ST1_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
+                    Vec Vt) override;
+
 private:
+    bool StoreSingleLane(bool Q, Imm<2> opcode, bool S, Imm<2> size, Reg Rn, Vec Vt,
+                         std::optional<Reg> postindex);
     Core::Memory::Memory& m_memory;
     std::span<u64, 31> m_regs;
     std::span<u128, 32> m_fpsimd_regs;
@@ -105,7 +119,13 @@ private:
     const u64& m_pc;
 };
 
+std::optional<u64> ExecuteMemoryInstruction(Core::Memory::Memory& memory, u32 instruction,
+                                          std::span<u64, 31> regs,
+                                          std::span<u128, 32> fpsimd_regs, u64& sp, u64 pc);
+
+#ifdef HAS_NCE
 std::optional<u64> MatchAndExecuteOneInstruction(Core::Memory::Memory& memory, mcontext_t* context,
                                                  fpsimd_context* fpsimd_context);
+#endif
 
 } // namespace Core

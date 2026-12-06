@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { uint words[]; } input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Destination { uint words[]; } output_data;
+layout(push_constant) uniform Parameters { uint offset; uint max_x; uint max_y; uint max_z; } params;
+void main() {
+    uvec3 dimensions = uvec3(input_data.words[params.offset] & 0x7fffffffu,
+                             input_data.words[params.offset + 1] & 0xffffu,
+                             input_data.words[params.offset + 2] & 0xffffu);
+    if (any(greaterThan(dimensions, uvec3(params.max_x, params.max_y, params.max_z)))) dimensions = uvec3(0);
+    output_data.words[0] = dimensions.x;
+    output_data.words[1] = dimensions.y;
+    output_data.words[2] = dimensions.z;
+}

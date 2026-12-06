@@ -274,6 +274,11 @@ struct Values {
                                               true,
                                               true};
 
+    // IStorage::Read's throttle (game data reads): off, or the card speed it emulates. Read on
+    // every call.
+    SwitchableSetting<StorageReadThrottle, true> storage_read_throttle{
+        linkage, StorageReadThrottle::Off, "storage_read_throttle", Category::System};
+
     SwitchableSetting<bool> use_custom_cpu_ticks{linkage,
                                                  false,
                                                  "use_custom_cpu_ticks",
@@ -335,14 +340,15 @@ struct Values {
                                                                 linkage, true, "cpuopt_unsafe_ignore_global_monitor", Category::CpuUnsafe};
 
     // Renderer
+    // Not read from or written to any config: Vulkan through the bundled KosmicKrisp is the only
+    // renderer, on its only device. The OpenGL code that also reads it is not built on macOS.
     SwitchableSetting<RendererBackend, true> renderer_backend{linkage,
 #if defined(__sun__) || defined(__managarm__)
         RendererBackend::OpenGL_GLSL,
 #else
         RendererBackend::Vulkan,
 #endif
-        "backend", Category::Renderer};
-    SwitchableSetting<u32> vulkan_device{linkage, 0, "vulkan_device", Category::Renderer, Specialization::RuntimeList};
+        "backend", Category::Renderer, Specialization::Default, false};
 
     // Graphics Settings
     ResolutionScalingInfo resolution_info{};
@@ -510,19 +516,17 @@ struct Values {
     SwitchableSetting<u8, false> bg_blue{
                                          linkage, 0, "bg_blue", Category::Renderer, Specialization::Default, true, true};
 
+    // Low is the gated mode (harness, PGO training, owner config); High adds delayed fences,
+    // unsynced queries and flush-before-invalidate at a multi-ms cost.
     SwitchableSetting<GpuAccuracy, true> gpu_accuracy{linkage,
-#ifdef __ANDROID__
                                                       GpuAccuracy::Low,
-#else
-                                                      GpuAccuracy::High,
-#endif
                                                       "gpu_accuracy",
                                                       Category::RendererAdvanced,
                                                       Specialization::Default,
                                                       true,
                                                       true};
 
-    GpuAccuracy current_gpu_accuracy{GpuAccuracy::High};
+    GpuAccuracy current_gpu_accuracy{GpuAccuracy::Low};
 
     SwitchableSetting<DmaAccuracy, true> dma_accuracy{linkage,
                                                       DmaAccuracy::Default,
@@ -603,13 +607,8 @@ struct Values {
     SwitchableSetting<bool> use_video_framerate{linkage, false, "use_video_framerate",
                                                 Category::RendererAdvanced};
 
-    SwitchableSetting<bool> use_reactive_flushing{linkage,
-#ifdef __ANDROID__
-                                                  false,
-#else
-                                                  true,
-#endif
-                                                  "use_reactive_flushing",
+    // Off: the renderer has its own read-back paths (read traps for GPU-written memory).
+    SwitchableSetting<bool> use_reactive_flushing{linkage, false, "use_reactive_flushing",
                                                   Category::RendererAdvanced};
 
     SwitchableSetting<bool> barrier_feedback_loops{linkage, true, "barrier_feedback_loops",
@@ -649,13 +648,19 @@ struct Values {
                                                         Specialization::Default,
                                                         true,
                                                         true};
+    // On by default on macOS too: without it the GPU thread blocks in the swapchain copy and the
+    // display pacing sleep (OoT, Kokiri balcony: 44 -> 54 fps in the GUI).
     SwitchableSetting<bool> async_presentation{linkage,
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
                                                true,
 #else
                                                false,
 #endif
                                                "async_presentation", Category::RendererHacks};
+    // The GPU thread's and GPU back thread's hot waits (EDEN_NX2_GPU_HOT_WAIT,
+    // EDEN_NX2_BACK_HOT_WAIT): poll before blocking. Read at each title load
+    // (Nx2Perf::ResolveHotWaits); the variables override it.
+    SwitchableSetting<bool> gpu_hot_waits{linkage, true, "gpu_hot_waits", Category::RendererHacks};
 
     SwitchableSetting<bool> fix_bloom_effects{linkage, false, "fix_bloom_effects",
                                                      Category::RendererHacks};
@@ -665,6 +670,11 @@ struct Values {
 
     SwitchableSetting<bool> use_asynchronous_shaders{linkage, false, "use_asynchronous_shaders",
                                                      Category::RendererHacks};
+    // Switch 2 games: a draw whose graphics pipeline is still compiling is left out until the
+    // pipeline is ready (pop-in) instead of stalling; draws with effects the game can observe
+    // always wait (vk_pipeline_cache.cpp NativeDrawRejects).
+    SwitchableSetting<bool> async_shader_building{linkage, true, "async_shader_building",
+                                                  Category::RendererHacks};
 
     SwitchableSetting<GpuUnswizzleSize> gpu_unswizzle_texture_size{linkage,
                                                   GpuUnswizzleSize::Large,
@@ -763,7 +773,7 @@ struct Values {
                                     linkage, 0,    "rng_seed",       Category::System, Specialization::Hex,
                                     true,    true, &rng_seed_enabled};
     Setting<std::string> device_name{
-        linkage, "Eden", "device_name", Category::System, Specialization::Default, true, true};
+        linkage, "MacGlantine", "device_name", Category::System, Specialization::Default, true, true};
 
     Setting<s32> current_user{linkage, 0, "current_user", Category::System};
 
@@ -819,8 +829,8 @@ struct Values {
     Setting<bool> tas_loop{linkage, false, "tas_loop", Category::Controls};
     Setting<bool> tas_show_recording_dialog{linkage, true, "tas_show_recording_dialog", Category::Controls};
 
-    Setting<bool> mouse_panning{
-                                linkage, false, "mouse_panning", Category::Controls, Specialization::Default, false};
+    // Saved like any other setting: who plays with the mouse as a stick wants it on next time.
+    Setting<bool> mouse_panning{linkage, false, "mouse_panning", Category::Controls};
     Setting<u8, true> mouse_panning_sensitivity{
                                                 linkage, 50, 1, 100, "mouse_panning_sensitivity", Category::Controls};
     Setting<bool> mouse_enabled{linkage, false, "mouse_enabled", Category::Controls};
@@ -942,7 +952,7 @@ struct Values {
     SwitchableSetting<bool> airplane_mode{linkage, true, "airplane_mode", Category::Network};
 
     // WebService
-    Setting<std::string> web_api_url{linkage, "api.ynet-fun.xyz", "web_api_url",
+    Setting<std::string> web_api_url{linkage, "", "web_api_url",
                                      Category::WebService};
     Setting<std::string> eden_username{linkage, "Eden", "eden_username",
                                        Category::WebService};
@@ -1012,6 +1022,8 @@ void ToggleSlowMode();
 std::string GetTimeZoneString(TimeZone time_zone);
 
 void LogSettings();
+/// Prints the nx2cfg line: the settings perf runs depend on and the switch environment.
+void LogNx2Config();
 
 void TranslateResolutionInfo(ResolutionSetup setup, ResolutionScalingInfo& info);
 void UpdateRescalingInfo();

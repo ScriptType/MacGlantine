@@ -10,6 +10,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "common/nx2_frame_timeline.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
@@ -1636,7 +1637,7 @@ static void SvcWrap_GetThreadContext364(Core::System& system, std::span<uint64_t
 static void SvcWrap_WaitForAddress64(Core::System& system, std::span<uint64_t, 8> args) {
     uint64_t address = Convert<uint64_t>(GetArg64(args, 0));
     ArbitrationType arb_type = Convert<ArbitrationType>(GetArg64(args, 1));
-    int32_t value = Convert<int32_t>(GetArg64(args, 2));
+    int64_t value = Convert<int64_t>(GetArg64(args, 2));
     int64_t timeout_ns = Convert<int64_t>(GetArg64(args, 3));
     Result ret = WaitForAddress64(system, address, arb_type, value, timeout_ns);
     SetArg64(args, 0, Convert<uint64_t>(ret));
@@ -2523,6 +2524,9 @@ void Call(Core::System& system, u32 imm) {
                  GetCurrentThread(kernel).GetThreadId(),
                  GetArg64(args, 0), GetArg64(args, 1), GetArg64(args, 2), GetArg64(args, 3));
     }
+    if (Common::FrameTimeline::enabled) {
+        Common::FrameTimeline::t_svc = {imm, GetArg64(args, 0), GetArg64(args, 1), GetArg64(args, 2)};
+    }
     if (imm == 0x80) {
         // Switch 2 only: svcSetGpuMemoryAttribute(address, size, mask, attr). nn::gpu::sdk and
         // nn::gs native memory set the new "GPU accessible" attribute (0x20) before registering
@@ -2562,6 +2566,7 @@ void Call(Core::System& system, u32 imm) {
                  GetArg64(args, 2));
     }
     //kernel.ExitSVCProfile();
+    Common::FrameTimeline::t_svc.svc = 0;
     kernel.CurrentPhysicalCore().LoadSvcArguments(process, args);
 }
 

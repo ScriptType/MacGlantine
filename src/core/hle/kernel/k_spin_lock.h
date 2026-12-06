@@ -23,7 +23,10 @@ public:
     void Unlock();
     bool TryLock();
 
-private:
+protected:
+    /// Lock after the first try failed: spins, then sleeps. Returns whether it slept.
+    bool LockContended();
+
     // 0 free, 1 held, 2 held with (possible) sleepers. The scheduler lock is taken by every
     // core thousands of times a frame and held for microseconds: a contended Lock spins briefly
     // before sleeping, instead of putting the host thread to sleep at once and paying its
@@ -31,8 +34,19 @@ private:
     std::atomic<u32> m_state{0};
 };
 
-// TODO(bunnei): Alias for now, in case we want to implement these accurately in the future.
-using KAlignedSpinLock = KSpinLock;
+/// The scheduler lock's spin lock (KAbstractSchedulerLock): its word alone on a 128-byte line
+/// (Apple's cache line), so the holder's writes beside it (lock count, owner, the priority
+/// queues) do not bounce the waiters' line. KSpinLock's contended path;
+/// EDEN_NX2_DRAWPREP_STATS counts it (sched_lock_*).
+class alignas(128) KAlignedSpinLock final : public KSpinLock {
+public:
+    /// Reads the tick frequency for the counters here, off the lock path.
+    explicit KAlignedSpinLock();
+
+    void Lock();
+};
+static_assert(sizeof(KAlignedSpinLock) == 128);
+
 using KNotAlignedSpinLock = KSpinLock;
 
 using KScopedSpinLock = KScopedLock<KSpinLock>;

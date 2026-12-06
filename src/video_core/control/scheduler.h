@@ -26,7 +26,8 @@ public:
     void Push(GPU& gpu, s32 channel, CommandList&& entries);
 
     /// Runs channels whose pending semaphore acquire is now met.
-    void ResumePending(GPU& gpu);
+    /// True when a pending channel moved without a latch's wake (a read met its acquire).
+    bool ResumePending(GPU& gpu);
     [[nodiscard]] bool HasPendingChannels() const {
         return !pending_channels.empty();
     }

@@ -7,6 +7,9 @@
 #include <thread>
 #include <mutex>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "common/assert.h"
 #include "common/fiber.h"
 
@@ -19,15 +22,37 @@ constexpr size_t DEFAULT_STACK_SIZE = 128 * 4096;
 #else
 constexpr size_t DEFAULT_STACK_SIZE = 512 * 4096;
 #endif
-constexpr u32 CANARY_VALUE = 0xDEADBEEF;
 
 struct Fiber::FiberImpl {
-    FiberImpl() {}
+    FiberImpl() = default;
+    FiberImpl(const FiberImpl&) = delete;
+    FiberImpl& operator=(const FiberImpl&) = delete;
 
-    u32 canary_1 = CANARY_VALUE;
-    std::array<u8, DEFAULT_STACK_SIZE> stack{};
-    std::array<u8, DEFAULT_STACK_SIZE> rewind_stack{};
-    u32 canary_2 = CANARY_VALUE;
+    ~FiberImpl() {
+        if (alloc_base != nullptr) {
+            const int result = munmap(alloc_base, alloc_size);
+            ASSERT(result == 0);
+        }
+    }
+
+    /// The stack is mapped, not embedded: the host gives its pages memory only as they are used
+    /// (the zero-filled std::arrays, plus a rewind stack nothing switched to, made every fiber,
+    /// one per guest thread, hold 4 MiB and memset it at creation). The lowest page is a guard,
+    /// so an overflow faults instead of writing into the neighbouring allocation.
+    void AllocateStack() {
+        const size_t page_size = static_cast<size_t>(getpagesize());
+        alloc_size = DEFAULT_STACK_SIZE + page_size;
+        void* const mapped =
+            mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        ASSERT(mapped != MAP_FAILED);
+        alloc_base = static_cast<u8*>(mapped);
+        const int result = mprotect(alloc_base, page_size, PROT_NONE);
+        ASSERT(result == 0);
+        stack_limit = alloc_base + page_size;
+    }
+
+    u8* alloc_base = nullptr;
+    size_t alloc_size = 0;
 
     boost::context::detail::fcontext_t context{};
     boost::context::detail::fcontext_t rewind_context{};
@@ -38,7 +63,6 @@ struct Fiber::FiberImpl {
     std::shared_ptr<Fiber> previous_fiber;
 
     u8* stack_limit = nullptr;
-    u8* rewind_stack_limit = nullptr;
     bool is_thread_fiber = false;
     bool released = false;
 };
@@ -49,14 +73,11 @@ void Fiber::SetRewindPoint(std::function<void()>&& rewind_func) {
 
 Fiber::Fiber(std::function<void()>&& entry_point_func) : impl{std::make_unique<FiberImpl>()} {
     impl->entry_point = std::move(entry_point_func);
-    impl->stack_limit = impl->stack.data();
-    impl->rewind_stack_limit = impl->rewind_stack.data();
+    impl->AllocateStack();
     u8* stack_base = impl->stack_limit + DEFAULT_STACK_SIZE;
-    impl->context = boost::context::detail::make_fcontext(stack_base, impl->stack.size(), [](boost::context::detail::transfer_t transfer) -> void {
+    impl->context = boost::context::detail::make_fcontext(stack_base, DEFAULT_STACK_SIZE, [](boost::context::detail::transfer_t transfer) -> void {
         auto* fiber = static_cast<Fiber*>(transfer.data);
         ASSERT(fiber && fiber->impl && fiber->impl->previous_fiber && fiber->impl->previous_fiber->impl);
-        ASSERT(fiber->impl->canary_1 == CANARY_VALUE);
-        ASSERT(fiber->impl->canary_2 == CANARY_VALUE);
         fiber->impl->previous_fiber->impl->context = transfer.fctx;
         fiber->impl->previous_fiber->impl->guard.unlock();
         fiber->impl->previous_fiber.reset();

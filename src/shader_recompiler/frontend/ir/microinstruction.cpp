@@ -65,6 +65,7 @@ Inst::~Inst() {
     }
 }
 
+/// Returns true when the instruction must be kept even if its result is unused
 bool Inst::MayHaveSideEffects() const noexcept {
     switch (op) {
     case Opcode::ConditionRef:
@@ -77,11 +78,15 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::Barrier:
     case Opcode::WorkgroupMemoryBarrier:
     case Opcode::DeviceMemoryBarrier:
+    case Opcode::SubgroupSharedMemoryBarrier:
     case Opcode::EmitVertex:
     case Opcode::EndPrimitive:
     case Opcode::SetAttribute:
     case Opcode::SetAttributeIndexed:
     case Opcode::SetPatch:
+    case Opcode::IsbeWriteAttribute:
+    case Opcode::IsbeWriteMapU8:
+    case Opcode::IsbeWriteMapU32:
     case Opcode::SetFragColor:
     case Opcode::SetSampleMask:
     case Opcode::SetFragDepth:
@@ -116,6 +121,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::SharedAtomicOr32:
     case Opcode::SharedAtomicXor32:
     case Opcode::SharedAtomicExchange32:
+    case Opcode::SharedAtomicCompareExchange32:
     case Opcode::SharedAtomicExchange64:
     case Opcode::SharedAtomicExchange32x2:
     case Opcode::GlobalAtomicIAdd32:
@@ -129,6 +135,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::GlobalAtomicOr32:
     case Opcode::GlobalAtomicXor32:
     case Opcode::GlobalAtomicExchange32:
+    case Opcode::GlobalAtomicCompareExchange32:
     case Opcode::GlobalAtomicIAdd64:
     case Opcode::GlobalAtomicSMin64:
     case Opcode::GlobalAtomicUMin64:
@@ -165,6 +172,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::StorageAtomicOr32:
     case Opcode::StorageAtomicXor32:
     case Opcode::StorageAtomicExchange32:
+    case Opcode::StorageAtomicCompareExchange32:
     case Opcode::StorageAtomicIAdd64:
     case Opcode::StorageAtomicSMin64:
     case Opcode::StorageAtomicUMin64:
@@ -302,10 +310,16 @@ void Inst::SetArg(size_t index, Value value) {
         Use(value);
     }
     if (op == Opcode::Phi) {
-        phi_args[index].second = value;
+        phi_args[index].second = PhiOperand(value);
     } else {
         args[index] = value;
     }
+}
+
+/// An immediate reached through Identity chains is stored resolved, so the backend finds its
+/// definition (an Identity of an immediate has no SPIR-V id of its own).
+Value Inst::PhiOperand(const Value& value) {
+    return value.IsImmediate() && !value.IsEmpty() ? value.Resolve() : value;
 }
 
 Block* Inst::PhiBlock(size_t index) const {
@@ -322,7 +336,7 @@ void Inst::AddPhiOperand(Block* predecessor, const Value& value) {
     if (!value.IsImmediate()) {
         Use(value);
     }
-    phi_args.emplace_back(predecessor, value);
+    phi_args.emplace_back(predecessor, PhiOperand(value));
 }
 
 void Inst::OrderPhiArgs() {

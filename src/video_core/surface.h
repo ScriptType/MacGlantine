@@ -8,6 +8,7 @@
 #undef PIXEL_FORMAT_LIST
 
 #include <climits>
+#include <optional>
 #include <utility>
 #include "common/assert.h"
 #include "common/common_types.h"
@@ -209,6 +210,10 @@ SurfaceTarget SurfaceTargetFromTextureType(Tegra::Texture::TextureType texture_t
 bool SurfaceTargetIsLayered(SurfaceTarget target);
 bool SurfaceTargetIsArray(SurfaceTarget target);
 PixelFormat PixelFormatFromDepthFormat(Tegra::DepthFormat format);
+/// The pixel format of a render target format; nullopt when it can't be decoded.
+std::optional<PixelFormat> TryPixelFormatFromRenderTargetFormat(Tegra::RenderTargetFormat format);
+
+/// As TryPixelFormatFromRenderTargetFormat, A8B8G8R8_UNORM (and an assert) when undecodable.
 PixelFormat PixelFormatFromRenderTargetFormat(Tegra::RenderTargetFormat format);
 PixelFormat PixelFormatFromGPUPixelFormat(Service::android::PixelFormat format);
 SurfaceType GetFormatType(PixelFormat pixel_format);

@@ -82,6 +82,16 @@ FileSys::SaveDataSize SaveDataController::ReadSaveDataSize(FileSys::SaveDataType
     const auto value = factory->ReadSaveDataSize(type, title_id, user_id);
 
     if (value.normal == 0 && value.journal == 0) {
+        // Before 9548cdb97f am read the uid from offset 1: seven padding bytes, then the first nine
+        // bytes of the uid. A size written under that id is copied over (and kept there).
+        const u128 legacy_id{user_id[0] << 56, (user_id[0] >> 8) | (user_id[1] << 56)};
+        const auto legacy = factory->ReadSaveDataSize(type, title_id, legacy_id);
+        if (legacy.normal != 0 || legacy.journal != 0) {
+            LOG_INFO(Service_FS, "save data size of {:016X} user {:016X}{:016X} taken from {:016X}{:016X}",
+                     title_id, user_id[1], user_id[0], legacy_id[1], legacy_id[0]);
+            factory->WriteSaveDataSize(type, title_id, user_id, legacy);
+            return legacy;
+        }
         const auto size = GetDefaultSaveDataSize(system, title_id);
         factory->WriteSaveDataSize(type, title_id, user_id, size);
         return size;

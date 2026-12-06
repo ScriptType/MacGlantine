@@ -53,6 +53,9 @@ public:
     // Wait for an interrupt.
     void Idle();
 
+    /// EDEN_NX2_WAKE_STAMPS, on the core's host thread: it noticed its interrupt (stamp (c)).
+    void NoticeWake();
+
     // Interrupt this core.
     void Interrupt();
 
@@ -74,6 +77,14 @@ private:
     KThread* m_current_thread{};
     std::atomic<bool> m_is_interrupted{};
     bool m_is_single_core{};
+    /// EDEN_NX2_WAKE_STAMPS: where Idle is (Nx2Perf::WakeState: spin, wait, else other); the
+    /// stamp of the first interrupt since the core noticed one (0 none) and the core's state then.
+    std::atomic<u32> m_wake_phase{3}; // Nx2Perf::WakeOther
+    std::atomic<u64> m_wake_interrupt{};
+    std::atomic<u32> m_wake_state{};
+    /// Idle polling: how long Idle polls before it blocks (us, 0: not at all); only this
+    /// core's host thread uses it.
+    u32 m_idle_poll_window_us{10};
 };
 
 } // namespace Kernel

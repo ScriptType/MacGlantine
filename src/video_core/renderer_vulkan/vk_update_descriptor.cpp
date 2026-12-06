@@ -4,11 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <bit>
 #include <variant>
 #include <boost/container/static_vector.hpp>
 
 #include "common/assert.h"
 #include "common/logging.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -20,19 +23,36 @@ UpdateDescriptorQueue::UpdateDescriptorQueue(const Device& device_, size_t frame
                                              bool supports_descriptor_buffer_)
     : device{device_}, frame_payload_size{frame_payload_size_},
       supports_descriptor_buffer{supports_descriptor_buffer_},
-      payload(frame_payload_size_ * FRAMES_IN_FLIGHT)
+      // Not value-initialised: entries are written before they are read, and untouched pages
+      // stay unbacked.
+      payload(std::make_unique_for_overwrite<DescriptorUpdateEntry[]>(frame_payload_size_ *
+                                                                      FRAMES_IN_FLIGHT))
 {
-    payload_start = payload.data();
-    payload_cursor = payload.data();
+    payload_start = payload.get();
+    payload_cursor = payload.get();
 }
 
 UpdateDescriptorQueue::~UpdateDescriptorQueue() = default;
 
-void UpdateDescriptorQueue::TickFrame() {
+void UpdateDescriptorQueue::TickFrame(Scheduler& scheduler) {
+    frame_end_sequence[frame_index] = scheduler.RecordedChunkSequence();
     if (++frame_index >= FRAMES_IN_FLIGHT) {
         frame_index = 0;
     }
-    payload_start = payload.data() + frame_index * frame_payload_size;
+    if (!scheduler.WorkerExecuted(frame_end_sequence[frame_index])) [[unlikely]] {
+        namespace Perf = VideoCommon::Nx2Perf;
+        static std::atomic<u64> waits{};
+        const u64 n = waits.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (std::has_single_bit(n)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Descriptor payload frame reused before the worker ran it: waited ({} so "
+                        "far)",
+                        n);
+        }
+        Perf::Add(Perf::Counter::DescRingGuardWaits);
+        scheduler.WaitWorker();
+    }
+    payload_start = payload.get() + frame_index * frame_payload_size;
     payload_cursor = payload_start;
 }
 

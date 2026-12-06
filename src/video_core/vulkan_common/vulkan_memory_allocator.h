@@ -6,8 +6,11 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <tuple>
 #include <vector>
 
 #include "common/common_types.h"
@@ -18,6 +21,14 @@
 namespace Vulkan {
 
     class Device;
+
+/// Images over both limits are never backed (title 1's sparse texture arrays reach 4.5G texels,
+/// ~23 GB): VMA would quietly place them in system memory once VRAM is full. Texels alone also
+/// caught Metroid Prime 4's 1408x256x1008 BC1 and BC6H light volumes (173 and 346 MiB), which
+/// then sampled as zero and drew the world black.
+constexpr bool IsTooLargeToBack(u64 texels, u64 bytes) {
+    return texels > (u64{1} << 28) && bytes > (u64{1} << 30);
+}
 
 /// Hints and requirements for the backing memory type of a commit
     enum class MemoryUsage {
@@ -147,11 +158,30 @@ namespace Vulkan {
             }
         }
 
+        /// Whether the driver makes `ci` as a sparse resident image (its format, type, tiling,
+        /// usage, flags, samples and size), so CreateUnbackedImage can't fail for it.
+        bool SupportsUnbackedImage(const VkImageCreateInfo &ci) const;
+
+        /// `ci` bound to its own device memory outside VMA, past its heap size limit
+        /// (EDEN_NX2_VRAM_LIMIT_MIB); null when the driver has none either.
+        vk::Image CreateImageOutsideBudget(const VkImageCreateInfo &ci) const;
+
         const Device &device;                              ///< Device handle.
         VmaAllocator allocator;                           ///< VMA allocator.
         const VkPhysicalDeviceMemoryProperties properties; ///< Physical device memory properties.
         VkDeviceSize buffer_image_granularity;            ///< Adjacent buffer/image granularity
         u32 valid_memory_types{~0u};
+
+        /// SupportsUnbackedImage per format, type, tiling, usage, flags, samples and view formats.
+        struct SparseSupport {
+            bool supported{};
+            VkImageFormatProperties limits{};
+        };
+        using SparseSupportKey = std::tuple<VkFormat, VkImageType, VkImageTiling,
+                                            VkImageUsageFlags, VkImageCreateFlags,
+                                            VkSampleCountFlagBits, std::vector<VkFormat>>;
+        mutable std::mutex sparse_support_mutex;
+        mutable std::map<SparseSupportKey, SparseSupport> sparse_support;
     };
 
     /// Logs VMA's blocks and allocations per memory type, and each heap's budget.

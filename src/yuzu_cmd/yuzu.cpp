@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -38,15 +39,18 @@
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/vfs/vfs_real.h"
+#include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
 #include "frontend_common/config.h"
+#include "frontend_common/harness_hooks.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/main.h"
 #include "network/network.h"
 #include "sdl_config.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2_page_census.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "yuzu_cmd/emu_window/emu_window_sdl3.h"
@@ -77,75 +81,6 @@ extern "C" {
 // graphics
 __declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
-}
-
-// EDEN_NX2_CRASH_DUMP=<dir>: on an unhandled exception (a real crash; fastmem faults are handled
-// before this), write <dir>/eden-crash-<pid>.dmp. A debugger changes the timing enough to hide
-// some crashes, so this catches them at full speed. dbghelp.dll is loaded only then.
-// Prints a code address as module+offset (resolve with llvm-symbolizer and the module's PDB).
-static void PrintCodeAddress(const char* label, const void* address) {
-    HMODULE module{};
-    char name[MAX_PATH] = "?";
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           static_cast<LPCSTR>(address), &module)) {
-        GetModuleFileNameA(module, name, sizeof(name));
-    }
-    const char* base_name = std::strrchr(name, '\\');
-    std::fprintf(stderr, "  %s %p %s+%#llx\n", label, address, base_name ? base_name + 1 : name,
-                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) -
-                                                 reinterpret_cast<uintptr_t>(module)));
-}
-
-static LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* exception) {
-    static std::atomic<bool> written{};
-    const char* directory = std::getenv("EDEN_NX2_CRASH_DUMP");
-    if (directory == nullptr || written.exchange(true)) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    // The faulting address and stack first: they survive even if the dump fails.
-    const EXCEPTION_RECORD& record = *exception->ExceptionRecord;
-    std::fprintf(stderr, "Unhandled exception %#lx on thread %lu, info %#llx %#llx\n",
-                 record.ExceptionCode, GetCurrentThreadId(),
-                 static_cast<unsigned long long>(record.NumberParameters > 0 ? record.ExceptionInformation[0] : 0),
-                 static_cast<unsigned long long>(record.NumberParameters > 1 ? record.ExceptionInformation[1] : 0));
-    PrintCodeAddress("at", record.ExceptionAddress);
-    void* frames[48];
-    const USHORT count = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
-    for (USHORT i = 0; i < count; ++i) {
-        PrintCodeAddress("frame", frames[i]);
-    }
-    std::fflush(stderr);
-    struct ExceptionInformation {
-        DWORD thread_id;
-        EXCEPTION_POINTERS* exception_pointers;
-        BOOL client_pointers;
-    };
-    using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, const ExceptionInformation*,
-                                              const void*, const void*);
-    const HMODULE dbghelp = LoadLibraryA("dbghelp.dll");
-    const auto write = dbghelp ? reinterpret_cast<MiniDumpWriteDumpFn>(
-                                     GetProcAddress(dbghelp, "MiniDumpWriteDump"))
-                               : nullptr;
-    if (write == nullptr) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    char path[MAX_PATH];
-    std::snprintf(path, sizeof(path), "%s\\eden-crash-%lu.dmp", directory, GetCurrentProcessId());
-    const HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-        const ExceptionInformation information{GetCurrentThreadId(), exception, FALSE};
-        // MiniDumpWithThreadInfo; the larger MiniDumpWithIndirectlyReferencedMemory failed on
-        // Eden's address space and left an empty file.
-        const BOOL ok = write(GetCurrentProcess(), GetCurrentProcessId(), file, 0x1000,
-                              &information, nullptr, nullptr);
-        const DWORD error = ok ? 0 : GetLastError();
-        CloseHandle(file);
-        std::fprintf(stderr, ok ? "Crash dump written to %s\n" : "Crash dump to %s failed (%#lx)\n",
-                     path, error);
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
 }
 #endif
 
@@ -250,12 +185,107 @@ struct SdlState {
     InputCommon::InputSubsystem input_subsystem{};
     std::unique_ptr<EmuWindow_SDL3> emu_window;
     bool network_initialized{};
+    /// EDEN_NX2_BOOT_SEQUENCE: a later game was to boot and none did.
+    bool sequence_failed{};
 };
 
+/// Loads and starts one game on the initialized system (the first one, and each later one of
+/// EDEN_NX2_BOOT_SEQUENCE). The first one joins the multiplayer room of `lp` once it is loaded.
+static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
+                              const Core::LaunchParams* lp = nullptr) {
+    // A game stopped before this one (boot sequence) left the system marked as shutting down.
+    state->system.SetShuttingDown(false);
+    Service::AM::FrontendAppletParameters load_parameters{
+        .applet_id = Service::AM::AppletId::Application,
+    };
+    const Core::SystemResultStatus load_result = state->system.Load(*state->emu_window, filepath, load_parameters);
+    switch (load_result) {
+    case Core::SystemResultStatus::Success:
+        break; // Expected case
+    case Core::SystemResultStatus::ErrorGetLoader:
+        LOG_CRITICAL(Frontend, "Failed to obtain loader for {}!", filepath);
+        return SDL_APP_FAILURE;
+    case Core::SystemResultStatus::ErrorLoader:
+        LOG_CRITICAL(Frontend, "Failed to load ROM!");
+        return SDL_APP_FAILURE;
+    case Core::SystemResultStatus::ErrorNotInitialized:
+        LOG_CRITICAL(Frontend, "CPUCore not initialized");
+        return SDL_APP_FAILURE;
+    case Core::SystemResultStatus::ErrorVideoCore:
+        LOG_CRITICAL(Frontend, "Graphics driver missing or broken \u2014 reinstall MacGlantine.");
+        return SDL_APP_FAILURE;
+    default:
+        const u16 loader_id = u16(Core::SystemResultStatus::ErrorLoader);
+        const u16 error_id = u16(load_result) - loader_id;
+        LOG_CRITICAL(Frontend,
+            "While attempting to load the ROM requested, an error occurred."
+            "\n\nError Code: {:04X}-{:04X}\nError Description: {}",
+            loader_id, error_id, Loader::ResultStatus(error_id));
+        return SDL_APP_FAILURE;
+    }
+
+    if (Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan) {
+        state->emu_window->SetRendererName(
+            fmt::format("Vulkan: {}", state->system.Renderer().GetDeviceVendor()));
+    }
+
+    if (lp != nullptr && lp->use_multiplayer) {
+        if (auto member = Network::GetRoomMember().lock()) {
+            member->BindOnChatMessageReceived(OnMessageReceived);
+            member->BindOnStatusMessageReceived(OnStatusMessageReceived);
+            member->BindOnStateChanged(OnStateChanged);
+            member->BindOnError(OnNetworkError);
+            LOG_DEBUG(Network, "Start connection to {}:{} with nickname {}", lp->address, lp->port, lp->nickname);
+            member->Join(lp->nickname, lp->address.c_str(), lp->port, 0, Network::NoPreferredIP, lp->password);
+        } else {
+            LOG_ERROR(Network, "Could not access RoomMember");
+            return SDL_APP_FAILURE;
+        }
+    }
+
+    // Core is loaded, start the GPU (makes the GPU contexts current to this thread)
+    state->system.GPU().Start();
+    state->system.GetCpuManager().OnGpuReady();
+
+    if (Settings::values.use_disk_shader_cache.GetValue()) {
+        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
+            state->system.GetApplicationProcessProgramID(), std::stop_token{},
+            [](VideoCore::LoadCallbackStage, size_t value, size_t total) {});
+    }
+
+    // don't do anything, SDL3 already exists for us :D
+    state->system.RegisterExitCallback([] {});
+
+    // QLaunch launched applications (should) now reload shader cache.
+    static std::mutex shader_cache_reload_mutex;
+    state->system.RegisterApplicationChangedCallback([state](u64 changed_program_id) {
+        if (!Settings::values.use_disk_shader_cache.GetValue()) {
+            return;
+        }
+
+        std::scoped_lock lk{shader_cache_reload_mutex};
+
+        LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", changed_program_id);
+
+        state->system.Pause();
+        state->system.GPU().WaitForIdle();
+        state->system.GPU().ObtainContext();
+
+        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
+            changed_program_id, std::stop_token{},
+            [](VideoCore::LoadCallbackStage, size_t, size_t) {});
+
+        state->system.GPU().ReleaseContext();
+        state->system.Run();
+    });
+
+    void(state->system.Run());
+    if (state->system.DebuggerEnabled())
+        state->system.InitializeDebugger();
+    return SDL_APP_CONTINUE;
+}
+
 extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
-#ifdef _WIN32
-    SetUnhandledExceptionFilter(WriteCrashDump);
-#endif
     Nx2Sampler::StartFromEnvironment();
     // SDL calls SDL_AppIterate back to back by default, which kept a host core at 100% polling
     // input; 240 Hz is plenty for input and the key script.
@@ -301,6 +331,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     SdlConfig config{lp.config_path};
 
     Core::ApplyLaunchParams(lp);
+    // The profiles were read before the config named the NAND folder: read them from there, and
+    // open the user the command line or the config chose.
+    state->system.GetProfileManager().ResetUserSaveFile();
 
     if (lp.filepath.empty()) {
         LOG_CRITICAL(Frontend, "Failed to load ROM: No ROM specified");
@@ -315,6 +348,7 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
 
     // Apply the command line arguments
     state->system.ApplySettings();
+    Settings::LogNx2Config();
 
     switch (Settings::values.renderer_backend.GetValue()) {
 #ifdef HAS_OPENGL
@@ -345,149 +379,59 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     state->system.GetFileSystemController().CreateFactories(*state->system.GetFilesystem());
     state->system.GetUserChannel().clear();
 
-    Service::AM::FrontendAppletParameters load_parameters{
-        .applet_id = Service::AM::AppletId::Application,
-    };
-    const Core::SystemResultStatus load_result = state->system.Load(*state->emu_window, lp.filepath, load_parameters);
-    switch (load_result) {
-    case Core::SystemResultStatus::Success:
-        break; // Expected case
-    case Core::SystemResultStatus::ErrorGetLoader:
-        LOG_CRITICAL(Frontend, "Failed to obtain loader for {}!", lp.filepath);
-        return SDL_APP_FAILURE;
-    case Core::SystemResultStatus::ErrorLoader:
-        LOG_CRITICAL(Frontend, "Failed to load ROM!");
-        return SDL_APP_FAILURE;
-    case Core::SystemResultStatus::ErrorNotInitialized:
-        LOG_CRITICAL(Frontend, "CPUCore not initialized");
-        return SDL_APP_FAILURE;
-    case Core::SystemResultStatus::ErrorVideoCore:
-        LOG_CRITICAL(Frontend, "Failed to initialize VideoCore!");
-        return SDL_APP_FAILURE;
-    default:
-        const u16 loader_id = u16(Core::SystemResultStatus::ErrorLoader);
-        const u16 error_id = u16(load_result) - loader_id;
-        LOG_CRITICAL(Frontend,
-            "While attempting to load the ROM requested, an error occurred. Please "
-            "refer to the Eden wiki for more information or the Eden discord for "
-            "additional help.\n\nError Code: {:04X}-{:04X}\nError Description: {}",
-            loader_id, error_id, Loader::ResultStatus(error_id));
-        return SDL_APP_FAILURE;
-    }
-
-    if (lp.use_multiplayer) {
-        if (auto member = Network::GetRoomMember().lock()) {
-            member->BindOnChatMessageReceived(OnMessageReceived);
-            member->BindOnStatusMessageReceived(OnStatusMessageReceived);
-            member->BindOnStateChanged(OnStateChanged);
-            member->BindOnError(OnNetworkError);
-            LOG_DEBUG(Network, "Start connection to {}:{} with nickname {}", lp.address, lp.port, lp.nickname);
-            member->Join(lp.nickname, lp.address.c_str(), lp.port, 0, Network::NoPreferredIP, lp.password);
-        } else {
-            LOG_ERROR(Network, "Could not access RoomMember");
-            return SDL_APP_FAILURE;
+    // EDEN_NX2_BOOT_SEQUENCE (test): a game that fails to load is followed by the next one.
+    SDL_AppResult boot = BootGame(state, lp.filepath, &lp);
+    while (boot != SDL_APP_CONTINUE) {
+        const auto next = HarnessHooks::TakeNextBoot();
+        if (!next) {
+            return boot;
         }
+        LOG_INFO(Frontend, "Boot sequence: {} did not load, next {}", lp.filepath, *next);
+        boot = BootGame(state, *next, &lp);
     }
 
-    // Core is loaded, start the GPU (makes the GPU contexts current to this thread)
-    state->system.GPU().Start();
-    state->system.GetCpuManager().OnGpuReady();
-
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            state->system.GetApplicationProcessProgramID(), std::stop_token{},
-            [](VideoCore::LoadCallbackStage, size_t value, size_t total) {});
-    }
-
-    // don't do anything, SDL3 already exists for us :D
-    state->system.RegisterExitCallback([] {});
-
-    // QLaunch launched applications (should) now reload shader cache.
-    static std::mutex shader_cache_reload_mutex;
-    state->system.RegisterApplicationChangedCallback([&state](u64 changed_program_id) {
-        if (!Settings::values.use_disk_shader_cache.GetValue()) {
-            return;
-        }
-
-        std::scoped_lock lk{shader_cache_reload_mutex};
-
-        LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", changed_program_id);
-
-        state->system.Pause();
-        state->system.GPU().WaitForIdle();
-        state->system.GPU().ObtainContext();
-
-        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            changed_program_id, std::stop_token{},
-            [](VideoCore::LoadCallbackStage, size_t, size_t) {});
-
-        state->system.GPU().ReleaseContext();
-        state->system.Run();
-    });
-
-    void(state->system.Run());
-    if (state->system.DebuggerEnabled())
-        state->system.InitializeDebugger();
     return SDL_APP_CONTINUE;
 }
-// EDEN_NX2_KEY_SCRIPT="seconds:code,seconds:-code,..." (or "@<file>"): press (code) or release (-code) keyboard
-// keys, by SDL scancode, that many seconds after start. Lets hidden test runs drive menus.
 double Nx2KeyClockSeconds(); // emu_window_sdl3.cpp
 
-static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem) {
-    struct KeyEvent {
-        double seconds; // when frame is 0
-        u64 frame;      // "f<frame>:code": after that many presents
-        int code;
-    };
-    static const std::vector<KeyEvent> script = [] {
-        std::vector<KeyEvent> events;
-        if (const char* text = std::getenv("EDEN_NX2_KEY_SCRIPT")) {
-            // "@<file>" reads the list from a file: long scripts in the environment slow down
-            // every getenv in the process.
-            std::string list{text};
-            if (!list.empty() && list[0] == '@') {
-                std::ifstream file{list.substr(1)};
-                list.assign(std::istreambuf_iterator<char>{file}, {});
-            }
-            size_t start = 0;
-            while (start < list.size()) {
-                const size_t end = (std::min)(list.find(',', start), list.size());
-                const std::string item = list.substr(start, end - start);
-                if (const size_t colon = item.find(':'); colon != std::string::npos) {
-                    const std::string when = item.substr(0, colon);
-                    const int code = std::stoi(item.substr(colon + 1));
-                    if (!when.empty() && when[0] == 'f') {
-                        events.push_back({0.0, std::stoull(when.substr(1)), code});
-                    } else {
-                        events.push_back({std::stod(when), 0, code});
-                    }
-                }
-                start = end + 1;
-            }
-        }
-        return events;
-    }();
-    static size_t next = 0;
-    const double elapsed = Nx2KeyClockSeconds();
-    const u64 frame = Core::g_nx2_present_count.load();
-    while (next < script.size() && (script[next].frame != 0 ? script[next].frame <= frame
-                                                            : script[next].seconds <= elapsed)) {
-        const int code = script[next].code;
-        LOG_INFO(Frontend, "Key script: {} key {} at {:.1f} s (frame {})",
-                 code < 0 ? "release" : "press", code < 0 ? -code : code, elapsed, frame);
-        if (code < 0) {
-            input_subsystem.GetKeyboard()->ReleaseKey(static_cast<std::size_t>(-code));
-        } else {
-            input_subsystem.GetKeyboard()->PressKey(static_cast<std::size_t>(code));
-        }
-        ++next;
+// EDEN_NX2_QUIT_TRIGGER (frontend_common/harness_hooks.h): quit as if the window were closed.
+// With EDEN_NX2_BOOT_SEQUENCE (test) the trigger stops the game and boots the sequence's next
+// one in this process instead, until the sequence is used up.
+static void PollQuitTrigger(SdlState* state) {
+    static bool sent = false;
+    if (sent || !HarnessHooks::QuitTriggerFound()) {
+        return;
     }
+    bool tried = false;
+    while (const auto next = HarnessHooks::TakeNextBoot()) {
+        LOG_INFO(Frontend, "Boot sequence: stopping, next {}", *next);
+        if (state->system.IsPoweredOn()) {
+            void(state->system.Pause());
+            state->system.ShutdownMainProcess();
+        }
+        if (BootGame(state, *next) == SDL_APP_CONTINUE) {
+            return;
+        }
+        tried = true;
+    }
+    // No later game of the sequence booted: the run ends as a failure, not as a clean quit.
+    state->sequence_failed = tried;
+    SDL_Event event{};
+    event.type = SDL_EVENT_QUIT;
+    sent = SDL_PushEvent(&event);
 }
 
 extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
     SdlState *state = (SdlState *)appstate;
-    RunKeyScript(state->input_subsystem);
+    HarnessHooks::RunKeyScript(state->input_subsystem, Nx2KeyClockSeconds());
+    PollQuitTrigger(state);
+    HarnessHooks::PollPauseTrigger(state->system);
+    if (state->emu_window) {
+        state->emu_window->ApplyPendingTitle();
+    }
+    if (state->sequence_failed) {
+        return SDL_APP_FAILURE;
+    }
     return state->emu_window && state->emu_window->IsOpen() ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;
 }
 extern "C" SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
@@ -496,12 +440,18 @@ extern "C" SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
         state->emu_window->OnEvent(*event);
     return SDL_APP_CONTINUE;
 }
+#ifdef EDEN_PGO_GEN
+// PGO training build (-fprofile-generate): compiler-rt's profile writer, called below.
+extern "C" int __llvm_profile_dump(void);
+#endif
+
 extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     SdlState *state = (SdlState *)appstate;
     if (!state) {
         return;
     }
     state->system.DetachDebugger();
+    VideoCommon::PageCensus::DumpAtExit();
     // SDL calls this even when SDL_AppInit never powered the system on (no ROM given, --help or
     // --version): the kernel is uninitialised then, and Pause()/ShutdownMainProcess() would
     // dereference it.
@@ -514,6 +464,11 @@ extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     if (network_initialized) {
         Network::Shutdown();
     }
+#ifdef EDEN_PGO_GEN
+    // Write the profile now, once the emulator is shut down: a crash or hang later in static
+    // teardown would lose the runtime's atexit write. Dump also suppresses that second write.
+    __llvm_profile_dump();
+#endif
 }
 
 #define VMA_IMPLEMENTATION

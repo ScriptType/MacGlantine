@@ -26,12 +26,20 @@ class SPSCQueue {
 public:
     template <typename... Args>
     bool TryEmplace(Args&&... args) noexcept {
-        return Emplace<PushMode::Try>(std::forward<Args>(args)...);
+        return Emplace<PushMode::Try>(NoHook{}, std::forward<Args>(args)...);
     }
 
     template <typename... Args>
     void EmplaceWait(Args&&... args) noexcept {
-        Emplace<PushMode::Wait>(std::forward<Args>(args)...);
+        Emplace<PushMode::Wait>(NoHook{}, std::forward<Args>(args)...);
+    }
+
+    /// EmplaceWait that calls `on_published()` once the element is published (after the wait
+    /// for space, the construction and the write index store) and just before the consumer's
+    /// notify: an instrumentation hook at the real publication point. EmplaceWait has none.
+    template <typename Hook, typename... Args>
+    void EmplaceWaitHooked(Hook&& on_published, Args&&... args) noexcept {
+        Emplace<PushMode::Wait>(std::forward<Hook>(on_published), std::forward<Args>(args)...);
     }
 
     bool TryPop(T& t) noexcept {
@@ -58,6 +66,16 @@ public:
         return t;
     }
 
+    /// Consumer: the next index it reads; the queue is empty while WriteIndex() holds it.
+    std::size_t ReadIndex() const noexcept {
+        return consumer.index.load(std::memory_order::relaxed);
+    }
+
+    /// The index the producer stores (before its notify) when it pushes.
+    const std::atomic_size_t& WriteIndex() const noexcept {
+        return producer.index;
+    }
+
 private:
     enum class PushMode {
         Try,
@@ -72,8 +90,13 @@ private:
         Count,
     };
 
-    template <PushMode Mode, typename... Args>
-    bool Emplace(Args&&... args) noexcept {
+    /// The hook of a push without one.
+    struct NoHook {
+        void operator()() const noexcept {}
+    };
+
+    template <PushMode Mode, typename Hook, typename... Args>
+    bool Emplace(Hook&& on_published, Args&&... args) noexcept {
         const std::size_t write_index = producer.index.load(std::memory_order::relaxed);
         if constexpr (Mode == PushMode::Try) {
             // Check if we have free slots to write to.
@@ -95,6 +118,7 @@ private:
         std::construct_at(std::addressof(m_data[pos]), std::forward<Args>(args)...);
         // Increment the write index.
         ++producer.index;
+        on_published();
         // Notify the consumer that we have pushed into the queue.
         std::scoped_lock lock{consumer.cv_mutex};
         consumer.cv.notify_one();
@@ -140,12 +164,12 @@ private:
     }
 
     std::array<T, Capacity> m_data;
-    alignas(64) struct {
+    alignas(128) struct {
         std::atomic_size_t index{0};
         std::condition_variable_any cv;
         std::mutex cv_mutex;
     } producer;
-    alignas(64) struct {
+    alignas(128) struct {
         std::atomic_size_t index{0};
         std::condition_variable_any cv;
         std::mutex cv_mutex;
@@ -234,8 +258,8 @@ public:
 
 private:
     SPSCQueue<T, Capacity> spsc_queue;
-    alignas(64) std::mutex write_mutex;
-    alignas(64) std::mutex read_mutex;
+    alignas(128) std::mutex write_mutex;
+    alignas(128) std::mutex read_mutex;
 };
 
 } // namespace Common

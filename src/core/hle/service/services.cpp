@@ -94,9 +94,20 @@ Services::Services(std::shared_ptr<SM::ServiceManager>& sm, Core::System& system
         {"ldn",        &LDN::LoopProcess},
         {"nvservices", &Nvidia::LoopProcess},
         {"bsdsocket",  &Sockets::LoopProcess},
-    })
-        kernel.RunOnHostCoreProcess(std::string(e.first), [&system, f = e.second] { f(system); }).detach();
-    kernel.RunOnHostCoreProcess("vi",         [&, token] { VI::LoopProcess(system, token); }).detach();
+    }) {
+        // Counted from the spawn, so a shutdown right after boot still waits for them
+        // (KernelCore::WaitHostServiceStartups, before the servers are freed).
+        kernel.BeginHostServiceStartup();
+        kernel.RunOnHostCoreProcess(std::string(e.first), [&system, f = e.second] {
+            system.Kernel().MarkHostServiceStartupThread(); // ended by RunHostThreadFunc
+            f(system);
+        }).detach();
+    }
+    kernel.BeginHostServiceStartup();
+    kernel.RunOnHostCoreProcess("vi", [&, token] {
+        system.Kernel().MarkHostServiceStartupThread(); // ended by RunHostThreadFunc
+        VI::LoopProcess(system, token);
+    }).detach();
     // Avoid cold clones of lambdas -- succintly
     for (auto const& e : std::vector<std::pair<std::string_view, void (*)(Core::System&)>>{
         {"sm",         &SM::LoopProcess},

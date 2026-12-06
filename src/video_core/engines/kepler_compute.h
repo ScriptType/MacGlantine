@@ -12,22 +12,26 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <unordered_set>
 #include <vector>
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "video_core/draw_prep_touched.h"
 #include "video_core/engines/engine_interface.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/macro.h"
 #include "video_core/native_qmd.h"
+#include "video_core/native_indirect_dimensions.h"
 #include "video_core/textures/texture.h"
 
 namespace Core {
 class System;
 }
 
-namespace VideoCommon {
-class GpuSplit;
+namespace Shader {
+class Exception;
 }
 
 namespace Tegra {
@@ -36,6 +40,7 @@ class MemoryManager;
 
 namespace VideoCore {
 class RasterizerInterface;
+struct NativeIndirectBuffer;
 }
 
 namespace Tegra::Engines {
@@ -56,15 +61,23 @@ extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
     (offsetof(Tegra::Engines::KeplerCompute::LaunchParams, field_name) / sizeof(u32))
 
 class KeplerCompute final : public EngineInterface {
+    friend class VideoCommon::PrepChannel;
+
 public:
     explicit KeplerCompute(MemoryManager& memory_manager);
     ~KeplerCompute();
 
     /// Binds a rasterizer to this engine.
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
+    u32 TraceNativeMacroReadback(u32 method);
 
     /// The channel's MME data RAM, shared with its 3D engine.
-    void SetNativeDataRam(std::array<u32, 0xc00>* data_ram) { native_data_ram = data_ram; }
+    void SetNativeDataRam(std::array<u32, 0xc00>* data_ram,
+                         std::shared_ptr<VideoCore::NativeIndirectBuffer>* dimensions = nullptr) {
+        native_data_ram = data_ram;
+        native_indirect_dimensions = dimensions;
+    }
+    bool TryNativeGpuMacroParameters(u32 method, GPUVAddr source, u32 count);
     void SetNativeMacroMode(MacroEngine* shared_macro, std::span<u32> positions, NativeMacroContext* context = nullptr) {
         if (native_context != context) native_compute_uploaded = false;
         native_context = context;
@@ -72,6 +85,10 @@ public:
         upload_state.SetNativePartialTransfers(native_mode);
         native_macro = shared_macro;
         native_macro_positions = positions;
+        // Called once at channel init; nothing may stay pending across a mode change.
+        native_inline_dimensions.reset();
+        native_inline_dimension_mask = 0;
+        native_upload_register_dimensions.reset();
         if (native_mode) execution_mask.set();
         else {
             execution_mask.reset();
@@ -243,34 +260,76 @@ public:
 
     bool IsNativeMode() const { return native_mode; }
 
-    /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
-    /// the front instead of CallMethod for native compute engines: runs their macros and macro
-    /// uploads against a copy of the registers and sends the register writes to the back.
-    bool FrontRunsMacros() const { return native_mode; }
-    void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
-                         u32 argument, bool is_last_call, const GPUVAddr* segment);
-    void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
-                              const u32* base_start, u32 amount, u32 methods_pending,
-                              const GPUVAddr* segment);
+    /// Draw prep (draw_prep.h): set while this is the front engine of a channel whose
+    /// rasterizer calls become packets, and the registers written since the last packet.
+    VideoCommon::PrepChannel* prep{};
+    VideoCommon::PrepTouched<0xCF8>* prep_regs{};
+    void NotePrepReg(u32 method) {
+        if (prep_regs != nullptr) [[unlikely]] {
+            prep_regs->Note(method);
+        }
+    }
 
 private:
-    struct FrontState;
-    FrontState& Front(VideoCommon::GpuSplit& split);
-    void FrontApply(FrontState& state, u32 method, u32 argument);
-    MacroEngine& FrontMacroEngine(FrontState& state);
-    std::span<u32> FrontMacroPositions(FrontState& state);
-    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
-    std::unique_ptr<FrontState> front;
-    bool front_macros{}; ///< The front owns the macro code and bindings (the back skips them)
-
-    bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor);
+public:
+private:
+    /// EDEN_NX2_COMPUTE_LOOKAHEAD (measurement, the thread that parses command lists): a QMD
+    /// the native scheduler read: its guest address, when, and when the guest had submitted
+    /// the command list taken last then.
+    struct LookaheadQmdRead {
+        GPUVAddr address{};
+        u64 read_ns{};
+        u64 submit_ns{};
+    };
+    std::vector<LookaheadQmdRead> lookahead_qmd_reads; ///< a ring, empty with the census off
+    u32 lookahead_qmd_next{};
+    std::unordered_set<GPUVAddr> lookahead_codes; ///< kernel code addresses dispatched so far
+    void LookaheadNoteQmdRead(GPUVAddr address) noexcept;
+    void LookaheadNoteDispatch(const NativeQmdScheduler::Descriptor& descriptor) noexcept;
+    bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor,
+                               std::optional<GPUVAddr> indirect_grid = std::nullopt);
+    bool MaterializeNativeIndirectDimensions();
+    /// EDEN_NX2_INDIRECT_DIMS_TRACE=1: logs once per macro start and program why captured
+    /// indirect dimensions are materialized on the CPU there (no behaviour change).
+    void TraceIndirectDimsMaterialize(const char* why, std::optional<u32> start);
+    bool MaterializeNativeInlineDimensions();
+    u32 ReadNativeRegister(u32 address);
+    void FlushUploadWords();
+    bool CopyNativeDimensions(const std::shared_ptr<VideoCore::NativeIndirectBuffer>& snapshot,
+                              GPUVAddr destination);
+    bool HasKnownNativeDimensionConsumers();
+    /// Whether the compute macro at `start` only forwards the pending indirect dimensions
+    /// unchanged, all three, to the inline dimension registers or into an upload it began
+    /// (proven by a dry run with dimension taint, without side effects). Then it runs with the
+    /// GPU snapshot standing in for them, as for the known program's consumers; otherwise the
+    /// dimensions are read back first. `why` gets the refusal reason.
+    bool ForwardsNativeDimensions(u32 start, std::string& why);
     void ProcessNativeReportSemaphore(u32 argument);
     void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
+    /// A dispatch whose shader was rejected: logged; a tensor-core pass gets its stand-in.
+    /// False: dropped. `qmd`: the native dispatch's descriptor (null on the draw-prep back).
+    bool RejectedDispatch(const Shader::Exception& error,
+                          const NativeQmdScheduler::Descriptor* qmd);
     bool UpscaleInsteadOfNativeProgram();
     bool ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call);
     NativeQmdScheduler native_qmd;
     std::array<u32, 0xc00>* native_data_ram{};
+    std::shared_ptr<VideoCore::NativeIndirectBuffer>* native_indirect_dimensions{};
+    std::shared_ptr<VideoCore::NativeIndirectBuffer> native_inline_dimensions;
+    /// Which of registers 0xd4..0xd6 native_inline_dimensions still stands for (bit i: 0xd4 + i);
+    /// a write of one by anything but the dimensions themselves takes it out.
+    u32 native_inline_dimension_mask{};
+    std::shared_ptr<VideoCore::NativeIndirectBuffer> native_upload_register_dimensions;
+    u32 native_upload_register_dimension{};
+    bool patching_native_dimensions{};
+    MacroEngine* native_dimension_code_engine{};
+    u64 native_dimension_code_generation{~u64{0}};
+    bool native_dimension_code_known{};
+    NativeDimensionsAccessCache native_dimensions_access;
+    /// ForwardsNativeDimensions' interpreter (its own decode cache and data RAM copy).
+    std::unique_ptr<TuringMacroInterpreter> native_dims_probe;
     bool native_mme_dumped{};
+    bool native_readback_dumped{};
     std::optional<u32> native_executing_macro_logged;
     bool native_mode{};
     NativeMacroContext* native_context{};

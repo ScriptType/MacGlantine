@@ -195,7 +195,7 @@ std::vector<std::string> PatchManager::GetDisabledAddons() const {
     return disabled;
 }
 
-VirtualDir PatchManager::PatchExeFS(VirtualDir exefs) const {
+VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
     LOG_INFO(Loader, "Patching ExeFS for title_id={:016X}", title_id);
 
     if (exefs == nullptr)
@@ -323,9 +323,17 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs) const {
     }
 
     if (!update_disabled && update != nullptr && update->GetExeFS() != nullptr) {
-        LOG_INFO(Loader, "    ExeFS: Update ({}) applied successfully",
-                 FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0)));
-        exefs = update->GetExeFS();
+        const auto version =
+            FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0));
+        if (apply_update) {
+            LOG_INFO(Loader, "    ExeFS: Update ({}) applied successfully", version);
+            exefs = update->GetExeFS();
+        } else {
+            LOG_WARNING(Loader,
+                        "    ExeFS: Ignoring installed update ({}) for {:016X}: the container "
+                        "carries its own program and RomFS",
+                        version, title_id);
+        }
     }
 
     // LayeredExeFS

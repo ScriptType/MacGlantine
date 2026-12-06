@@ -41,11 +41,17 @@ void Manager::ReleaseSessionId(const size_t session_id) {
     applet_resource_user_ids[session_id] = 0;
 }
 
+Manager::~Manager() {
+    // Unregisters from the manager thread and waits for a call in progress. Not through the audio
+    // core: a session closed after shutdown destroys this after the audio core is gone.
+    registration.reset();
+}
+
 Result Manager::LinkToManager() {
     std::scoped_lock l{mutex};
-    if (!linked_to_manager) {
-        system.AudioCore().GetAudioManager().SetInManager(std::bind(&Manager::BufferReleaseAndRegister, this));
-        linked_to_manager = true;
+    if (!registration) {
+        registration = system.AudioCore().GetAudioManager().SetManager(
+            Event::Type::AudioInManager, std::bind(&Manager::BufferReleaseAndRegister, this));
     }
 
     return ResultSuccess;

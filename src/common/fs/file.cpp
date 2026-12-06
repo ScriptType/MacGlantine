@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <climits>
 #include <vector>
 
 #include "common/assert.h"
@@ -386,6 +388,25 @@ bool IOFile::SetSize(u64 size) const {
     }
 
     return set_size_result;
+}
+
+size_t IOFile::ReadAt(std::span<u8> data, u64 offset) const {
+    if (!IsOpen()) {
+        return 0;
+    }
+    const int fd = fileno(file);
+    size_t done = 0;
+    while (done < data.size()) {
+        // Darwin's pread fails with EINVAL above INT_MAX bytes; the loop reads the rest.
+        const size_t chunk = (std::min)(data.size() - done, size_t{INT_MAX});
+        const auto n = pread(fd, data.data() + done, chunk, static_cast<off_t>(offset + done));
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+        } else if (n == 0 || errno != EINTR) {
+            break;
+        }
+    }
+    return done;
 }
 
 u64 IOFile::GetSize() const {

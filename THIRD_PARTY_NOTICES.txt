@@ -1,0 +1,171 @@
+MacGlantine: third-party notices
+
+MacGlantine is free software under the GNU General Public License, version 3 or (at your
+option) any later version; see LICENSE.txt. It is a fork of Lichii (formerly Eglantine) by
+zortos293, which descends from Eden and yuzu.
+
+Source code: https://github.com/ScriptType/MacGlantine
+
+What a macOS build of this tree compiles in. A packaged app carries the licence
+texts of all of it, and of the libraries bundled with it, in
+Contents/Resources/Licenses. Written by tools/macos/licenses.py.
+
+Fetched by the build (CPM, see cpmfile.json)
+============================================
+
+Catch2 v3.13.0
+    licence: BSL-1.0
+    source:  https://github.com/catchorg/Catch2
+    texts:   LICENSE.txt in its sources
+    the unit tests only, not in the app
+
+SimpleIni v4.25
+    licence: MIT
+    source:  https://github.com/brofield/simpleini
+    texts:   LICENCE.txt in its sources
+
+VulkanHeaders v1.4.345
+    licence: Apache-2.0, MIT
+    source:  https://github.com/KhronosGroup/Vulkan-Headers
+    texts:   LICENSE.md, Apache-2.0.txt, MIT.txt in its sources
+
+VulkanMemoryAllocator v3.3.0
+    licence: MIT
+    source:  https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
+    texts:   LICENSE.txt in its sources
+
+VulkanUtilityLibraries v1.4.345
+    licence: Apache-2.0
+    source:  https://github.com/KhronosGroup/Vulkan-Utility-Libraries
+    texts:   LICENSE.md, Apache-2.0.txt in its sources
+
+cubeb fa02160712
+    licence: ISC
+    source:  https://github.com/mozilla/cubeb
+    texts:   AUTHORS, LICENSE in its sources
+
+enet v1.3.18
+    licence: MIT
+    source:  https://github.com/lsalzman/enet
+    texts:   LICENSE in its sources
+
+frozen 61dce5ae18
+    licence: Apache-2.0
+    source:  https://github.com/serge-sans-paille/frozen
+    texts:   AUTHORS, LICENSE in its sources
+
+gamemode ce6fe122f3
+    licence: BSD-3-Clause
+    source:  https://github.com/FeralInteractive/gamemode
+    texts:   LICENSE.txt in its sources
+    not compiled on macOS
+
+httplib v0.46.0
+    licence: MIT
+    source:  https://github.com/yhirose/cpp-httplib
+    texts:   LICENSE in its sources
+
+nlohmann_json v3.12.0
+    licence: MIT
+    source:  https://github.com/nlohmann/json
+    texts:   LICENSE.MIT, Apache-2.0.txt, BSD-3-Clause.txt, GPL-3.0-only.txt, MIT.txt in its sources
+
+nx_tzdb 230326
+    licence: see its licence files
+    source:  https://git.eden-emu.dev/eden-emu/tzdb_to_nx
+
+oaknut v2.0.3
+    licence: MIT
+    source:  https://github.com/eden-emulator/oaknut
+    texts:   LICENSE in its sources
+
+reshade v6.8.0
+    licence: BSD-3-Clause
+    source:  https://github.com/crosire/reshade
+    texts:   LICENSE.md in its sources
+
+sirit v1.0.5
+    licence: AGPL-3.0, GPL-3.0
+    source:  https://github.com/eden-emulator/sirit
+    texts:   LICENSE, LICENSE.txt in its sources
+
+zbic 11b08f2712264bbed731545085cbd9702096ceb7
+    licence: GPL-2.0
+    source:  https://github.com/kinnay/zbic
+    texts:   LICENSE in its sources
+    only src/zstd.c and zstd.h are used: Zstandard, which its authors license as BSD-3-Clause OR GPL-2.0-only (taken under the BSD licence; its text is with zstd)
+
+In the source tree (externals/)
+===============================
+
+FidelityFX-FSR
+    licence: MIT
+    texts:   externals/FidelityFX-FSR/
+
+bc_decoder
+    licence: MPL-2.0
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+demangle
+    licence: Apache-2.0 WITH LLVM-exception
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+getopt
+    licence: LGPL-3.0-or-later
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+glad
+    licence: (WTFPL OR CC0-1.0) AND Apache-2.0 AND MIT
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+nx_tzdb
+    licence: GPL-2.0-or-later
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+renderdoc
+    licence: GPL-3.0-or-later AND MIT
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+stb
+    licence: MIT
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+tz
+    licence: BSD-2-Clause AND GPL-3.0-or-later
+    its licence is named in its files or in .reuse/dep5; the texts are in LICENSES/
+
+Homebrew packages the build uses
+================================
+
+boost
+    licence: BSL-1.0
+
+brotli
+    licence: MIT
+
+ffmpeg
+    licence: GPL-3.0-or-later
+
+fmt
+    licence: MIT
+
+libusb
+    licence: LGPL-2.1-or-later
+
+lz4
+    licence: BSD-2-Clause
+
+openssl@4
+    licence: Apache-2.0
+
+opus
+    licence: BSD-3-Clause
+
+sdl3
+    licence: Zlib
+
+spirv-headers
+    licence: MIT
+
+zstd
+    licence: (BSD-3-Clause OR GPL-2.0-only) AND BSD-2-Clause AND MIT

@@ -258,7 +258,8 @@ void StateTracker::SetupTables(Tegra::Control::ChannelState& channel_state) {
 }
 
 void StateTracker::ChangeChannel(Tegra::Control::ChannelState& channel_state) {
-    flags = &channel_state.payload->maxwell_3d.dirty.flags;
+    // The back's engine (the draw-prep mirror); the tables stay the front engine's.
+    flags = &channel_state.BackMaxwell3D().dirty.flags;
 }
 
 void StateTracker::InvalidateState() {

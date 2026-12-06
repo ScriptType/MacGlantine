@@ -19,7 +19,19 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "video_core/nx2_dep_census.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/vulkan_common/vulkan.h"
+
+/// EDEN_NX2_DEP_CENSUS (diagnostic, nx2_dep_census.h): the worker's commands inside the dump
+/// window report their resources before the Vulkan call; one relaxed load otherwise.
+#define NX2_DEP_CENSUS_HOOK(call)                                                                  \
+    do {                                                                                           \
+        if (::VideoCommon::DepCensus::g_on.load(std::memory_order_relaxed)) [[unlikely]] {         \
+            ::VideoCommon::DepCensus::t_cmd = handle;                                              \
+            ::VideoCommon::DepCensus::call;                                                        \
+        }                                                                                          \
+    } while (false)
 
 #ifdef _MSC_VER
 #pragma warning(disable : 26812) // Disable prefer enum class over enum
@@ -181,6 +193,9 @@ struct InstanceDispatch {
     PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2{};
     PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties{};
     PFN_vkGetPhysicalDeviceFormatProperties2 vkGetPhysicalDeviceFormatProperties2{};
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 vkGetPhysicalDeviceImageFormatProperties2{};
+    PFN_vkGetPhysicalDeviceSparseImageFormatProperties2
+        vkGetPhysicalDeviceSparseImageFormatProperties2{};
     PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties{};
     PFN_vkGetPhysicalDeviceMemoryProperties2 vkGetPhysicalDeviceMemoryProperties2{};
     PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties{};
@@ -198,6 +213,8 @@ struct InstanceDispatch {
 /// Table holding Vulkan device function pointers.
 struct DeviceDispatch : InstanceDispatch {
     PFN_vkAcquireNextImageKHR vkAcquireNextImageKHR{};
+    PFN_vkGetPastPresentationTimingGOOGLE vkGetPastPresentationTimingGOOGLE{};
+    PFN_vkWaitForPresentKHR vkWaitForPresentKHR{};
     PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers{};
     PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets{};
     PFN_vkAllocateMemory vkAllocateMemory{};
@@ -218,12 +235,14 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdBlitImage vkCmdBlitImage{};
     PFN_vkCmdClearAttachments vkCmdClearAttachments{};
     PFN_vkCmdClearColorImage vkCmdClearColorImage{};
+    PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage{};
     PFN_vkCmdCopyBuffer vkCmdCopyBuffer{};
     PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage{};
     PFN_vkCmdCopyImage vkCmdCopyImage{};
     PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer{};
     PFN_vkCmdCopyQueryPoolResults vkCmdCopyQueryPoolResults{};
     PFN_vkCmdDispatch vkCmdDispatch{};
+    PFN_vkCmdDispatchBase vkCmdDispatchBase{};
     PFN_vkCmdDispatchIndirect vkCmdDispatchIndirect{};
     PFN_vkCmdDraw vkCmdDraw{};
     PFN_vkCmdDrawIndexed vkCmdDrawIndexed{};
@@ -232,6 +251,8 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdDrawIndirectCount vkCmdDrawIndirectCount{};
     PFN_vkCmdDrawIndexedIndirectCount vkCmdDrawIndexedIndirectCount{};
     PFN_vkCmdDrawIndirectByteCountEXT vkCmdDrawIndirectByteCountEXT{};
+    PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT{};
+    PFN_vkCmdDrawMeshTasksIndirectEXT vkCmdDrawMeshTasksIndirectEXT{};
     PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT{};
     PFN_vkCmdEndDebugUtilsLabelEXT vkCmdEndDebugUtilsLabelEXT{};
     PFN_vkCmdEndQuery vkCmdEndQuery{};
@@ -688,11 +709,18 @@ public:
                    const DeviceDispatch& dld_) noexcept
         : handle{handle_}, usage{usage_}, owner{owner_}, allocator{allocator_},
           allocation{allocation_}, dld{&dld_} {}
+    /// An image bound to its own device memory outside VMA, freed with it.
+    explicit Image(VkImage handle_, VkImageUsageFlags usage_, VkDevice owner_,
+                   VmaAllocator allocator_, VkDeviceMemory memory_,
+                   const DeviceDispatch& dld_) noexcept
+        : handle{handle_}, usage{usage_}, owner{owner_}, allocator{allocator_},
+          memory{memory_}, dld{&dld_} {}
     Image() = default;
 
     /// True for an image created without memory (an unbacked sparse image).
     bool IsUnbacked() const noexcept {
-        return handle != VK_NULL_HANDLE && allocation == VK_NULL_HANDLE;
+        return handle != VK_NULL_HANDLE && allocation == VK_NULL_HANDLE &&
+               memory == VK_NULL_HANDLE;
     }
 
     Image(const Image&) = delete;
@@ -700,7 +728,8 @@ public:
 
     Image(Image&& rhs) noexcept
         : handle{std::exchange(rhs.handle, VkImage{})}, usage{rhs.usage}, owner{rhs.owner},
-          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld} {}
+          allocator{rhs.allocator}, allocation{rhs.allocation},
+          memory{std::exchange(rhs.memory, VkDeviceMemory{})}, dld{rhs.dld} {}
 
     Image& operator=(Image&& rhs) noexcept {
         Release();
@@ -709,6 +738,7 @@ public:
         owner = rhs.owner;
         allocator = rhs.allocator;
         allocation = rhs.allocation;
+        memory = std::exchange(rhs.memory, VkDeviceMemory{});
         dld = rhs.dld;
         return *this;
     }
@@ -724,6 +754,7 @@ public:
     void reset() noexcept {
         Release();
         handle = VkImage{};
+        memory = VkDeviceMemory{};
     }
 
     explicit operator bool() const noexcept {
@@ -744,6 +775,7 @@ private:
     VkDevice owner = nullptr;
     VmaAllocator allocator = nullptr;
     VmaAllocation allocation = nullptr;
+    VkDeviceMemory memory = VK_NULL_HANDLE; ///< Own memory outside VMA, if any
     const DeviceDispatch* dld = nullptr;
 };
 
@@ -1203,6 +1235,14 @@ public:
 
     VkFormatProperties3 GetFormatProperties3(VkFormat) const noexcept;
 
+    /// vkGetPhysicalDeviceImageFormatProperties2; VK_ERROR_FORMAT_NOT_SUPPORTED when unloaded.
+    VkResult GetImageFormatProperties2(const VkPhysicalDeviceImageFormatInfo2&,
+                                       VkImageFormatProperties2&) const noexcept;
+
+    /// vkGetPhysicalDeviceSparseImageFormatProperties2; empty when unsupported or unloaded.
+    std::vector<VkSparseImageFormatProperties2> GetSparseImageFormatProperties2(
+        const VkPhysicalDeviceSparseImageFormatInfo2&) const;
+
     std::vector<VkExtensionProperties> EnumerateDeviceExtensionProperties() const;
 
     std::vector<VkQueueFamilyProperties> GetQueueFamilyProperties() const;
@@ -1241,30 +1281,37 @@ public:
     }
     void Begin(const VkCommandBufferBeginInfo& begin_info) const {
         Check(dld->vkBeginCommandBuffer(handle, &begin_info));
+        NX2_DEP_CENSUS_HOOK(HookBegin());
     }
 
     void End() const {
+        NX2_DEP_CENSUS_HOOK(HookEnd());
         Check(dld->vkEndCommandBuffer(handle));
     }
 
     void BeginRenderPass(const VkRenderPassBeginInfo& renderpass_bi,
                          VkSubpassContents contents) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBeginRenderPass());
         dld->vkCmdBeginRenderPass(handle, &renderpass_bi, contents);
     }
 
     void EndRenderPass() const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookEndRenderPass());
         dld->vkCmdEndRenderPass(handle);
     }
 
     void BeginQuery(VkQueryPool query_pool, u32 query, VkQueryControlFlags flags) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBeginQuery(query_pool, query));
         dld->vkCmdBeginQuery(handle, query_pool, query, flags);
     }
 
     void EndQuery(VkQueryPool query_pool, u32 query) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookEndQuery(query_pool, query));
         dld->vkCmdEndQuery(handle, query_pool, query);
     }
 
     void ResetQueryPool(VkQueryPool query_pool, u32 first, u32 count) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookResetQueryPool(query_pool, first, count));
         dld->vkCmdResetQueryPool(handle, query_pool, first, count);
     }
 
@@ -1286,11 +1333,13 @@ public:
 
     void BindIndexBuffer(VkBuffer buffer, VkDeviceSize offset,
                          VkIndexType index_type) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBindIndexBuffer(buffer, offset, index_type));
         dld->vkCmdBindIndexBuffer(handle, buffer, offset, index_type);
     }
 
     void BindVertexBuffers(u32 first, u32 count, const VkBuffer* buffers,
                            const VkDeviceSize* offsets) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBindVertexBuffers(first, count, buffers, offsets, nullptr));
         dld->vkCmdBindVertexBuffers(handle, first, count, buffers, offsets);
     }
 
@@ -1300,27 +1349,43 @@ public:
 
     void Draw(u32 vertex_count, u32 instance_count, u32 first_vertex,
               u32 first_instance) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(VK_NULL_HANDLE, 0, 1, 0, VK_NULL_HANDLE, 0, false, 0, 0, vertex_count, first_vertex));
         dld->vkCmdDraw(handle, vertex_count, instance_count, first_vertex, first_instance);
     }
 
     void DrawIndexed(u32 index_count, u32 instance_count, u32 first_index, u32 vertex_offset,
                      u32 first_instance) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(VK_NULL_HANDLE, 0, 1, 0, VK_NULL_HANDLE, 0, true, index_count, first_index, 0, 0));
         dld->vkCmdDrawIndexed(handle, index_count, instance_count, first_index, vertex_offset,
                               first_instance);
     }
 
     void DrawIndirect(VkBuffer src_buffer, VkDeviceSize src_offset, u32 draw_count,
                       u32 stride) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(src_buffer, src_offset, draw_count, stride, VK_NULL_HANDLE, 0, false, 0, 0, 0, 0));
         dld->vkCmdDrawIndirect(handle, src_buffer, src_offset, draw_count, stride);
+    }
+
+    void DrawMeshTasksEXT(u32 group_count_x, u32 group_count_y, u32 group_count_z) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(VK_NULL_HANDLE, 0, 1, 0, VK_NULL_HANDLE, 0, false, 0, 0, 0, 0));
+        dld->vkCmdDrawMeshTasksEXT(handle, group_count_x, group_count_y, group_count_z);
+    }
+
+    void DrawMeshTasksIndirectEXT(VkBuffer buffer, VkDeviceSize offset, u32 draw_count,
+                                  u32 stride) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(buffer, offset, draw_count, stride, VK_NULL_HANDLE, 0, false, 0, 0, 0, 0));
+        dld->vkCmdDrawMeshTasksIndirectEXT(handle, buffer, offset, draw_count, stride);
     }
 
     void DrawIndexedIndirect(VkBuffer src_buffer, VkDeviceSize src_offset, u32 draw_count,
                              u32 stride) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(src_buffer, src_offset, draw_count, stride, VK_NULL_HANDLE, 0, true, 0, 0, 0, 0));
         dld->vkCmdDrawIndexedIndirect(handle, src_buffer, src_offset, draw_count, stride);
     }
 
     void DrawIndirectCount(VkBuffer src_buffer, VkDeviceSize src_offset, VkBuffer count_buffer,
                            VkDeviceSize count_offset, u32 draw_count, u32 stride) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(src_buffer, src_offset, draw_count, stride, count_buffer, count_offset, false, 0, 0, 0, 0));
         dld->vkCmdDrawIndirectCount(handle, src_buffer, src_offset, count_buffer, count_offset,
                                     draw_count, stride);
     }
@@ -1328,6 +1393,7 @@ public:
     void DrawIndexedIndirectCount(VkBuffer src_buffer, VkDeviceSize src_offset,
                                   VkBuffer count_buffer, VkDeviceSize count_offset, u32 draw_count,
                                   u32 stride) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDraw(src_buffer, src_offset, draw_count, stride, count_buffer, count_offset, true, 0, 0, 0, 0));
         dld->vkCmdDrawIndexedIndirectCount(handle, src_buffer, src_offset, count_buffer,
                                            count_offset, draw_count, stride);
     }
@@ -1335,39 +1401,58 @@ public:
     void DrawIndirectByteCountEXT(u32 instance_count, u32 first_instance, VkBuffer counter_buffer,
                                   VkDeviceSize counter_buffer_offset, u32 counter_offset,
                                   u32 stride) {
+        NX2_DEP_CENSUS_HOOK(HookDraw(VK_NULL_HANDLE, 0, 1, 0, counter_buffer, counter_buffer_offset, false, 0, 0, 0, 0));
         dld->vkCmdDrawIndirectByteCountEXT(handle, instance_count, first_instance, counter_buffer,
                                            counter_buffer_offset, counter_offset, stride);
     }
 
     void ClearAttachments(Span<VkClearAttachment> attachments,
                           Span<VkClearRect> rects) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookClearAttachments());
         dld->vkCmdClearAttachments(handle, attachments.size(), attachments.data(), rects.size(),
                                    rects.data());
     }
 
     void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,
                          Span<VkImageSubresourceRange> ranges) {
+        NX2_DEP_CENSUS_HOOK(HookClearColorImage(image, {ranges.data(), ranges.size()}));
         dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
+    }
+
+    void ClearDepthStencilImage(VkImage image, VkImageLayout layout,
+                                VkClearDepthStencilValue value,
+                                Span<VkImageSubresourceRange> ranges) {
+        dld->vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
+                                         ranges.data());
     }
 
     void BlitImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                    VkImageLayout dst_layout, Span<VkImageBlit> regions,
                    VkFilter filter) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBlitImage(src_image, dst_image, {regions.data(), regions.size()}));
         dld->vkCmdBlitImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data(), filter);
     }
 
     void ResolveImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                       VkImageLayout dst_layout, Span<VkImageResolve> regions) {
+        NX2_DEP_CENSUS_HOOK(HookResolveImage(src_image, dst_image, {regions.data(), regions.size()}));
         dld->vkCmdResolveImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                                regions.data());
     }
 
     void Dispatch(u32 x, u32 y, u32 z) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDispatch(VK_NULL_HANDLE, 0));
         dld->vkCmdDispatch(handle, x, y, z);
     }
 
+    void DispatchBase(u32 base_x, u32 base_y, u32 base_z, u32 x, u32 y, u32 z) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDispatch(VK_NULL_HANDLE, 0));
+        dld->vkCmdDispatchBase(handle, base_x, base_y, base_z, x, y, z);
+    }
+
     void DispatchIndirect(VkBuffer indirect_buffer, VkDeviceSize offset) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookDispatch(indirect_buffer, offset));
         dld->vkCmdDispatchIndirect(handle, indirect_buffer, offset);
     }
 
@@ -1375,6 +1460,10 @@ public:
                          VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
                          Span<VkBufferMemoryBarrier> buffer_barriers,
                          Span<VkImageMemoryBarrier> image_barriers) const noexcept {
+        if (VideoCommon::Nx2Perf::enabled) {
+            CountPipelineBarrier(dst_stage_mask, memory_barriers.size(), buffer_barriers.size(),
+                                 image_barriers.size());
+        }
         static constexpr u32 MaxBarriers = 16;
         if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
             buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
@@ -1447,6 +1536,39 @@ public:
                                   image_barriers.size(), image_barriers.data());
     }
 
+    static void CountPipelineBarrier(VkPipelineStageFlags dst_stage_mask, size_t memory,
+                                     size_t buffer, size_t image) noexcept {
+        using VideoCommon::Nx2Perf::Add;
+        using VideoCommon::Nx2Perf::Counter;
+        Add(Counter::Barriers);
+        Add(image != 0    ? Counter::BarriersImage
+            : buffer != 0 ? Counter::BarriersBuffer
+            : memory != 0 ? Counter::BarriersMemory
+                          : Counter::BarriersExec);
+        if (dst_stage_mask & VK_PIPELINE_STAGE_HOST_BIT) {
+            Add(Counter::BarriersDstHost);
+        }
+        if (dst_stage_mask & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) {
+            Add(Counter::BarriersDstAll);
+            return;
+        }
+        if (dst_stage_mask & VK_PIPELINE_STAGE_TRANSFER_BIT) {
+            Add(Counter::BarriersDstTransfer);
+        }
+        if (dst_stage_mask & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {
+            Add(Counter::BarriersDstCompute);
+        }
+        if (dst_stage_mask & (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                              VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)) {
+            Add(Counter::BarriersDstGraphics);
+        }
+    }
+
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags = 0) const noexcept {
         PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, {}, {}, {});
@@ -1484,23 +1606,27 @@ public:
 
     void CopyBufferToImage(VkBuffer src_buffer, VkImage dst_image, VkImageLayout dst_image_layout,
                            Span<VkBufferImageCopy> regions) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookCopyBufferToImage(src_buffer, dst_image, {regions.data(), regions.size()}));
         dld->vkCmdCopyBufferToImage(handle, src_buffer, dst_image, dst_image_layout, regions.size(),
                                     regions.data());
     }
 
     void CopyBuffer(VkBuffer src_buffer, VkBuffer dst_buffer,
                     Span<VkBufferCopy> regions) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookCopyBuffer(src_buffer, dst_buffer, {regions.data(), regions.size()}));
         dld->vkCmdCopyBuffer(handle, src_buffer, dst_buffer, regions.size(), regions.data());
     }
 
     void CopyImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                    VkImageLayout dst_layout, Span<VkImageCopy> regions) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookCopyImage(src_image, dst_image, {regions.data(), regions.size()}));
         dld->vkCmdCopyImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data());
     }
 
     void CopyImageToBuffer(VkImage src_image, VkImageLayout src_layout, VkBuffer dst_buffer,
                            Span<VkBufferImageCopy> regions) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookCopyImageToBuffer(src_image, dst_buffer, {regions.data(), regions.size()}));
         dld->vkCmdCopyImageToBuffer(handle, src_image, src_layout, dst_buffer, regions.size(),
                                     regions.data());
     }
@@ -1508,12 +1634,14 @@ public:
     void CopyQueryPoolResults(VkQueryPool query_pool, u32 first_query, u32 query_count,
                               VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize stride,
                               VkQueryResultFlags flags) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookCopyQueryPoolResults(query_pool, first_query, query_count, dst_buffer, dst_offset, stride, flags));
         dld->vkCmdCopyQueryPoolResults(handle, query_pool, first_query, query_count, dst_buffer,
                                        dst_offset, stride, flags);
     }
 
     void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
                     u32 data) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookFillBuffer(dst_buffer, dst_offset, size));
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
     }
 
@@ -1588,6 +1716,7 @@ public:
     void BindVertexBuffers2EXT(u32 first_binding, u32 binding_count, const VkBuffer* buffers,
                                const VkDeviceSize* offsets, const VkDeviceSize* sizes,
                                const VkDeviceSize* strides) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBindVertexBuffers(first_binding, binding_count, buffers, offsets, sizes));
         dld->vkCmdBindVertexBuffers2EXT(handle, first_binding, binding_count, buffers, offsets,
                                         sizes, strides);
     }
@@ -1716,12 +1845,14 @@ public:
     void BindTransformFeedbackBuffersEXT(u32 first, u32 count, const VkBuffer* buffers,
                                          const VkDeviceSize* offsets,
                                          const VkDeviceSize* sizes) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBindTransformFeedback(first, count, buffers, offsets, sizes));
         dld->vkCmdBindTransformFeedbackBuffersEXT(handle, first, count, buffers, offsets, sizes);
     }
 
     void BeginTransformFeedbackEXT(u32 first_counter_buffer, u32 counter_buffers_count,
                                    const VkBuffer* counter_buffers,
                                    const VkDeviceSize* counter_buffer_offsets) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookBeginTransformFeedback());
         dld->vkCmdBeginTransformFeedbackEXT(handle, first_counter_buffer, counter_buffers_count,
                                             counter_buffers, counter_buffer_offsets);
     }
@@ -1735,10 +1866,12 @@ public:
 
     void BeginConditionalRenderingEXT(
         const VkConditionalRenderingBeginInfoEXT& info) const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookConditionalRendering(info.buffer, info.offset));
         dld->vkCmdBeginConditionalRenderingEXT(handle, &info);
     }
 
     void EndConditionalRenderingEXT() const noexcept {
+        NX2_DEP_CENSUS_HOOK(HookEndConditionalRendering());
         dld->vkCmdEndConditionalRenderingEXT(handle);
     }
 

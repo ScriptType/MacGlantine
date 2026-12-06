@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
+#include "video_core/draw_prep.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/kepler_memory.h"
@@ -68,6 +69,16 @@ ChannelState::ChannelState(s32 bind_id_)
     : bind_id{bind_id_}
 {}
 
+ChannelState::~ChannelState() = default;
+
+Engines::Maxwell3D& ChannelState::BackMaxwell3D() {
+    return prep ? prep->Back3D() : payload->maxwell_3d;
+}
+
+Engines::KeplerCompute& ChannelState::BackKeplerCompute() {
+    return prep ? prep->BackCompute() : payload->kepler_compute;
+}
+
 void ChannelState::Init(Core::System& system, u64 program_id_) {
     ASSERT(memory_manager);
     program_id = program_id_;
@@ -82,19 +93,29 @@ void ChannelState::Init(Core::System& system, u64 program_id_) {
         payload->maxwell_3d.SetNativeTuringMacroMode(true);
         payload->kepler_compute.SetNativeMacroMode(&macros->engine, macros->positions,
                                                    macros.get());
-        payload->kepler_compute.SetNativeDataRam(&payload->maxwell_3d.GetNativeDataRam());
+        payload->kepler_compute.SetNativeDataRam(&payload->maxwell_3d.GetNativeDataRam(),
+                                               &payload->maxwell_3d.GetNativeIndirectDimensions());
     }
     initialized = true;
 }
 
 void ChannelState::BindRasterizer(VideoCore::RasterizerInterface* rasterizer) {
-    payload->dma_pusher.BindRasterizer(rasterizer);
+    // Draw prep: the engines send their rasterizer calls and memory side effects as packets
+    // (PrepChannel); the memory manager and the back's mirror engines use the rasterizer.
+    VideoCore::RasterizerInterface* front = rasterizer;
+    if (VideoCommon::PrepChannel::Wanted()) {
+        if (!prep) {
+            prep = std::make_unique<VideoCommon::PrepChannel>(*this, *rasterizer);
+        }
+        front = prep.get();
+    }
+    payload->dma_pusher.BindRasterizer(front);
     memory_manager->BindRasterizer(rasterizer);
-    payload->maxwell_3d.BindRasterizer(rasterizer);
-    payload->fermi_2d.BindRasterizer(rasterizer);
-    payload->kepler_memory.BindRasterizer(rasterizer);
-    payload->kepler_compute.BindRasterizer(rasterizer);
-    payload->maxwell_dma.BindRasterizer(rasterizer);
+    payload->maxwell_3d.BindRasterizer(front);
+    payload->fermi_2d.BindRasterizer(front);
+    payload->kepler_memory.BindRasterizer(front);
+    payload->kepler_compute.BindRasterizer(front);
+    payload->maxwell_dma.BindRasterizer(front);
     //payload->nv01_timer.BindRasterizer(rasterizer);
 }
 

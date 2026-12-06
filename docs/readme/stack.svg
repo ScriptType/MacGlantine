@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470" role="img" aria-labelledby="title desc">
+<title id="title">How MacGlantine fits together</title>
+<desc id="desc">The app bundle holds the native Mac interface (Library, game bar, Settings, Who is playing?), the renderer and the KosmicKrisp driver. Game code runs on Apple's Hypervisor; the renderer turns the console's graphics into Vulkan, KosmicKrisp turns Vulkan into Metal, and Metal draws on the Mac's GPU. Hypervisor and Metal are part of macOS.</desc>
+<defs>
+<linearGradient id="field" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A2724"/><stop offset="1" stop-color="#141211"/></linearGradient>
+<linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="0" y1="180" x2="0" y2="860"><stop offset="0" stop-color="#F7F2E8"/><stop offset="1" stop-color="#DCD4C5"/></linearGradient>
+</defs>
+<rect width="1200" height="470" rx="26" fill="url(#field)"/>
+<text x="56" y="70" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="600" fill="#EDE6DA" text-anchor="start">One app, nothing else to install</text>
+<rect x="760" y="50" width="26" height="18" rx="5" fill="none" stroke="#EDE6DA" stroke-width="2"/>
+<text x="796" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">in the app</text>
+<rect x="920" y="50" width="26" height="18" rx="5" fill="none" stroke="#8C8377" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="956" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">part of macOS</text>
+<text x="56" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="500" fill="#A8A095" text-anchor="start" letter-spacing="2">WHAT YOU SEE</text>
+<rect x="56" y="142" width="1088" height="92" rx="14" fill="#EDE6DA" fill-opacity="0.05" stroke="#EDE6DA" stroke-width="2"/>
+<text x="84" y="180" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="600" fill="#EDE6DA" text-anchor="start">The Mac app</text>
+<text x="84" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">SwiftUI and AppKit</text>
+<ellipse cx="372" cy="188" rx="7" ry="4.6" transform="rotate(-35 372 188)" fill="#EDE6DA"/>
+<text x="390" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="400" fill="#EDE6DA" text-anchor="start">Library</text>
+<ellipse cx="562" cy="188" rx="7" ry="4.6" transform="rotate(-35 562 188)" fill="#EDE6DA"/>
+<text x="580" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="400" fill="#EDE6DA" text-anchor="start">Game bar</text>
+<ellipse cx="752" cy="188" rx="7" ry="4.6" transform="rotate(-35 752 188)" fill="#EDE6DA"/>
+<text x="770" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="400" fill="#EDE6DA" text-anchor="start">Settings</text>
+<ellipse cx="942" cy="188" rx="7" ry="4.6" transform="rotate(-35 942 188)" fill="#EDE6DA"/>
+<text x="960" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="400" fill="#EDE6DA" text-anchor="start">Who is playing?</text>
+<text x="56" y="282" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="500" fill="#A8A095" text-anchor="start" letter-spacing="2">WHAT RUNS THE GAME</text>
+<rect x="56" y="298" width="245" height="124" rx="14" fill="none" stroke="#8C8377" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="80" y="340" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="600" fill="#EDE6DA" text-anchor="start">Processor</text>
+<text x="80" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">Apple's Hypervisor</text>
+<text x="80" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">runs the game code</text>
+<path d="M308 360.0h20m-8 -7l8 7l-8 7" fill="none" stroke="#A8A095" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="337" y="298" width="245" height="124" rx="14" fill="#EDE6DA" fill-opacity="0.05" stroke="#EDE6DA" stroke-width="2"/>
+<text x="361" y="340" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="600" fill="#EDE6DA" text-anchor="start">Renderer</text>
+<text x="361" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">console graphics</text>
+<text x="361" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">become Vulkan</text>
+<path d="M589 360.0h20m-8 -7l8 7l-8 7" fill="none" stroke="#A8A095" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="618" y="298" width="245" height="124" rx="14" fill="#EDE6DA" fill-opacity="0.05" stroke="#EDE6DA" stroke-width="2"/>
+<text x="642" y="340" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="600" fill="#EDE6DA" text-anchor="start">KosmicKrisp</text>
+<text x="642" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">the driver:</text>
+<text x="642" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">Vulkan becomes Metal</text>
+<path d="M870 360.0h20m-8 -7l8 7l-8 7" fill="none" stroke="#A8A095" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="899" y="298" width="245" height="124" rx="14" fill="none" stroke="#8C8377" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="923" y="340" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="600" fill="#EDE6DA" text-anchor="start">Metal</text>
+<text x="923" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">your Mac's GPU</text>
+<text x="923" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400" fill="#A8A095" text-anchor="start">draws the frame</text>
+</svg>

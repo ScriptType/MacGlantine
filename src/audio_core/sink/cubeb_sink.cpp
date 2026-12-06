@@ -120,8 +120,16 @@ public:
      * Finalize the sink stream.
      */
     void Finalize() override {
+        if (!stream_backend) {
+            return;
+        }
         Stop();
         cubeb_stream_destroy(stream_backend);
+        stream_backend = nullptr;
+    }
+
+    bool IsReady() const override {
+        return stream_backend != nullptr && !failed;
     }
 
     /**
@@ -135,8 +143,24 @@ public:
             return;
         }
 
+        // A sysmix stream reports a failed start to its owner and stays paused; the renderer's
+        // and audout's streams go on as before (their producers do not ask), also when the
+        // stream could not be made.
+        if (type == StreamType::Sysmix) {
+            if (!stream_backend || failed) {
+                return;
+            }
+            if (cubeb_stream_start(stream_backend) != CUBEB_OK) {
+                failed = true;
+                LOG_CRITICAL(Audio_Sink, "Error starting cubeb stream");
+                return;
+            }
+            paused = false;
+            return;
+        }
+
         paused = false;
-        if (cubeb_stream_start(stream_backend) != CUBEB_OK) {
+        if (!stream_backend || cubeb_stream_start(stream_backend) != CUBEB_OK) {
             LOG_CRITICAL(Audio_Sink, "Error starting cubeb stream");
         }
     }
@@ -150,7 +174,8 @@ public:
         }
 
         SignalPause();
-        if (cubeb_stream_stop(stream_backend) != CUBEB_OK) {
+        if (!stream_backend || cubeb_stream_stop(stream_backend) != CUBEB_OK) {
+            failed = failed || type == StreamType::Sysmix;
             LOG_CRITICAL(Audio_Sink, "Error stopping cubeb stream");
         }
     }
@@ -197,7 +222,12 @@ private:
      * @param user_data   - Custom data pointer passed along, points to a CubebSinkStream.
      * @param state       - New state of the device.
      */
-    static void StateCallback(cubeb_stream*, void*, cubeb_state) {}
+    static void StateCallback(cubeb_stream*, void* user_data, cubeb_state state) {
+        auto* const stream = static_cast<CubebSinkStream*>(user_data);
+        if (state == CUBEB_STATE_ERROR && stream->type == StreamType::Sysmix) {
+            stream->MarkFaulted();
+        }
+    }
 
     /// Main Cubeb context
     cubeb* ctx{};
@@ -211,7 +241,7 @@ CubebSink::CubebSink(std::string_view target_device_name) {
     com_init_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 #endif
 
-    if (cubeb_init(&ctx, "Eden", nullptr) != CUBEB_OK) {
+    if (cubeb_init(&ctx, "MacGlantine", nullptr) != CUBEB_OK) {
         LOG_CRITICAL(Audio_Sink, "cubeb_init failed");
         return;
     }
@@ -258,9 +288,12 @@ CubebSink::~CubebSink() {
 
 SinkStream* CubebSink::AcquireSinkStream(Core::System& system, u32 system_channels_,
                                          const std::string& name, StreamType type) {
-    system_channels = system_channels_;
+    // A sysmix stream's channel count is its own: what the device reports stays the renderer's.
+    if (type != StreamType::Sysmix) {
+        system_channels = system_channels_;
+    }
     SinkStreamPtr& stream = sink_streams.emplace_back(std::make_unique<CubebSinkStream>(
-        ctx, device_channels, system_channels, output_device, input_device, name, type, system));
+        ctx, device_channels, system_channels_, output_device, input_device, name, type, system));
     stream->SetDeviceVolume(device_volume);
 
     return stream.get();
@@ -305,7 +338,7 @@ std::vector<std::string> ListCubebSinkDevices(bool capture) {
     auto com_init_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 #endif
 
-    if (cubeb_init(&ctx, "Eden Device Enumerator", nullptr) != CUBEB_OK) {
+    if (cubeb_init(&ctx, "MacGlantine Device Enumerator", nullptr) != CUBEB_OK) {
         LOG_CRITICAL(Audio_Sink, "cubeb_init failed");
         return {};
     }
@@ -395,7 +428,7 @@ bool IsCubebSuitable() {
 #endif
 
     // Init cubeb
-    if (cubeb_init(&ctx, "Eden Latency Getter", nullptr) != CUBEB_OK) {
+    if (cubeb_init(&ctx, "MacGlantine Latency Getter", nullptr) != CUBEB_OK) {
         LOG_ERROR(Audio_Sink, "Cubeb failed to init, it is not suitable.");
         return false;
     }
@@ -429,7 +462,7 @@ bool IsCubebSuitable() {
     // Test opening a device with standard parameters
     cubeb_devid output_device{0};
     cubeb_devid input_device{0};
-    std::string name{"Eden test"};
+    std::string name{"MacGlantine test"};
     cubeb_stream* stream{nullptr};
 
     if (cubeb_stream_init(ctx, &stream, name.c_str(), input_device, nullptr, output_device, &params,

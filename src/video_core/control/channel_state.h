@@ -25,6 +25,10 @@ namespace VideoCore {
 class RasterizerInterface;
 }
 
+namespace VideoCommon {
+class PrepChannel;
+}
+
 namespace Tegra {
 
 class GPU;
@@ -34,6 +38,7 @@ namespace Control {
 
 struct ChannelState {
     explicit ChannelState(s32 bind_id);
+    ~ChannelState();
 
     void Init(Core::System& system, u64 program_id);
 
@@ -58,6 +63,14 @@ struct ChannelState {
     };
     std::optional<Payload> payload;
     MemoryManager* memory_manager = nullptr;
+
+    /// Draw prep (draw_prep.h): the front engines' rasterizer, which owns the
+    /// back's mirror engines. Null without it.
+    std::unique_ptr<VideoCommon::PrepChannel> prep;
+    /// The engines the rasterizer and its caches read: the mirrors with draw prep, else the
+    /// payload's own.
+    Engines::Maxwell3D& BackMaxwell3D();
+    Engines::KeplerCompute& BackKeplerCompute();
 
     s32 bind_id = -1;
     u64 program_id = 0;

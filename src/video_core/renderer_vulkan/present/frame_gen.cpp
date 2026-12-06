@@ -247,10 +247,10 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     const bool use_fsr3 = Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::Fsr3;
 
     if (use_fsr3 && fsr3_chain) {
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
         fsr3_chain->Process(device, scheduler, *frame->image, *frame->storage_view, count);
     } else if (chain) {
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
         scheduler.Record([this, source = *frame->image, extent, count,
                           dispatch = warm](vk::CommandBuffer cmdbuf) {
             CopyPresentedFrame(cmdbuf, source, chain->Input(count), extent);
@@ -289,7 +289,7 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
         const f32 blend = static_cast<f32>(generation + 1) / static_cast<f32>(last_generations + 1);
         const f32 flow_scale = ConfiguredFlowScale(peak_guest_extent, built_extent);
 
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
         fsr3_chain->Generate(device, scheduler, *destination->storage_view, blend, flow_scale);
     } else if (chain) {
         chain->SetTarget(device, last_generations, generation, destination->index,
@@ -297,7 +297,7 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
 
         const VkExtent2D extent{.width = destination->width, .height = destination->height};
 
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
         scheduler.Record([this, count = last_count, generation_count = last_generations, generation,
                           target = destination->index, image = *destination->image,
                           extent](vk::CommandBuffer cmdbuf) {
@@ -342,7 +342,7 @@ void FrameGen::DumpDebugImages(u64 count) {
 
         vk::Buffer buffer = CreateWrappedBuffer(memory_allocator, size, MemoryUsage::Download);
 
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
         scheduler.Record(
             [handle = image.Handle(), dst = *buffer, extent](vk::CommandBuffer cmdbuf) {
                 DownloadColorImage(

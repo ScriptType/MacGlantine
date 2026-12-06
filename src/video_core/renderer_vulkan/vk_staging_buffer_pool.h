@@ -38,6 +38,10 @@ public:
     ~StagingBufferPool();
 
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
+    /// An upload slice that may be bound as a uniform buffer: Metal checks the shader's declared
+    /// 64 KiB from the binding offset against the end of the buffer. The stream buffer has that
+    /// tail; a staging buffer taken instead (ring busy, or too large) holds at least 64 KiB.
+    StagingBufferRef RequestUniform(size_t size);
     void FreeDeferred(StagingBufferRef& ref);
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
@@ -84,7 +88,8 @@ private:
     static constexpr size_t NUM_LEVELS = sizeof(size_t) * CHAR_BIT;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
-    StagingBufferRef GetStreamBuffer(size_t size);
+    /// `spill_min`: the least size of the staging buffer taken when the ring can't serve it.
+    StagingBufferRef GetStreamBuffer(size_t size, size_t spill_min = 0);
 
     bool AreRegionsActive(size_t region_begin, size_t region_end) const;
 

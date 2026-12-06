@@ -6,18 +6,25 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
 #include "common/common_types.h"
 #include "common/multi_level_page_table.h"
+#include "common/nx2_direct_hook.h"
 #include "common/range_map.h"
 #include "common/scratch_buffer.h"
 #include "common/sparse_large_vector.h"
+#include "core/guest_memory.h"
 #include "video_core/invalidation_accumulator.h"
 #include "video_core/cache_types.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -31,9 +38,29 @@ namespace Core {
 class System;
 } // namespace Core
 
+namespace VideoCommon::GpuCensus {
+/// The dlpages tripwire probes are on (GpuCensus::On(), read once): nx2_gpu_census.cpp.
+extern const bool gap_probe_on;
+} // namespace VideoCommon::GpuCensus
+
 namespace Tegra {
 
-class MemoryManager final {
+/// Guest pointer memo: the host pointer of a 4 KiB GPU page, for one MemoRead generation.
+struct GuestPtrMemo {
+    GPUVAddr page = ~GPUVAddr{};
+    u64 generation = 0;
+    const u8* pointer = nullptr;
+    DAddr device_page = 0; ///< The page's device address (the direct-write wait's range)
+};
+
+/// How MemoRead served a read (the order of the guest_ptr_memo_* counters): up to MissGen the
+/// bytes were copied, from the Fallback* on the caller reads as before (FallbackPending: the page
+/// tables changed during each of MemoRead's two waits for pending direct GPU writes).
+enum class MemoResult : u8 {
+    Hit, MissPage, MissGen, FallbackPending, FallbackShim, FallbackStraddle, FallbackUnbacked,
+};
+
+class MemoryManager final : public std::enable_shared_from_this<MemoryManager> {
 public:
     explicit MemoryManager(Core::System& system_, u64 address_space_bits_ = 40,
                            GPUVAddr split_address = 1ULL << 34, u64 big_page_bits_ = 16,
@@ -54,6 +81,20 @@ public:
     bool UsesNativeTiling() const {
         return native_tiling;
     }
+
+    /// Direct guest memory (VideoCommon::Nx2Direct) prefilter: the address space is the
+    /// application's that the hypervisor runs, so its bindings may be direct. Other processes'
+    /// (LLE applets on Dynarmic) and address spaces without a process stay on the legacy buffers
+    /// without a page walk. It proves nothing about a page: a GMMU can map another process's
+    /// memory (a foreign nvmap handle), and only the device page's owner decides
+    /// (DeviceMemoryManager::HostSpan's lease check). Set once by nvhost_as_gpu before any channel
+    /// uses it.
+    void AllowDirect() {
+        direct_allowed = true;
+    }
+    [[nodiscard]] bool DirectAllowed() const noexcept {
+        return direct_allowed;
+    }
     bool IsShuttingDown() const;
 
     static constexpr bool HAS_FLUSH_INVALIDATION = true;
@@ -68,6 +109,10 @@ public:
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) const;
 
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr, std::size_t size) const;
+
+    /// GpuToCpuAddress as the page walks (IsFullyMappedRange, GetSubmappedRange) see the page:
+    /// nullopt for a small mapping under a reserved big page, which they don't count as mapped.
+    [[nodiscard]] std::optional<DAddr> GpuToCpuAddressWalked(GPUVAddr addr) const;
 
     template <typename T>
     [[nodiscard]] T Read(GPUVAddr addr) const;
@@ -114,7 +159,9 @@ public:
     void ReadBlockUnsafe(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size) const;
     void ReadWordsUnsafe(GPUVAddr gpu_src_addr, u32* dest, u32 count) const;
     void WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
-    void WriteBlockCached(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
+    /// `in_scope`: the caller holds a Core::Memory::BackingWriteScope.
+    void WriteBlockCached(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size,
+                          bool in_scope = false);
 
     /**
      * Checks if a gpu region can be simply read with a pointer.
@@ -141,6 +188,17 @@ public:
 
     GPUVAddr Map(GPUVAddr gpu_addr, DAddr dev_addr, std::size_t size,
                  PTEKind kind = PTEKind::INVALID, bool is_big_pages = true);
+    /// Whether no page of the range is mapped or reserved (a map there changes nothing in use).
+    [[nodiscard]] bool IsRangeFree(GPUVAddr gpu_addr, std::size_t size) const;
+    /// While alive: this thread's page table changes (draw prep's front, the back reading the
+    /// tables meanwhile) tell the caches in order on the back (GpuSplit::Defer), not at once.
+    class DeferCacheNotices {
+    public:
+        DeferCacheNotices();
+        ~DeferCacheNotices();
+        DeferCacheNotices(const DeferCacheNotices&) = delete;
+        DeferCacheNotices& operator=(const DeferCacheNotices&) = delete;
+    };
     GPUVAddr MapSparse(GPUVAddr gpu_addr, std::size_t size, bool is_big_pages = true);
     void Unmap(GPUVAddr gpu_addr, std::size_t size);
 
@@ -166,21 +224,192 @@ public:
 
     void FlushCaching();
 
+    /// FlushCaching if guest writes still wait for the caches (Core::Memory::DeferredBackingWrites).
+    void FlushDeferredBackingWrites() {
+        if (deferred_backing_writes) {
+            FlushCaching();
+        }
+    }
+
     /// Leaves the caches' invalidation of a range already written for the next FlushCaching
     /// (before every draw, dispatch, clear and copy), merged with neighbouring ranges.
     void AccumulateInvalidation(GPUVAddr gpu_addr, std::size_t size) {
+        NoteDeferredBackingWrite();
         accumulator.Add(gpu_addr, size);
     }
+
+    /// The dlpages tripwire (GpuCensus::NoteUnsafeRead, only with the census: GapProbeOn): an
+    /// unsafe GpuGuestMemory read in place of [src_addr, src_addr + size) (GetSpan, no flush
+    /// first).
+    static bool GapProbeOn() {
+        return VideoCommon::GpuCensus::gap_probe_on;
+    }
+    void NoteUnsafeSpanRead(GPUVAddr src_addr, std::size_t size) const;
 
     const u8* GetSpan(const GPUVAddr src_addr, const std::size_t size) const;
     u8* GetSpan(const GPUVAddr src_addr, const std::size_t size);
 
+    /// Changes after every change to the page tables (Map, MapSparse, Unmap): results that only
+    /// depend on the mapping can be kept while it stays the same.
+    [[nodiscard]] u64 MappingGeneration() const noexcept {
+        return mapping_generation.load(std::memory_order_acquire);
+    }
+
+    /// Device memory's mapping generation (it changes with every device mapping change), and
+    /// whether a backing page of device [addr, addr + size) is unmapped or has more than one
+    /// device mapping (the same bytes then also answer to another device address).
+    [[nodiscard]] u64 DeviceMappingGeneration() const noexcept {
+        return memory.MappingGeneration();
+    }
+    [[nodiscard]] bool DeviceMultiMapped(DAddr addr, std::size_t size) const noexcept {
+        return memory.AnyBackingMultiMapped(addr, size);
+    }
+
+    /// Guest pointer memo: the GPU page size of a GuestPtrMemo (within one device page:
+    /// memory_manager.cpp).
+    static constexpr GPUVAddr MemoPageSize = 0x1000;
+
+    /// Guest pointer memo: copies `size` bytes at `gpu_addr` as GetPointer and a copy would,
+    /// finding the host pointer through `memo` (looked up again for another page, or after this
+    /// address space's or the device memory's page tables changed: the sum of both generations).
+    /// With direct GPU writes pending it first waits for those into the read's range
+    /// (BeforeGuestRead on the memo's device address, then the generation is checked again: a
+    /// pointer checked before the wait may be stale). Copies nothing when the caller must read
+    /// as before: the syncpoint shim's page (SetNativeSyncpointShim bumps the generation), a read
+    /// across a 4 KiB page, no host pointer (a null pointer is never kept), or device page
+    /// tables being rewritten.
+    MemoResult MemoRead(GuestPtrMemo& memo, GPUVAddr gpu_addr, void* out,
+                        std::size_t size) const {
+        constexpr GPUVAddr SmallPage = MemoPageSize;
+        const GPUVAddr offset = gpu_addr & (SmallPage - 1);
+        if (offset + size > SmallPage) [[unlikely]] {
+            return MemoResult::FallbackStraddle;
+        }
+        const GPUVAddr page = gpu_addr - offset;
+        const bool pending = Common::Nx2Direct::g_pending_writes.load(std::memory_order_relaxed);
+        u64 device_generation = memory.MappingGeneration();
+        u64 generation = MappingGeneration() + device_generation;
+        if (memo.page == page && memo.generation == generation) [[likely]] {
+            if (!pending) [[likely]] {
+                if (VideoCommon::GpuCensus::gap_probe_on) [[unlikely]] {
+                    ProbeMemoRead(memo.device_page + offset, size);
+                }
+                std::memcpy(out, memo.pointer + offset, size);
+                return MemoResult::Hit;
+            }
+            Common::Nx2Direct::BeforeGuestRead(memo.device_page + offset, size);
+            device_generation = memory.MappingGeneration();
+            generation = MappingGeneration() + device_generation;
+            if (memo.generation == generation) {
+                if (VideoCommon::GpuCensus::gap_probe_on) [[unlikely]] {
+                    ProbeMemoRead(memo.device_page + offset, size);
+                }
+                std::memcpy(out, memo.pointer + offset, size);
+                return MemoResult::Hit;
+            }
+        }
+        const MemoResult result = memo.page == page ? MemoResult::MissGen : MemoResult::MissPage;
+        memo = {};
+        // A page table change during the wait for pending writes makes the translation from
+        // before it stale: translated again, twice at most, then read as before.
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if ((device_generation & 1) != 0) {
+                return MemoResult::FallbackUnbacked;
+            }
+            const GPUVAddr shim = native_syncpoint_shim.load(std::memory_order_acquire);
+            if (shim != 0 && shim < page + SmallPage &&
+                page < shim + NumShimSyncpoints * sizeof(u32)) {
+                return MemoResult::FallbackShim;
+            }
+            // As GetPointer, with the wait for the read's range rather than the page's first
+            // byte.
+            const auto device_page = GpuToCpuAddress(page);
+            if (!device_page) {
+                return MemoResult::FallbackUnbacked;
+            }
+            if (pending) {
+                const u64 mapping_generation_before = generation - device_generation;
+                Common::Nx2Direct::BeforeGuestRead(*device_page + offset, size);
+                const u64 device_generation_after = memory.MappingGeneration();
+                const u64 mapping_generation_after = MappingGeneration();
+                if (device_generation_after != device_generation ||
+                    mapping_generation_after != mapping_generation_before) {
+                    device_generation = device_generation_after;
+                    generation = mapping_generation_after + device_generation_after;
+                    continue;
+                }
+            }
+            const u8* const pointer = memory.GetPointer<u8>(*device_page);
+            if (pointer == nullptr) {
+                return MemoResult::FallbackUnbacked;
+            }
+            memo = {.page = page, .generation = generation, .pointer = pointer,
+                    .device_page = *device_page};
+            if (VideoCommon::GpuCensus::gap_probe_on) [[unlikely]] {
+                ProbeMemoRead(*device_page + offset, size);
+            }
+            std::memcpy(out, pointer + offset, size);
+            return result;
+        }
+        return MemoResult::FallbackPending;
+    }
+
+    /// Whether no page table change after `generation` up to `current` (MappingGeneration, read
+    /// before) touched the entries [gpu_addr, gpu_addr + size) reads: an answer made from them
+    /// at `generation` still holds at `current`.
+    [[nodiscard]] bool MappingUnchangedSince(u64 generation, u64 current, GPUVAddr gpu_addr,
+                                             std::size_t size) const;
+
 private:
+    /// Whether a range is covered by one the page walks of this thread proved for `generation`:
+    /// fully mapped, or (`contiguous`) mapped onto one run of device addresses starting at
+    /// `device_addr`.
+    bool FindProvenRange(GPUVAddr gpu_addr, std::size_t size, u64 generation, bool contiguous,
+                         DAddr& device_addr) const;
+    void RememberProvenRange(GPUVAddr gpu_addr, std::size_t size, u64 generation,
+                             std::optional<DAddr> device_addr) const;
+    /// Ranges inside one small page are walked in one or two steps: no point looking them up.
+    [[nodiscard]] bool SpansSmallPages(GPUVAddr gpu_addr, std::size_t size) const noexcept {
+        return (gpu_addr & page_mask) + size > page_size;
+    }
+
+    /// EDEN_NX2_FLUSH_VERIFY: whether FlushCaching's joined device ranges cover exactly the
+    /// bytes of the ranges before the joins.
+    void VerifyFlushCoverage(std::span<const std::pair<DAddr, std::size_t>> unjoined,
+                             std::span<const std::pair<DAddr, std::size_t>> joined) const;
+
+    size_t MaxContinuousRangeUncached(GPUVAddr gpu_addr, size_t size) const;
+
+    /// Moves to the next mapping generation for a change to the page tables in [gpu_addr, +size)
+    /// and logs the range.
+    void BumpMappingGeneration(GPUVAddr gpu_addr, std::size_t size);
+    /// The caches: the mapping of [gpu_addr, +size) changed / device memory left the tables
+    /// (deferred to the back under DeferCacheNotices).
+    void NotifyModified(GPUVAddr gpu_addr, u64 size);
+    void NotifyUnmapped(DAddr dev_addr, u64 size);
+    /// Whether the logged changes after `generation` up to `current` all missed [start, end).
+    bool UnchangedSince(u64 generation, u64 current, GPUVAddr start, GPUVAddr end) const;
+
     template <typename FuncMapped, typename FuncReserved, typename FuncUnmapped>
     inline void MemoryOperation(GPUVAddr gpu_src_addr, std::size_t size, bool is_big_page, FuncMapped&& func_mapped, FuncReserved&& func_reserved, FuncUnmapped&& func_unmapped) const;
 
     void ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe) const;
-    void WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe);
+
+    /// ReadBlockUnsafe for `caller` (the dlpages tripwire's site).
+    void ReadBlockUnsafeFrom(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size,
+                             const void* caller) const;
+
+    /// GetPointer without the tripwire's probe (writes, and reads that probe themselves).
+    u8* GetPointerUnprobed(GPUVAddr gpu_addr) const;
+
+    /// The dlpages tripwire for a MemoRead copy of device [device_addr, device_addr + size).
+    void ProbeMemoRead(DAddr device_addr, std::size_t size) const;
+
+    /// The dlpages tripwire: the device pages of [gpu_addr, gpu_addr + size), translated per
+    /// 4 KiB GPU page, to GpuCensus::NoteUnsafeRead.
+    void ProbeGapRead(u8 site, GPUVAddr gpu_addr, std::size_t size, const void* caller) const;
+    /// `scoped`: false when the caller holds a Core::Memory::BackingWriteScope.
+    void WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe, bool scoped = true);
 
     [[nodiscard]] std::size_t PageEntryIndex(GPUVAddr gpu_addr, bool is_big_page) const {
         if (is_big_page) {
@@ -199,6 +428,14 @@ private:
         boost::container::small_vector<std::pair<std::conditional_t<is_gpu_address, GPUVAddr, DAddr>, std::size_t>, 32>& result) const;
 
     std::atomic<GPUVAddr> native_syncpoint_shim{};
+    std::atomic<u64> mapping_generation{1};
+    /// The ranges of the last page table changes, by generation (a sequence lock each).
+    struct MappingChange {
+        std::atomic<u64> generation{};
+        std::atomic<GPUVAddr> start{};
+        std::atomic<GPUVAddr> end{};
+    };
+    std::array<MappingChange, 256> mapping_changes{};
     Core::System& system;
     MaxwellDeviceMemoryManager& memory;
 
@@ -224,7 +461,14 @@ private:
         Mapped = 2,
     };
 
-    std::vector<u64> entries;
+    struct FreeDeleter {
+        void operator()(u64* pointer) const noexcept {
+            std::free(pointer);
+        }
+    };
+    /// Small-page entries, 2 bits a page: 64 MiB for a 40-bit Switch 2 GMMU. calloc'd, so the
+    /// pages nothing maps stay untouched zero pages (a zeroing resize committed all of it).
+    std::unique_ptr<u64[], FreeDeleter> entries;
     std::vector<u64> big_entries;
 
     GPUVAddr PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr, size_t size, PTEKind kind, EntryType entry_type);
@@ -242,12 +486,21 @@ private:
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
 
     bool native_tiling{};
+    bool direct_allowed{};
     mutable std::mutex guard;
 
     static constexpr size_t continuous_bits = 64;
 
     const size_t unique_identifier;
     VideoCommon::InvalidationAccumulator accumulator;
+    /// Counted in Core::Memory::DeferredBackingWrites until the next FlushCaching.
+    bool deferred_backing_writes{};
+    void NoteDeferredBackingWrite() {
+        if (!deferred_backing_writes) {
+            deferred_backing_writes = true;
+            Core::Memory::DeferredBackingWrites().fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
 
     static std::atomic<size_t> unique_identifier_generator;
 

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <vector>
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
@@ -79,12 +80,45 @@ public:
         u32 operation;
         std::chrono::steady_clock::time_point since;
         bool reported;
+        /// Draw prep: the ring end of a fence-path reduction over the word the last read did
+        /// not drain to (0: none); the acquire looks again once the back passed it, or when the
+        /// write latched it.
+        u64 passed_end;
+        /// A gate of it was passed (the back ran the reduction); its resume counts as the gate's.
+        bool gate_opened;
+        /// Acquire forwarding: 2 once its gate is decided not to forward (else 0: asked again).
+        u8 forward{};
+        /// ... the hold-offs counted for its gate (bit 0 readers, bit 1 queued), so each counts
+        /// once while the acquire is decided again at every poll.
+        u8 forward_held{};
+        /// EDEN_NX2_HANDOFF_STATS: the front value chain met it at the park (it would pass), and
+        /// it was gated then.
+        bool hs_counted{};
+        bool hs_pass{};
+        bool hs_gated{};
 
         [[nodiscard]] bool Matches(u32 current) const;
     };
 
     [[nodiscard]] bool HasPendingAcquire() const {
         return pending_acquire.has_value();
+    }
+    /// The parked acquire's gate (PendingAcquire::passed_end), 0 when none.
+    [[nodiscard]] u64 PendingPassedEnd() const {
+        return pending_acquire ? pending_acquire->passed_end : 0;
+    }
+    /// Whether the parked acquire's gate was passed (PendingAcquire::gate_opened).
+    [[nodiscard]] bool PendingGateOpened() const {
+        return pending_acquire && pending_acquire->gate_opened;
+    }
+    /// CanResumeAcquire's last yes: 0 latch, 1 gate, 2 poll, 3 forward (resume_source; valid only
+    /// right after a yes: a failed check leaves the previous value).
+    [[nodiscard]] u8 ResumeSource() const {
+        return resume_source;
+    }
+    /// Acquire forwarding: whether a forwarded resume committed since the last call (cleared).
+    [[nodiscard]] bool TakeForwardedResume() {
+        return std::exchange(forwarded_resume, false);
     }
     [[nodiscard]] bool CanResumeAcquire(DmaPusher& dma_pusher);
     /// Clears the pending acquire once it is met; false while the channel has to keep waiting.
@@ -149,6 +183,24 @@ private:
     [[nodiscard]] bool ExecuteMethodOnEngine(DmaPusher& dma_pusher, u32 method);
 
     std::optional<PendingAcquire> pending_acquire;
+    /// EDEN_NX2_GPU_CENSUS (step 7a): GpuSplit::CensusBackIdleNs at the park (~0: none).
+    u64 census_park_idle{~0ULL};
+    /// ... a park's census counters (park_*), the acquire just parked.
+    void CensusPark(DmaPusher& dma_pusher, std::optional<DAddr> device);
+    /// What CanResumeAcquire's last yes came from: 0 the waiter latch (a write met it), 1 a
+    /// read after the back passed the acquire's gate, 2 another read (frame timeline order), 3
+    /// the value chain of the reductions its gate waits for (acquire forwarding).
+    u8 resume_source{};
+    /// Acquire forwarding: whether the gated pending acquire resumes now on the value chain (a
+    /// probe without side effects on a yes).
+    [[nodiscard]] bool ForwardGated(DmaPusher& dma_pusher);
+    /// ... a forwarded resume happens: its counters and the front's forward window
+    /// (PrepForwardActed) for the device word ForwardGated's yes decided on.
+    void CommitForward();
+    /// ... ForwardGated's last yes: the semaphore's device address (used by CommitForward only).
+    DAddr forward_device{};
+    /// ... a forwarded resume committed (TakeForwardedResume clears it).
+    bool forwarded_resume{};
 
     /// Mapping of command subchannels to their bound engine ids
     std::array<EngineID, 8> bound_engines{};

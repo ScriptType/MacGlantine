@@ -112,6 +112,9 @@ public:
     void WriteUserSaveFile();
 
     void ResetUserSaveFile();
+    /// Makes the default user when there is none, and opens the current user alone (the one
+    /// Settings::values.current_user names), as a game expects of the user it is started for.
+    void OpenCurrentUser();
 
     std::vector<Common::UUID> FindExistingProfileUUIDs();
     std::vector<std::string> FindExistingProfileStrings();
@@ -124,6 +127,10 @@ private:
     void RemoveAllProfiles();
 
     bool is_save_needed{};
+    /// profiles.dat is there but could not be opened: it is not written over this session.
+    bool user_save_file_locked{};
+    /// profiles.dat was read but held no user: the next write keeps it as profiles.dat.unreadable.
+    bool user_save_file_damaged{};
     std::array<ProfileInfo, MAX_USERS> profiles{};
     std::array<ProfileInfo, MAX_USERS> stored_opened_profiles{};
     std::size_t user_count{};

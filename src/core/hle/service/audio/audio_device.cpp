@@ -33,8 +33,8 @@ IAudioDevice::IAudioDevice(Core::System& system_, u64 applet_resource_user_id, u
         {12, D<&IAudioDevice::QueryAudioDeviceOutputEvent>, "QueryAudioDeviceOutputEvent"},
         {13, D<&IAudioDevice::GetActiveAudioDeviceName>, "GetActiveAudioOutputDeviceName"},
         {14, D<&IAudioDevice::ListAudioOutputDeviceName>, "ListAudioOutputDeviceName"},
-        {15, nullptr, "AcquireAudioInputDeviceNotification"}, //17.0.0+
-        {16, nullptr, "ReleaseAudioInputDeviceNotification"}, //17.0.0+
+        {15, D<&IAudioDevice::AcquireAudioInputDeviceNotification>, "AcquireAudioInputDeviceNotification"}, //17.0.0+
+        {16, D<&IAudioDevice::ReleaseAudioInputDeviceNotification>, "ReleaseAudioInputDeviceNotification"}, //17.0.0+
         {17, D<&IAudioDevice::AcquireAudioOutputDeviceNotification>, "AcquireAudioOutputDeviceNotification"}, //17.0.0+
         {18, D<&IAudioDevice::ReleaseAudioOutputDeviceNotification>, "ReleaseAudioOutputDeviceNotification"}, //17.0.0+
         {19, D<&IAudioDevice::SetAudioDeviceOutputVolumeAutoTuneEnabled>, "SetAudioDeviceOutputVolumeAutoTuneEnabled"}, //18.0.0+
@@ -48,6 +48,9 @@ IAudioDevice::IAudioDevice(Core::System& system_, u64 applet_resource_user_id, u
 
 IAudioDevice::~IAudioDevice() {
     for (const auto& [id, notification] : output_notifications) {
+        service_context.CloseEvent(notification);
+    }
+    for (const auto& [id, notification] : input_notifications) {
         service_context.CloseEvent(notification);
     }
     service_context.CloseEvent(event);
@@ -164,6 +167,25 @@ Result IAudioDevice::ReleaseAudioOutputDeviceNotification(u64 notification_id) {
     R_UNLESS(it != output_notifications.end(), ResultNotFound);
     service_context.CloseEvent(it->second);
     output_notifications.erase(it);
+    R_SUCCEED();
+}
+
+// 15/16: as 17/18 for the input device set, which never changes here either.
+Result IAudioDevice::AcquireAudioInputDeviceNotification(
+    OutCopyHandle<Kernel::KReadableEvent> out_event, u64 notification_id) {
+    R_UNLESS(!input_notifications.contains(notification_id), ResultInvalidArgument);
+    auto* notification = service_context.CreateEvent("AudioInputDeviceNotification");
+    R_UNLESS(notification, ResultOperationFailed);
+    input_notifications.emplace(notification_id, notification);
+    *out_event = &notification->GetReadableEvent();
+    R_SUCCEED();
+}
+
+Result IAudioDevice::ReleaseAudioInputDeviceNotification(u64 notification_id) {
+    const auto it = input_notifications.find(notification_id);
+    R_UNLESS(it != input_notifications.end(), ResultNotFound);
+    service_context.CloseEvent(it->second);
+    input_notifications.erase(it);
     R_SUCCEED();
 }
 

@@ -22,6 +22,7 @@
 
 namespace Tegra {
 struct FramebufferConfig;
+class MemoryManager;
 namespace Control {
 class Scheduler;
 }
@@ -83,11 +84,21 @@ struct CpuReadCommand final {
     u64 size;
     VideoCore::RasterizerDownloadArea* result;
     ReadbackDependencyDiagnostics::Record* diagnostic{};
+    /// Also invalidates [addr, addr + size) in the same command, after the flush (a read fault
+    /// of a page the GPU caches protect: no GPU work can land in between).
+    bool invalidate{};
+    /// Read buffer wait: if the buffer download would wait for the host GPU, do nothing
+    /// and hand the tick back (RasterizerDownloadArea::wait_tick): the reader waits for it.
+    bool defer_wait{};
 };
 
 /// Command to run a function on the GPU thread after the commands queued before it
 struct RunCommand final {
     std::function<void()> func;
+    /// A change to these page tables over [page_addr, page_addr + page_size) (null: none).
+    Tegra::MemoryManager* page_table{};
+    GPUVAddr page_addr{};
+    u64 page_size{};
 };
 
 using CommandData =
@@ -151,7 +162,8 @@ public:
 
     void TickGPU(bool is_async);
 
-    VideoCore::RasterizerDownloadArea ReadMemory(DAddr addr, u64 size, bool is_async);
+    VideoCore::RasterizerDownloadArea ReadMemory(DAddr addr, u64 size, bool is_async,
+                                                 bool invalidate = false);
 
     u64 ReadbackGeneration() const;
     void InvalidateReadbackCache();
@@ -164,6 +176,14 @@ public:
 
     /// Runs func on the GPU thread once the commands queued before it have been processed.
     void Run(std::function<void()>&& func, bool is_async);
+    /// Run that never blocks (not on the queue's lock, its space, nor the command, also in
+    /// synchronous GPU mode): false when it could not be queued now. Not for callbacks that read
+    /// guest data or depend on the readback generation (the consumer may run it before the
+    /// sequence and the generation move).
+    bool TryRun(std::function<void()>&& func);
+    /// Run for a change to `memory`'s page tables over [addr, addr + size) that func makes.
+    void RunPageTableChange(Tegra::MemoryManager& memory, GPUVAddr addr, u64 size,
+                            std::function<void()>&& func, bool is_async);
 
     void NotifyShutdown();
 

@@ -50,7 +50,11 @@ constexpr std::array PreferredGpuDecoders = {
     AV_HWDEVICE_TYPE_VAAPI,
     AV_HWDEVICE_TYPE_VDPAU,
 #endif
+#ifndef __APPLE__
+    // Not on macOS: FFmpeg would open its own Vulkan loader and whatever ICDs it finds, past the
+    // bundled KosmicKrisp. VideoToolbox decodes there, else the CPU.
     AV_HWDEVICE_TYPE_VULKAN,
+#endif
 };
 
 AVPixelFormat GetGpuFormat(AVCodecContext* codec_context, const AVPixelFormat* pix_fmts) {
@@ -163,6 +167,8 @@ Decoder::Decoder(Tegra::Host1x::NvdecCommon::VideoCodec codec) {
             return AV_CODEC_ID_VP8;
         case Tegra::Host1x::NvdecCommon::VideoCodec::VP9:
             return AV_CODEC_ID_VP9;
+        case Tegra::Host1x::NvdecCommon::VideoCodec::AV1:
+            return AV_CODEC_ID_AV1;
         default:
             UNIMPLEMENTED_MSG("Unknown codec {}", codec);
             return AV_CODEC_ID_NONE;
@@ -198,7 +204,6 @@ bool Decoder::SupportsDecodingOnDevice(AVPixelFormat* out_pix_fmt, AVHWDeviceTyp
         }
 
         if (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX && config->device_type == type) {
-            LOG_INFO(HW_GPU, "Using {} GPU decoder", av_hwdevice_get_type_name(type));
             *out_pix_fmt = config->pix_fmt;
             return true;
         }
@@ -235,11 +240,13 @@ bool HardwareContext::InitializeForDecoder(DecoderContext& decoder_context, cons
             continue;
         }
 
-        if (!this->InitializeWithType(type)) {
+        // The codec first: a device the codec cannot decode on is not created at all.
+        if (!decoder.SupportsDecodingOnDevice(&hw_pix_fmt, type)) {
             continue;
         }
 
-        if (decoder.SupportsDecodingOnDevice(&hw_pix_fmt, type)) {
+        if (this->InitializeWithType(type)) {
+            LOG_INFO(HW_GPU, "Using {} GPU decoder", av_hwdevice_get_type_name(type));
             decoder_context.InitializeHardwareDecoder(*this, hw_pix_fmt);
             return true;
         }
@@ -351,6 +358,12 @@ std::shared_ptr<Frame> DecoderContext::ReceiveFrame() {
         if (const int ret = av_hwframe_transfer_data(m_final_frame->GetFrame(), intermediate_frame->GetFrame(), 0); ret < 0) {
             LOG_ERROR(HW_GPU, "av_hwframe_transfer_data error: {}", AVError(ret));
             return {};
+        }
+        // The copy carries no properties: without them the frame has no timestamp, and the
+        // receiver gave it the earliest pending one (a frame the decoder dropped shifted all later
+        // frames by one).
+        if (const int ret = av_frame_copy_props(m_final_frame->GetFrame(), intermediate_frame->GetFrame()); ret < 0) {
+            LOG_ERROR(HW_GPU, "av_frame_copy_props error: {}", AVError(ret));
         }
     } else {
         m_final_frame = std::move(intermediate_frame);

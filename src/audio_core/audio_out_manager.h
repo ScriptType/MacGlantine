@@ -4,8 +4,10 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <mutex>
 
+#include "audio_core/audio_manager.h"
 #include "audio_core/renderer/audio_device.h"
 
 namespace Core {
@@ -19,9 +21,11 @@ constexpr size_t MaxOutSessions = 12;
 /**
  * Manages all audio out sessions.
  */
-class Manager {
+/// Shared with every open session, so a session closed after the service still finds it.
+class Manager : public std::enable_shared_from_this<Manager> {
 public:
     explicit Manager(Core::System& system);
+    ~Manager();
 
     /**
      * Acquire a free session id for opening a new audio out.
@@ -77,8 +81,8 @@ public:
     size_t next_session_id{};
     /// The next session id to be freed
     size_t free_session_id{};
-    /// Whether this is linked to the audio manager
-    bool linked_to_manager{};
+    /// The manager thread's callback to this manager (set by LinkToManager)
+    std::unique_ptr<AudioManager::Registration> registration;
     /// Whether the sessions have been started
     bool sessions_started{};
     /// Protect state due to audio manager callback

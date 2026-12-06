@@ -17,17 +17,19 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <key>CFBundleGetInfoString</key>
     <string></string>
     <key>CFBundleIconFile</key>
-    <string>eden.icns</string>
+    <string>glantine.icns</string>
     <key>CFBundleIconName</key>
-    <string>eden</string>
+    <string>glantine</string>
     <key>CFBundleIdentifier</key>
-    <string>com.yuzu-emu.yuzu</string> <!-- May be required by 3rd party ext -->
+    <string>app.glantine</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleLongVersionString</key>
     <string></string>
     <key>CFBundleName</key>
-    <string>eglantine</string>
+    <string>MacGlantine</string>
+    <key>CFBundleDisplayName</key>
+    <string>MacGlantine</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -47,7 +49,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
                 <string>nro</string>
                 <string>nso</string>
                 <string>nsp</string>
+                <string>nsz</string>
+                <string>nup</string>
                 <string>xci</string>
+                <string>xcz</string>
             </array>
             <key>CFBundleTypeName</key>
             <string>Nintendo Switch File</string>
@@ -65,6 +70,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <true/>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.games</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
 
     <!-- NS -->
     <key>NSPrincipalClass</key>
@@ -76,30 +83,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
         <string>LaunchGameIntent</string>
     </array>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright 2025 Eden Emulator Project GPL-3.0-or-later</string>
+    <string>Copyright 2026 MacGlantine contributors, 2025 Eden Emulator Project. GPL-3.0-or-later</string>
 
-    <!-- UI -->
-    <key>UIDesignRequiresCompatibility</key>
-    <true/> <!-- https://bugreports.qt.io/browse/QTBUG-138942 -->
-    <key>UTExportedTypeDeclarations</key>
+    <key>UTImportedTypeDeclarations</key>
     <array>
-        <dict>
-            <key>UTTypeDescription</key>
-            <string>Extensible Application Markup Language</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-            <string>public.xml</string>
-            </array>
-            <key>UTTypeIdentifier</key>
-            <string>com.eden-emu.xaml</string>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-            <key>public.filename-extension</key>
-            <array>
-                <string>xaml</string>
-            </array>
-            </dict>
-        </dict>
         <dict>
             <key>UTTypeDescription</key>
             <string>Nintendo Submission Package</string>
@@ -108,7 +95,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
             <string>public.data</string>
             </array>
             <key>UTTypeIdentifier</key>
-            <string>com.eden-emu.nsp</string>
+            <string>app.glantine.nsp</string>
             <key>UTTypeTagSpecification</key>
             <dict>
             <key>public.filename-extension</key>
@@ -125,7 +112,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
             <string>public.data</string>
             </array>
             <key>UTTypeIdentifier</key>
-            <string>com.eden-emu.xci</string>
+            <string>app.glantine.xci</string>
             <key>UTTypeTagSpecification</key>
             <dict>
             <key>public.filename-extension</key>
@@ -142,7 +129,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
             <string>public.data</string>
             </array>
             <key>UTTypeIdentifier</key>
-            <string>com.eden-emu.nca</string>
+            <string>app.glantine.nca</string>
             <key>UTTypeTagSpecification</key>
             <dict>
             <key>public.filename-extension</key>
@@ -159,7 +146,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
             <string>public.data</string>
             </array>
             <key>UTTypeIdentifier</key>
-            <string>com.eden-emu.nro</string>
+            <string>app.glantine.nro</string>
             <key>UTTypeTagSpecification</key>
             <dict>
             <key>public.filename-extension</key>
@@ -176,7 +163,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
             <string>public.data</string>
             </array>
             <key>UTTypeIdentifier</key>
-            <string>com.eden-emu.nso</string>
+            <string>app.glantine.nso</string>
             <key>UTTypeTagSpecification</key>
             <dict>
             <key>public.filename-extension</key>

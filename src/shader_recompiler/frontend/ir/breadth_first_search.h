@@ -76,49 +76,33 @@ auto BreadthFirstSearch(Value value, Pred&& pred, Resolve&& resolve = {})
     return std::nullopt;
 }
 
-/// BreadthFirstSearch for many searches with the same predicate over IR that does not change.
-/// `exhausted` holds instructions from which nothing reachable matches the predicate: a failed
-/// search adds everything it visited, later searches skip them. The result is the same as
-/// BreadthFirstSearch's: skipped instructions and everything reachable from them never match, and
-/// an instruction that is not reachable from them is only queued by instructions that are not
-/// either, so those are visited in the same order as without skipping.
-template <typename Pred>
-auto BreadthFirstSearchPruned(Value value, Pred&& pred,
-                              std::unordered_set<const Inst*>& exhausted)
+/// BreadthFirstSearch for many searches with the same predicate and resolver over IR that does
+/// not change. `exhausted` holds instructions from which nothing reachable matches: a failed
+/// search adds every instruction it visited, and later searches resolve those to an immediate
+/// and skip them. The result is BreadthFirstSearch's: what a skipped instruction reaches is
+/// exhausted too, so the instructions left are queued by the same ones in the same order.
+template <typename Pred, typename Resolve = std::identity>
+auto BreadthFirstSearchPruned(Value value, Pred&& pred, std::unordered_set<const Inst*>& exhausted,
+                              Resolve&& resolve = {})
     -> std::invoke_result_t<Pred, const Inst*> {
-    if (value.IsImmediate()) {
-        return std::nullopt;
-    }
-    const Inst* const start{value.InstRecursive()};
-    if (exhausted.contains(start)) {
-        return std::nullopt;
-    }
-    std::vector<const Inst*> visited{start};
-    std::unordered_set<const Inst*> visited_set{start};
-    std::queue<const Inst*> queue;
-    queue.push(start);
-    while (!queue.empty()) {
-        const Inst* const inst{queue.front()};
-        queue.pop();
-        if (const std::optional result = pred(inst)) {
-            return result;
-        }
-        // Visit the right most arguments first
-        for (size_t arg = inst->NumArgs(); arg--;) {
-            const Value arg_value{inst->Arg(arg)};
-            if (arg_value.IsImmediate()) {
-                continue;
+    std::vector<const Inst*> visited;
+    const auto result{BreadthFirstSearch(
+        value,
+        [&](const Inst* inst) {
+            visited.push_back(inst);
+            return pred(inst);
+        },
+        [&](const Value& operand) {
+            const Value resolved{resolve(operand)};
+            if (!resolved.IsImmediate() && exhausted.contains(resolved.InstRecursive())) {
+                return Value{u32{0}};
             }
-            const Inst* const arg_inst{arg_value.InstRecursive()};
-            if (exhausted.contains(arg_inst) || !visited_set.insert(arg_inst).second) {
-                continue;
-            }
-            visited.push_back(arg_inst);
-            queue.push(arg_inst);
-        }
+            return resolved;
+        })};
+    if (!result) {
+        exhausted.insert(visited.begin(), visited.end());
     }
-    exhausted.insert(visited.begin(), visited.end());
-    return std::nullopt;
+    return result;
 }
 
 } // namespace Shader::IR

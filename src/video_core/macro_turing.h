@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace Tegra {
@@ -75,23 +76,43 @@ public:
         return d;
     }
 
-    template <typename Read, typename Emit>
+    // Data RAM words of the native indirect dimensions (KeplerCompute: a snapshot the GPU holds
+    // while these words hold placeholders).
+    static constexpr Word DimensionsWord = 0x20;
+    // TRACK_DIMS: dimension taint. A word read from data RAM 0x20..0x22 carries its dimension
+    // through moves (adding, subtracting, or-ing or xor-ing a zero) and `emit` gets it as a fifth
+    // argument (-1: none). Any other use of one fails the run with DimsUsedError: arithmetic,
+    // control flow, an address, a predicate, a data RAM write of it or into 0x20..0x22.
+    static constexpr std::string_view DimsUsedError = "native dimensions used";
+
+    template <bool TRACK_DIMS = false, typename Read, typename Emit>
     // `parameters` is the load FIFO; `emit` may append to it (MME_DMA_READ_FIFOED).
     Result Execute(std::span<const Word> code, Word start,
                    std::vector<Word>& parameters, Read read, Emit emit) {
         std::array<Word, 24> regs{};
+        // TRACK_DIMS: 0 none, 1 + dimension for an unchanged one, Derived for anything else.
+        constexpr std::uint8_t Derived = 4;
+        [[maybe_unused]] std::array<std::uint8_t, 24> taint{};
+        [[maybe_unused]] std::uint8_t carry_taint{};
         Word initialized{}, carry{}, method{}, increment{};
         Word pc = start, loop_count{}, loop_start{}, loop_end{};
         std::size_t consumed{};
         bool end_next{}, stopped{};
         std::string_view error;
         const auto fail = [&](std::string_view message) { if (error.empty()) error = message; };
+        [[maybe_unused]] const auto taint_of = [&](Word reg) -> std::uint8_t {
+            return reg < 24 ? taint[reg] : 0;
+        };
         if (decoded.size() < code.size() / 3) decoded.resize(code.size() / 3);
         read_registers = false;
         reread_data_ram = false;
         data_ram_reads.clear();
         data_ram_writes.clear();
+        if constexpr (TRACK_DIMS) abort_run = false;
         for (Word steps = 0; steps < 1000000; ++steps) {
+            if constexpr (TRACK_DIMS) {
+                if (abort_run) { fail("aborted"); break; }
+            }
             if (static_cast<std::size_t>(pc) * 3 + 2 >= code.size()) {
                 fail("instruction outside uploaded RAM");
                 break;
@@ -123,12 +144,20 @@ public:
                 default: fail("invalid source register"); return 0;
                 }
             };
+            if constexpr (TRACK_DIMS) {
+                if (d.pred_mode && taint_of(d.pred_reg)) fail(DimsUsedError);
+            }
             const Word mask = d.pred_mode ? (get(d.pred_reg, 0) ? d.mask_true : d.mask_false) : 15;
             std::array<Word, 2> xs{}, ys{};
+            [[maybe_unused]] std::array<std::uint8_t, 2> xts{}, yts{}, alu_taint{};
             for (Word lane = 0; lane < 2; ++lane) {
                 if (mask & (1U << lane)) {
                     xs[lane] = get(d.src_a[lane], lane);
                     ys[lane] = get(d.src_b[lane], lane);
+                    if constexpr (TRACK_DIMS) {
+                        xts[lane] = taint_of(d.src_a[lane]);
+                        yts[lane] = taint_of(d.src_b[lane]);
+                    }
                 }
             }
             Word next_pc = pc + 1;
@@ -138,6 +167,37 @@ public:
                 const Word x = xs[lane], y = ys[lane];
                 const Word imm = d.imm[lane];
                 Word value{};
+                [[maybe_unused]] std::uint8_t value_taint{};
+                if constexpr (TRACK_DIMS) {
+                    const std::uint8_t xt = xts[lane], yt = yts[lane];
+                    const Word op = d.op[lane];
+                    // A dimension passes unchanged only through x + 0, 0 + y, x - 0, x | 0, x ^ 0.
+                    const bool move = op == 0 || op == 14 || op == 15 || op == 2;
+                    if (move && xt && !yt && y == 0) value_taint = xt;
+                    else if (move && op != 2 && yt && !xt && x == 0) value_taint = yt;
+                    else if (xt || yt) value_taint = Derived;
+                    if (op == 1 || op == 3) value_taint = (xt || yt || carry_taint) ? Derived : 0;
+                    if (op == 5) value_taint = carry_taint ? Derived : 0; // the carry itself
+                    switch (op) {
+                    case 7: case 22: case 23: case 25: case 26: case 27: case 28: case 29:
+                        if (xt || yt) fail(DimsUsedError); // control flow or an address
+                        break;
+                    case 30:
+                        if (xt) fail(DimsUsedError);
+                        value_taint = x >= DimensionsWord && x < DimensionsWord + 3
+                                          ? std::uint8_t(1 + x - DimensionsWord) : 0;
+                        break;
+                    case 31:
+                        if (xt || yt || (x >= DimensionsWord && x < DimensionsWord + 3)) {
+                            fail(DimsUsedError);
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                    // Only ADD, SUB and the multiplies set the carry.
+                    if (op == 0 || op == 2 || op == 4 || op == 6) carry_taint = (xt || yt) ? Derived : 0;
+                }
                 const auto condition = [&](Word comparison) {
                     switch (comparison) {
                     case 17: case 25: return std::int32_t(x) < std::int32_t(y);
@@ -218,6 +278,10 @@ public:
                     break;
                 }
                 alu[lane] = value;
+                if constexpr (TRACK_DIMS) {
+                    alu_taint[lane] = value_taint;
+                    if (d.dst[lane] < 24) taint[d.dst[lane]] = value_taint;
+                }
                 if (d.dst[lane] < 24) { regs[d.dst[lane]] = value; initialized |= 1U << d.dst[lane]; }
                 else if (d.dst[lane] != 24) fail("invalid destination register");
             }
@@ -231,15 +295,33 @@ public:
                 default: fail("invalid output selector"); return 0;
                 }
             };
+            [[maybe_unused]] const auto output_taint = [&](Word selector) -> std::uint8_t {
+                return selector == 1 ? alu_taint[0] : selector == 2 ? alu_taint[1] : 0;
+            };
             for (Word lane = 0; lane < 2 && error.empty(); ++lane) {
                 if (!(mask & (4U << lane))) continue;
                 if (d.out_method[lane]) {
+                    if constexpr (TRACK_DIMS) {
+                        if (output_taint(d.out_method[lane])) { fail(DimsUsedError); break; }
+                    }
                     const Word address = output(d.out_method[lane]);
                     method = address & 0xfff; increment = (address >> 12) & 15;
                 }
                 if (d.out_emit[lane]) {
                     const Word value = output(d.out_emit[lane]);
-                    if (error.empty() && !emit(method, value)) fail("unsupported emitted method");
+                    if (error.empty()) {
+                        bool emitted;
+                        if constexpr (TRACK_DIMS) {
+                            const std::uint8_t t = output_taint(d.out_emit[lane]);
+                            if (t == Derived) { fail(DimsUsedError); break; }
+                            emitted = emit(method, value, pc, lane, int(t) - 1);
+                        } else if constexpr (std::is_invocable_r_v<bool, Emit&, Word, Word, Word, Word>) {
+                            emitted = emit(method, value, pc, lane);
+                        } else {
+                            emitted = emit(method, value);
+                        }
+                        if (!emitted) fail("unsupported emitted method");
+                    }
                     method += increment;
                 }
             }
@@ -252,6 +334,9 @@ public:
         if (error.empty()) error = "instruction limit exceeded";
         return {false, pc, consumed, error};
     }
+
+    // TRACK_DIMS: set by a callback to stop the run before the next instruction.
+    bool abort_run{};
 
     using DataRam = std::array<Word, 0xc00>;
     DataRam dram{};

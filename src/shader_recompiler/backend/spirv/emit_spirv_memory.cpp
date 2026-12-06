@@ -36,7 +36,7 @@ Id StoragePointer(EmitContext& ctx, const IR::Value& binding, const IR::Value& o
     if (!binding.IsImmediate()) {
         throw NotImplementedException("Dynamic storage buffer indexing");
     }
-    const Id ssbo{ctx.ssbos[binding.U32()].*member_ptr};
+    const Id ssbo{ctx.StorageBuffer(binding.U32(), member_ptr)};
     const Id index{StorageIndex(ctx, offset, element_size, index_offset)};
     return ctx.OpAccessChain(type_def.element, ssbo, ctx.u32_zero_value, index);
 }
@@ -99,6 +99,7 @@ Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
         return ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, address);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+    NoteDegraded(Degraded::Int64MemoryIgnored);
     return ctx.Const(0u);
 }
 
@@ -107,6 +108,7 @@ Id EmitLoadGlobal64(EmitContext& ctx, Id address) {
         return ctx.OpFunctionCall(ctx.U32[2], ctx.load_global_func_u32x2, address);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+    NoteDegraded(Degraded::Int64MemoryIgnored);
     return ctx.Const(0u, 0u);
 }
 
@@ -115,6 +117,7 @@ Id EmitLoadGlobal128(EmitContext& ctx, Id address) {
         return ctx.OpFunctionCall(ctx.U32[4], ctx.load_global_func_u32x4, address);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+    NoteDegraded(Degraded::Int64MemoryIgnored);
     return ctx.Const(0u, 0u, 0u, 0u);
 }
 
@@ -140,6 +143,7 @@ void EmitWriteGlobal32(EmitContext& ctx, Id address, Id value) {
         return;
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+    NoteDegraded(Degraded::Int64MemoryIgnored);
 }
 
 void EmitWriteGlobal64(EmitContext& ctx, Id address, Id value) {
@@ -148,6 +152,7 @@ void EmitWriteGlobal64(EmitContext& ctx, Id address, Id value) {
         return;
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+    NoteDegraded(Degraded::Int64MemoryIgnored);
 }
 
 void EmitWriteGlobal128(EmitContext& ctx, Id address, Id value) {
@@ -156,6 +161,7 @@ void EmitWriteGlobal128(EmitContext& ctx, Id address, Id value) {
         return;
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+    NoteDegraded(Degraded::Int64MemoryIgnored);
 }
 
 Id EmitLoadStorageU8(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {

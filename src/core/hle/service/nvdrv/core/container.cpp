@@ -11,6 +11,7 @@
 #include "core/hle/service/nvdrv/core/heap_mapper.h"
 #include "core/hle/service/nvdrv/core/nvmap.h"
 #include "core/hle/service/nvdrv/core/syncpoint_manager.h"
+#include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/memory.h"
 #include "video_core/host1x/host1x.h"
 
@@ -104,8 +105,13 @@ SessionId Container::OpenSession(Kernel::KProcess* process) {
         session.has_preallocated_area = false;
         auto start_region = region_size >= 32_MiB ? smmu.Allocate(region_size) : 0;
         if (start_region != 0) {
-            session.mapper = std::make_unique<HeapMapper>(region_start, start_region, region_size,
-                                                          asid, impl->host1x);
+            // Freed with the last owner, after any queued unmap through it has run.
+            session.mapper = std::shared_ptr<HeapMapper>(
+                new HeapMapper(region_start, start_region, region_size, asid, impl->host1x),
+                [&smmu, start_region, region_size](HeapMapper* mapper) {
+                    delete mapper;
+                    smmu.Free(start_region, region_size);
+                });
             smmu.TrackContinuity(start_region, region_start, region_size, asid);
             session.has_preallocated_area = true;
             LOG_DEBUG(Debug, "Preallocation created!");
@@ -123,13 +129,12 @@ void Container::CloseSession(SessionId session_id) {
     impl->file.UnmapAllHandles(session_id);
     auto& smmu = impl->host1x.MemoryManager();
     if (session.has_preallocated_area) {
-        const DAddr region_start = session.mapper->GetRegionStart();
-        const size_t region_size = session.mapper->GetRegionSize();
+        // Frees the region now, or once GPU-thread work still holding the mapper is done with it.
         session.mapper.reset();
-        smmu.Free(region_start, region_size);
         session.has_preallocated_area = false;
     }
     session.is_active = false;
+    Devices::Nx2GpuMemoryRegistry::Get().ForgetDeviceRanges(session.asid.id);
     smmu.UnregisterProcess(impl->sessions[session_id.id].asid);
     impl->id_pool.emplace_front(session_id.id);
 }
@@ -137,6 +142,12 @@ void Container::CloseSession(SessionId session_id) {
 Session* Container::GetSession(SessionId session_id) {
     std::atomic_thread_fence(std::memory_order_acquire);
     return &impl->sessions[session_id.id];
+}
+
+std::shared_ptr<HeapMapper> Container::GetSessionMapper(SessionId session_id) {
+    std::scoped_lock lk(impl->session_guard);
+    const auto& session = impl->sessions[session_id.id];
+    return session.is_active ? session.mapper : nullptr;
 }
 
 NvMap& Container::GetNvMapFile() {

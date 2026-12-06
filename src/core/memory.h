@@ -6,13 +6,16 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "common/nx2_direct_hook.h"
 #include "common/scratch_buffer.h"
 #include "common/typed_address.h"
 #include "core/guest_memory.h"
@@ -57,6 +60,15 @@ enum : u64 {
     /// Application stack
     DEFAULT_STACK_SIZE = 0x100000,
 };
+
+/// Serializes CPU writes to a rasterizer-cached page (the GPU caches' notification and the store)
+/// with an ownership transfer of it. Keyed by the host backing page, so aliases share it.
+std::mutex& CachedWriteLock(const void* host_pointer);
+
+/// Threads blocked on a CachedWriteLock while they hold a GPU cache lock (the download path): an
+/// ownership transfer, which holds a page's lock while it retries the cache locks, gives up at
+/// once while there are any, as their holder may be waiting for it.
+std::atomic<u32>& CachedWriteLockWaiters();
 
 /// Central class that handles all memory operations and state.
 class Memory {
@@ -105,8 +117,16 @@ public:
      * @param base       The address to begin unmapping at.
      * @param size       The amount of bytes to unmap.
      */
+    /// `in_flight` (may be null): the backing runs GPU work is still in flight over (direct
+    /// guest memory), for the caller to hold until their tick is done.
     void UnmapRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
-                     bool separate_heap);
+                     bool separate_heap, Common::Nx2Direct::InFlightList* in_flight = nullptr);
+
+    /// A page table torn down (KPageTableBase::Finalize): the guest mapping counts of the backing
+    /// [base, base + size) maps drop and its GPU admissions are voided, without unmapping it;
+    /// `in_flight` as for UnmapRegion.
+    void RetireRegion(const Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
+                      Common::Nx2Direct::InFlightList* in_flight = nullptr);
 
     /**
      * Protects a region of the emulated process address space with the new permissions.
@@ -200,6 +220,10 @@ public:
      * @returns the read 32-bit unsigned value.
      */
     u32 Read32(Common::ProcessAddress addr);
+
+    /// Reads an aligned 32-bit value another thread (a guest core) may be writing: one atomic
+    /// load. False, and no log line, when the address is unaligned or not mapped.
+    bool Read32Acquire(Common::ProcessAddress addr, u32& value);
 
     /**
      * Reads a 64-bit unsigned value from the current process' address space
@@ -489,6 +513,19 @@ public:
      */
     void RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size);
 
+    /// Direct guest memory leases (hypervisor only): guest writes to
+    /// the pages fault while leased. A revocation takes effect once acknowledged
+    /// (RasterizerAcknowledgeLeases waits until no vCPU can still write through an old entry).
+    /// Returns, for mode 1 or 2, the pages it could not protect (Hv::Vm::MarkLeased; all of
+    /// them unattached when this page table is not the hypervisor's).
+    /// `expected_offset`: the DRAM backing offset vaddr must map (Hv::Vm::MarkLeased).
+    Common::Nx2Direct::LeaseMiss RasterizerMarkRegionLeased(Common::ProcessAddress vaddr,
+                                                            u64 size, u8 mode, u64 expected_offset);
+    void RasterizerAcknowledgeLeases();
+    /// The lease domain (Common::Nx2Direct::g_lease_domain) while the hypervisor runs this page
+    /// table, else 0: its leases protect guest memory for that attachment only.
+    [[nodiscard]] u64 RasterizerLeaseDomain() const;
+
     /**
      * Marks each page within the specified address range as debug or non-debug.
      * Debug addresses are not accessible from fastmem pointers.
@@ -503,6 +540,20 @@ public:
     void SetGPUDirtyManagers(std::span<Core::GPUDirtyMemoryManager> managers);
 
     bool InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
+
+    /// The device range a read fault last flushed, and the GPU thread's readback generation then
+    /// (one per guest core).
+    struct ReadFaultArea {
+        DAddr start{};
+        DAddr end{};
+        u64 generation{};
+    };
+
+    /// A read fault of a page the GPU caches protect (reactive flushing): flushes the GPU's data
+    /// as a coherent CPU read does (GPU::OnCPURead over every cache) and invalidates the page, in
+    /// one ordered GPU-thread command. InvalidateNCE alone treats the access as a write. A page
+    /// inside `area`, with no GPU work published since that flush, skips the round trip.
+    void ReadInvalidateNCE(Common::ProcessAddress vaddr, size_t size, ReadFaultArea& area);
 
     bool InvalidateSeparateHeap(void* fault_address);
 

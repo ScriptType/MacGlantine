@@ -5,6 +5,8 @@
 #include <mutex>
 #include <utility>
 
+#include "video_core/gpu_split.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_vulkan/vk_multi_range_buffer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -164,7 +166,10 @@ SparseBuffer MultiRangeBufferCache::CreateSparse(const Device& device, Scheduler
     if (bind_result != VK_SUCCESS) {
         return SparseBuffer{};
     }
-    fence.Wait();
+    {
+        VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
+        fence.Wait();
+    }
     return handle;
 }
 
@@ -172,30 +177,43 @@ void MultiRangeBufferCache::RetireEntry(Scheduler& scheduler, Entry& entry) {
     if (!entry.sparse_handle && !entry.gathered) {
         return;
     }
-    if (retired.size() == retired.capacity()) {
+    if (retired.size() >= MAX_RETIRED) {
         DrainRetired(scheduler);
     }
-    if (retired.size() == retired.capacity()) {
-        u64 oldest = retired.front().tick;
-        for (const Retired& item : retired) {
-            if (item.tick < oldest) {
-                oldest = item.tick;
-            }
+    // The list grows past MAX_RETIRED instead of waiting for the oldest (upstream f79966c282):
+    // this runs while a draw binds its buffers, and a wait on a tick submits, which would leave
+    // the draw's earlier bindings in the submitted command buffer.
+    Retired& slot = retired.emplace_back();
+    if (entry.sparse_handle) {
+        // The alias binds the sources' memory: they live as long as it does (DropOwner).
+        slot.sparse_sources = std::move(entry.owners);
+    }
+    slot.handle = std::move(entry.sparse_handle);
+    slot.gathered = std::move(entry.gathered);
+    slot.tick = scheduler.CurrentTick();
+}
+
+void MultiRangeBufferCache::TickFrame(Scheduler& scheduler) {
+    ++frame;
+    // A range combination no draw asked for in MAX_UNUSED_FRAMES frames gives its buffer back
+    // (upstream 91a919387d): entries lived until a source was deleted or their key changed.
+    for (auto it = entries.begin(); it != entries.end();) {
+        if (frame - it->second.last_used <= MAX_UNUSED_FRAMES) {
+            ++it;
+            continue;
         }
-        scheduler.Wait(oldest);
-        DrainRetired(scheduler);
+        RetireEntry(scheduler, it->second);
+        it = entries.erase(it);
     }
-    retired.push_back(Retired{
-        .handle = std::move(entry.sparse_handle),
-        .gathered = std::move(entry.gathered),
-        .tick = scheduler.CurrentTick(),
-    });
+    if (!retired.empty()) {
+        DrainRetired(scheduler); // entries DropOwner retired without a Get after it
+    }
 }
 
 void MultiRangeBufferCache::DrainRetired(Scheduler& scheduler) {
     size_t index = 0;
     while (index < retired.size()) {
-        if (scheduler.IsFree(retired[index].tick)) {
+        if (scheduler.IsFreeRecorded(retired[index].tick)) {
             if (index + 1 != retired.size()) {
                 retired[index] = std::move(retired.back());
             }
@@ -221,6 +239,7 @@ MultiRangeRef MultiRangeBufferCache::Get(const Device& device, Scheduler& schedu
     const auto it = entries.find(key);
     if (it != entries.end() && it->second.geometry == geometry && it->second.size == total) {
         Entry& entry = it->second;
+        entry.last_used = frame;
         if (entry.content != content) {
             entry.content = content;
             entry.dirty = true;
@@ -248,13 +267,17 @@ MultiRangeRef MultiRangeBufferCache::Get(const Device& device, Scheduler& schedu
     entry.geometry = geometry;
     entry.content = content;
     entry.size = total;
+    entry.last_used = frame;
+    // Gathered copies too: a deleted source releases the entry (DropOwner), else it lived on
+    // with a stale handle the driver may hand out again.
+    entry.owners.reserve(sources.size());
+    for (const MultiRangeSource& source : sources) {
+        entry.owners.push_back(source.handle);
+    }
     if (CanBindSparse(sources)) {
         entry.sparse_handle = CreateSparse(device, scheduler, sources, total);
         if (entry.sparse_handle) {
-            entry.owners.reserve(sources.size());
-            for (const MultiRangeSource& source : sources) {
-                entry.owners.push_back(source.handle);
-            }
+            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::MultiRangeSparseCreate);
         }
     }
     if (!entry.sparse_handle) {
@@ -307,10 +330,11 @@ void MultiRangeBufferCache::MarkGathered(u64 key) {
     }
 }
 
-void MultiRangeBufferCache::DropOwner(Scheduler& scheduler, VkBuffer owner) {
+bool MultiRangeBufferCache::DropOwner(Scheduler& scheduler, VkBuffer owner) {
     if (owner == VK_NULL_HANDLE) {
-        return;
+        return false;
     }
+    bool has_sparse_alias = false;
     for (auto it = entries.begin(); it != entries.end();) {
         Entry& entry = it->second;
         bool owned = false;
@@ -324,9 +348,17 @@ void MultiRangeBufferCache::DropOwner(Scheduler& scheduler, VkBuffer owner) {
             ++it;
             continue;
         }
+        has_sparse_alias |= static_cast<bool>(entry.sparse_handle);
         RetireEntry(scheduler, entry);
         it = entries.erase(it);
     }
+    if (has_sparse_alias) {
+        return true;
+    }
+    // An alias retired earlier (its key changed, or it went unused) that the GPU may still read.
+    return std::ranges::any_of(retired, [owner](const Retired& entry) {
+        return std::ranges::find(entry.sparse_sources, owner) != entry.sparse_sources.end();
+    });
 }
 
 void MultiRangeBufferCache::Invalidate(u64 key) {

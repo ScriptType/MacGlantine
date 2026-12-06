@@ -24,6 +24,7 @@ OPCODE(EndPrimitive,                                        Void,           U32,
 OPCODE(Barrier,                                             Void,                                                                                           )
 OPCODE(WorkgroupMemoryBarrier,                              Void,                                                                                           )
 OPCODE(DeviceMemoryBarrier,                                 Void,                                                                                           )
+OPCODE(SubgroupSharedMemoryBarrier,                         Void,                                                                                           )
 
 // Context getters/setters
 OPCODE(GetRegister,                                         U32,            Reg,                                                                            )
@@ -48,6 +49,11 @@ OPCODE(GetAttributeIndexed,                                 F32,            U32,
 OPCODE(SetAttributeIndexed,                                 Void,           U32,            F32,            U32,                                            )
 OPCODE(GetPatch,                                            F32,            Patch,                                                                          )
 OPCODE(SetPatch,                                            Void,           Patch,          F32,                                                            )
+OPCODE(IsbeRead,                                            U32,            U32,                                                                            )
+OPCODE(IsbeReadOutput,                                      U32,            U32,                                                                            )
+OPCODE(IsbeWriteAttribute,                                  Void,           U32,            U32,                                                            )
+OPCODE(IsbeWriteMapU8,                                      Void,           U32,            U32,                                                            )
+OPCODE(IsbeWriteMapU32,                                     Void,           U32,            U32,                                                            )
 OPCODE(SetFragColor,                                        Void,           U32,            U32,            F32,                                            )
 OPCODE(SetSampleMask,                                       Void,           U32,                                                                            )
 OPCODE(SetFragDepth,                                        Void,           F32,                                                                            )
@@ -70,6 +76,7 @@ OPCODE(SR_WScaleFactorZ,                                    U32,                
 OPCODE(YDirection,                                          F32,                                                                                            )
 OPCODE(ResolutionDownFactor,                                F32,                                                                                            )
 OPCODE(RenderArea,                                          F32x4,                                                                                          )
+OPCODE(StorageBufferBase,                                   U32,            U32,            U32,                                                            )
 
 // Undefined
 OPCODE(UndefU1,                                             U1,                                                                                             )
@@ -227,6 +234,7 @@ OPCODE(FPRecipSqrt64,                                       F64,            F64,
 OPCODE(FPSqrt,                                              F32,            F32,                                                                            )
 OPCODE(FPSin,                                               F32,            F32,                                                                            )
 OPCODE(FPExp2,                                              F32,            F32,                                                                            )
+OPCODE(FPTanh,                                              F32,            F32,                                                                            )
 OPCODE(FPCos,                                               F32,            F32,                                                                            )
 OPCODE(FPLog2,                                              F32,            F32,                                                                            )
 OPCODE(FPSaturate16,                                        F16,            F16,                                                                            )
@@ -347,6 +355,7 @@ OPCODE(SharedAtomicAnd32,                                   U32,            U32,
 OPCODE(SharedAtomicOr32,                                    U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicXor32,                                   U32,            U32,            U32,                                                            )
 OPCODE(SharedAtomicExchange32,                              U32,            U32,            U32,                                                            )
+OPCODE(SharedAtomicCompareExchange32,                       U32,            U32,            U32,            U32,                                            )
 OPCODE(SharedAtomicExchange64,                              U64,            U32,            U64,                                                            )
 OPCODE(SharedAtomicExchange32x2,                            U32x2,          U32,            U32x2,                                                          )
 
@@ -361,6 +370,7 @@ OPCODE(GlobalAtomicAnd32,                                   U32,            U64,
 OPCODE(GlobalAtomicOr32,                                    U32,            U64,            U32,                                                            )
 OPCODE(GlobalAtomicXor32,                                   U32,            U64,            U32,                                                            )
 OPCODE(GlobalAtomicExchange32,                              U32,            U64,            U32,                                                            )
+OPCODE(GlobalAtomicCompareExchange32,                       U32,            U64,            U32,            U32,                                            )
 OPCODE(GlobalAtomicIAdd64,                                  U64,            U64,            U64,                                                            )
 OPCODE(GlobalAtomicSMin64,                                  U64,            U64,            U64,                                                            )
 OPCODE(GlobalAtomicUMin64,                                  U64,            U64,            U64,                                                            )
@@ -398,6 +408,7 @@ OPCODE(StorageAtomicAnd32,                                  U32,            U32,
 OPCODE(StorageAtomicOr32,                                   U32,            U32,            U32,            U32,                                            )
 OPCODE(StorageAtomicXor32,                                  U32,            U32,            U32,            U32,                                            )
 OPCODE(StorageAtomicExchange32,                             U32,            U32,            U32,            U32,                                            )
+OPCODE(StorageAtomicCompareExchange32,                      U32,            U32,            U32,            U32,            U32,                            )
 OPCODE(StorageAtomicIAdd64,                                 U64,            U32,            U32,            U64,                                            )
 OPCODE(StorageAtomicSMin64,                                 U64,            U32,            U32,            U64,                                            )
 OPCODE(StorageAtomicUMin64,                                 U64,            U32,            U32,            U64,                                            )
@@ -566,6 +577,9 @@ OPCODE(ImageAtomicAnd32,                                    U32,            Opaq
 OPCODE(ImageAtomicOr32,                                     U32,            Opaque,            Opaque,            U32,                                      )
 OPCODE(ImageAtomicXor32,                                    U32,            Opaque,            Opaque,            U32,                                      )
 OPCODE(ImageAtomicExchange32,                               U32,            Opaque,            Opaque,            U32,                                      )
+
+// Software matrix collective.
+OPCODE(TensorMulAdd, U32x2, U32x4, U32x2, U32x2, )
 
 // Warp operations
 OPCODE(LaneId,                                              U32,                                                                                            )

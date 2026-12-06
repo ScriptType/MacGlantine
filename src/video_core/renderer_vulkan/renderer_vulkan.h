@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <variant>
@@ -47,7 +48,8 @@ public:
                             std::unique_ptr<Core::Frontend::GraphicsContext> context_);
     ~RendererVulkan() override;
 
-    void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
+    void Composite(std::span<const Tegra::FramebufferConfig> framebuffers,
+                   const VideoCore::FrameCapture* capture) override;
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 
@@ -72,7 +74,8 @@ private:
     vk::Buffer RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
                               const Layout::FramebufferLayout& layout, VkFormat format,
                               VkDeviceSize buffer_size);
-    void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
+    void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers,
+                          const VideoCore::FrameCapture* capture);
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
 
     std::vector<Tegra::FramebufferConfig> applet_capture_layers;
@@ -107,6 +110,8 @@ private:
     std::optional<TurboMode> turbo_mode;
 
     Frame applet_frame;
+    std::array<u64, 3> applet_capture_ticks{}; ///< Last use of each applet capture resource set
+    size_t applet_capture_slot{};
 };
 
 } // namespace Vulkan

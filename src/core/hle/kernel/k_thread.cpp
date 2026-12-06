@@ -19,11 +19,14 @@
 #include "common/common_types.h"
 #include "common/fiber.h"
 #include "common/logging.h"
+#include "common/nx2_frame_timeline.h"
 #include "common/settings.h"
 #include "common/random.h"
+#include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
 #include "core/hardware_properties.h"
+#include "core/hle/kernel/k_nx2_test.h"
 #include "core/hle/kernel/k_condition_variable.h"
 #include "core/hle/kernel/k_handle_table.h"
 #include "core/hle/kernel/k_memory_layout.h"
@@ -41,6 +44,7 @@
 #include "core/hle/kernel/svc_types.h"
 #include "core/hle/result.h"
 #include "core/memory.h"
+#include "video_core/nx2_perf_counters.h"
 
 namespace {
 
@@ -436,14 +440,29 @@ namespace Kernel {
             }
         }
 
-        // Acquire the scheduler lock.
-        KScopedSchedulerLock sl{kernel};
+        if (g_ktest.oldfinish) [[unlikely]] {
+            // EDEN_NX2_KTEST=oldfinish: the order before the fix, Close under the scheduler lock
+            // (test only: reproduces the quit-time crash).
+            KScopedSchedulerLock sl{kernel};
+            m_signaled = true;
+            KSynchronizationObject::NotifyAvailable(kernel);
+            this->Close(kernel);
+            return;
+        }
 
-        // Signal.
-        m_signaled = true;
-        KSynchronizationObject::NotifyAvailable(kernel);
+        // Signal, under the scheduler lock.
+        {
+            KScopedSchedulerLock sl{kernel};
+            m_signaled = true;
+            KSynchronizationObject::NotifyAvailable(kernel);
+        }
 
-        // Close the thread.
+        // Close the thread after releasing the scheduler lock: the last reference destroys it,
+        // and Finalize/PostDestroy take KLightLocks (process list, page table, resource limit). A
+        // KLightLock wait begun while this host thread already holds the scheduler lock does not
+        // block (the lock is nested), so it would return as if the lock were handed over and leave
+        // a stale waiter whose stack wait queue the next unlock calls into (quit-time SIGSEGV).
+        // The run reference held until this Close keeps the thread alive after NotifyAvailable.
         this->Close(kernel);
     }
 
@@ -1392,8 +1411,62 @@ namespace Kernel {
         m_thread_state.store(
             static_cast<ThreadState>((old_state & ~ThreadState::Mask) | (state & ThreadState::Mask)),
             std::memory_order_relaxed);
+        if (VideoCommon::Nx2Perf::wake_stamps &&
+            (old_state & ThreadState::Mask) == ThreadState::Waiting &&
+            (state & ThreadState::Mask) == ThreadState::Runnable) [[unlikely]] {
+            // Stamp (a), before the scheduler update that interrupts the core.
+            m_wake_ready_stamp.store(VideoCommon::Nx2Perf::WakeStamp(), std::memory_order_relaxed);
+        }
+        if (VideoCommon::Nx2Perf::enabled &&
+            (old_state & ThreadState::Mask) == ThreadState::Waiting &&
+            (state & ThreadState::Mask) == ThreadState::Runnable &&
+            m_sleep_runnable_ns.load(std::memory_order_relaxed) == 1) [[unlikely]] {
+            // An armed svcSleepThread's wait ends (ArmSleepRunnableStamp).
+            m_sleep_runnable_ns.store(
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count()),
+                std::memory_order_relaxed);
+        }
         if (m_thread_state.load(std::memory_order_relaxed) != old_state) {
             KScheduler::OnThreadStateChanged(kernel, this, old_state);
+        }
+        if (Common::FrameTimeline::enabled) [[unlikely]] {
+            this->RecordTimelineState(kernel, old_state & ThreadState::Mask, state & ThreadState::Mask);
+        }
+    }
+
+    // EDEN_NX2_FRAME_TIMELINE: a guest thread starts waiting (with the SVC it is in) or is woken
+    // (with the thread, SVC or host thread that woke it).
+    void KThread::RecordTimelineState(KernelCore& kernel, ThreadState old_state, ThreadState new_state) {
+        namespace Tl = Common::FrameTimeline;
+        if (old_state == new_state) {
+            return;
+        }
+        KThread* const current = GetCurrentThreadPointer(kernel);
+        const bool current_dummy = current == nullptr || current->IsDummyThread();
+        const u64 tid = this->GetThreadId();
+        if (new_state == ThreadState::Waiting) {
+            const bool own = current == this && !current_dummy;
+            const auto& svc = Tl::t_svc;
+            const u64 svc_id = own ? svc.svc : 0;
+            Tl::Record(Tl::Ev::WaitBegin, tid, own ? svc.x0 : 0,
+                       svc_id | (this->IsDummyThread() ? 0x100 : 0) | ((own ? svc.x1 & 0xFFFF : 0) << 16));
+            if (own && Tl::NeedGuestThreadName(tid)) {
+                // Only application threads have an nn::os name to read; HLE service threads run
+                // on the cores too, in processes without guest memory.
+                const bool app = this->GetOwnerProcess() != nullptr &&
+                                 this->GetOwnerProcess() == kernel.ApplicationProcess() &&
+                                 this->GetThreadType() == ThreadType::User;
+                Tl::NameGuestThread(tid, app ? Core::GetThreadName(this).value_or("")
+                                             : fmt::format("hle-service(type {})",
+                                                           static_cast<u32>(this->GetThreadType())));
+            }
+        } else if (old_state == ThreadState::Waiting && new_state == ThreadState::Runnable) {
+            const u64 waker_svc = current_dummy ? 0 : Tl::t_svc.svc;
+            Tl::Record(Tl::Ev::WaitEnd, tid,
+                       u64{m_wait_result.raw} | (waker_svc << 32) | (u64{current_dummy} << 40),
+                       current != nullptr ? current->GetThreadId() : 0);
         }
     }
 

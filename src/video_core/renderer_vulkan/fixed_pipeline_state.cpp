@@ -12,6 +12,7 @@
 #include "common/cityhash.h"
 #include "common/common_types.h"
 #include "common/settings.h"
+#include "video_core/nx2_upcensus.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
@@ -187,6 +188,7 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
                              packed_alpha_test != PackComparisonOp(Maxwell::ComparisonOp::Always_GL)
                          ? std::bit_cast<u32>(regs.alpha_test_ref)
                          : 0;
+    Tegra::UpCensus::AlphaRef(alpha_test_ref);
     point_size = std::bit_cast<u32>(regs.point_size);
 
     if (maxwell3d.dirty.flags[Dirty::VertexInput]) {

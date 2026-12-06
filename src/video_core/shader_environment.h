@@ -36,12 +36,38 @@ struct LoweredNativeCode {
     /// Shader header, lowered instructions with Maxwell scheduling words, then the native
     /// address map (what the environment's `code` used to be filled with).
     std::vector<u64> code;
+    /// Words of `code` up to the end of the lowered instructions (the address map follows).
+    size_t instruction_words{};
     /// Bytes of the native program that were read, header included.
     size_t source_size{};
     /// Constant buffer holding the texture handles if the program requires one, otherwise ~0U
     /// (the engine's register value is used).
     u32 texture_bound = ~0U;
 };
+
+/// A native compute program read from a game file (shader precache), lowered as
+/// GenericEnvironment::LowerNativeCode lowers one captured from guest memory: no dumps, no
+/// overrides, and its own address, which a captured program knows, is 0. Null when the bytes
+/// are no complete program or the lowering rejects it.
+[[nodiscard]] std::shared_ptr<const LoweredNativeCode> LowerNativeComputeFile(
+    std::span<const u8> native_code);
+
+/// Bytes before the instructions of a native graphics program: the program header, then padding.
+inline constexpr size_t NativeGraphicsHeaderBytes = 128;
+
+/// A native task, mesh or fragment program read from a game file (shader precache), lowered as
+/// GraphicsEnvironment lowers one captured from guest memory, with the same differences as
+/// LowerNativeComputeFile. `native_program`: its header (NativeGraphicsHeaderBytes), then its
+/// instructions.
+[[nodiscard]] std::shared_ptr<const LoweredNativeCode> LowerNativeGraphicsFile(
+    std::span<const u8> native_program);
+
+/// The program hash GenericEnvironment::Analyze gives a native program with this lowered code.
+[[nodiscard]] u64 NativeProgramHash(const LoweredNativeCode& lowered);
+
+/// SET_MESH_INIT_SHADER as task and mesh programs are translated and keyed with it: the register
+/// while a task program is bound, 0 for a mesh program without one.
+[[nodiscard]] u32 MeshInitRegister(const Tegra::Engines::Maxwell3D::Regs& regs) noexcept;
 
 class GenericEnvironment : public Shader::Environment {
 public:
@@ -63,7 +89,35 @@ public:
 
     [[nodiscard]] u32 TranslateProgramAddress(u32 address) const override;
 
+    [[nodiscard]] bool IsNativeProgram() const override;
+
+    [[nodiscard]] bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
+
+    [[nodiscard]] bool HasNativeInstructions() const override;
+
+    [[nodiscard]] bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset,
+                                                          u32 indirect) override;
+
+    [[nodiscard]] std::vector<std::pair<u32, u32>> NullStoragePointerSlots() const override;
+
+    [[nodiscard]] std::vector<u64> MappedStoragePointerKeys() const override;
+
+    /// Answers the classification of these keys (see MappedStoragePointerKeys) as storage buffer
+    /// pointers, whatever the slots hold now; called before the program is translated
+    void KeepStoragePointers(std::span<const u64> keys);
+
     [[nodiscard]] std::optional<u64> Analyze();
+
+    /// Draw prep (store-free proof): the program's instructions as Analyze or the lowering found
+    /// them, addresses [begin, end) (header excluded, scheduling words included), `code[0]` at
+    /// address `base`. Nullopt when neither did.
+    struct InstructionWords {
+        std::span<const u64> code;
+        u32 base;
+        u32 begin;
+        u32 end;
+    };
+    [[nodiscard]] std::optional<InstructionWords> AnalyzedInstructions() const;
 
     void SetCachedSize(size_t size_bytes);
 
@@ -113,6 +167,7 @@ protected:
     ::Common::unordered_map<u32, Shader::TextureType> texture_types;
     ::Common::unordered_map<u32, Shader::TexturePixelFormat> texture_pixel_formats;
     ::Common::unordered_map<u64, u32> cbuf_values;
+    ::Common::unordered_map<u64, u8> storage_pointer_types; ///< IsCbufStorageBufferPointer answers
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
 
     u32 local_memory_size{};
@@ -236,11 +291,26 @@ public:
     FileEnvironment& operator=(const FileEnvironment&) = delete;
     FileEnvironment(const FileEnvironment&) = delete;
 
-    void Deserialize(std::ifstream& file);
+    /// Reads one environment of a pipeline cache record. `end`: the file's end; a count or size
+    /// that can't fit in the bytes left throws std::ios_base::failure (a damaged record).
+    void Deserialize(std::ifstream& file, std::streamoff end);
 
     [[nodiscard]] u64 ReadInstruction(u32 address) override;
 
     [[nodiscard]] u32 TranslateProgramAddress(u32 address) const override;
+
+    [[nodiscard]] bool IsNativeProgram() const override;
+
+    [[nodiscard]] bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
+
+    [[nodiscard]] bool HasNativeInstructions() const override;
+
+    [[nodiscard]] bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset,
+                                                          u32 indirect) override;
+
+    [[nodiscard]] std::vector<std::pair<u32, u32>> NullStoragePointerSlots() const override;
+
+    [[nodiscard]] std::vector<u64> MappedStoragePointerKeys() const override;
 
     [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
 
@@ -274,6 +344,7 @@ private:
     ::Common::unordered_map<u32, Shader::TextureType> texture_types;
     ::Common::unordered_map<u32, Shader::TexturePixelFormat> texture_pixel_formats;
     ::Common::unordered_map<u64, u32> cbuf_values;
+    ::Common::unordered_map<u64, u8> storage_pointer_types;
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
     std::array<u32, 3> workgroup_size{};
     u32 local_memory_size{};
@@ -295,8 +366,29 @@ void SerializePipeline(const Key& key, const Envs& envs, const std::filesystem::
     SerializePipeline(std::span(reinterpret_cast<const char*>(&key), sizeof(key)), std::span(envs.data(), envs.size()), filename, cache_version);
 }
 
-void LoadPipelines(std::stop_token stop_loading, const std::filesystem::path& filename, u32 expected_cache_version,
+/// A pipeline cache file is kept when its version lies in [oldest, current]: `oldest` is the
+/// first version that wrote records a build of `current` reads and uses as it would its own
+/// (the caller's rule for raising it is at its version constants). A file of an older or of
+/// a newer version is deleted. LoadPipelines stamps a kept file with `current`, so the header
+/// is the newest version that loaded (and may have appended to) the file.
+[[nodiscard]] constexpr bool IsPipelineCacheVersionKept(u32 file_version, u32 oldest_cache_version,
+                                                        u32 cache_version) noexcept {
+    return file_version >= oldest_cache_version && file_version <= cache_version;
+}
+
+/// The file starts with a complete pipeline cache header (magic number, version) of a version
+/// LoadPipelines keeps.
+[[nodiscard]] bool IsPipelineCacheHeader(const std::filesystem::path& filename,
+                                         u32 oldest_cache_version, u32 cache_version);
+
+/// Loads the records of a pipeline cache file. A file whose version is not kept
+/// (IsPipelineCacheVersionKept) is deleted; the records of an older kept one are loaded like
+/// the build's own. `unusable_file_left` is set when a file that is not kept could not be
+/// deleted: the caller must not append records to it.
+void LoadPipelines(std::stop_token stop_loading, const std::filesystem::path& filename,
+                   u32 oldest_cache_version, u32 expected_cache_version,
     Common::UniqueFunction<void, std::ifstream&, FileEnvironment> load_compute,
-    Common::UniqueFunction<void, std::ifstream&, std::vector<FileEnvironment>> load_graphics);
+    Common::UniqueFunction<void, std::ifstream&, std::vector<FileEnvironment>> load_graphics,
+    bool* unusable_file_left = nullptr);
 
 } // namespace VideoCommon

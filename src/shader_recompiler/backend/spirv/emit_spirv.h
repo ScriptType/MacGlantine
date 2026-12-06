@@ -32,6 +32,12 @@ struct RenderAreaLayout {
 constexpr u32 RESCALING_LAYOUT_WORDS_OFFSET = offsetof(RescalingLayout, rescaling_textures);
 constexpr u32 RESCALING_LAYOUT_DOWN_FACTOR_OFFSET = offsetof(RescalingLayout, down_factor);
 constexpr u32 RENDERAREA_LAYOUT_OFFSET = offsetof(RenderAreaLayout, render_area);
+/// Storage buffer host bases (Profile::storage_base_slots): one u32 push constant word each,
+/// after both layouts above, numbered across the stages of a pipeline (Info::storage_bases_first).
+constexpr u32 STORAGE_BASES_OFFSET = 48;
+/// At most this many (256 push constant bytes).
+constexpr u32 MAX_STORAGE_BASES = (256 - STORAGE_BASES_OFFSET) / 4;
+static_assert(STORAGE_BASES_OFFSET >= sizeof(RescalingLayout) + sizeof(RenderAreaLayout));
 
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
 [[nodiscard]] inline std::vector<u32> EmitSPIRV(const Profile& profile, IR::Program& program) {

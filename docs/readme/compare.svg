@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="690" viewBox="0 0 1200 690" role="img" aria-labelledby="title desc">
+<title id="title">MacGlantine and Lichii on the same Mac</title>
+<desc id="desc">Paired bars for MacGlantine and its upstream Lichii, measured on an Apple M5 Max. MacGlantine first in each pair. Mario Kart World, title flyover, cold: 13% against 50% late frames, 84 against 50 fps uncapped; Mario Kart World, title flyover, warm: 12% against 58% late frames, 72 against 47 fps uncapped; Ocarina of Time, camera turn, cold: 1.4% against 13% late frames, 120 against 49 fps uncapped; Ocarina of Time, camera turn, warm: 0.2% against 3.8% late frames, 130 against 62 fps uncapped.</desc>
+<defs>
+<linearGradient id="field" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A2724"/><stop offset="1" stop-color="#141211"/></linearGradient>
+<linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="0" y1="180" x2="0" y2="860"><stop offset="0" stop-color="#F7F2E8"/><stop offset="1" stop-color="#DCD4C5"/></linearGradient>
+</defs>
+<rect width="1200" height="690" rx="26" fill="url(#field)"/>
+<text x="56" y="70" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="600" fill="#EDE6DA" text-anchor="start">MacGlantine and Lichii on the same Mac</text>
+<text x="56" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#A8A095" text-anchor="start">Two scenes, each with an empty shader cache (cold) and a filled one (warm).</text>
+<rect x="56" y="134" width="22" height="14" rx="3" fill="#EDE6DA"/>
+<text x="88" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start">MacGlantine</text>
+<rect x="236" y="134" width="22" height="14" rx="3" fill="#8C8377"/>
+<text x="268" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start">Lichii (upstream)</text>
+<text x="322" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="22" font-weight="600" fill="#EDE6DA" text-anchor="start">Late frames at 60 fps</text>
+<text x="322" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">lower is better</text>
+<text x="792" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="22" font-weight="600" fill="#EDE6DA" text-anchor="start">Uncapped frame rate</text>
+<text x="792" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">higher is better</text>
+<path d="M322 252V596" stroke="#EDE6DA" stroke-opacity="0.14" stroke-width="1"/>
+<path d="M792 252V596" stroke="#EDE6DA" stroke-opacity="0.14" stroke-width="1"/>
+<path d="M916.3 252V596" stroke="#EDE6DA" stroke-opacity="0.14" stroke-width="1"/>
+<text x="916.3" y="618" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="middle">60 fps</text>
+<text x="56" y="282" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="500" fill="#EDE6DA" text-anchor="start">Mario Kart World</text>
+<text x="56" y="308" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">title flyover, cold</text>
+<path d="M322 266h57.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-57.3z" fill="#EDE6DA"/>
+<text x="393.3" y="281" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">13%</text>
+<path d="M792 266h169.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-169.4z" fill="#EDE6DA"/>
+<text x="975.4" y="281" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">84</text>
+<path d="M322 290h235.8a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-235.8z" fill="#8C8377"/>
+<text x="571.8" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">50%</text>
+<path d="M792 290h99.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-99.0z" fill="#8C8377"/>
+<text x="905.0" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">50</text>
+<path d="M56 334H1144" stroke="#EDE6DA" stroke-opacity="0.14" stroke-width="1"/>
+<text x="56" y="370" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="500" fill="#EDE6DA" text-anchor="start">Mario Kart World</text>
+<text x="56" y="396" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">title flyover, warm</text>
+<path d="M322 354h53.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-53.4z" fill="#EDE6DA"/>
+<text x="389.4" y="369" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">12%</text>
+<path d="M792 354h145.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-145.1z" fill="#EDE6DA"/>
+<text x="951.1" y="369" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">72</text>
+<path d="M322 378h276.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-276.0z" fill="#8C8377"/>
+<text x="612.0" y="393" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">58%</text>
+<path d="M792 378h93.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-93.4z" fill="#8C8377"/>
+<text x="899.4" y="393" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">47</text>
+<path d="M56 422H1144" stroke="#EDE6DA" stroke-opacity="0.14" stroke-width="1"/>
+<text x="56" y="458" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="500" fill="#EDE6DA" text-anchor="start">Ocarina of Time</text>
+<text x="56" y="484" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">camera turn, cold</text>
+<path d="M322 442h3.5a3.4558333333333335 3.4558333333333335 0 0 1 3.4558333333333335 3.4558333333333335v11.088333333333333a3.4558333333333335 3.4558333333333335 0 0 1 -3.4558333333333335 3.4558333333333335h-3.5z" fill="#EDE6DA"/>
+<text x="338.9" y="457" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">1.4%</text>
+<path d="M792 442h243.9a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-243.9z" fill="#EDE6DA"/>
+<text x="1050.0" y="457" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">120</text>
+<path d="M322 466h60.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-60.0z" fill="#8C8377"/>
+<text x="396.0" y="481" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">13%</text>
+<path d="M792 466h97.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-97.1z" fill="#8C8377"/>
+<text x="903.1" y="481" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">49</text>
+<path d="M56 510H1144" stroke="#EDE6DA" stroke-opacity="0.14" stroke-width="1"/>
+<text x="56" y="546" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="21" font-weight="500" fill="#EDE6DA" text-anchor="start">Ocarina of Time</text>
+<text x="56" y="572" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">camera turn, warm</text>
+<path d="M322 530h1.0a1.0 1.0 0 0 1 1.0 1.0v16.0a1.0 1.0 0 0 1 -1.0 1.0h-1.0z" fill="#EDE6DA"/>
+<text x="334.0" y="545" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">0.2%</text>
+<path d="M792 530h265.7a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-265.7z" fill="#EDE6DA"/>
+<text x="1071.7" y="545" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">130</text>
+<path d="M322 554h14.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-14.1z" fill="#8C8377"/>
+<text x="350.1" y="569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">3.8%</text>
+<path d="M792 554h125.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-125.3z" fill="#8C8377"/>
+<text x="931.3" y="569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="400" fill="#EDE6DA" text-anchor="start" font-variant-numeric="tabular-nums">62</text>
+<text x="56" y="658" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">Apple M5 Max, 64 GB, macOS 27.0.1. 1× internal resolution (native), docked, both apps. Each at its fastest settings.</text>
+<text x="56" y="684" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="400" fill="#A8A095" text-anchor="start">One or two runs per bar, shown as their mean. Every run is in docs/benchmark.</text>
+</svg>

@@ -15,8 +15,10 @@
 #include "common/logging.h"
 #include "common/assert.h"
 #include "common/thread.h"
+#include "common/nx2_frame_timeline.h"
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <pthread/qos.h>
 #elif defined(__HAIKU__)
 #include <kernel/OS.h>
 #elif defined(_WIN32)
@@ -484,6 +486,20 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
         return;
     }
     RememberCurrentThreadNice(tid, nice_value);
+#elif defined(__APPLE__)
+    // QoS, not pthread_setschedparam: that opts the thread out of QoS, and QoS is what places
+    // threads on P- or E-cores.
+    const qos_class_t qos = [&] {
+        switch (new_priority) {
+        case ThreadPriority::Low: return QOS_CLASS_UTILITY;
+        case ThreadPriority::Normal: return QOS_CLASS_DEFAULT;
+        case ThreadPriority::High: return QOS_CLASS_USER_INITIATED;
+        case ThreadPriority::VeryHigh:
+        case ThreadPriority::Critical: return QOS_CLASS_USER_INTERACTIVE;
+        default: return QOS_CLASS_DEFAULT;
+        }
+    }();
+    pthread_set_qos_class_self_np(qos, 0);
 #elif defined(__linux__)
     const int nice_value = NiceValueForPriority(new_priority);
     if (setpriority(PRIO_PROCESS, 0, nice_value) != 0) {
@@ -512,6 +528,7 @@ void SetCurrentThreadName(const char* name) {
         ; // No-op
 #elif  defined(__APPLE__)
     pthread_setname_np(name);
+    Common::FrameTimeline::NameHostThread(name);
 #elif defined(__HAIKU__)
     rename_thread(find_thread(NULL), name);
 #elif defined(__Bitrig__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
@@ -546,6 +563,8 @@ void SetCurrentThreadToPerformanceCores() {
         return;
     }
     SetCurrentThreadCoreGroup(CoreGroup::Performance);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 }
 

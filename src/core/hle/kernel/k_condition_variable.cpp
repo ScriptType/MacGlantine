@@ -4,9 +4,12 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <boost/container/small_vector.hpp>
+
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_condition_variable.h"
+#include "core/hle/kernel/k_nx2_wait_spin.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_scoped_scheduler_lock_and_sleep.h"
@@ -155,6 +158,18 @@ Result KConditionVariable::SignalToAddress(KernelCore& kernel, KProcessAddress a
 
 Result KConditionVariable::WaitForAddress(KernelCore& kernel, Handle handle, KProcessAddress addr, u32 value) {
     KThread* cur_thread = GetCurrentThreadPointer(kernel);
+
+    // The pre-wait spin (Nx2WaitSpin, 8 us) before a mutex wait. The spinner is no registered
+    // waiter, so the owner's unlock writes 0 or the next owner's tag; a tag that is no longer the
+    // handle with the wait mask returns success below, and the caller retries the lock in userland.
+    static const u64 lock_spin = Nx2WaitSpin::WindowTicks();
+    const u32 wait_tag = handle | Svc::HandleWaitMask;
+    R_SUCCEED_IF(Nx2WaitSpin::Spin(kernel, cur_thread, cur_thread->m_nx2_lock_spin, lock_spin,
+                                   VideoCommon::Nx2Perf::Counter::LockSpinHit,
+                                   GetInteger(addr), false, [wait_tag](s64 tag) {
+                                       return static_cast<u32>(tag) == wait_tag;
+                                   }));
+
     ThreadQueueImplForKConditionVariableWaitForAddress wait_queue(kernel);
 
     // Wait for the address.
@@ -195,7 +210,7 @@ Result KConditionVariable::WaitForAddress(KernelCore& kernel, Handle handle, KPr
     R_RETURN(cur_thread->GetWaitResult());
 }
 
-void KConditionVariable::SignalImpl(KernelCore& kernel, KThread* thread) {
+KThread* KConditionVariable::SignalImpl(KernelCore& kernel, KThread* thread) {
     // Check pre-conditions.
     ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
 
@@ -228,9 +243,10 @@ void KConditionVariable::SignalImpl(KernelCore& kernel, KThread* thread) {
                 .ReleasePointerUnsafe();
 
             if (owner_thread) {
-                // Add the thread as a waiter on the owner.
+                // Add the thread as a waiter on the owner. Its reference is closed by the caller
+                // once the scheduler lock is released (as Atmosphere's Signal does).
                 owner_thread->AddWaiter(kernel, thread);
-                owner_thread->Close(kernel);
+                return owner_thread;
             } else {
                 // The lock was tagged with a thread that doesn't exist.
                 thread->EndWait(kernel, ResultInvalidState);
@@ -240,10 +256,14 @@ void KConditionVariable::SignalImpl(KernelCore& kernel, KThread* thread) {
         // If the address wasn't accessible, note so.
         thread->EndWait(kernel, ResultInvalidCurrentMemory);
     }
+    return nullptr;
 }
 
 void KConditionVariable::Signal(u64 cv_key, s32 count) {
-    // Perform signaling.
+    // Perform signaling. Owner thread references SignalImpl opened are closed after the
+    // scheduler lock: a last reference destroys the thread, and that takes KLightLocks, whose
+    // contended wait cannot block under the (nested) scheduler lock.
+    boost::container::small_vector<KThread*, 64> to_close;
     s32 num_waiters{};
     {
         KScopedSchedulerLock sl(m_system.Kernel());
@@ -255,7 +275,9 @@ void KConditionVariable::Signal(u64 cv_key, s32 count) {
             it = m_tree.erase(it);
             target_thread->ClearConditionVariable();
 
-            this->SignalImpl(m_system.Kernel(), target_thread);
+            if (KThread* const owner = this->SignalImpl(m_system.Kernel(), target_thread)) {
+                to_close.push_back(owner);
+            }
 
             ++num_waiters;
         }
@@ -265,6 +287,9 @@ void KConditionVariable::Signal(u64 cv_key, s32 count) {
             constexpr u32 HasNoWaiterFlag = 0;
             WriteToUser(m_system.Kernel(), cv_key, HasNoWaiterFlag);
         }
+    }
+    for (KThread* const owner : to_close) {
+        owner->Close(m_system.Kernel());
     }
 }
 

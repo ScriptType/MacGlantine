@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 
 #include <glad/glad.h>
 
@@ -134,13 +135,14 @@ RendererOpenGL::RendererOpenGL(Core::Frontend::EmuWindow& emu_window_,
 
 RendererOpenGL::~RendererOpenGL() = default;
 
-void RendererOpenGL::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+void RendererOpenGL::Composite(std::span<const Tegra::FramebufferConfig> framebuffers,
+                               const VideoCore::FrameCapture* capture) {
     if (framebuffers.empty()) {
         return;
     }
 
     RenderAppletCaptureLayer(framebuffers);
-    RenderScreenshot(framebuffers);
+    RenderScreenshot(framebuffers, capture);
 
     state_tracker.BindFramebuffer(0);
     blit_screen->DrawScreen(framebuffers, emu_window.GetFramebufferLayout(), false);
@@ -194,7 +196,14 @@ void RendererOpenGL::RenderToBuffer(std::span<const Tegra::FramebufferConfig> fr
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw_fb);
 }
 
-void RendererOpenGL::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {
+void RendererOpenGL::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers,
+                                      const VideoCore::FrameCapture* capture) {
+    if (capture != nullptr) {
+        const auto layers = Tegra::FilterLayerStack(
+            framebuffers, Service::Nvnflinger::LayerStackId::Default, screenshot_layer_scratch);
+        RenderToBuffer(layers, capture->layout, capture->bits);
+        std::thread{capture->callback, true}.detach();
+    }
     if (!renderer_settings.screenshot_requested) {
         return;
     }

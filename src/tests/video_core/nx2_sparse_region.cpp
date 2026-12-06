@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <map>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -67,4 +68,30 @@ TEST_CASE("Nx2 sparse backing rejects pending indices outside a replacement", "[
     CHECK_FALSE(replacement.IsPending(*pending));
     CHECK_FALSE(replacement.FinishBacking(*pending, true));
     CHECK(replacement.blocks[0] == Nx2SparseRegion::Block::Empty);
+}
+
+TEST_CASE("A sparse region the game maps tiles into gives its blocks back and takes no more",
+          "[nx2_mapping]") {
+    constexpr u64 Page = 0x1000;
+    Nx2SparseRegion region{3 * Nx2SparseRegion::BlockSize + 0x3000, 1};
+    const auto first = region.BeginBacking(0);
+    const auto in_flight = region.BeginBacking(2);
+    REQUIRE(first);
+    REQUIRE(in_flight);
+    REQUIRE(region.FinishBacking(*first, true));
+    // 216 starts mapping tiles: the backed block goes back, the backing in flight is stale.
+    CHECK(region.StartTiles(Page) == std::vector<u64>{0});
+    CHECK(region.tiles);
+    CHECK_FALSE(region.IsPending(*in_flight));
+    CHECK_FALSE(region.FinishBacking(*in_flight, true));
+    CHECK_FALSE(region.BeginBacking(0));
+    CHECK_FALSE(region.BeginBacking(1));
+    CHECK(region.tile_pages.size() == 3 * Nx2SparseRegion::BlockSize / Page + 3);
+    // Tiles are counted page by page, each page once.
+    CHECK(region.MarkTiles(0x2000, 0x3000, true, Page) == 3);
+    CHECK(region.MarkTiles(0x3000, 0x3000, true, Page) == 1);
+    CHECK(region.MarkTiles(0x2000, 0x1000, false, Page) == 1);
+    CHECK(region.MarkTiles(0x2000, 0x1000, false, Page) == 0);
+    // Past the region's end: only the pages it has.
+    CHECK(region.MarkTiles(3 * Nx2SparseRegion::BlockSize + 0x2000, 0x4000, true, Page) == 1);
 }

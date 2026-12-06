@@ -49,8 +49,6 @@ struct ShaderTranslationKey {
 
     /// Vertex attribute types as the vertex shader sees them (not their formats or bindings).
     std::array<Shader::AttributeType, Maxwell::NumVertexAttributes> generic_input_types;
-    /// Render target output types; only MoltenVK needs them, Float elsewhere.
-    std::array<Shader::AttributeType, Maxwell::NumRenderTargets> color_output_types;
 
     /// The topology as the shaders see it: its class, and the output of a generated layer
     /// passthrough geometry stage.
@@ -76,8 +74,10 @@ struct ShaderTranslationKey {
     bool y_negate;
     bool tess_clockwise;
     bool dual_source_blend;
+    /// EDEN_NX2_FRAG_DEPTH_D24: the fragment stage rounds FragDepth to the D24 grid.
+    bool quantize_frag_depth_d24;
     /// Always zero: makes the padding explicit, so the key can be compared and hashed as bytes.
-    std::array<u8, 2> zero_padding;
+    std::array<u8, 1> zero_padding;
 
     bool operator==(const ShaderTranslationKey& rhs) const noexcept;
 };
@@ -99,6 +99,10 @@ public:
         ViewportTransformState,
         ReplaceConstBuffer,
         HasHLEMacroState,
+        StoragePointer,
+        /// IsCbufIndirectStorageBufferPointer: arg0 packs the index (low 8 bits) and the table
+        /// offset (bits 8-29), arg1 is the constant buffer offset.
+        StoragePointerTable,
     };
     /// GetReplaceConstBuffer's answer when there is no replacement.
     static constexpr u32 NoReplacement = ~0U;
@@ -127,6 +131,8 @@ private:
     struct Properties {
         std::array<u32, sizeof(Shader::ProgramHeader) / sizeof(u32)> sph;
         std::array<u32, 8> gp_passthrough_mask; ///< Geometry programs only.
+        std::array<u32, 3> mesh_registers; ///< Task and mesh programs only.
+        std::array<u32, sizeof(Shader::ProgramHeader) / sizeof(u32)> mesh_primitive_header;
         std::array<u32, 3> workgroup_size;
         Shader::Stage stage;
         u32 start_address;
@@ -134,6 +140,8 @@ private:
         u32 local_memory_size;
         u32 shared_memory_size;
         bool is_proprietary_driver;
+        bool is_native_program;
+        bool has_native_instructions;
 
         bool operator==(const Properties&) const = default;
     };
@@ -159,6 +167,10 @@ public:
 
     u64 ReadInstruction(u32 address) override;
     u32 TranslateProgramAddress(u32 address) const override;
+    bool IsNativeProgram() const override;
+    bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
+    bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) override;
+    bool HasNativeInstructions() const override;
     u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
     Shader::TextureType ReadTextureType(u32 raw_handle) override;
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32 raw_handle) override;
@@ -189,6 +201,8 @@ struct ReusableShaders {
     std::array<Shader::Info, Maxwell::MaxShaderStage> infos;
     /// What translation asked each program's environment, in the order the environments come.
     boost::container::static_vector<TranslationReads, Maxwell::MaxShaderProgram> reads;
+    /// Words of each stage's SPIR-V (0 for stages without a module).
+    std::array<u32, Maxwell::MaxShaderStage> spirv_words{};
 
     /// The stage infos as GraphicsPipeline takes them: null for stages without a module.
     [[nodiscard]] std::array<const Shader::Info*, Maxwell::MaxShaderStage> InfoPointers() const;

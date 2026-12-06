@@ -63,6 +63,15 @@ public:
     ~State();
 
     void SetNativePartialTransfers(bool enabled) { native_partial = enabled; }
+    /// Native partial transfers: keep the words of last calls until FlushPartial (macros emit
+    /// one word per call; the engine flushes before anything can observe them).
+    void SetDeferPartial(bool defer) { defer_partial = defer; }
+    /// Writes the native partial transfer's words not written yet.
+    void FlushPartial();
+    [[nodiscard]] bool HasPartial() const {
+        return defer_partial && native_partial && is_linear && regs.line_count == 1 &&
+               write_offset != flushed_offset;
+    }
     void ProcessExec(bool is_linear_);
     void ProcessData(u32 data, bool is_last_call);
     void ProcessData(const u32* data, size_t num_data);
@@ -78,10 +87,19 @@ public:
         return copy_size;
     }
 
+    /// The bytes from regs.dest.Address() WriteBlockLinear writes back (all of them).
+    static std::size_t BlockLinearSize(const Registers& regs);
+
+    /// Writes `read_buffer` as the block-linear upload `regs` describe into guest memory.
+    static void WriteBlockLinear(MemoryManager& memory_manager, const Registers& regs,
+                                 std::span<const u8> read_buffer,
+                                 Common::ScratchBuffer<u8>& tmp_buffer);
+
 private:
     void ProcessData(std::span<const u8> read_buffer);
 
     bool native_partial{};
+    bool defer_partial{};
     u32 flushed_offset{};
     u32 write_offset = 0;
     u32 copy_size = 0;

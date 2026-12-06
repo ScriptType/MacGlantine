@@ -55,6 +55,12 @@ public:
     virtual size_t WriteCounter(VAddr address, bool has_timestamp, u32 value,
                                 std::optional<u32> subreport = std::nullopt) = 0;
 
+    /// A counter epoch is open: host queries accumulate into a value the guest has not
+    /// necessarily reported yet, which ResetCounter would drop.
+    virtual bool HasActiveCounter() const {
+        return false;
+    }
+
     virtual bool HasUnsyncedQueries() const {
         return false;
     }
@@ -64,6 +70,20 @@ public:
     }
 
     virtual void PopUnsyncedQueries() {
+        /* Do Nothing */
+    }
+
+    /// CounterReport queued the operation that writes the report of `query_id` (adding the
+    /// amend value to it): the newest operation of the fence timeline.
+    virtual void NoteReportQueued([[maybe_unused]] size_t query_id) {
+        /* Do Nothing */
+    }
+
+    /// `count` samples the host did not count (a draw async shader building dropped): every
+    /// later report until the guest's reset includes them (QueryBase::phantom; at most `count`
+    /// per epoch, or with `additive` `count` more for each call).
+    virtual void AddPhantomSamples([[maybe_unused]] u64 count,
+                                   [[maybe_unused]] bool additive) {
         /* Do Nothing */
     }
 
@@ -110,6 +130,9 @@ public:
 
 protected:
     virtual QueryType* GetQuery(size_t query_id) override {
+        // Also called from vCPU threads (QueryCacheBase::IsRegionGpuModified on read faults)
+        // while the GPU thread may append: see slots_mutex.
+        std::scoped_lock lk(slots_mutex);
         if (query_id < slot_queries.size()) {
             return &slot_queries[query_id];
         }
@@ -130,6 +153,7 @@ protected:
             new (&slot_queries[new_id]) QueryType(std::forward<Args>(args)...);
             return new_id;
         }
+        std::scoped_lock slots_lk(slots_mutex);
         size_t new_id = slot_queries.size();
         slot_queries.emplace_back(std::forward<Args>(args)...);
         return new_id;
@@ -145,6 +169,9 @@ protected:
     }
 
     std::mutex guard;
+    /// Guards slot_queries' structure (its block map) between the GPU thread's appends and lookups
+    /// from other threads. Elements are stable. A leaf lock: nothing is locked while it is held.
+    std::mutex slots_mutex;
     std::deque<QueryType> slot_queries;
     std::deque<size_t> old_queries;
 };

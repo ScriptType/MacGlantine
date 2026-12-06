@@ -69,7 +69,7 @@ enum class FatalType : u32 {
 static void GenerateErrorReport(Core::System& system, Result error_code, const FatalInfo& info) {
     const auto title_id = system.GetApplicationProcessProgramID();
     std::string crash_report = fmt::format(
-        "Eden {}-{} crash report\n"
+        "MacGlantine {}-{} crash report\n"
         "Title ID:                        {:016x}\n"
         "Result:                          {:#x} ({:04}-{:04d})\n"
         "Set flags:                       {:#16X}\n"
@@ -119,6 +119,9 @@ static void ThrowFatalError(Core::System& system, Result error_code, FatalType f
         GenerateErrorReport(system, error_code, info);
         [[fallthrough]];
     case FatalType::ErrorScreen:
+        system.NotifyGuestError(fmt::format("The game reported a fatal error ({:04}-{:04}).",
+                                            2000 + static_cast<u32>(error_code.GetModule()),
+                                            error_code.GetDescription()));
         // Since we have no fatal:u error screen. We should just kill execution instead
         ASSERT(false);
         break;

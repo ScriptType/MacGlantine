@@ -6,6 +6,9 @@
 
 #include "core/hle/service/audio/hardware_opus_decoder.h"
 #include "core/hle/service/audio/hardware_opus_decoder_manager.h"
+#include "core/hle/service/audio/hardware_audio_codec.h"
+#include "core/hle/service/audio/errors.h"
+#include "core/hle/service/audio/nx2_sysmix.h"
 #include "core/hle/service/cmif_serialization.h"
 
 namespace Service::Audio {
@@ -13,7 +16,8 @@ namespace Service::Audio {
 using namespace AudioCore::OpusDecoder;
 
 IHardwareOpusDecoderManager::IHardwareOpusDecoderManager(Core::System& system_)
-    : ServiceFramework{system_, "hwopus"}, system{system_}, impl{system} {
+    : ServiceFramework{system_, "hwopus"}, system{system_}, impl{system},
+      codec_tags{Nx2SysmixEnabled() ? std::make_shared<HardwareAudioCodecTags>() : nullptr} {
     // clang-format off
     static const FunctionInfo functions[] = {
         {0, D<&IHardwareOpusDecoderManager::OpenHardwareOpusDecoder>, "OpenHardwareOpusDecoder"},
@@ -29,9 +33,34 @@ IHardwareOpusDecoderManager::IHardwareOpusDecoderManager(Core::System& system_)
     };
     // clang-format on
     RegisterHandlers(functions);
+    if (Nx2SysmixEnabled()) {
+        // The Switch 2 hardware audio codec, with the rest of the Switch 2 audio stack
+        // (EDEN_NX2_SYSMIX); off, 100 is unhandled as before.
+        static const FunctionInfo codec_functions[] = {
+            {100, &IHardwareOpusDecoderManager::GetClientSessionRequest, "GetClientSession"},
+        };
+        RegisterHandlers(codec_functions);
+    }
 }
 
 IHardwareOpusDecoderManager::~IHardwareOpusDecoderManager() = default;
+
+void IHardwareOpusDecoderManager::GetClientSessionRequest(HLERequestContext& ctx) {
+    if (!GuardHardwareAudioCodecRequest(ctx, {0, 0, Hwacod::InputBuffer::None})) {
+        return;
+    }
+    try {
+        CmifReplyWrap<true, &IHardwareOpusDecoderManager::GetClientSession>(ctx);
+    } catch (const std::bad_alloc&) {
+        IPC::ResponseBuilder reply{ctx, 2};
+        reply.Push(ResultLibOpusAllocFail);
+    }
+}
+
+Result IHardwareOpusDecoderManager::GetClientSession(Out<SharedPointer<IClientSession>> out_client) {
+    *out_client = std::make_shared<IClientSession>(system, codec_tags);
+    R_SUCCEED();
+}
 
 Result IHardwareOpusDecoderManager::OpenHardwareOpusDecoder(
     Out<SharedPointer<IHardwareOpusDecoder>> out_decoder, OpusParameters params, u32 tmem_size,

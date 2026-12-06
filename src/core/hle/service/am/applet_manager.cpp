@@ -231,6 +231,20 @@ void PushInShowSoftwareKeyboard(Core::System& system, AppletStorageChannel& chan
 AppletManager::AppletManager(Core::System& system) : m_system(system) {}
 AppletManager::~AppletManager() = default;
 
+bool AppletManager::Started() {
+    std::unique_lock lk{m_lock, std::try_to_lock};
+    return lk.owns_lock() && m_window_system != nullptr && m_pending_process == nullptr;
+}
+
+bool AppletManager::EndSession() {
+    std::unique_lock lk{m_lock, std::try_to_lock};
+    if (!lk.owns_lock() || m_window_system != nullptr) {
+        return false;
+    }
+    m_pending_process.reset();
+    return true;
+}
+
 void AppletManager::CreateAndInsertByFrontendAppletParameters(
     std::unique_ptr<Process> process, const FrontendAppletParameters& params) {
     {

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -43,16 +44,45 @@ public:
         return KnownGpuTick() >= tick;
     }
 
-    /// Advance to the logical tick and return the old one
-    [[nodiscard]] u64 NextTick() noexcept {
-        return current_tick.fetch_add(1, std::memory_order_release);
+    /// Advance to the logical tick and return the old one (wakes WaitSubmit's sleepers)
+    [[nodiscard]] u64 NextTick() noexcept;
+
+    /// A tick wait's sleep between its looks while its tick is not submitted: until the current
+    /// tick is no longer `seen` or `timeout` passed. With a timeline semaphore an address wait on
+    /// current_tick that NextTick wakes, else a plain sleep of `timeout`.
+    /// Returns at once when the current tick moved past `seen` already.
+    void WaitSubmit(u64 seen, std::chrono::nanoseconds timeout);
+
+    /// The GPU progress generation (GpuGeneration then the waiter's looks, then WaitGpu): raised
+    /// by every Refresh that raises the GPU tick and by WakeGpuWaiters.
+    [[nodiscard]] u32 GpuGeneration() const noexcept {
+        return gpu_generation.load(std::memory_order_seq_cst);
     }
+
+    /// The same for a submitted tick's completion: until the GPU progress generation is no
+    /// longer `seen` (taken before the caller's looks) or `timeout` passed: an address wait on
+    /// the generation, which the pump thread's Refresh (and every Refresh that raises the GPU
+    /// tick) and WakeGpuWaiters raise (without a timeline semaphore a plain sleep).
+    void WaitGpu(u32 seen, std::chrono::nanoseconds timeout);
+    void WaitGpu(u32 seen, std::chrono::steady_clock::time_point deadline);
+
+    /// Raises the GPU progress generation, waking WaitGpu's sleepers (they look again): a
+    /// releaser has new work that does not wait for a completion. Call after making it visible.
+    void WakeGpuWaiters();
 
     /// Refresh the known GPU tick
     void Refresh();
 
     /// Waits for a tick to be hit on the GPU
     void Wait(u64 tick);
+
+    /// Waits for the GPU to reach `tick` on the timeline semaphore itself, not counted as a
+    /// semaphore wait, until `deadline` (false). MME DMA reads of report values (diagnostics
+    /// split the wait at the GPU's completion).
+    /// `pumped` (the bounded guest read only, RasterizerVulkan::WaitReadTick): wait on the
+    /// pump's progress generation to the exact deadline instead.
+    bool WaitGpuTick(u64 tick, std::chrono::steady_clock::time_point deadline,
+                     bool pumped = false);
 
     /// Submits the device graphics queue, updating the tick as necessary
     VkResult SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
@@ -68,6 +98,11 @@ private:
 
     void WaitThread(std::stop_token token);
 
+    /// P1 wake: follows the timeline's completions, blocked on the next tick: refreshes gpu_tick
+    /// at each one (which wakes WaitGpu's sleepers); EDEN_NX2_WAKE_STAMPS: stamps them
+    /// (Nx2Perf::complete_stamps).
+    void PumpThread(std::stop_token token);
+
     vk::Fence GetFreeFence();
 
 private:
@@ -75,13 +110,18 @@ private:
     vk::Semaphore semaphore;          ///< Timeline semaphore.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
+    std::atomic<u32> submit_sleepers{}; ///< WaitSubmit address waiters (NextTick wakes them).
+    std::atomic<u32> gpu_generation{};  ///< GpuGeneration (WaitGpu's address word).
+    std::atomic<u32> gpu_sleepers{};    ///< WaitGpu address waiters (WakeGpuWaiters wakes them).
     std::mutex wait_mutex;
     std::mutex free_mutex;
     std::condition_variable_any wait_cv;
     std::queue<Waitable> wait_queue;  ///< Queue for the fences to be waited on by the wait thread.
     std::deque<vk::Fence> free_queue; ///< Holds available fences for submission.
     std::jthread debug_thread;        ///< Debug thread to workaround validation layer bugs.
+    std::jthread timeline_thread;     ///< EDEN_NX2_FRAME_TIMELINE tick completion stamps.
     std::jthread wait_thread;         ///< Helper thread that waits for submitted fences.
+    std::jthread pump_thread;         ///< PumpThread (last: joined before the rest goes).
 };
 
 } // namespace Vulkan

@@ -24,6 +24,10 @@
 
 namespace Kernel {
 
+/// LoadFromMetadata (not a Horizon result): direct guest memory is latched on for the emulator
+/// process and this application can't run on the hypervisor; it needs a restart.
+constexpr Result ResultDirectMemoryNeedsRestart{ErrorModule::Kernel, 1000};
+
 enum class DebugWatchpointType : u8 {
     None = 0,
     Read = 1 << 0,
@@ -490,7 +494,7 @@ public:
         R_RETURN(m_address_arbiter.SignalToAddress(address, signal_type, value, count));
     }
 
-    Result WaitAddressArbiter(uintptr_t address, Svc::ArbitrationType arb_type, s32 value, s64 timeout) {
+    Result WaitAddressArbiter(uintptr_t address, Svc::ArbitrationType arb_type, s64 value, s64 timeout) {
         R_RETURN(m_address_arbiter.WaitForAddress(address, arb_type, value, timeout));
     }
 
@@ -525,6 +529,9 @@ public:
     void LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress base_addr);
 
     void InitializeInterfaces(KernelCore& kernel);
+
+    /// InitializeInterfaces would run this process on the hypervisor (its VM attached).
+    bool CanRunOnHypervisor(KernelCore& kernel) const;
 
     Core::Memory::Memory& GetMemory() {
         return m_memory;

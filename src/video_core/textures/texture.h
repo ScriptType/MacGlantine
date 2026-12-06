@@ -10,6 +10,7 @@
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
+#include "video_core/nx2_upcensus.h"
 
 namespace Tegra::Texture {
 
@@ -165,6 +166,27 @@ static_assert(sizeof(TextureHandle) == 4, "TextureHandle has wrong size");
     }
 }
 
+/// EDEN_NX2_TEX_HEADER_OFFSET=1 (off by default): see TextureHeaderIndex.
+inline const bool nx2_header_byte_offsets = [] {
+    const char* const value = std::getenv("EDEN_NX2_TEX_HEADER_OFFSET");
+    return value != nullptr && value[0] == '1';
+}();
+
+/// Some Switch 2 bindless handles (upstream: Switch Sports' scenery, read from a uniform register)
+/// hold the texture header's byte offset in the pool, index * 32, where the handle normally has
+/// the index. With EDEN_NX2_TEX_HEADER_OFFSET it is read as an offset on Switch 2 (native
+/// tiling), when the plain index falls past the pool and the offset lands inside it, so handles
+/// that already resolve are left alone. Such handles are counted either way.
+[[nodiscard]] inline u32 TextureHeaderIndex(u32 index, u32 limit, bool switch2) {
+    if (switch2 && index > limit && index % 32 == 0 && index / 32 <= limit) {
+        Tegra::UpCensus::Add(Tegra::UpCensus::C::TexHeaderOffsetRemaps);
+        if (nx2_header_byte_offsets) {
+            return index / 32;
+        }
+    }
+    return index;
+}
+
 struct TICEntry {
     union {
         struct {
@@ -269,6 +291,20 @@ struct TICEntry {
 
     constexpr u32 BaseLayer() const {
         return layer_base_0_2 | layer_base_3_7 << 3 | layer_base_8_10 << 8;
+    }
+
+    /// Raw min_lod_clamp as an LOD: lowest LOD sampling may use, from the view's first level.
+    /// Unsigned 4.8 fixed point (TEXHEAD_BL_MIN_LOD_CLAMP; NVK writes image view minLod - base
+    /// level into it).
+    static float MinLodClamp(u32 raw) {
+        return static_cast<float>(raw) / 256.0f;
+    }
+
+    /// Raw mip_lod_bias as an LOD bias added to the sampler's: signed 5.8 fixed point
+    /// (TEXHEAD_BL_MIP_LOD_BIAS), the sampler's own encoding.
+    static float MipLodBias(u32 raw) {
+        static constexpr u32 mask = 1U << (13 - 1);
+        return static_cast<float>(static_cast<s32>((raw ^ mask) - mask)) / 256.0f;
     }
 
     constexpr bool IsBlockLinear() const {

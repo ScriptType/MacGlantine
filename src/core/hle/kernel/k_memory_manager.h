@@ -7,7 +7,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <tuple>
+#include <vector>
 
 #include "common/common_funcs.h"
 #include "core/hle/kernel/k_light_lock.h"
@@ -117,6 +121,18 @@ public:
             address += cur_pages * PageSize;
         }
     }
+
+    /// Direct guest memory: pages a guest unmap gave up
+    /// while GPU work over them is still in flight keep one more reference (Open, by the caller)
+    /// until GPU work up to `tick` is done; DrainDeferred closes the done ones (at allocator
+    /// entry, after an unmap, once more after an allocation failed, and every 10 ms from the
+    /// preemption event with `try_locks`: a busy pool's entry waits for the next drain, so the
+    /// timing thread never parks on a pool lock), its tick checks and closes outside the list's
+    /// leaf mutex. DrainDeferredAtShutdown closes the rest once the GPU is gone and logs the
+    /// session's totals (CRITICAL if any is left).
+    void DeferClose(KPhysicalAddress address, size_t num_pages, u64 tick);
+    void DrainDeferred(bool try_locks = false);
+    void DrainDeferredAtShutdown();
 
     size_t GetSize() {
         size_t total = 0;
@@ -362,6 +378,12 @@ private:
 
     Result AllocatePageGroupImpl(KPageGroup* out, size_t num_pages, Pool pool, Direction dir,
                                  bool unoptimized, bool random);
+    /// The allocators' bodies; the public ones drain held pages and retry once on failure.
+    KPhysicalAddress AllocateAndOpenContinuousOnce(size_t num_pages, size_t align_pages,
+                                                   u32 option);
+    Result AllocateAndOpenOnce(KPageGroup* out, size_t num_pages, u32 option, bool random);
+    Result AllocateForProcessOnce(KPageGroup* out, size_t num_pages, u32 option, u64 process_id,
+                                  u8 fill_pattern);
 
 private:
     template <typename T>
@@ -376,6 +398,29 @@ private:
     size_t m_num_managers{};
     PoolArray<u64> m_optimized_process_ids{};
     PoolArray<bool> m_has_optimized_process{};
+
+    struct DeferredClose {
+        KPhysicalAddress address;
+        size_t num_pages;
+        u64 tick;
+    };
+    std::mutex m_deferred_mutex; ///< A leaf: nothing is called under it
+    std::vector<DeferredClose> m_deferred;
+    std::atomic<u64> m_deferred_pages{}; ///< The empty fast path
+    std::atomic<u64> m_min_tick{};       ///< The list's oldest tick (under the mutex; a hint)
+    std::atomic<u32> m_draining{};       ///< Drains between their swap and their last close
+    std::atomic<u64> m_held_total_pages{};     ///< Over the session (the shutdown log)
+    std::atomic<u64> m_released_total_pages{}; ///< ...
+    /// An allocation failed: logged CRITICAL once while pages are held (they may be why).
+    void NoteAllocationFailure();
+    /// Close with every pool try-locked: false (nothing closed) when one is busy.
+    bool TryClose(KPhysicalAddress address, size_t num_pages);
+    /// Yields until no drain is between its swap and its last close, at most until `deadline`
+    /// (false: timed out).
+    bool WaitDraining(std::chrono::steady_clock::time_point deadline);
+    /// After an allocation failed: drains, waits out drains elsewhere (2 ms at most), drains
+    /// again; the caller retries once either way.
+    void ReclaimDeferred();
 };
 
 } // namespace Kernel

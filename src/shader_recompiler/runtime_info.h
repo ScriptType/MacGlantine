@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <bitset>
 #include <map>
 #include <optional>
 #include <vector>
@@ -85,10 +86,15 @@ struct TransformFeedbackVarying {
 struct RuntimeInfo {
     std::array<AttributeType, 32> generic_input_types{};
     VaryingState previous_stage_stores;
+    /// Fragment stage after a mesh program: generic inputs it writes per primitive.
+    std::bitset<32> per_primitive_generics{};
     std::map<IR::Attribute, IR::Attribute> previous_stage_legacy_stores_mapping;
 
     bool convert_depth_mode{};
     bool force_early_z{};
+    /// Fragment stage: the guest depth buffer is 24-bit UNORM but the host stores it as a float,
+    /// so FragDepth is rounded to the 24-bit values the guest would store.
+    bool quantize_frag_depth_d24{};
 
     TessPrimitive tess_primitive{};
     TessSpacing tess_spacing{};
@@ -108,9 +114,6 @@ struct RuntimeInfo {
     /// Transform feedback state for each varying
     std::array<TransformFeedbackVarying, 256> xfb_varyings{};
     u32 xfb_count{0};
-
-    /// Output types for each color attachment
-    std::array<AttributeType, 8> color_output_types{};
 
     /// Dual source blending
     bool dual_source_blend{};

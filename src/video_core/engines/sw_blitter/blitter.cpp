@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <vector>
 
+#include "common/logging.h"
 #include "common/scratch_buffer.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/engines/sw_blitter/converter.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/surface.h"
 #include "video_core/textures/decoders.h"
 
@@ -18,7 +21,7 @@ class MemoryManager;
 }
 
 using VideoCore::Surface::BytesPerBlock;
-using VideoCore::Surface::PixelFormatFromRenderTargetFormat;
+using VideoCore::Surface::TryPixelFormatFromRenderTargetFormat;
 
 namespace Tegra::Engines::Blitter {
 
@@ -158,8 +161,23 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
 
     const u32 dst_extent_x = config.dst_x1 - config.dst_x0;
     const u32 dst_extent_y = config.dst_y1 - config.dst_y0;
-    const auto src_bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));
-    const auto dst_bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(dst.format));
+    // The byte sizes below drive this copy's row arithmetic, the destination's its writes: a
+    // guessed four bytes per pixel for an undecodable format writes past the bounded spans. The
+    // copy is refused instead (counted; the first few formats logged).
+    const auto src_pixel_format = TryPixelFormatFromRenderTargetFormat(src.format);
+    const auto dst_pixel_format = TryPixelFormatFromRenderTargetFormat(dst.format);
+    if (!src_pixel_format || !dst_pixel_format) [[unlikely]] {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SwBlitRefused);
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_ERROR(HW_GPU, "Software blit refused: undecodable {} format {:#x}",
+                      src_pixel_format ? "destination" : "source",
+                      static_cast<u32>(src_pixel_format ? dst.format : src.format));
+        }
+        return false;
+    }
+    const auto src_bytes_per_pixel = BytesPerBlock(*src_pixel_format);
+    const auto dst_bytes_per_pixel = BytesPerBlock(*dst_pixel_format);
     const size_t src_size = get_surface_size(src, src_bytes_per_pixel);
 
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_buffer(
@@ -204,7 +222,8 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     if (src.linear == Fermi2D::MemoryLayout::BlockLinear) {
         UnswizzleSubrect(impl->src_buffer, tmp_buffer, src_bytes_per_pixel, src.width, src.height,
                          src.depth, config.src_x0, config.src_y0, src_extent_x, src_extent_y,
-                         src.block_height, src.block_depth, src_extent_x * src_bytes_per_pixel);
+                         src.block_height, src.block_depth, src_extent_x * src_bytes_per_pixel,
+                         memory_manager.UsesNativeTiling());
     } else {
         ProcessPitchLinear<false>(tmp_buffer, impl->src_buffer, src_extent_x, src_extent_y,
                                   src.pitch, config.src_x0, config.src_y0, src_bytes_per_pixel);
@@ -228,7 +247,8 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     if (dst.linear == Fermi2D::MemoryLayout::BlockLinear) {
         SwizzleSubrect(tmp_buffer2, impl->dst_buffer, dst_bytes_per_pixel, dst.width, dst.height,
                        dst.depth, config.dst_x0, config.dst_y0, dst_extent_x, dst_extent_y,
-                       dst.block_height, dst.block_depth, dst_extent_x * dst_bytes_per_pixel);
+                       dst.block_height, dst.block_depth, dst_extent_x * dst_bytes_per_pixel,
+                       memory_manager.UsesNativeTiling());
     } else {
         ProcessPitchLinear<true>(impl->dst_buffer, tmp_buffer2, dst_extent_x, dst_extent_y,
                                  dst.pitch, config.dst_x0, config.dst_y0,

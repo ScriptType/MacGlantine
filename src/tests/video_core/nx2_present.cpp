@@ -39,3 +39,22 @@ TEST_CASE("Nx2 presentation ignores empty or reversed crop metadata", "[nx2_vide
         CHECK(crop.bottom == 2160);
     }
 }
+
+TEST_CASE("NX2 handheld presents show at most the 1920x1080 panel", "[video_core][nx2_present]") {
+    // A docked-size image with no crop, and one whose crop is larger than the panel.
+    const auto whole = Service::Nx2PresentCrop(0, 0, 0, 3840, 2160, true);
+    REQUIRE(whole.left == 0);
+    REQUIRE(whole.top == 0);
+    REQUIRE(whole.right == 1920);
+    REQUIRE(whole.bottom == 1080);
+    const auto cropped = Service::Nx2PresentCrop(0, 2559 | (1439 << 16), 2, 3840, 2160, true);
+    REQUIRE(cropped.right == 1920);
+    REQUIRE(cropped.bottom == 1080);
+    // A smaller crop and a smaller image stay as they are.
+    const auto small = Service::Nx2PresentCrop(0, 1279 | (719 << 16), 2, 3840, 2160, true);
+    REQUIRE(small.right == 1280);
+    REQUIRE(small.bottom == 720);
+    const auto image = Service::Nx2PresentCrop(0, 0, 0, 1280, 720, true);
+    REQUIRE(image.right == 1280);
+    REQUIRE(image.bottom == 720);
+}

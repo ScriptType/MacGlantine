@@ -83,6 +83,8 @@ void Proc(T& result, const DeviceDispatch& dld, const char* proc_name, VkDevice 
 void Load(VkDevice device, DeviceDispatch& dld) noexcept {
 #define X(name) Proc(dld.name, dld, #name, device)
     X(vkAcquireNextImageKHR);
+    X(vkGetPastPresentationTimingGOOGLE);
+    X(vkWaitForPresentKHR);
     X(vkAllocateCommandBuffers);
     X(vkAllocateDescriptorSets);
     X(vkAllocateMemory);
@@ -102,12 +104,14 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdBlitImage);
     X(vkCmdClearAttachments);
     X(vkCmdClearColorImage);
+    X(vkCmdClearDepthStencilImage);
     X(vkCmdCopyBuffer);
     X(vkCmdCopyBufferToImage);
     X(vkCmdCopyImage);
     X(vkCmdCopyImageToBuffer);
     X(vkCmdCopyQueryPoolResults);
     X(vkCmdDispatch);
+    X(vkCmdDispatchBase);
     X(vkCmdDispatchIndirect);
     X(vkCmdDraw);
     X(vkCmdDrawIndexed);
@@ -116,6 +120,8 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdDrawIndirectCount);
     X(vkCmdDrawIndexedIndirectCount);
     X(vkCmdDrawIndirectByteCountEXT);
+    X(vkCmdDrawMeshTasksEXT);
+    X(vkCmdDrawMeshTasksIndirectEXT);
     X(vkCmdEndConditionalRenderingEXT);
     X(vkCmdEndQuery);
     X(vkCmdEndRenderPass);
@@ -315,6 +321,8 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
     X(vkDestroySurfaceKHR);
     X(vkGetPhysicalDeviceFeatures2);
     X(vkGetPhysicalDeviceFormatProperties2);
+    X(vkGetPhysicalDeviceImageFormatProperties2);
+    X(vkGetPhysicalDeviceSparseImageFormatProperties2);
     X(vkGetPhysicalDeviceProperties2);
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     X(vkGetPhysicalDeviceSurfaceFormatsKHR);
@@ -522,6 +530,9 @@ void Image::SetObjectNameEXT(const char* name) const {
 void Image::Release() const noexcept {
     if (handle) {
         vmaDestroyImage(allocator, handle, allocation);
+    }
+    if (memory) {
+        dld->vkFreeMemory(owner, memory, nullptr);
     }
 }
 
@@ -963,6 +974,33 @@ VkFormatProperties3 PhysicalDevice::GetFormatProperties3(VkFormat format) const 
     return properties3;
 }
 
+VkResult PhysicalDevice::GetImageFormatProperties2(const VkPhysicalDeviceImageFormatInfo2& info,
+                                                   VkImageFormatProperties2& properties) const noexcept {
+    if (dld->vkGetPhysicalDeviceImageFormatProperties2 == nullptr) {
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    return dld->vkGetPhysicalDeviceImageFormatProperties2(physical_device, &info, &properties);
+}
+
+std::vector<VkSparseImageFormatProperties2> PhysicalDevice::GetSparseImageFormatProperties2(
+    const VkPhysicalDeviceSparseImageFormatInfo2& info) const {
+    if (dld->vkGetPhysicalDeviceSparseImageFormatProperties2 == nullptr) {
+        return {};
+    }
+    u32 num = 0;
+    dld->vkGetPhysicalDeviceSparseImageFormatProperties2(physical_device, &info, &num, nullptr);
+    std::vector<VkSparseImageFormatProperties2> properties(
+        num, VkSparseImageFormatProperties2{
+                 .sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_FORMAT_PROPERTIES_2,
+                 .pNext = nullptr,
+                 .properties = {},
+             });
+    dld->vkGetPhysicalDeviceSparseImageFormatProperties2(physical_device, &info, &num,
+                                                         properties.data());
+    properties.resize(num);
+    return properties;
+}
+
 std::vector<VkExtensionProperties> PhysicalDevice::EnumerateDeviceExtensionProperties() const {
     u32 num;
     dld->vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &num, nullptr);
@@ -1102,8 +1140,6 @@ std::string GetDriverName(VkPhysicalDeviceDriverProperties driver) {
         return "Broadcom";
     case VK_DRIVER_ID_MESA_LLVMPIPE:
         return "llvmpipe";
-    case VK_DRIVER_ID_MOLTENVK:
-        return "MoltenVK";
     case VK_DRIVER_ID_VERISILICON_PROPRIETARY:
         return "Vivante";
     case VK_DRIVER_ID_MESA_TURNIP:

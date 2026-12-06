@@ -1,6 +1,8 @@
 #pragma once
 
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 
 #include "common/logging.h"
 #include "core/memory/core_readback_cache.h"

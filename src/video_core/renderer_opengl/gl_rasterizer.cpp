@@ -607,12 +607,12 @@ void RasterizerOpenGL::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
     }
 }
 
-void RasterizerOpenGL::SignalFence(std::function<void()>&& func) {
-    fence_manager.SignalFence(std::move(func));
+std::optional<u32> RasterizerOpenGL::SignalFence(std::function<void()>&& func) {
+    return fence_manager.SignalFence(std::move(func));
 }
 
-void RasterizerOpenGL::SyncOperation(std::function<void()>&& func) {
-    fence_manager.SyncOperation(std::move(func));
+std::optional<u32> RasterizerOpenGL::SyncOperation(std::function<void()>&& func) {
+    return fence_manager.SyncOperation(std::move(func));
 }
 
 void RasterizerOpenGL::SignalSyncPoint(u32 value) {

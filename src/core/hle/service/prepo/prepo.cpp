@@ -10,14 +10,69 @@
 #include <cstring>
 
 #include "core/core.h"
+#include "core/hle/kernel/k_event.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/ipc_helpers.h"
+#include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/prepo/prepo.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
 #include "core/reporter.h"
 
 namespace Service::PlayReport {
+
+// Returned by SendReport/SendReportWithUser (nn::prepo::detail::ipc::IAsyncContext). Reports are
+// never uploaded offline, so the send is finished at creation: the completion event is already
+// signalled and GetResult reports success.
+class IAsyncContext final : public ServiceFramework<IAsyncContext> {
+public:
+    explicit IAsyncContext(Core::System& system_)
+        : ServiceFramework{system_, "prepo::IAsyncContext"},
+          service_context{system_, "prepo::IAsyncContext"} {
+        // clang-format off
+        static const FunctionInfo functions[] = {
+            {0, &IAsyncContext::GetSystemEvent, "GetSystemEvent"},
+            {1, &IAsyncContext::Cancel, "Cancel"},
+            {2, &IAsyncContext::GetResult, "GetResult"},
+        };
+        // clang-format on
+
+        RegisterHandlers(functions);
+
+        completion_event = service_context.CreateEvent("prepo::IAsyncContext:CompletionEvent");
+        completion_event->Signal(system.Kernel());
+    }
+
+    ~IAsyncContext() override {
+        service_context.CloseEvent(completion_event);
+    }
+
+private:
+    void GetSystemEvent(HLERequestContext& ctx) {
+        LOG_DEBUG(Service_PREPO, "called");
+
+        IPC::ResponseBuilder rb{ctx, 2, 1};
+        rb.Push(ResultSuccess);
+        rb.PushCopyObjects(ctx, completion_event->GetReadableEvent());
+    }
+
+    void Cancel(HLERequestContext& ctx) {
+        LOG_DEBUG(Service_PREPO, "called");
+
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(ResultSuccess);
+    }
+
+    void GetResult(HLERequestContext& ctx) {
+        LOG_DEBUG(Service_PREPO, "called");
+
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(ResultSuccess);
+    }
+
+    KernelHelpers::ServiceContext service_context;
+    Kernel::KEvent* completion_event;
+};
 
 class PlayReport final : public ServiceFramework<PlayReport> {
 public:
@@ -35,6 +90,8 @@ public:
             {10200, &PlayReport::RequestImmediateTransmission, "RequestImmediateTransmission"},
             {10300, &PlayReport::GetTransmissionStatus, "GetTransmissionStatus"},
             {10400, &PlayReport::GetSystemSessionId, "GetSystemSessionId"},
+            {10500, &PlayReport::SendReportWithUser, "SendReportWithUser"},
+            {10501, &PlayReport::SendReport, "SendReport"},
             {20100, &PlayReport::SaveSystemReportOld, "SaveSystemReport"},
             {20101, &PlayReport::SaveSystemReportWithUserOld, "SaveSystemReportWithUser"},
             {20102, &PlayReport::SaveSystemReport, "SaveSystemReport"},
@@ -129,6 +186,36 @@ private:
         IPC::ResponseBuilder rb{ctx, 4};
         rb.Push(ResultSuccess);
         rb.Push(system_session_id);
+    }
+
+    // Switch 2 SDK (nn::prepo::PlayReport::Send). In: X event id, copy handle to a transfer memory
+    // holding the report, raw {uid (10500 only), pid, u32 size, u32 count, bool}. Out: an
+    // IAsyncContext. Nothing is uploaded offline, so the context is returned already complete.
+    void SendReportWithUser(HLERequestContext& ctx) {
+        IPC::RequestParser rp{ctx};
+        const auto user_id = rp.PopRaw<u128>();
+        const auto process_id = rp.PopRaw<u64>();
+        const auto report_size = rp.Pop<u32>();
+
+        LOG_DEBUG(Service_PREPO, "called, user_id={:016X}{:016X}, process_id={:016X}, size={:#x}",
+                  user_id[1], user_id[0], process_id, report_size);
+
+        IPC::ResponseBuilder rb{ctx, 2, 0, 1};
+        rb.Push(ResultSuccess);
+        rb.PushIpcInterface<IAsyncContext>(ctx, system);
+    }
+
+    void SendReport(HLERequestContext& ctx) {
+        IPC::RequestParser rp{ctx};
+        const auto process_id = rp.PopRaw<u64>();
+        const auto report_size = rp.Pop<u32>();
+
+        LOG_DEBUG(Service_PREPO, "called, process_id={:016X}, size={:#x}", process_id,
+                  report_size);
+
+        IPC::ResponseBuilder rb{ctx, 2, 0, 1};
+        rb.Push(ResultSuccess);
+        rb.PushIpcInterface<IAsyncContext>(ctx, system);
     }
 
     void SaveSystemReportOld(HLERequestContext& ctx) {

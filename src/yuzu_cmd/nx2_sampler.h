@@ -5,12 +5,9 @@
 
 namespace Nx2Sampler {
 
-// EDEN_NX2_SAMPLE=<thread names>: a sampling profiler for named host threads (Windows only).
-// Names are comma separated; a name ending in '*' matches by prefix (CPUCore_*). From
-// EDEN_NX2_SAMPLE_START seconds (default 60) for EDEN_NX2_SAMPLE_SECONDS (default 30), each
-// thread is paused about 1000 times a second and its call stack recorded; the counts per
-// function (where the thread is, and everything on its stack) go to EDEN_NX2_SAMPLE_OUT
-// (default nx2_samples.txt).
+// Starts the diagnostic sampler threads the environment asks for (macOS): per-thread CPU times
+// of the perf window (EDEN_NX2_PERF_TRIGGER), the PC sampler (EDEN_NX2_PC_SAMPLE) and the fault
+// probe (EDEN_NX2_FAULT_PROBE).
 void StartFromEnvironment();
 
 } // namespace Nx2Sampler

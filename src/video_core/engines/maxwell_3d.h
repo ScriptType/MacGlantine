@@ -6,10 +6,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -23,9 +26,12 @@
 #include "common/math_util.h"
 #include "video_core/engines/const_buffer_info.h"
 #include "video_core/engines/engine_interface.h"
+#include "video_core/draw_prep_touched.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/gpu.h"
 #include "video_core/macro.h"
+#include "video_core/native_indirect_dimensions.h"
+#include "video_core/native_indirect_draw.h"
 #include "video_core/textures/texture.h"
 #include "video_core/engines/maxwell_3d.h"
 
@@ -37,15 +43,22 @@ namespace Tegra {
 class MemoryManager;
 }
 
-namespace VideoCommon {
-class GpuSplit;
-}
-
 namespace VideoCore {
 class RasterizerInterface;
+struct NativeIndirectBuffer;
+struct QueryReadWait;
 }
 
 namespace Tegra::Engines {
+
+/// EDEN_NX2_NATIVE_ARRAY_DRAW diagnostics (Maxwell3D::TryNativeArrayDraw), parsed once for
+/// every reader.
+struct NativeArrayDrawSwitch {
+    bool pre;    ///< pre, direct, verify: the parameter flush before the capture
+    bool direct; ///< direct: the host draw from the CPU-read words
+    bool verify; ///< verify: the command compared with them
+};
+const NativeArrayDrawSwitch& NativeArrayDraw();
 
 /**
  * This Engine is known as GF100_3D. Documentation can be found in:
@@ -60,6 +73,8 @@ namespace Tegra::Engines {
 #define MAXWELL3D_REG_INDEX(field_name) (offsetof(Maxwell3D::Regs, field_name) / sizeof(u32))
 
 class Maxwell3D final : public EngineInterface {
+    friend class VideoCommon::PrepChannel;
+
 public:
     explicit Maxwell3D(MemoryManager& memory_manager);
     ~Maxwell3D();
@@ -2541,6 +2556,19 @@ public:
             return IsShaderConfigEnabled(static_cast<std::size_t>(type));
         }
 
+        // Switch 2 (NVN) task and mesh pipelines (clc597.h): SET_MESH_CONTROL, SET_MESH_SHADER_A
+        // and _B, SET_MESH_INIT_SHADER. While mesh control is on, the vertex slot holds the task
+        // program (or the mesh program when there is no task), the tessellation slot the mesh
+        // program and the geometry slot a pass-through header naming the per-primitive outputs.
+        static constexpr std::size_t MeshControl = 0x114c / 4;
+        static constexpr std::size_t MeshShaderA = 0x1150 / 4;
+        static constexpr std::size_t MeshShaderB = 0x1154 / 4;
+        static constexpr std::size_t MeshInitShader = 0x1158 / 4;
+
+        bool IsMeshEnabled() const {
+            return (reg_array[MeshControl] & 1) != 0;
+        }
+
         struct ConstantBuffer {
             u32 size;
             u32 address_high;
@@ -3056,6 +3084,8 @@ public:
             Maxwell3D::Regs::IndexBuffer index_buffer;
             u32 base_instance{};
             u32 instance_count{};
+            /// Deferred instances already drawn by flushes in the middle of the current loop.
+            u32 drawn_instances{};
             std::vector<u8> inline_index_draw_indexes;
         };
         struct DrawTextureState {
@@ -3079,10 +3109,17 @@ public:
             size_t buffer_size;
             size_t max_draw_counts;
             size_t stride;
+            /// A native array draw's command (EDEN_NX2_NATIVE_ARRAY_DRAW): drawn from it, not
+            /// from guest memory (CaptureNativeArrayDraw).
+            std::shared_ptr<VideoCore::NativeIndirectBuffer> host_command;
+            /// Its command as the CPU read it after the parameter flush (pre, direct, verify):
+            /// {count, 1, first, base instance}. `direct` draws from these words.
+            std::optional<std::array<u32, 4>> host_words;
         };
         void ProcessMethodCall(Maxwell3D& maxwell3d, u32 method, u32 argument);
         void Clear(Maxwell3D& maxwell3d, u32 layer_count);
-        void DrawDeferred(Maxwell3D& maxwell3d);
+        /// Draws the waiting instances. loop_continues is set when the loop goes on afterwards.
+        void DrawDeferred(Maxwell3D& maxwell3d, bool loop_continues = false);
         /// Instances after the first wait to be drawn together (DrawDeferred).
         [[nodiscard]] bool HasDeferredDraw() const noexcept {
             return draw_state.draw_mode == DrawMode::Instance && draw_state.instance_count != 0;
@@ -3093,7 +3130,8 @@ public:
         void DrawArrayInstanced(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 vertex_first, u32 vertex_count, bool subsequent);
         void DrawIndex(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count, u32 base_index, u32 base_instance, u32 num_instances);
         void DrawArrayIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology);
-        void DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count);
+        void DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology,
+                                 u32 index_first, u32 index_count, GPUVAddr binding_limit = 0);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method, const u32* base_start, u32 amount);
         void DrawBegin(Maxwell3D& maxwell3d);
@@ -3118,6 +3156,8 @@ public:
     enum class EngineHint : u32 {
         None = 0x0,
         OnHLEMacro = 0x1,
+        NativeIndirectSingle = 0x2,
+        NativeIndirectMulti = 0x3,
     };
 
     EngineHint engine_state{EngineHint::None};
@@ -3156,6 +3196,7 @@ public:
     }
 
     void SetNativeTuringMacroMode(bool enabled) {
+        if (!enabled) MaterializeNativeIndirectDraw();
         GetNativeMacroEngine().native_turing = enabled;
         upload_state.SetNativePartialTransfers(enabled);
     }
@@ -3165,26 +3206,170 @@ public:
     MacroEngine& GetNativeMacroEngine() { return native_macro_context ? native_macro_context->engine : macro_engine; }
     /// This channel's MME data RAM (shared with its compute engine).
     std::array<u32, 0xc00>& GetNativeDataRam() { return native_data_ram; }
+    std::shared_ptr<VideoCore::NativeIndirectBuffer>& GetNativeIndirectDimensions() {
+        return native_indirect_dimensions;
+    }
+    bool MaterializeNativeIndirectDimensions();
+    bool TryNativeGpuMacroParameters(Core::System& system, u32 method, GPUVAddr source, u32 count);
+    /// EDEN_NX2_NATIVE_ARRAY_DRAW: the DrawArrays macro with both parameters GPU-written.
+    bool TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr source);
+    void MaterializeNativeIndirectDraw(u32 observer = 0, bool wait = true);
+    void PrepareNativeDrawBegin(bool first_instance);
+    void PrepareNativeDrawEnd();
+    void PrepareNativeInstanceContinuation();
     std::span<u32> GetNativeMacroPositions() { return native_macro_context ? std::span<u32>{native_macro_context->positions} : std::span<u32>{macro_positions}; }
+
+    /// NVN2 root tables: eight 256-byte tables written inline (method 0x504 selects a table, bits
+    /// 0-2, and a byte offset, bits 8-15; each 0x508 writes the next word) that shaders read as
+    /// constant banks 24-31. NVN2 keeps push constants in table 0. The Ampere lowering reads them
+    /// from bank 17, table n at byte n * 256, and the buffer cache streams the tables as that
+    /// buffer while the game binds none there (BindRootTableUniform).
+    struct RootTables {
+        static constexpr u32 SelectMethod = 0x504 / 4;
+        static constexpr u32 LoadMethod = 0x508 / 4;
+        static constexpr u32 Bank = 17;
+        static constexpr u32 TableBytes = 256;
+        static constexpr u32 NumWords = 8 * TableBytes / sizeof(u32);
+
+        std::array<u32, NumWords> words{}; ///< Table n at word n * 64
+        u32 selected{};
+        u32 offset{}; ///< Byte offset of the next load in the selected table
+        bool loaded{};
+        /// The words written since the last draw-prep packet took them: [dirty_begin, dirty_end).
+        u32 dirty_begin{NumWords};
+        u32 dirty_end{};
+        /// A number no other state of any channel's tables has: what a kept uniform stream slice
+        /// was made from (the slices are kept per stage, for all channels).
+        u64 version{};
+        static inline std::atomic<u64> next_version{1};
+
+        void Select(u32 argument) {
+            selected = argument & 7;
+            offset = (argument >> 8) & 0xff;
+        }
+        void Load(u32 value) {
+            if (offset < TableBytes && offset % sizeof(u32) == 0) {
+                const u32 index = selected * (TableBytes / sizeof(u32)) + offset / sizeof(u32);
+                if (words[index] != value || !loaded) {
+                    Store(index, &value, 1);
+                }
+            }
+            offset += sizeof(u32);
+        }
+        /// Writes `count` words at `index` (a load, or a packet's words on the back's mirror).
+        void Store(u32 index, const u32* source, u32 count) {
+            std::memcpy(&words[index], source, count * sizeof(u32));
+            dirty_begin = (std::min)(dirty_begin, index);
+            dirty_end = (std::max)(dirty_end, index + count);
+            loaded = true;
+            version = next_version.fetch_add(1, std::memory_order_relaxed);
+        }
+    } root_tables;
 
 
     /// Write the value to the register identified by method.
     void CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) override;
 
+    /// How a macro replay may drop the writes NextChangingMacroWrite skips instead of calling
+    /// CallMethod for them, by shadow RAM mode (CallMethod stores the value in the shadow RAM
+    /// when it tracks, and substitutes the shadow value when it replays). None while a macro
+    /// collects parameters or a write trace runs. Only a write to shadow_ram_control changes it
+    /// during a replay (the macro engine never emits macro methods).
+    enum class MacroSkip : u8 { None, Plain, Track, Replay };
+    MacroSkip MacroWriteSkipMode() const;
+    /// Index of the first (method, value) pair from `index` on that CallMethod would not drop:
+    /// the ones before write a state register (not in execution_mask, no native draw register,
+    /// no special case) with the value it holds (and, when shadow RAM tracks, the shadow RAM
+    /// holds too; when it replays, the shadow value the register would get), which changes
+    /// nothing.
+    size_t NextChangingMacroWrite(std::span<const u32> writes, size_t index, MacroSkip mode) const;
+    /// EDEN_NX2_SKIP_VERIFY=1 (debug): checks that the writes NextChangingMacroWrite skipped
+    /// change nothing (CallMethod each, comparing the registers, shadow RAM and dirty flags).
+    void VerifySkippedMacroWrites(Core::System& system, std::span<const u32> writes, size_t begin,
+                                  size_t end);
+
+    /// What MacroStateWrite did with a macro write.
+    enum class MacroWrite : u8 { Skipped, Stored, CallMethod };
+    /// One macro write while MacroWriteSkipMode() is `mode` (not None), without CallMethod for a
+    /// state register (macro_state_methods): dropped when it changes nothing (as
+    /// NextChangingMacroWrite), else stored as CallMethod would (shadow RAM by mode, the
+    /// register, its dirty flags). Every other method, and a store while a deferred instanced
+    /// draw waits (ProcessDirtyRegisters issues it), is left to CallMethod.
+    MacroWrite MacroStateWrite(u32 method, u32 value, MacroSkip mode) {
+        if (method >= Regs::NUM_REGS || !macro_state_methods[method]) [[unlikely]] {
+            return MacroWrite::CallMethod;
+        }
+        u32& shadow = shadow_state.reg_array[method];
+        if (mode == MacroSkip::Replay) [[unlikely]] {
+            NoteReplayWrite(method);
+        }
+        const u32 argument = mode == MacroSkip::Replay ? shadow : value;
+        const bool track = mode == MacroSkip::Track;
+        if (regs.reg_array[method] == argument) {
+            if (!track || shadow == value) {
+                return MacroWrite::Skipped;
+            }
+            shadow = value;
+            return MacroWrite::Stored;
+        }
+        if (draw_manager.HasDeferredDraw()) [[unlikely]] {
+            return MacroWrite::CallMethod;
+        }
+        if (track) {
+            shadow = value;
+        }
+        RecordWrite(method, value, 1, 1);
+        regs.reg_array[method] = argument;
+        NotePrepReg(method);
+        for (const auto& table : dirty.tables) {
+            dirty.flags[table[method]] = true;
+        }
+        return MacroWrite::Stored;
+    }
+    /// EDEN_NX2_SKIP_VERIFY=1 (debug): MacroStateWrite, then the same write through CallMethod
+    /// from the state before it, comparing the registers, shadow RAM, native draw masks and
+    /// dirty flags each leaves.
+    MacroWrite VerifyMacroStateWrite(Core::System& system, u32 method, u32 value, MacroSkip mode);
+    /// Methods MacroStateWrite stores itself: not in execution_mask (no ProcessMethodCall), not
+    /// the MME DMA reads (0x157/0x158), no native draw register.
+    std::array<u8, Regs::NUM_REGS> macro_state_methods{};
+
     /// Write multiple values to the register identified by method.
     void CallMultiMethod(Core::System& system, u32 method, const u32* base_start, u32 amount, u32 methods_pending) override;
-
-    /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
-    /// the front instead of CallMethod: runs macros and macro uploads against a copy of the
-    /// registers and sends the register writes to the back thread.
-    void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
-                         u32 argument, bool is_last_call);
-    void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
-                              const u32* base_start, u32 amount, u32 methods_pending);
 
     bool ShouldExecute() const {
         return execute_on;
     }
+
+    /// The render enable condition ProcessQueryCondition evaluates: the registers, or while
+    /// WriteOcclusionTestRenderEnable writes render_enable.mode, the compare it stands for.
+    struct RenderCondition {
+        Regs::RenderEnable::Mode mode;
+        GPUVAddr address;
+    };
+    RenderCondition CurrentRenderCondition() const {
+        if (hle_render_condition) [[unlikely]] {
+            return *hle_render_condition;
+        }
+        return {regs.render_enable.mode, regs.render_enable.Address()};
+    }
+
+    /// A register write replayed from the shadow RAM (counters for the occlusion test HLE).
+    void NoteReplayWrite(u32 method) const {
+        if (method == 0x154 || method == 0x155 ||
+            method == MAXWELL3D_REG_INDEX(render_enable.mode)) [[unlikely]] {
+            NoteReplayOcclWrite(method);
+        }
+    }
+    void NoteReplayOcclWrite(u32 method) const;
+
+    /// The occlusion test macro's last write (MacroEngine::TryOcclusionTestHle): render_enable.mode
+    /// = the compare of the report slot's u64 values at `slot` and `slot` + 16 (True when they
+    /// are equal if `draw_if_equal`, else when they differ), as an IfEqual/IfNotEqual condition
+    /// the host GPU may evaluate. The address registers are left alone, as the macro leaves them;
+    /// the mode register (and with shadow RAM tracking, its shadow) holds the result when the
+    /// CPU compared, else 1 (True: the GPU decides, the CPU never sees the result).
+    void WriteOcclusionTestRenderEnable(Core::System& system, GPUVAddr slot, bool draw_if_equal);
 
     VideoCore::RasterizerInterface& Rasterizer() {
         return *rasterizer;
@@ -3193,6 +3378,19 @@ public:
     const VideoCore::RasterizerInterface& Rasterizer() const {
         return *rasterizer;
     }
+
+    /// An MME DMA read over report values waited and was logged as read #id (WaitQueryWrites):
+    /// the next render enable mode write is logged with it (diagnostics).
+    void LogNextRenderEnable(u32 id) {
+        occl_log_read_id.store(id, std::memory_order_relaxed);
+    }
+
+    /// MME DMA reads (native interpreter/JIT): report values still to be
+    /// written by their fences are waited for; the first reads over them are logged.
+    void WaitQueryWritesForRead(u32 macro_start, GPUVAddr source, u32 words);
+    /// Waits for the report values still to be written into [addr, addr + bytes), making the
+    /// fence for one in no fence yet (CPU render_enable compares, MME DMA reads).
+    VideoCore::QueryReadWait WaitQueryWritesFenced(GPUVAddr addr, u64 bytes);
 
     struct DirtyState {
         using Flags = std::bitset<(std::numeric_limits<u8>::max)() + 1>;
@@ -3204,6 +3402,18 @@ public:
     } dirty;
 
     DrawManager draw_manager;
+
+    /// Draw prep (draw_prep.h): set while this is the front engine of a channel whose
+    /// rasterizer calls become packets. The registers written since the last packet, and
+    /// whether the draw manager's state (or engine_state, replace_table) may have changed.
+    VideoCommon::PrepChannel* prep{};
+    VideoCommon::PrepTouched<0xE00>* prep_regs{};
+    bool prep_draw_touched{};
+    void NotePrepReg(u32 method) {
+        if (prep_regs != nullptr) [[unlikely]] {
+            prep_regs->Note(method);
+        }
+    }
 
     GPUVAddr GetMacroAddress(size_t index) const {
         size_t base = 0;
@@ -3248,9 +3458,52 @@ private:
 
     void ProcessMacro(Core::System& system, u32 method, const u32* base_start, u32 amount, bool is_last_call);
 
-    u32 ProcessShadowRam(u32 method, u32 argument);
+    /// The value a write leaves in the register, as the shadow RAM mode has it: the argument
+    /// (tracked in shadow_state when tracking), or the shadow copy when replaying. Defined here:
+    /// the hot method paths call it for nearly every write.
+    u32 ProcessShadowRam(u32 method, u32 argument) {
+        const auto control = shadow_state.shadow_ram_control;
+        if (control == Regs::ShadowRamControl::Track ||
+            control == Regs::ShadowRamControl::TrackWithFilter) {
+            OverwriteNativeDrawRegister(method, true);
+            return shadow_state.reg_array[method] = argument;
+        }
+        if (control == Regs::ShadowRamControl::Replay) {
+            if (native_draw_shadow_mask & NativeDrawRegisterBit(method)) [[unlikely]] {
+                MaterializeNativeIndirectDraw(method);
+            }
+            NoteReplayWrite(method);
+            return shadow_state.reg_array[method];
+        }
+        return argument;
+    }
 
-    void ProcessDirtyRegisters(u32 method, u32 argument);
+    /// Stores a register's value and sets its dirty flags. Defined here for the same reason.
+    void ProcessDirtyRegisters(u32 method, u32 argument) {
+        OverwriteNativeDrawRegister(method, false);
+        // The instances after the first are drawn together once their loop ends, and they must
+        // see the state they were begun with: NVN's draw macros reset the base instance (and its
+        // copy in c[0][0x644]) right after the loop, before the macro returns.
+        if (draw_manager.HasDeferredDraw() && !DrawManager::IsInstanceLoopMethod(method))
+            [[unlikely]] {
+            draw_manager.DrawDeferred(*this, true);
+        }
+        regs.reg_array[method] = argument;
+        NotePrepReg(method);
+        for (const auto& table : dirty.tables) {
+            dirty.flags[table[method]] = true;
+        }
+    }
+
+    /// CallMethod's write of a state register without a native draw register bit
+    /// (macro_state_methods), in one inlined call: the shadow RAM step, the same-value check,
+    /// the register and its dirty flags, as CallMethod's state path.
+    void WriteStateRegister(u32 method, u32 method_argument) {
+        const u32 argument = ProcessShadowRam(method, method_argument);
+        if (regs.reg_array[method] != argument) {
+            ProcessDirtyRegisters(method, argument);
+        }
+    }
 
     void ConsumeSinkImpl(Core::System& system) override;
 
@@ -3269,15 +3522,6 @@ private:
      * @param parameters Arguments to the method call
      */
     void CallMacroMethod(Core::System& system, u32 method, std::span<const u32> parameters);
-
-    /// Whether state register writes that keep the register's value are dropped (CallMethod).
-    static bool SkipSameValueWrites() {
-        static const bool skip = [] {
-            const char* value = std::getenv("EDEN_NX2_SKIP_SAME");
-            return value == nullptr || value[0] != '0';
-        }();
-        return skip;
-    }
 
     /// Handles writes to the macro uploading register.
     void ProcessMacroUpload(u32 data);
@@ -3323,10 +3567,22 @@ private:
         u32 amount;
         u32 pending;
     };
-    std::array<RecentWrite, 48> recent_writes{};
+    std::array<RecentWrite, 64> recent_writes{}; ///< A power of two: RecordWrite runs per write
     size_t recent_write_index = 0;
+    /// The write history DumpRecentWrites logs: always in debug builds, in release builds only
+    /// with EDEN_NX2_3D_HISTORY=1 (a store per method write otherwise).
+    const bool record_write_history{
+#ifdef NDEBUG
+        std::getenv("EDEN_NX2_3D_HISTORY") != nullptr
+#else
+        true
+#endif
+    };
     void RecordWrite(u32 method, u32 argument, u32 amount, u32 pending) {
-        recent_writes[recent_write_index++ % recent_writes.size()] = {method, argument, amount, pending};
+        if (!record_write_history) {
+            return;
+        }
+        recent_writes[recent_write_index++ & (recent_writes.size() - 1)] = {method, argument, amount, pending};
     }
     void DumpRecentWrites(u32 method);
     /// Parameters that have been submitted to the macro call so far.
@@ -3335,36 +3591,58 @@ private:
     /// Interpreter for the macro codes uploaded to the GPU.
     std::shared_ptr<NativeMacroContext> native_macro_context;
     std::array<u32, 0xc00> native_data_ram{};
+    std::shared_ptr<VideoCore::NativeIndirectBuffer> native_indirect_dimensions;
+    NativeDimensionsAccessCache native_dimensions_access;
+    struct NativeIndirectDrawState {
+        std::shared_ptr<VideoCore::NativeIndirectBuffer> snapshot;
+        Regs::IndexBuffer index_buffer;
+        u32 words{};
+        u32 topology{};
+        u32 register_mask{};
+        u32 shadow_mask{};
+        bool manager_pending{};
+        bool array{}; ///< A native array draw: its command's words, not draw records
+    };
+    std::vector<NativeIndirectDrawState> native_indirect_draws;
+    /// EDEN_NX2_NATIVE_ARRAY_DRAW=verify: commands compared once their copy is done, without a
+    /// wait (PollNativeArrayVerify), against the words the parameter flush read before capture.
+    struct NativeArrayVerify {
+        std::shared_ptr<VideoCore::NativeIndirectBuffer> snapshot;
+        std::array<u32, 4> expected;
+        GPUVAddr source;
+    };
+    std::vector<NativeArrayVerify> native_array_verifies;
+    void PollNativeArrayVerify();
+    size_t native_draw_pending_words{};
+    u32 native_draw_retire_counter{};
+    u32 native_draw_register_mask{};
+    u32 native_draw_shadow_mask{};
+    bool native_draw_manager_pending{};
+    bool native_draw_hle_active{};
+    /// Every register write calls it; the masks are almost always empty.
+    void OverwriteNativeDrawRegister(u32 method, bool shadow) {
+        const u32 mask = shadow ? native_draw_shadow_mask : native_draw_register_mask;
+        if (mask != 0 && (mask & NativeDrawRegisterBit(method)) != 0) [[unlikely]] {
+            OverwriteNativeDrawRegisterSlow(NativeDrawRegisterBit(method), shadow);
+        }
+    }
+    void OverwriteNativeDrawRegisterSlow(u32 bit, bool shadow);
+    void PruneNativeIndirectDraws();
     MacroEngine macro_engine;
 
     Upload::State upload_state;
 
     bool execute_on{true};
+    /// ProcessQueryCondition left the condition to host conditional rendering.
+    bool condition_on_host{};
+    /// An occlusion test HLE write the host GPU decided stored True, not its compare's result.
+    bool hle_condition_on_host_seen{};
+    /// Set during WriteOcclusionTestRenderEnable only (CurrentRenderCondition).
+    std::optional<RenderCondition> hle_render_condition;
+    std::atomic<u32> occl_log_read_id{}; ///< LogNextRenderEnable
 
     std::vector<std::pair<GPUVAddr, size_t>> macro_segments;
     bool current_macro_dirty{};
-
-    // Split GPU thread, macros on the front (FrontCallMethod): the front's state, and whether
-    // the front owns the macro code and bindings (the back thread then leaves them alone).
-    struct FrontState;
-    FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
-    void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
-                    bool is_last_call, bool from_macro);
-    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
-    void FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 count);
-    void FrontVerify(VideoCommon::GpuSplit& split, FrontState& state);
-    void FinishFrontMacro(Core::System& system);
-    std::unique_ptr<FrontState> front;
-    bool front_macros{};
-    // EDEN_NX2_SPLIT_VERIFY: the last SET_SHADOW_RAM_CONTROL writes each side saw (argument,
-    // mode before, path), printed when the sides disagree.
-    struct ControlWrite {
-        u32 argument;
-        u32 before;
-        u32 path;
-    };
-    std::array<ControlWrite, 16> back_control_writes{};
-    u32 back_control_count{};
 };
 
 #define ASSERT_REG_POSITION(field_name, position)                                                  \

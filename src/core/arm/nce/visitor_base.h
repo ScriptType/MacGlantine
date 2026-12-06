@@ -27,6 +27,15 @@ public:
 
     virtual ~VisitorBase() {}
 
+    virtual bool LDAPR_sz(Imm<2>, Reg, Reg) { return false; }
+    virtual bool AtomicMemOp(Imm<2>, bool, bool, Reg, Imm<4>, Reg, Reg) { return false; }
+    virtual bool CompareAndSwap(Imm<2>, bool, Reg, bool, Reg, Reg) { return false; }
+    virtual bool CompareAndSwapPair(bool, bool, Reg, bool, Reg, Reg) { return false; }
+    virtual bool PACAUT_reg(bool, Imm<3>, Reg, Reg) { return false; }
+    virtual bool BRA_BLRA(bool, bool, bool, Reg, Reg) { return false; }
+    virtual bool STG_family(Imm<2>, Imm<9>, Imm<2>, Reg, Reg) { return false; }
+    virtual bool STGP(Imm<2>, Imm<7>, Reg, Reg, Reg) { return false; }
+
     virtual bool UnallocatedEncoding() {
         return false;
     }

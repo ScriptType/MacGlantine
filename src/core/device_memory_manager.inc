@@ -5,24 +5,32 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <cstdlib>
 #include <limits>
+#include <thread>
 #include <memory>
+#include <mutex>
 #include <type_traits>
+#include <utility>
 #include <algorithm>
 #include <vector>
 
 #include <boost/container/deque.hpp>
+#include <boost/container/small_vector.hpp>
 
 #include "common/address_space.h"
 #include "common/address_space.inc"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/div_ceil.h"
+#include "common/paged_scalar.h"
+#include "common/nx2_direct_hook.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/device_memory.h"
 #include "core/device_memory_manager.h"
 #include "core/memory.h"
+#include "video_core/nx2_bind_diag.h"
 
 namespace Core {
 
@@ -155,7 +163,36 @@ struct DeviceMemoryManagerAllocator {
         return addr >= 0 && addr + size <= max_device_area;
     }
 
+    // The main allocator goes on from its last allocation, so a range freed and mapped again every
+    // frame would climb through the address space, and caches keyed by device address would see
+    // new memory each time (the buffer cache joined each frame's binding into the last frame's
+    // buffer without bound). Freed blocks are kept for the next allocation of the same size
+    // instead, up to this many bytes; the oldest past that go back to the allocator.
+    static constexpr size_t max_recycled_bytes = 1ULL << 30;
+
+    std::mutex recycle_mutex;
+    std::vector<std::pair<DAddr, size_t>> recycled;
+    size_t recycled_bytes = 0;
+
     DAddr Allocate(size_t size) {
+        std::scoped_lock lock(recycle_mutex);
+        const auto it = std::find_if(recycled.rbegin(), recycled.rend(),
+                                     [size](const auto& block) { return block.second == size; });
+        if (it != recycled.rend()) {
+            const DAddr address = it->first;
+            recycled.erase(std::next(it).base());
+            recycled_bytes -= size;
+            return address;
+        }
+        if (const DAddr address = main_allocator.Allocate(size); address != 0) {
+            return address;
+        }
+        // Out of space: give the kept blocks back so the allocator can merge them.
+        for (const auto& [address, block_size] : recycled) {
+            main_allocator.Free(address, block_size);
+        }
+        recycled.clear();
+        recycled_bytes = 0;
         return main_allocator.Allocate(size);
     }
 
@@ -164,23 +201,70 @@ struct DeviceMemoryManagerAllocator {
     }
 
     void Free(DAddr b_address, size_t b_size) {
-        main_allocator.Free(b_address, b_size);
+        std::scoped_lock lock(recycle_mutex);
+        recycled.emplace_back(b_address, b_size);
+        recycled_bytes += b_size;
+        while (recycled_bytes > max_recycled_bytes) {
+            const auto [address, size] = recycled.front();
+            recycled.erase(recycled.begin());
+            recycled_bytes -= size;
+            main_allocator.Free(address, size);
+        }
     }
 };
 
 template <typename Traits>
 DeviceMemoryManager<Traits>::DeviceMemoryManager(const DeviceMemory& device_memory_)
     : physical_base{uintptr_t(device_memory_.buffer.BackingBasePointer())}
+    , physical_size{device_memory_.buffer.BackingSize()}
     , device_inter{nullptr}
     , compressed_device_addr(1ULL << ((Settings::values.memory_layout_mode.GetValue() == Settings::MemoryLayout::Memory_4Gb ? physical_min_bits : physical_max_bits) - Memory::YUZU_PAGEBITS))
     , tracked_entries(device_as_size >> Memory::YUZU_PAGEBITS)
 {
     impl = std::make_unique<DeviceMemoryManagerAllocator<Traits>>();
     cached_pages = std::make_unique<CachedPages>();
+    if (!Common::Nx2Direct::Test().rejected.empty()) {
+        LOG_WARNING(HW_GPU, "nx2direct: EDEN_NX2_DIRECT_TEST: tokens not understood, ignored: {}",
+                    Common::Nx2Direct::Test().rejected);
+    }
+    {
+        // Lease domain changes (Hv::Vm::Attach, Detach) are seqlock writes of this manager's
+        // mapping generation (Common::Nx2Direct::SetLeaseDomain). One manager at a time: the
+        // System's Host1x, destroyed before the next one is made.
+        std::scoped_lock lock{Common::Nx2Direct::g_lease_domain_mutex};
+        ASSERT_MSG(Common::Nx2Direct::g_lease_domain_target == nullptr,
+                   "nx2direct: a second device memory manager registered for lease domain "
+                   "changes; the newest one takes them");
+        Common::Nx2Direct::g_lease_domain_target = this;
+        Common::Nx2Direct::g_lease_domain_writer = [](void* target, u64 domain) {
+            auto* const self = static_cast<DeviceMemoryManager*>(target);
+            std::scoped_lock lk(self->mapping_guard);
+            self->mapping_generation.fetch_add(1, std::memory_order_acq_rel); // odd: changing
+            Common::Nx2Direct::g_lease_domain.store(domain, std::memory_order_release);
+            self->mapping_generation.fetch_add(1, std::memory_order_acq_rel); // even: done
+        };
+    }
+    if (test_foreign_end != 0 || Common::Nx2Direct::Test().stale) {
+        LOG_WARNING(HW_GPU,
+                    "nx2direct: EDEN_NX2_DIRECT_TEST: device {:#x}..{:#x} taken as foreign, stale "
+                    "{}",
+                    test_foreign_begin, test_foreign_end, Common::Nx2Direct::Test().stale);
+    }
 }
 
 template <typename Traits>
-DeviceMemoryManager<Traits>::~DeviceMemoryManager() = default;
+DeviceMemoryManager<Traits>::~DeviceMemoryManager() {
+    {
+        std::scoped_lock lock{Common::Nx2Direct::g_lease_domain_mutex};
+        if (Common::Nx2Direct::g_lease_domain_target == this) {
+            Common::Nx2Direct::g_lease_domain_target = nullptr;
+            Common::Nx2Direct::g_lease_domain_writer = nullptr;
+        }
+    }
+    for (auto& slot : process_chunks) {
+        delete[] slot.load(std::memory_order_relaxed);
+    }
+}
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::BindInterface(DeviceInterface* device_inter_) {
@@ -205,76 +289,128 @@ void DeviceMemoryManager<Traits>::Free(DAddr start, size_t size) {
 template <typename Traits>
 void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size_t size, Asid asid,
                                       bool track) {
-    Core::Memory::Memory* process_memory = registered_processes[asid.id];
+    Core::Memory::Memory* process_memory = Process(asid.id);
+    ASSERT(process_memory != nullptr);
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
-    std::scoped_lock lk(mapping_guard);
+    std::unique_lock lk(mapping_guard);
+    mapping_generation.fetch_add(1, std::memory_order_acq_rel);
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages);
     CutContinuityAt(start_page_d);
+    // Direct bits of pages given an owner no lease protects go before the rewrite is published
+    // (the final generation bump): a direct window must never reach them through an old bit.
+    // The leased process's own remaps keep
+    // theirs. EDEN_NX2_DIRECT_TEST=stale skips it (HostRange heals instead).
+    const bool keep_test = Common::Nx2Direct::Test().stale;
+    const bool retire_all = asid.id != CurrentLeaseAsid();
+    size_t retire_first = 0;
+    size_t retire_count = 0;
+    const auto retire_run = [&] {
+        if (retire_count != 0) {
+            DeviceMethods::RetireDirect(retire_first << Memory::YUZU_PAGEBITS,
+                                        retire_count << Memory::YUZU_PAGEBITS);
+            retire_count = 0;
+        }
+    };
     for (size_t i = 0; i < num_pages; i++) {
         const VAddr new_vaddress = virtual_address + i * Memory::YUZU_PAGESIZE;
         auto* ptr = process_memory->GetPointerSilent(Common::ProcessAddress(new_vaddress));
         // One page per run unless tracked below: a run left from an earlier mapping of these
         // device pages would make WalkBlock copy the host memory that followed that mapping.
-        tracked_entries.GetUnchecked(start_page_d + i).continuity_tracker = 0;
+        StoreContinuity(start_page_d + i, 0);
+        if (!keep_test && (retire_all || ptr == nullptr ||
+                           TestForeign((start_page_d + i) << Memory::YUZU_PAGEBITS,
+                                       Memory::YUZU_PAGESIZE))) [[unlikely]] {
+            if (retire_count == 0) {
+                retire_first = start_page_d + i;
+            }
+            ++retire_count;
+        } else {
+            retire_run();
+        }
+        // Atomic release stores of what MarkLeased reads without the lock (a seqlock read).
         if (ptr == nullptr) [[unlikely]] {
-            tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr = 0;
+            std::atomic_ref<u32>(tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr)
+                .store(0, std::memory_order_release);
             continue;
         }
         auto phys_addr = static_cast<u32>(GetRawPhysicalAddr(ptr) >> Memory::YUZU_PAGEBITS) + 1U;
-        tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr = phys_addr;
+        std::atomic_ref<u32>(tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr)
+            .store(phys_addr, std::memory_order_release);
         InsertCPUBacking(start_page_d + i, new_vaddress, asid);
         const u32 base_dev = compressed_device_addr[phys_addr - 1U];
         const u32 new_dev = static_cast<u32>(start_page_d + i);
         if (base_dev == 0) [[likely]] {
-            compressed_device_addr.GetAndFault(phys_addr - 1U) = new_dev;
+            StoreDeviceOf(phys_addr - 1U, new_dev);
             continue;
         }
         u32 start_id = base_dev & MULTI_MASK;
         if ((base_dev >> MULTI_FLAG_BITS) == 0) {
             start_id = impl->multi_dev_address.Register(base_dev);
-            compressed_device_addr.GetAndFault(phys_addr - 1U) = MULTI_FLAG | start_id;
+            StoreDeviceOf(phys_addr - 1U, MULTI_FLAG | start_id);
         }
         impl->multi_dev_address.Register(new_dev, start_id);
     }
+    retire_run();
     translation_generation.fetch_add(1, std::memory_order_release);
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
+    }
+    // Even again: the rewrite is done (odd from the bump at the start, see MappingGeneration).
+    mapping_generation.fetch_add(1, std::memory_order_acq_rel);
+    lk.unlock(); // the lease-loss report never runs under mapping_guard (g_lease_lost)
+    if (auto* const hook = Common::Nx2Direct::g_lease_lost) {
+        hook(address, size, Common::Nx2Direct::LeaseLoss::Device);
+    }
+    if (const auto note = Common::Nx2Direct::g_device_map_note.load(std::memory_order_acquire))
+        [[unlikely]] {
+        note(address, size, true); // legacycost census (EDEN_NX2_LC_MAPS)
     }
 }
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
+    if (const auto note = Common::Nx2Direct::g_device_map_note.load(std::memory_order_acquire))
+        [[unlikely]] {
+        note(address, size, false); // legacycost census (EDEN_NX2_LC_MAPS)
+    }
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
     device_inter->InvalidateRegion(address, size);
-    std::scoped_lock lk(mapping_guard);
+    std::unique_lock lk(mapping_guard);
+    mapping_generation.fetch_add(1, std::memory_order_acq_rel); // odd: rewriting
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages); // should already be committed, but just in case
     CutContinuityAt(start_page_d);
     for (size_t i = 0; i < num_pages; i++) {
         auto& entry = tracked_entries.GetUnchecked(start_page_d + i);
         auto phys_addr = entry.compressed_physical_ptr;
-        entry.compressed_physical_ptr = 0;
-        entry.cpu_backing_address = 0;
-        entry.continuity_tracker = 0;
+        std::atomic_ref<u32>(entry.compressed_physical_ptr).store(0, std::memory_order_release);
+        std::atomic_ref<VAddr>(entry.cpu_backing_address).store(0, std::memory_order_release);
+        std::atomic_ref<u32>(entry.continuity_tracker).store(0, std::memory_order_relaxed);
         if (phys_addr != 0) [[likely]] {
-            u32& base_dev = compressed_device_addr.GetAndFault(phys_addr - 1U);
+            const u32 base_dev = compressed_device_addr.GetAndFault(phys_addr - 1U);
             if ((base_dev >> MULTI_FLAG_BITS) == 0) [[likely]] {
-                base_dev = 0;
+                StoreDeviceOf(phys_addr - 1U, 0);
                 continue;
             }
             const auto [more_entries, new_start] = impl->multi_dev_address.Unregister(
                 static_cast<u32>(start_page_d + i), base_dev & MULTI_MASK);
             if (!more_entries) {
-                base_dev = impl->multi_dev_address.ReleaseEntry(new_start);
+                StoreDeviceOf(phys_addr - 1U, impl->multi_dev_address.ReleaseEntry(new_start));
                 continue;
             }
-            base_dev = new_start | MULTI_FLAG;
+            StoreDeviceOf(phys_addr - 1U, new_start | MULTI_FLAG);
         }
     }
     translation_generation.fetch_add(1, std::memory_order_release);
+    mapping_generation.fetch_add(1, std::memory_order_acq_rel); // even: done
+    lk.unlock(); // the lease-loss report never runs under mapping_guard (g_lease_lost)
+    if (auto* const hook = Common::Nx2Direct::g_lease_lost) {
+        hook(address, size, Common::Nx2Direct::LeaseLoss::Device);
+    }
+
 }
 
 template <typename Traits>
@@ -284,17 +420,18 @@ void DeviceMemoryManager<Traits>::CutContinuityAt(size_t page) {
     // first page whose run already ends before `page` ends the walk.
     for (size_t index = page; index-- > 0;) {
         const size_t last_count = page - 1 - index;
-        if (tracked_entries[index].continuity_tracker <= last_count) {
+        if (LoadContinuity(index) <= last_count) {
             break;
         }
-        tracked_entries.GetUnchecked(index).continuity_tracker = static_cast<u32>(last_count);
+        StoreContinuity(index, static_cast<u32>(last_count));
     }
 }
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtual_address,
                                                       size_t size, Asid asid) {
-    Core::Memory::Memory* process_memory = registered_processes[asid.id];
+    Core::Memory::Memory* process_memory = Process(asid.id);
+    ASSERT(process_memory != nullptr);
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
     uintptr_t last_ptr = 0;
@@ -312,14 +449,66 @@ void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtu
             page_count = 1;
         }
         last_ptr = new_ptr;
-        tracked_entries.GetUnchecked(start_page_d + index).continuity_tracker = static_cast<u32>(page_count) - 1;
+        StoreContinuity(start_page_d + index, static_cast<u32>(page_count) - 1);
     }
 }
 template <typename Traits>
+u8* DeviceMemoryManager<Traits>::HostSpan(const DAddr src_addr, const std::size_t size,
+                                          bool& unleasable) {
+    unleasable = false;
+    if (size == 0) {
+        return nullptr;
+    }
+    const size_t first = src_addr >> page_bits;
+    const size_t last = (src_addr + size - 1) >> page_bits;
+    const u32 base = LoadPhysical(first);
+    // Direct windows reach only pages a lease can protect: the CPU backing of every mapped page
+    // must be the leased process's. A page
+    // another process owns (a foreign nvmap handle, an applet after the application) stays
+    // legacy. Checked over the whole range, also when it is not contiguous: an unleasable range
+    // is reported as such (HostRange heals its direct bits).
+    const u64 asid = CurrentLeaseAsid();
+    bool contiguous = base != 0;
+    for (size_t page = first; page <= last; ++page) {
+        const u32 physical = LoadPhysical(page);
+        if (physical == 0) {
+            contiguous = false;
+            continue;
+        }
+        if (!OwnerLeasable(page, asid)) {
+            unleasable = true;
+            return nullptr;
+        }
+        contiguous &= physical == base + (page - first);
+    }
+    return contiguous ? GetPointer<u8>(src_addr) : nullptr;
+}
+
+template <typename Traits>
+size_t DeviceMemoryManager<Traits>::HostContiguousPrefix(const DAddr src_addr,
+                                                          const std::size_t size) {
+    if (size == 0) {
+        return 0;
+    }
+    const size_t first = src_addr >> page_bits;
+    const size_t last = (src_addr + size - 1) >> page_bits;
+    const u32 base = LoadPhysical(first);
+    if (base == 0) {
+        return 0;
+    }
+    size_t page = first + 1;
+    while (page <= last && LoadPhysical(page) == base + (page - first)) {
+        ++page;
+    }
+    return std::min<size_t>(size, (page << page_bits) - src_addr);
+}
+
+template <typename Traits>
 u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) {
+    Common::Nx2Direct::BeforeGuestRead(src_addr, size);
     size_t page_index = src_addr >> page_bits;
     size_t subbits = src_addr & page_mask;
-    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker+1) << page_bits) >= size + subbits) {
+    if ((static_cast<size_t>(LoadContinuity(page_index) + 1) << page_bits) >= size + subbits) {
         return GetPointer<u8>(src_addr);
     }
     return nullptr;
@@ -327,9 +516,10 @@ u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t
 
 template <typename Traits>
 const u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) const {
+    Common::Nx2Direct::BeforeGuestRead(src_addr, size);
     size_t page_index = src_addr >> page_bits;
     size_t subbits = src_addr & page_mask;
-    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker+1) << page_bits) >= size + subbits) {
+    if ((static_cast<size_t>(LoadContinuity(page_index) + 1) << page_bits) >= size + subbits) {
         return GetPointer<u8>(src_addr);
     }
     return nullptr;
@@ -354,7 +544,7 @@ template <typename T>
 T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) {
     const size_t index = address >> Memory::YUZU_PAGEBITS;
     const size_t offset = address & Memory::YUZU_PAGEMASK;
-    auto phys_addr = tracked_entries[index].compressed_physical_ptr;
+    auto phys_addr = LoadPhysical(index);
     if (phys_addr == 0) [[unlikely]]
         return nullptr;
     return GetPointerFromRaw<T>((PAddr(phys_addr - 1) << Memory::YUZU_PAGEBITS) + offset);
@@ -365,7 +555,7 @@ template <typename T>
 const T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) const {
     const size_t index = address >> Memory::YUZU_PAGEBITS;
     const size_t offset = address & Memory::YUZU_PAGEMASK;
-    auto phys_addr = tracked_entries[index].compressed_physical_ptr;
+    auto phys_addr = LoadPhysical(index);
     if (phys_addr == 0)
         return nullptr;
     return GetPointerFromRaw<T>((PAddr(phys_addr - 1) << Memory::YUZU_PAGEBITS) + offset);
@@ -374,6 +564,16 @@ const T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) const {
 template <typename Traits>
 template <typename T>
 void DeviceMemoryManager<Traits>::Write(DAddr address, T value) {
+    Common::Nx2Direct::BeforeGuestWrite(address, sizeof(T));
+    Memory::BackingWriteScope backing_write;
+    if ((address & Memory::YUZU_PAGEMASK) + sizeof(T) > Memory::YUZU_PAGESIZE) [[unlikely]] {
+        // A pointer is only good inside its 4 KiB page, and the next page may be elsewhere or
+        // unmapped: each part is written on its own, an unmapped one dropped.
+        Common::WritePagedScalar(address, value, [this](DAddr part) {
+            return part < device_as_size ? GetPointer<u8>(part) : nullptr;
+        });
+        return;
+    }
     T* ptr = GetPointer<T>(address);
     if (!ptr) [[unlikely]] {
         return;
@@ -384,8 +584,15 @@ void DeviceMemoryManager<Traits>::Write(DAddr address, T value) {
 template <typename Traits>
 template <typename T>
 T DeviceMemoryManager<Traits>::Read(DAddr address) const {
-    const T* ptr = GetPointer<T>(address);
+    Common::Nx2Direct::BeforeGuestRead(address, sizeof(T));
     T result{};
+    if ((address & Memory::YUZU_PAGEMASK) + sizeof(T) > Memory::YUZU_PAGESIZE) [[unlikely]] {
+        // As in Write: each part from its own page, an unmapped one reads zero.
+        return Common::ReadPagedScalar<T>(address, [this](DAddr part) {
+            return part < device_as_size ? GetPointer<u8>(part) : nullptr;
+        });
+    }
+    const T* ptr = GetPointer<T>(address);
     if (!ptr) [[unlikely]] {
         return result;
     }
@@ -399,11 +606,11 @@ void DeviceMemoryManager<Traits>::WalkBlock(DAddr addr, std::size_t size, auto o
     std::size_t page_index = addr >> Memory::YUZU_PAGEBITS;
     std::size_t page_offset = addr & Memory::YUZU_PAGEMASK;
     while (remaining_size) {
-        const auto phys_addr = tracked_entries[page_index].compressed_physical_ptr;
+        const auto phys_addr = LoadPhysical(page_index);
         // An unmapped page says nothing about the pages after it: its run cannot be trusted, so
         // only this page is handed to on_unmapped before the walk moves on.
         const size_t next_pages =
-            phys_addr == 0 ? 1 : std::size_t(tracked_entries[page_index].continuity_tracker + 1);
+            phys_addr == 0 ? 1 : std::size_t(LoadContinuity(page_index) + 1);
         const std::size_t copy_amount = (std::min)((next_pages << Memory::YUZU_PAGEBITS) - page_offset, remaining_size);
         const auto current_vaddr = u64((page_index << Memory::YUZU_PAGEBITS) + page_offset);
         SCOPE_EXIT{
@@ -422,8 +629,27 @@ void DeviceMemoryManager<Traits>::WalkBlock(DAddr addr, std::size_t size, auto o
     }
 }
 
+namespace {
+/// Nx2Diag: one unmapped page of a device read or write. The call counts once (`counted`), its
+/// unmapped bytes count per 1 MiB region, and a region's first address is logged once.
+inline void NoteUnmappedDevice(bool write, bool& counted, DAddr current, DAddr start, size_t size,
+                               size_t bytes) {
+    namespace Diag = VideoCommon::Nx2Diag;
+    if (!std::exchange(counted, true)) {
+        Diag::Add(write ? Diag::Counter::UnmappedDevWrite : Diag::Counter::UnmappedDevRead, 1);
+    }
+    Diag::NoteKeyAmount(
+        write ? Diag::Counter::UnmappedDevWriteBytes : Diag::Counter::UnmappedDevReadBytes,
+        current >> 20, bytes, [&] { return fmt::format("{:#x}", current & ~DAddr{0xfffff}); },
+        [&] {
+            return fmt::format("first {:#x} (access {:#x}, size {:#x})", current, start, size);
+        });
+}
+} // namespace
+
 template <typename Traits>
 void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, size_t size) {
+    Common::Nx2Direct::BeforeGuestRead(address, size);
     device_inter->FlushRegion(address, size);
     const std::size_t page_offset = address & Memory::YUZU_PAGEMASK;
     if (size <= Memory::YUZU_PAGESIZE - page_offset) {
@@ -437,7 +663,7 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
         }
 
         const std::size_t page_index = address >> Memory::YUZU_PAGEBITS;
-        const auto phys_addr = tracked_entries[page_index].compressed_physical_ptr;
+        const auto phys_addr = LoadPhysical(page_index);
         if (phys_addr != 0) {
             auto* const mem_ptr = GetPointerFromRaw<u8>((PAddr(phys_addr - 1) << Memory::YUZU_PAGEBITS));
             cache.slots[cache.cursor] = TranslationEntry{.guest_page = guest_page, .host_ptr = mem_ptr};
@@ -446,9 +672,11 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
             return;
         }
     }
+    bool counted{};
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            NoteUnmappedDevice(false, counted, current_vaddr, address, size, copy_amount);
             static std::atomic<u32> reported{};
             if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_ERROR(
@@ -468,9 +696,13 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::WriteBlock(DAddr address, const void* src_pointer, size_t size) {
+    Common::Nx2Direct::BeforeGuestWrite(address, size);
+    Memory::BackingWriteScope backing_write;
+    bool counted{};
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            NoteUnmappedDevice(true, counted, current_vaddr, address, size, copy_amount);
             static std::atomic<u32> reported{};
             if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_ERROR(
@@ -490,6 +722,7 @@ void DeviceMemoryManager<Traits>::WriteBlock(DAddr address, const void* src_poin
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_pointer, size_t size) {
+    Common::Nx2Direct::BeforeGuestRead(address, size);
     const std::size_t page_offset = address & Memory::YUZU_PAGEMASK;
     if (size <= Memory::YUZU_PAGESIZE - page_offset) {
         const DAddr guest_page = address & ~static_cast<DAddr>(Memory::YUZU_PAGEMASK);
@@ -502,7 +735,7 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
         }
 
         const std::size_t page_index = address >> Memory::YUZU_PAGEBITS;
-        const auto phys_addr = tracked_entries[page_index].compressed_physical_ptr;
+        const auto phys_addr = LoadPhysical(page_index);
         if (phys_addr != 0) {
             auto* const mem_ptr = GetPointerFromRaw<u8>((PAddr(phys_addr - 1) << Memory::YUZU_PAGEBITS));
             cache.slots[cache.cursor] = TranslationEntry{.guest_page = guest_page, .host_ptr = mem_ptr};
@@ -511,9 +744,11 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
             return;
         }
     }
+    bool counted{};
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            NoteUnmappedDevice(false, counted, current_vaddr, address, size, copy_amount);
             static std::atomic<u32> reported{};
             if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_ERROR(
@@ -534,9 +769,13 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
 template <typename Traits>
 void DeviceMemoryManager<Traits>::WriteBlockUnsafe(DAddr address, const void* src_pointer,
                                                    size_t size) {
+    Common::Nx2Direct::BeforeGuestWrite(address, size);
+    Memory::BackingWriteScope backing_write;
+    bool counted{};
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            NoteUnmappedDevice(true, counted, current_vaddr, address, size, copy_amount);
             static std::atomic<u32> reported{};
             if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_ERROR(
@@ -555,21 +794,70 @@ void DeviceMemoryManager<Traits>::WriteBlockUnsafe(DAddr address, const void* sr
 
 template <typename Traits>
 Asid DeviceMemoryManager<Traits>::RegisterProcess(Memory::Memory* memory_device_inter) {
+    // Attachment and incarnation read together (under the VM lock): 0 unless the hypervisor runs
+    // this process's page table now.
+    u64 incarnation = DeviceMethods::LeaseDomain(memory_device_inter);
+    // The leased process always takes a never-used ASID: a pooled one may still own device pages
+    // (nvmap handles that outlived their session), which would pass its lease check. A
+    // TrackedEntry holds no more than MAX_ASIDS (asid_start_bit): none past it is handed out.
+    if ((incarnation != 0 || id_pool.empty()) && process_count >= MAX_ASIDS) [[unlikely]] {
+        if (id_pool.empty()) {
+            LOG_CRITICAL(HW_GPU, "nx2direct: all {} device ASIDs given out, none free",
+                         MAX_ASIDS);
+            std::abort();
+        }
+        LOG_CRITICAL(HW_GPU, "nx2direct: no never-used device ASID left (of {}): the "
+                             "hypervisor's process takes a freed one, without leases (legacy "
+                             "storage buffers)",
+                     MAX_ASIDS);
+        incarnation = 0;
+    }
     size_t new_id{};
-    if (!id_pool.empty()) {
+    if (incarnation == 0 && !id_pool.empty()) {
         new_id = id_pool.front();
         id_pool.pop_front();
-        registered_processes[new_id] = memory_device_inter;
     } else {
-        registered_processes.emplace_back(memory_device_inter);
-        new_id = registered_processes.size() - 1U;
+        new_id = process_count++;
+    }
+    SetProcess(new_id, memory_device_inter);
+    if (incarnation != 0) {
+        // The hypervisor runs its page table: its device pages are the ones leases protect, for
+        // as long as this attachment (lease domain) lasts.
+        std::scoped_lock lk(mapping_guard);
+        lease_asid.store(new_id, std::memory_order_relaxed);
+        lease_process.store(memory_device_inter, std::memory_order_relaxed);
+        lease_incarnation.store(incarnation, std::memory_order_release);
+        mapping_generation.fetch_add(2, std::memory_order_acq_rel);
+        LOG_INFO(HW_GPU, "nx2direct: device ASID {} is the leased process (lease domain {})",
+                 new_id, incarnation);
     }
     return Asid{new_id};
 }
 
 template <typename Traits>
+void DeviceMemoryManager<Traits>::SetProcess(size_t asid, Memory::Memory* memory) {
+    std::atomic<std::atomic<Memory::Memory*>*>& slot = process_chunks[asid >> PROCESS_CHUNK_BITS];
+    std::atomic<Memory::Memory*>* chunk = slot.load(std::memory_order_relaxed);
+    if (chunk == nullptr) {
+        chunk = new std::atomic<Memory::Memory*>[PROCESS_CHUNK]{};
+        slot.store(chunk, std::memory_order_release);
+    }
+    chunk[asid & (PROCESS_CHUNK - 1)].store(memory, std::memory_order_release);
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::UnregisterProcess(Asid asid) {
-    registered_processes[asid.id] = nullptr;
+    SetProcess(asid.id, nullptr);
+    if (lease_asid.load(std::memory_order_relaxed) == asid.id) {
+        // Device pages left with this ASID must never match a later process given the same id:
+        // the id is not recycled.
+        std::scoped_lock lk(mapping_guard);
+        lease_incarnation.store(0, std::memory_order_release);
+        lease_asid.store(NO_LEASE_ASID, std::memory_order_relaxed);
+        lease_process.store(nullptr, std::memory_order_relaxed);
+        mapping_generation.fetch_add(2, std::memory_order_acq_rel);
+        return;
+    }
     id_pool.push_front(asid.id);
 }
 
@@ -585,7 +873,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
     const size_t page_end = Common::DivCeil(addr + size, Memory::YUZU_PAGESIZE);
     size_t page = addr >> Memory::YUZU_PAGEBITS;
     auto [asid, base_vaddress] = ExtractCPUBacking(page);
-    auto* memory_device_inter = registered_processes[asid.id];
+    auto* memory_device_inter = Process(asid.id);
     const auto release_pending = [&] {
         if (uncache_bytes > 0) {
             if (memory_device_inter != nullptr) {
@@ -616,7 +904,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
         if (asid.id != asid_2.id) [[unlikely]] {
             release_pending();
             asid = asid_2;
-            memory_device_inter = registered_processes[asid_2.id];
+            memory_device_inter = Process(asid_2.id);
         }
 
         if (vpage != old_vpage + 1) [[unlikely]] {
@@ -657,6 +945,9 @@ template <typename Traits>
 void DeviceMemoryManager<Traits>::UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta) {
     Common::ScopedRangeLock lk(counter_guard, addr, size);
     UpdatePagesCachedCountNoLock(addr, size, delta);
+    if (delta > 0) {
+        NoteTrackedAgain(); // before the caller reads the pages
+    }
 }
 
 template <typename Traits>
@@ -694,11 +985,121 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
     for (const auto& [addr, size] : coalesced) {
         UpdatePagesCachedCountNoLock(addr, size, delta);
     }
+    if (delta > 0) {
+        NoteTrackedAgain(); // before the caller reads the pages
+    }
+}
+
+template <typename Traits>
+Common::Nx2Direct::LeaseMiss DeviceMemoryManager<Traits>::MarkLeased(DAddr addr, size_t size,
+                                                                     u8 mode,
+                                                                     u64 expected_offset) {
+    const auto MarkRegionLeased = &DeviceMemoryManager<Traits>::DeviceMethods::MarkRegionLeased;
+    Common::Nx2Direct::LeaseMiss miss{};
+    struct Run {
+        Memory::Memory* inter;
+        u64 vpage;   ///< Guest page of the run's first page
+        u64 pages;
+        u64 backing; ///< Backing page of the run's first page
+    };
+    boost::container::small_vector<Run, 8> runs;
+    const bool counts_miss = (mode & Common::Nx2Direct::LEASE_MODE_MASK) != 0;
+    // The owners and backing pages as one Map/Unmap left them: a snapshot validated by the
+    // mapping generation (a seqlock read: atomic loads of the entries, retried while a rewrite
+    // ran, yielding between tries). No lock: a Map storm on a service thread never stalls the
+    // GPU's ownership lock this runs under. A snapshot still torn after the retries is safe too:
+    // the VM checks every entry against the expected backing page and refuses aliased ones, and
+    // a refusal it causes is a raced one for a caller that sampled the generation before its
+    // resolve (DirectMemory::NoteGpuAccess: nothing demoted, resolved again).
+    for (int attempt = 0;; ++attempt) {
+        if (attempt != 0) {
+            std::this_thread::yield(); // a Map/Unmap is rewriting entries: let it finish
+        }
+        const u64 generation = mapping_generation.load(std::memory_order_acquire);
+        runs.clear();
+        miss = {};
+        size_t inter_asid = ~size_t{0}; // Process() of the last ASID seen
+        Memory::Memory* inter = nullptr;
+        const u64 first_page = addr >> Memory::YUZU_PAGEBITS;
+        const u64 expected_first = expected_offset >> Memory::YUZU_PAGEBITS;
+        bool open = false; ///< runs.back() can grow
+        const size_t page_end = Common::DivCeil(addr + size, Memory::YUZU_PAGESIZE);
+        for (size_t page = first_page; page != page_end; ++page) {
+            const VAddr content = LoadBacking(page);
+            const Asid asid{static_cast<size_t>(content >> asid_start_bit)};
+            const VAddr vaddr = content & guest_mask;
+            const u64 vpage = vaddr >> Memory::YUZU_PAGEBITS;
+            if (vpage == 0) {
+                open = false;
+                miss.unmapped += counts_miss ? 1 : 0;
+                continue;
+            }
+            if (TestForeign(page << Memory::YUZU_PAGEBITS, Memory::YUZU_PAGESIZE)) [[unlikely]] {
+                // As a foreign process's page: its Memory installs nothing (not the
+                // hypervisor's).
+                open = false;
+                miss.unattached += counts_miss ? 1 : 0;
+                continue;
+            }
+            // The device page must still map the backing page the caller resolved (the one its
+            // GPU work uses): after a remap its CPU owner protects another page.
+            const u32 physical = LoadPhysical(page);
+            const u64 backing = u64{physical} - 1;
+            if (physical == 0 || backing != expected_first + (page - first_page)) [[unlikely]] {
+                open = false;
+                miss.pa += counts_miss ? 1 : 0;
+                continue;
+            }
+            if (asid.id != inter_asid) {
+                inter_asid = asid.id;
+                inter = Process(asid.id);
+            }
+            if (inter == nullptr) {
+                open = false;
+                miss.unattached += counts_miss ? 1 : 0; // no registered owner process
+                continue;
+            }
+            if (open) {
+                Run& run = runs.back();
+                if (run.inter == inter && vpage == run.vpage + run.pages &&
+                    backing == run.backing + run.pages) {
+                    ++run.pages;
+                    continue;
+                }
+            }
+            runs.push_back({.inter = inter, .vpage = vpage, .pages = 1, .backing = backing});
+            open = true;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (((generation & 1) == 0 &&
+             mapping_generation.load(std::memory_order_relaxed) == generation) ||
+            attempt == 2) {
+            break;
+        }
+    }
+    for (const Run& run : runs) {
+        miss += MarkRegionLeased(run.inter, run.vpage << Memory::YUZU_PAGEBITS,
+                                 run.pages << Memory::YUZU_PAGEBITS, mode,
+                                 run.backing << Memory::YUZU_PAGEBITS);
+    }
+    return miss;
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::AcknowledgeLeases() {
+    // The leased process's, whichever process the last lease request reached: a request into a
+    // foreign process's pages (it installs nothing) must not take the acknowledgement away from
+    // the application's revocations.
+    if (Memory::Memory* const process = lease_process.load(std::memory_order_relaxed)) {
+        DeviceMethods::AcknowledgeLeases(process);
+    }
 }
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::ArmReadTraps(DAddr addr, size_t size) {
     const auto MarkRegionReadTrap = &DeviceMemoryManager<Traits>::DeviceMethods::MarkRegionReadTrap;
+    size_t inter_asid = ~size_t{0}; // Process() of the last ASID seen
+    Memory::Memory* inter = nullptr;
     Memory::Memory* run_inter = nullptr;
     u64 run_begin = 0;
     u64 run_pages = 0;
@@ -717,7 +1118,10 @@ void DeviceMemoryManager<Traits>::ArmReadTraps(DAddr addr, size_t size) {
             release_run();
             continue;
         }
-        auto* const inter = registered_processes[asid.id];
+        if (asid.id != inter_asid) {
+            inter_asid = asid.id;
+            inter = Process(asid.id);
+        }
         if (inter != run_inter || vpage != run_begin + run_pages) {
             release_run();
             run_inter = inter;
@@ -726,6 +1130,49 @@ void DeviceMemoryManager<Traits>::ArmReadTraps(DAddr addr, size_t size) {
         ++run_pages;
     }
     release_run();
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::ActivateTestForeign() {
+    std::scoped_lock lk(mapping_guard);
+    if (test_foreign_end == 0 || test_foreign_active.exchange(true)) {
+        return;
+    }
+    mapping_generation.fetch_add(2, std::memory_order_acq_rel);
+    LOG_WARNING(HW_GPU, "nx2direct: EDEN_NX2_DIRECT_TEST: device {:#x}..{:#x} foreign from now on",
+                test_foreign_begin, test_foreign_end);
+}
+
+template <typename Traits>
+u64 DeviceMemoryManager<Traits>::AuditDirectOwners(u64 (*word)(u64), u64 num_words,
+                                                   DAddr& first_bad) {
+    std::scoped_lock lk(mapping_guard);
+    // The owner check of HostSpan, page by page.
+    const u64 asid = CurrentLeaseAsid();
+    // EDEN_NX2_DIRECT_TEST=foreign test runs: what the audit finds is retired after it is
+    // counted (bits no direct use reaches again, so HostRange's heal never sees them). A real
+    // run only counts: a violation there is a bug to see, not to hide.
+    // Not with stale: that test is for HostRange's heal on use.
+    const bool heal = test_foreign_end != 0 && !Common::Nx2Direct::Test().stale;
+    u64 bad = 0;
+    const u64 words = std::min<u64>(num_words, (device_as_size >> page_bits) / 64);
+    for (u64 index = 0; index < words; ++index) {
+        for (u64 bits = word(index); bits != 0; bits &= bits - 1) {
+            const size_t page = index * 64 + static_cast<size_t>(std::countr_zero(bits));
+            if (LoadPhysical(page) == 0) {
+                continue; // unmapped: nothing reaches the bytes through it
+            }
+            if (!OwnerLeasable(page, asid)) {
+                if (bad++ == 0) {
+                    first_bad = page << page_bits;
+                }
+                if (heal) {
+                    DeviceMethods::RetireDirect(DAddr{page} << page_bits, page_size);
+                }
+            }
+        }
+    }
+    return bad;
 }
 
 } // namespace Core

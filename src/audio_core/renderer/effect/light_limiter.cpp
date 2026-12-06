@@ -11,6 +11,10 @@ void LightLimiterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
     auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
 
     std::memcpy(params, in_specific, sizeof(ParameterVersion1));
+    if (!Nx2AudioFixes()) {
+        // As before the layout fix, which read the mode from the bytes behind the parameters.
+        params->processing_mode = ProcessingMode::Mode0;
+    }
     mix_id = in_params.mix_id;
     process_order = in_params.process_order;
     enabled = in_params.enabled;
@@ -32,6 +36,10 @@ void LightLimiterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
     auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
 
     std::memcpy(params, in_specific, sizeof(ParameterVersion1));
+    if (!Nx2AudioFixes()) {
+        // As before the layout fix, which read the mode from the bytes behind the parameters.
+        params->processing_mode = ProcessingMode::Mode0;
+    }
     mix_id = in_params.mix_id;
     process_order = in_params.process_order;
     enabled = in_params.enabled;

@@ -5,6 +5,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <bit>
+#include <array>
+#include <functional>
+#include <cstdlib>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 #include <boost/container/small_vector.hpp>
@@ -12,9 +18,16 @@
 
 #include "shader_recompiler/exception.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
+#include "video_core/draw_prep.h"
+#include "video_core/shader_handle_program.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
+#include "video_core/renderer_vulkan/nx2_write_bound_check.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "shader_recompiler/backend/nvn_storage_descriptor.h"
+#include "shader_recompiler/write_bound.h"
+#include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_prov.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -25,8 +38,25 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/scope_exit.h"
 
 namespace Vulkan {
+namespace {
+
+/// The pNext of a compute create: KosmicKrisp's KK_STRUCTURE_TYPE_PIPELINE_WARM_UP_INFO
+/// (kk_shader.h; compiled and cached, not recorded into its pipeline archive) for a warm-up
+/// create on KosmicKrisp, else none. Out of line so the build job keeps its PGO profile.
+[[gnu::noinline]] const void* WarmUpNext(const Device& device) noexcept {
+    static constexpr VkBaseInStructure warm_up_info{
+        .sType = static_cast<VkStructureType>(0x4B4B5701),
+        .pNext = nullptr,
+    };
+    return compute_pipeline_warm_up && device.GetDriverID() == VK_DRIVER_ID_MESA_KOSMICKRISP
+               ? &warm_up_info
+               : nullptr;
+}
+
+} // Anonymous namespace
 
 using Shader::ImageBufferDescriptor;
 using Shader::Backend::SPIRV::RESCALING_LAYOUT_WORDS_OFFSET;
@@ -39,12 +69,19 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                                  Common::ThreadWorker* thread_worker,
                                  PipelineStatistics* pipeline_statistics,
                                  VideoCore::ShaderNotify* shader_notify, const Shader::Info& info_,
-                                 vk::ShaderModule spv_module_, u64 shader_hash_)
+                                 vk::ShaderModule spv_module_, u64 shader_hash_,
+                                 std::shared_ptr<VideoCommon::PipelineLog::Build> build_log_)
     : device{device_},
       pipeline_cache(pipeline_cache_), guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, info{info_},
-      shader_hash{shader_hash_}, spv_module(std::move(spv_module_)) {
-    const u32 storage_buffers = Shader::NumDescriptors(info.storage_buffers_descriptors);
+      storage_pointer_handles{VideoCommon::HasStoragePointerHandle(info)},
+      shader_hash{shader_hash_}, spv_module(std::move(spv_module_)),
+      build_log{std::move(build_log_)} {
+    untracked_stores_dropped =
+        info.untracked_global_stores != 0 && Shader::Backend::RoutableStorageBuffers(info) == 0;
+    const u32 storage_buffers = Shader::NumDescriptors(info.storage_buffers_descriptors) +
+                                (info.shared_spill_stride != 0 ? 1U : 0U) +
+                                (info.write_bound_check ? 1U : 0U);
     const u32 storage_buffer_limit =
         (std::min)(device.GetMaxPerStageDescriptorStorageBuffers(),
                    device.GetMaxDescriptorSetStorageBuffers());
@@ -59,6 +96,23 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
     std::copy_n(info.constant_buffer_used_sizes.begin(), uniform_buffer_sizes.size(),
                 uniform_buffer_sizes.begin());
     num_descriptor_entries = NumDescriptorEntries(info);
+    if (info.first_wg_init) {
+        // FirstWorkgroupInitPass flagged it: only global invocation 0 initialises what the other
+        // workgroups' atomics then use (NVIDIA starts CTA 0 first). The pipeline allows a
+        // dispatch base so the rasterizer can run workgroup 0 first.
+        // The shared memory spill derives the workgroup slot from NumWorkgroups, which a
+        // dispatch base would break. A loop reading memory could wait for workgroups that
+        // only start after workgroup 0 finished.
+        const bool spill = info.shared_spill_stride != 0;
+        const bool spin = info.first_wg_spin_risk;
+        split_first_wg = !spill && !spin;
+        split_first_wg_axis_masks = info.first_wg_axis_masks;
+        LOG_INFO(Render_Vulkan, "Compute shader {:016x}: split first workgroup {} (detected)",
+                 shader_hash,
+                 split_first_wg ? "enabled"
+                 : spill        ? "refused, reads NumWorkgroups"
+                                : "refused, a loop reads memory");
+    }
 
     DescriptorLayoutBuilder builder{device};
     builder.Add(info, VK_SHADER_STAGE_COMPUTE_BIT);
@@ -89,7 +143,40 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         }
     }
 
-    auto func{[this, shader_notify, pipeline_statistics] {
+    if (build_log) {
+        build_log->kind = "compute";
+        if (thread_worker) {
+            build_log->thread = "worker";
+        }
+        build_log->queued_ns = VideoCommon::PipelineLog::NowNs();
+    }
+    // The build is over: wake the scheduler thread and finish the log record.
+    const auto mark_built = [this] {
+        // Copied first: once is_built is set the pipeline may go away.
+        const std::shared_ptr<VideoCommon::PipelineLog::Build> log{build_log};
+        std::function<void()> built_callback;
+        {
+            std::scoped_lock lock{build_mutex};
+            if (log && log->sched_wait_begin_ns != 0) {
+                log->sched_wait_end_ns = VideoCommon::PipelineLog::NowNs();
+                log->sched_wait_ns = log->sched_wait_end_ns - log->sched_wait_begin_ns;
+            }
+            built_callback = std::move(on_built);
+            is_built = true;
+            build_condvar.notify_one();
+        }
+        if (log) {
+            VideoCommon::PipelineLog::AddFrameWait(*log, log->sched_wait_ns, true);
+        }
+        VideoCommon::PipelineLog::Done(log);
+        if (built_callback) {
+            built_callback();
+        }
+    };
+    auto func{[this, shader_notify, pipeline_statistics, mark_built] {
+        if (build_log) {
+            build_log->start_ns = VideoCommon::PipelineLog::NowNs();
+        }
         const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup_size_ci{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
             .pNext = nullptr,
@@ -102,9 +189,12 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         if (uses_descriptor_buffer) {
             flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         }
+        if (split_first_wg) {
+            flags |= VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+        }
         const VkComputePipelineCreateInfo compute_ci{
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .pNext = nullptr,
+            .pNext = WarmUpNext(device),
             .flags = flags,
             .stage{
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -121,13 +211,31 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             .basePipelineIndex = 0,
         };
         try {
+            const u64 slot_begin_ns = build_log ? VideoCommon::PipelineLog::NowNs() : 0;
+            const PipelineCompileSlot compile_slot{device};
+            if (build_log) {
+                build_log->tid = VideoCommon::PipelineLog::ThreadId();
+                build_log->create_begin_ns = VideoCommon::PipelineLog::NowNs();
+                build_log->slot_ns = build_log->create_begin_ns - slot_begin_ns;
+            }
+            // Also when the create throws.
+            SCOPE_EXIT {
+                if (build_log && build_log->create_end_ns == 0) {
+                    build_log->create_end_ns = VideoCommon::PipelineLog::NowNs();
+                }
+            };
             pipeline = device.GetLogical().CreateComputePipeline(compute_ci, *pipeline_cache);
+            if (build_log) {
+                build_log->create_end_ns = VideoCommon::PipelineLog::NowNs();
+            }
         } catch (const vk::Exception& exception) {
-            LOG_CRITICAL(Render_Vulkan, "Adreno rejected compute shader {:016X}: {}", shader_hash,
+            LOG_CRITICAL(Render_Vulkan, "Compute pipeline {:016x} build failed: {}", shader_hash,
                          exception.what());
-            std::scoped_lock lock{build_mutex};
-            is_built = true;
-            build_condvar.notify_one();
+            if (build_log) {
+                build_log->failed = true;
+            }
+            build_failed.store(true, std::memory_order::release);
+            mark_built();
             if (shader_notify) {
                 shader_notify->MarkShaderComplete();
             }
@@ -144,33 +252,84 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         if (pipeline_statistics) {
             pipeline_statistics->Collect(device, *pipeline);
         }
-        std::scoped_lock lock{build_mutex};
-        is_built = true;
-        build_condvar.notify_one();
+        mark_built();
         if (shader_notify) {
             shader_notify->MarkShaderComplete();
         }
     }};
     if (thread_worker) {
-        thread_worker->QueueWork(std::move(func));
+        build_job = PipelineBuildJob::Queue(*thread_worker, std::move(func), build_log);
     } else {
         func();
     }
 }
 
+void ComputePipeline::OnBuilt(std::function<void()> callback) {
+    {
+        std::scoped_lock lock{build_mutex};
+        if (!is_built.load(std::memory_order::relaxed)) {
+            on_built = std::move(callback);
+            return;
+        }
+    }
+    callback();
+}
+
 bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                 Tegra::MemoryManager& gpu_memory, Scheduler& scheduler,
                                 BufferCache& buffer_cache, TextureCache& texture_cache) {
-    guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+    // From the descriptor queue on until the dispatch is recorded nothing may submit.
+    texture_cache.draw_setup_in_progress = true;
+    SCOPE_EXIT {
+        texture_cache.draw_setup_in_progress = false;
+    };
+    // Buffer uses and writes are noted from here on; RasterizerVulkan::DispatchCompute closes
+    // the window once the dispatch is recorded.
+    scheduler.OpenRecordWindow();
+    // EDEN_NX2_DRAWPREP_STATS: the dispatch's phases (cs_*_ns, RasterizerVulkan::DispatchCompute).
+    using CsPhaseScope = VideoCommon::Nx2Perf::CsPhaseScope;
+    using CsPhase = VideoCommon::Nx2Perf::CsPhase;
+    {
+        CsPhaseScope cs_phase{CsPhase::Desc};
+        guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+    }
+    scheduler.BeginDispatchCapture();
+    SCOPE_EXIT {
+        // Not configured after all: nothing is known (no-op after the regular end below)
+        scheduler.EndDispatchCapture(std::numeric_limits<size_t>::max());
+    };
 
+    std::optional<CsPhaseScope> cs_bind{std::in_place, CsPhase::Bind};
     buffer_cache.SetComputeUniformBufferState(info.constant_buffer_mask, &uniform_buffer_sizes);
     buffer_cache.UnbindComputeStorageBuffers();
     size_t ssbo_index{};
     for (const auto& desc : info.storage_buffers_descriptors) {
         ASSERT(desc.count == 1);
         buffer_cache.BindComputeStorageBuffer(ssbo_index, desc.cbuf_index, desc.cbuf_offset,
-                                              desc.is_written);
+                                              desc.is_written, shader_hash, desc.static_size,
+                                              &small_ssbo_reported, desc.indirect_offset,
+                                              desc.written_size, &desc.written_bound,
+                                              desc.access_size,
+                                              info.storage_bases_first != ~0U,
+                                              static_cast<u8>(Shader::ClassifyReadBound(desc)),
+                                              &desc.read_bound);
         ++ssbo_index;
+    }
+    if (info.degraded != 0) [[unlikely]] {
+        VideoCommon::Nx2Diag::NoteKey(
+            VideoCommon::Nx2Diag::Counter::ShaderDegraded, shader_hash,
+            [&] { return fmt::format("{:016x}:{:x}", shader_hash, info.degraded); },
+            [&] { return "compute: " + Shader::Degraded::Names(info.degraded); });
+    }
+    if (info.untracked_global_stores != 0) [[unlikely]] {
+        VideoCommon::Nx2Diag::Note(untracked_stores_dropped
+                                       ? VideoCommon::Nx2Diag::Counter::UntrackedStoreDispatches
+                                       : VideoCommon::Nx2Diag::Counter::UntrackedRoutedStores,
+                                   [&] {
+            return fmt::format("compute shader {:016x}: {} stores/atomics through untracked "
+                               "pointers",
+                               shader_hash, info.untracked_global_stores);
+        });
     }
 
     texture_cache.SynchronizeDescriptors(true);
@@ -181,7 +340,24 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
     const auto& qmd{kepler_compute.launch_description};
     const auto& cbufs{qmd.const_buffer_config};
     const bool via_header_index{qmd.linked_tsc != 0};
+    // Linked samplers take the header's index: a header byte offset (Tegra::Texture::
+    // TextureHeaderIndex, which FillImageViews applies to the view) names the sampler too.
+    const bool switch2_handles{via_header_index && gpu_memory.UsesNativeTiling()};
     const auto read_handle{[&](const auto& desc, u32 index) {
+        if (desc.handle_program != ~0U) {
+            // Read by the shader from a storage buffer: computed for this dispatch.
+            return TexturePair(VideoCommon::EvaluateTextureHandle(
+                                   info, desc.handle_program, gpu_memory,
+                                   device.GetStorageBufferAlignment(),
+                                   [&](u32 cbuf) -> GPUVAddr {
+                                       return cbuf < cbufs.size() &&
+                                                      ((qmd.const_buffer_enable_mask >> cbuf) &
+                                                       1) != 0
+                                                  ? cbufs[cbuf].Address()
+                                                  : GPUVAddr{};
+                                   }),
+                               via_header_index);
+        }
         ASSERT(((qmd.const_buffer_enable_mask >> desc.cbuf_index) & 1) != 0);
         const u32 index_offset{index << desc.size_shift};
         const u32 offset{desc.cbuf_offset + index_offset};
@@ -218,7 +394,16 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
     }
     for (const auto& desc : info.texture_descriptors) {
         for (u32 index = 0; index < desc.count; ++index) {
-            const auto handle{read_handle(desc, index)};
+            const bool pointer_word{storage_pointer_handles &&
+                                    VideoCommon::HandleIsStoragePointer(info, desc, index)};
+            if (pointer_word) [[unlikely]] {
+                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::TexPtrHandleNull);
+            }
+            auto handle{pointer_word ? VideoCommon::NULL_TEXTURE_HANDLE : read_handle(desc, index)};
+            if (switch2_handles) {
+                handle.second = Tegra::Texture::TextureHeaderIndex(
+                    handle.second, kepler_compute.regs.tic.limit, true);
+            }
             views.push_back({handle.first});
 
             VideoCommon::SamplerId sampler = texture_cache.GetSamplerId(handle.second, true);
@@ -229,6 +414,19 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         add_image(desc, desc.is_written);
     }
     texture_cache.FillImageViews(std::span(views.data(), views.size()), true);
+    if (VideoCommon::Prov::On()) {
+        // Storage images are the last views (provenance dsp record).
+        size_t image = views.size();
+        for (const auto& desc : info.image_descriptors) {
+            image -= desc.count;
+        }
+        for (const auto& desc : info.image_descriptors) {
+            for (u32 index = 0; index < desc.count; ++index, ++image) {
+                VideoCommon::Prov::NoteImage(texture_cache.GetImageView(views[image].id).GpuAddr(),
+                                             desc.is_written);
+            }
+        }
+    }
 
     buffer_cache.UnbindComputeTextureBuffers();
     size_t index{};
@@ -257,20 +455,146 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
 
     buffer_cache.UpdateComputeBuffers();
     buffer_cache.BindHostComputeBuffers();
+    cs_bind.reset();
     if (buffer_cache.any_buffer_uploaded) {
-        buffer_cache.runtime.PostCopyBarrier();
+        CsPhaseScope cs_phase{CsPhase::Barrier};
+        buffer_cache.runtime.PostCopyBarrier(VideoCommon::Nx2Perf::BreakReason::Upload);
         buffer_cache.any_buffer_uploaded = false;
     }
+    {
+        CsPhaseScope cs_phase{CsPhase::MarkWritten};
+        // Images under the dispatch's direct storage writes are re-uploaded at their next use.
+        buffer_cache.RefreshRedemotedDirectWrites();
+        for (const auto& [addr, size] : buffer_cache.direct_written_ranges) {
+            texture_cache.DirectWriteMemory(addr, size);
+        }
+        buffer_cache.direct_written_ranges.clear();
+    }
+    if (VideoCommon::g_prep_check_writes) [[unlikely]] {
+        // Draw-prep verify: the dispatch's storage and texel buffer writes (storage images stay
+        // in the texture cache).
+        const auto& channel = buffer_cache.CurrentChannel();
+        for (u64 mask = channel.enabled_compute_storage_buffers &
+                        channel.written_compute_storage_buffers;
+             mask != 0; mask &= mask - 1) {
+            const auto& binding = channel.compute_storage_buffers[std::countr_zero(mask)];
+            VideoCommon::PrepBackWrite(VideoCommon::PrepWrite::Storage, binding.gpu_addr,
+                                       binding.written_size != 0 ? binding.written_size
+                                                                 : binding.size);
+        }
+        size_t view = Shader::NumDescriptors(info.texture_buffer_descriptors);
+        for (const auto& desc : info.image_buffer_descriptors) {
+            for (u32 index = 0; index < desc.count; ++index, ++view) {
+                if (desc.is_written && views[view].id) {
+                    const auto [addr, size] = texture_cache.ViewGuestRange(views[view].id);
+                    VideoCommon::PrepBackWrite(VideoCommon::PrepWrite::Image, addr, size);
+                }
+            }
+        }
+    }
 
+    std::optional<CsPhaseScope> cs_desc{std::in_place, CsPhase::Desc};
     RescalingPushConstant rescaling;
+    rescaling.PushStorageBases(info, buffer_cache.ComputeStorageHostBases());
     const VideoCommon::SamplerId* samplers_it{samplers.data()};
     const VideoCommon::ImageViewInOut* views_it{views.data()};
     PushImageDescriptors(texture_cache, guest_descriptor_queue, info, rescaling, samplers_it,
                          views_it);
+    // As PushImageDescriptors adds them: textures, then storage images
+    size_t view = Shader::NumDescriptors(info.texture_buffer_descriptors) +
+                  Shader::NumDescriptors(info.image_buffer_descriptors);
+    // EDEN_NX2_DEP_CENSUS also takes the view's mip levels (the host image's) and layers.
+    const auto note_image = [&](size_t index, bool write) {
+        const ImageView& image_view{texture_cache.GetImageView(views[index].id)};
+        const auto& range{image_view.range};
+        // A slice view of a 3D image: layer 0, as its attachment range (MakeSubresourceRange)
+        const bool slice{True(image_view.flags & VideoCommon::ImageViewFlagBits::Slice)};
+        scheduler.NoteDispatchImage(image_view.ImageHandle(), write, image_view.dep_level,
+                                    image_view.dep_levels,
+                                    slice ? 0U : static_cast<u32>(range.base.layer),
+                                    slice ? 1U : static_cast<u32>(range.extent.layers));
+    };
+    for (const auto& desc : info.texture_descriptors) {
+        for (u32 index = 0; index < desc.count; ++index, ++view) {
+            note_image(view, false);
+        }
+    }
+    for (const auto& desc : info.image_descriptors) {
+        for (u32 index = 0; index < desc.count; ++index, ++view) {
+            note_image(view, desc.is_written);
+        }
+    }
+    cs_desc.reset();
+    if (info.shared_spill_stride != 0) {
+        // A slot per workgroup of a direct dispatch; an indirect one gets them all. With more
+        // workgroups than slots the shader takes the flat workgroup index modulo the slot count:
+        // workgroups share a slot and race on it. An indirect grid is checked when the buffer
+        // cache has no GPU write over it (the guest CPU's values are then the ones the GPU reads).
+        u32 slots{info.shared_spill_slots};
+        std::optional<u64> groups;
+        const auto indirect = kepler_compute.GetIndirectComputeAddress();
+        if (!indirect) {
+            groups = u64{qmd.grid_dim_x} * qmd.grid_dim_y * qmd.grid_dim_z;
+            slots = static_cast<u32>(std::clamp<u64>(*groups, 1, slots));
+        } else if (const auto device_addr = gpu_memory.GpuToCpuAddress(*indirect);
+                   device_addr && !buffer_cache.IsRegionGpuModified(*device_addr, 12) &&
+                   !buffer_cache.IsDirectWritePending(*device_addr, 12)) {
+            std::array<u32, 3> dim{};
+            gpu_memory.ReadBlockUnsafe(*indirect, dim.data(), sizeof(dim));
+            if (kepler_compute.IsNativeMode()) {
+                // As native_dispatch.comp: masked, and a grid over the limits dispatches nothing.
+                dim = {dim[0] & 0x7fffffffU, dim[1] & 0xffffU, dim[2] & 0xffffU};
+                const std::array<u32, 3> limit{device.GetMaxComputeWorkGroupCount()};
+                if (dim[0] > limit[0] || dim[1] > limit[1] || dim[2] > limit[2]) {
+                    dim = {};
+                }
+            }
+            groups = u64{dim[0]} * dim[1] * dim[2];
+        } else if (!warned_shared_spill_indirect) {
+            warned_shared_spill_indirect = true;
+            LOG_WARNING(Render_Vulkan, "shared spill: {:016x} indirect grid written by the GPU: "
+                        "slot aliasing ({} slots) unchecked", shader_hash, slots);
+        }
+        if (groups && *groups > info.shared_spill_slots) {
+            VideoCommon::Nx2Diag::NoteKey(
+                VideoCommon::Nx2Diag::Counter::SharedSpillSlotAlias, shader_hash,
+                [&] { return fmt::format("{:016x}", shader_hash); },
+                [&] {
+                    return fmt::format("shared spill: {} workgroups{} into {} slots", *groups,
+                                       indirect ? " (indirect)" : "", info.shared_spill_slots);
+                });
+        }
+        buffer_cache.runtime.BindScratchStorageBuffer(
+            Shader::SHARED_SPILL_HEADER_BYTES + slots * info.shared_spill_stride, slots);
+    }
+    if (info.write_bound_check) [[unlikely]] {
+        // After every other descriptor (DescriptorLayoutBuilder::Add).
+        WriteBoundCheck::Bind(buffer_cache.runtime, guest_descriptor_queue, scheduler, shader_hash,
+                              buffer_cache.compute_marked_sizes,
+                              buffer_cache.compute_written_binding_sizes);
+    }
 
-    if (!is_built.load(std::memory_order::relaxed)) {
-        // Wait for the pipeline to be built
-        scheduler.Record([this](vk::CommandBuffer) {
+    if (!is_built.load(std::memory_order::acquire)) {
+        // As GraphicsPipeline::ConfigureDraw: ahead of the background builds, or built by the
+        // scheduler thread itself. Ahead of the graphics builds too (BuildAdmission): a dispatch
+        // never skips, the GPU thread often cannot go on before its results, and compute
+        // pipelines compile the longest.
+        if (build_job) {
+            build_job->Promote(BuildAdmission());
+        }
+        scheduler.RecordNoAccess([this](vk::CommandBuffer) {
+            {
+                std::scoped_lock lock{build_mutex};
+                if (is_built.load(std::memory_order::relaxed)) {
+                    return;
+                }
+                if (build_log && build_log->sched_wait_begin_ns == 0) {
+                    build_log->sched_wait_begin_ns = VideoCommon::PipelineLog::NowNs();
+                }
+            }
+            if (const std::shared_ptr<PipelineBuildJob> job{build_job}; job && job->TrySteal()) {
+                return;
+            }
             std::unique_lock lock{build_mutex};
             build_condvar.wait(lock, [this] { return is_built.load(std::memory_order::relaxed); });
         });
@@ -282,6 +606,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         GPU::Logging::GPULogger::GetInstance().LogPipelineBind(true, "compute pipeline");
     }
 
+    cs_desc.emplace(CsPhase::Desc);
     const DescriptorUpdateEntry* const descriptor_data{guest_descriptor_queue.UpdateData()};
     VkDeviceSize descriptor_buffer_offset{};
     u32 descriptor_buffer_chunk{};
@@ -289,7 +614,10 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         const DescriptorBufferRing::Allocation alloc{
             descriptor_buffer_ring.Allocate(scheduler, descriptor_buffer_layout.size)};
         if (!alloc.host) {
-            LOG_DEBUG(Render_Vulkan, "Failed to reserve descriptor memory, skipping dispatch");
+            VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::DescriptorRingFull, [&] {
+                return fmt::format("descriptor buffer ring full: compute {:016x} dispatch skipped",
+                                   shader_hash);
+            });
             return false;
         }
         WriteDescriptorBuffer(device, descriptor_buffer_layout, descriptor_data, alloc.host);
@@ -301,9 +629,11 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         uses_descriptor_buffer && scheduler.UpdateDescriptorBufferChunk(descriptor_buffer_chunk)};
 
     const bool is_rescaling = !info.texture_descriptors.empty() || !info.image_descriptors.empty();
-    scheduler.Record([this, descriptor_data, is_rescaling, descriptor_buffer_offset,
+    const size_t descriptor_entries{guest_descriptor_queue.NumEntries()};
+    scheduler.RecordNoAccess([this, descriptor_data, is_rescaling, descriptor_buffer_offset,
                       descriptor_buffer_chunk, bind_descriptor_buffer,
-                      rescaling_data = rescaling.Data()](vk::CommandBuffer cmdbuf) {
+                      rescaling_data = rescaling.Data(), storage_bases = rescaling.storage_bases,
+                      storage_bases_end = rescaling.storage_bases_end](vk::CommandBuffer cmdbuf) {
         if (bind_descriptor_buffer) {
             const VkDescriptorBufferBindingInfoEXT binding_info{
                 descriptor_buffer_ring.BindingInfo(descriptor_buffer_chunk)};
@@ -313,6 +643,11 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             return;
         }
         cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+        if (storage_bases_end != 0) {
+            cmdbuf.PushConstants(*pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                 Shader::Backend::SPIRV::STORAGE_BASES_OFFSET,
+                                 storage_bases_end * sizeof(u32), storage_bases.data());
+        }
         if (!descriptor_set_layout) {
             return;
         }
@@ -336,6 +671,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                       descriptor_set, nullptr);
         }
     });
+    scheduler.EndDispatchCapture(descriptor_entries);
     return true;
 }
 

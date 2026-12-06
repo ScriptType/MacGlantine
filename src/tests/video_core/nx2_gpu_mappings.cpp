@@ -101,3 +101,32 @@ TEST_CASE("Nx2 native remaps emit ordered removal then replacement", "[nx2_mappi
     CHECK_FALSE(table.Release(second.lease).success);
     CHECK(table.UsesBacking(0x10000, 0x1000));
 }
+
+TEST_CASE("Nx2 mappings into destroyed memory are found wherever they were mapped",
+          "[nx2_mapping]") {
+    Nx2GpuMappingTable table;
+    // 101: the memory at its own address. 211: two more GPU ranges into it, one only in part.
+    REQUIRE(table.Map(0x10000, 0x10000, 0x4000).success);
+    REQUIRE(table.Map(0x90000, 0x11000, 0x2000).success);
+    REQUIRE(table.Map(0xb0000, 0x13000, 0x3000).success);
+    REQUIRE(table.Map(0xd0000, 0x20000, 0x1000).success); // other memory
+    // 102 unmaps the memory's own address first.
+    REQUIRE(table.Unmap(0x10000, 0x4000).success);
+    const auto others = table.MappedInto(0x10000, 0x4000);
+    REQUIRE(others.size() == 2);
+    CHECK(others[0].gpu == 0x90000);
+    CHECK(others[0].cpu == 0x11000);
+    CHECK(others[0].size == 0x2000);
+    CHECK(others[1].gpu == 0xb0000);
+    CHECK(others[1].cpu == 0x13000);
+    CHECK(others[1].size == 0x1000);
+    for (const auto& range : others) {
+        REQUIRE(table.Unmap(range.gpu, range.size).success);
+    }
+    CHECK_FALSE(table.UsesBacking(0x10000, 0x4000));
+    // The part of the third mapping outside the memory, and the other memory's, stay.
+    CHECK(table.UsesBacking(0x14000, 0x2000));
+    CHECK(table.UsesBacking(0x20000, 0x1000));
+    CHECK(table.MappedInto(0x10000, 0x4000).empty());
+    CHECK(table.MappedInto(0, 0).empty());
+}

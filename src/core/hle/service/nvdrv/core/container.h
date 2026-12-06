@@ -47,7 +47,9 @@ struct Session {
     Kernel::KProcess* process;
     Core::Asid asid;
     bool has_preallocated_area{};
-    std::unique_ptr<HeapMapper> mapper{};
+    /// Shared with GPU-thread work queued before the session closed (nvhost_as_gpu::Nx2Release
+    /// unmaps through it); the last owner frees its SMMU region.
+    std::shared_ptr<HeapMapper> mapper{};
     bool is_active{};
     s32 ref_count{};
 };
@@ -61,6 +63,9 @@ public:
     void CloseSession(SessionId id);
 
     Session* GetSession(SessionId id);
+    /// An owner of the session's heap mapper (null if it has none or is closed), taken under the
+    /// session guard so a concurrent CloseSession cannot drop it in between.
+    std::shared_ptr<HeapMapper> GetSessionMapper(SessionId id);
 
     NvMap& GetNvMapFile();
 

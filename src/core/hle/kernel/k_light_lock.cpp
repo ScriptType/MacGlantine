@@ -4,6 +4,11 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+
+#include <fmt/format.h>
+
+#include "common/logging.h"
 #include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
@@ -43,6 +48,12 @@ void KLightLock::Lock() {
     }
 }
 
+bool KLightLock::TryLock() {
+    const uintptr_t cur_thread = uintptr_t(GetCurrentThreadPointer(m_kernel));
+    uintptr_t expected = 0;
+    return m_tag.compare_exchange_strong(expected, cur_thread, std::memory_order_acquire);
+}
+
 void KLightLock::Unlock() {
     const uintptr_t cur_thread = reinterpret_cast<uintptr_t>(GetCurrentThreadPointer(m_kernel));
 
@@ -54,6 +65,23 @@ void KLightLock::Unlock() {
 
 bool KLightLock::LockSlowPath(uintptr_t _owner, uintptr_t _cur_thread) {
     KThread* cur_thread = reinterpret_cast<KThread*>(_cur_thread);
+    // A wait begun under an already held scheduler lock does not block (nested lock): the caller
+    // would proceed without the lock and leave a stale waiter (see KThread::FinishTermination).
+    // Logged, never asserted (a rare abort on a user's machine is worse): the first 8, with
+    // Lock's caller (Lock is out of line; frame pointers are mandatory on arm64 macOS).
+    if (KScheduler::IsSchedulerLockedByCurrentThread(m_kernel)) [[unlikely]] {
+        static std::atomic<u32> logged{};
+        if (const u32 n = logged.fetch_add(1, std::memory_order_relaxed); n < 8) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-address"
+            const void* const caller = __builtin_return_address(1);
+#pragma clang diagnostic pop
+            LOG_CRITICAL(Kernel, "KLightLock {} contended while the scheduler lock is held: the "
+                                 "wait cannot block (#{}, from {}, in {})",
+                         fmt::ptr(this), n + 1, fmt::ptr(caller),
+                         fmt::ptr(__builtin_return_address(0)));
+        }
+    }
     ThreadQueueImplForKLightLock wait_queue(m_kernel);
 
     // Pend the current thread waiting on the owner thread.

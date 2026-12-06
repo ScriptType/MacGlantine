@@ -56,6 +56,18 @@ private:
     vk::ShaderModule module;
 };
 
+class NativeDispatchPass final : public ComputePass {
+public:
+    explicit NativeDispatchPass(const Device& device, Scheduler& scheduler,
+                                DescriptorPool& descriptor_pool,
+                                ComputePassDescriptorQueue& descriptor_queue);
+    void Normalize(VkBuffer source, u32 source_offset, VkBuffer destination,
+                   const std::array<u32, 3>& limits);
+private:
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& descriptor_queue;
+};
+
 class Uint8Pass final : public ComputePass {
 public:
     explicit Uint8Pass(const Device& device_, Scheduler& scheduler_,
@@ -63,10 +75,10 @@ public:
                        ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
     ~Uint8Pass();
 
-    /// Assemble uint8 indices into an uint16 index buffer
+    /// Assemble uint8 indices into an uint16 index buffer; 0xFF becomes 0xFFFF only with restart
     /// Returns a pair with the staging buffer, and the offset where the assembled data is
     std::pair<VkBuffer, VkDeviceSize> Assemble(u32 num_vertices, VkBuffer src_buffer,
-                                               u32 src_offset);
+                                               u32 src_offset, bool restart);
 
 private:
     Scheduler& scheduler;
@@ -98,7 +110,13 @@ public:
         const Device& device_, Scheduler& scheduler_, DescriptorPool& descriptor_pool_,
         ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
 
-    void Resolve(VkBuffer dst_buffer, VkBuffer src_buffer, u32 src_offset, bool compare_to_zero);
+    /// The predicate into the u32 at dst_buffer + dst_offset: the u64 at src against
+    /// `compare_value`, or (none) against the u64 16 bytes on, or with `compare_to_zero` the
+    /// Conditional mode test; `invert` flips it. `hoisted`: recorded in the upload command
+    /// buffer (before the submission's main one, no pass break), else in place.
+    void Resolve(VkBuffer dst_buffer, u32 dst_offset, VkBuffer src_buffer, u32 src_offset,
+                 bool compare_to_zero, std::optional<u64> compare_value, bool invert,
+                 bool hoisted);
 
 private:
     Scheduler& scheduler;

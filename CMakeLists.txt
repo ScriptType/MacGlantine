@@ -3,14 +3,59 @@
 
 cmake_minimum_required(VERSION 3.31)
 
-set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "macOS deployment target")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "27.0" CACHE STRING "macOS deployment target")
 project(yuzu)
+
+# Where the source of this build is published: shown in About and written into the licence
+# notices of a package. Empty: neither names an address.
+set(GLANTINE_SOURCE_URL "https://github.com/ScriptType/MacGlantine" CACHE STRING
+    "Address of the published source of this build")
+# The version a release build shows (tools/macos/build-release.sh --version v1.2.3). Empty: a
+# developer build shows <commit>-<branch>.
+set(GLANTINE_VERSION "" CACHE STRING "Version shown by a release build (e.g. v0.1.0)")
+
+# macOS 27 is the minimum (hv_vcpu_invalidate_tlb is called unguarded): a build dir still configured for an
+# older target stops here instead of in the compile.
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 27.0)
+    message(FATAL_ERROR "CMAKE_OSX_DEPLOYMENT_TARGET is '${CMAKE_OSX_DEPLOYMENT_TARGET}', macOS 27.0 is the minimum: "
+                        "reconfigure with -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0")
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules/find")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/externals/cmake-modules")
 
 set(CPM_SOURCE_CACHE ${CMAKE_SOURCE_DIR}/.cache/cpm)
+
+if (APPLE)
+    # No path of the build machine in the binaries: __FILE__ (asserts, logs) is relative to the source
+    # tree, and files of the build folder, Homebrew and the developer tools get a neutral prefix. In
+    # the flag variables and before any dependency is added, so every target has them, also one that
+    # resets its compile options (cubeb).
+    set(_sdk "${CMAKE_OSX_SYSROOT}")
+    if (NOT _sdk)
+        execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE _sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    foreach(_map
+            "${CMAKE_SOURCE_DIR}/="
+            "${CMAKE_BINARY_DIR}/=build/"
+            "${CPM_SOURCE_CACHE}/=cpm/"
+            "/opt/homebrew/=brew/"
+            "${_sdk}/=sdk/"
+            "/Applications/Xcode.app/=xcode/"
+            "/Library/Developer/CommandLineTools/=clt/")
+        foreach(_lang C CXX OBJC OBJCXX)
+            string(APPEND CMAKE_${_lang}_FLAGS " \"-fmacro-prefix-map=${_map}\"")
+        endforeach()
+    endforeach()
+    # IR-PGO keys static functions by file name only, not by absolute source path, so a profile
+    # trained in one tree applies in another (no effect without PGO). In the flag variables for
+    # the same reason as above.
+    foreach(_lang C CXX OBJC OBJCXX)
+        string(APPEND CMAKE_${_lang}_FLAGS " -mllvm -static-func-full-module-prefix=false")
+    endforeach()
+endif()
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES 0)
 
@@ -45,39 +90,7 @@ if (NETBSD)
     set(ENV{PKG_CONFIG_PATH} "${PKG_CONFIG_PATH}:${CMAKE_SYSROOT}/usr/pkg/lib/ffmpeg7/pkgconfig")
 endif()
 
-cmake_dependent_option(YUZU_STATIC_ROOM "Build a static room executable only (CI only)" OFF "LINUX" OFF)
-if (YUZU_STATIC_ROOM)
-    set(YUZU_ROOM ON)
-    set(YUZU_ROOM_STANDALONE ON)
-
-    # disable e v e r y t h i n g
-    set(ENABLE_QT OFF)
-    set(YUZU_CMD OFF)
-    set(ENABLE_CUBEB OFF)
-    set(ENABLE_UPDATE_CHECKER OFF)
-    set(USE_DISCORD_PRESENCE OFF)
-    set(BUILD_TESTING OFF)
-    set(ENABLE_WEB_SERVICE OFF)
-    set(ENABLE_LIBUSB OFF)
-
-    # allow static libs for boost though
-    set(Boost_USE_STATIC_LIBS ON)
-    set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
-    set(OPENSSL_USE_STATIC_LIBS ON)
-    set(OpenSSL_FORCE_SYSTEM ON)
-
-    set(zstd_FORCE_BUNDLED ON)
-    set(fmt_FORCE_BUNDLED ON)
-endif()
-
-# qt stuff
-option(ENABLE_QT "Enable the Qt frontend" ON)
-option(ENABLE_QT_TRANSLATION "Enable translations for the Qt frontend" OFF)
-option(ENABLE_UPDATE_CHECKER "Enable update checker (for Qt and Android)" OFF)
-cmake_dependent_option(YUZU_USE_QT_MULTIMEDIA "Use QtMultimedia for Camera"  OFF "NOT YUZU_USE_BUNDLED_QT" OFF)
-cmake_dependent_option(YUZU_USE_QT_WEB_ENGINE "Use QtWebEngine for web applet implementation" OFF "NOT YUZU_USE_BUNDLED_QT" OFF)
-set(YUZU_QT_MIRROR "" CACHE STRING "What mirror to use for downloading the bundled Qt libraries")
-cmake_dependent_option(YUZU_USE_BUNDLED_QT "Download bundled Qt binaries" "${MSVC}" "ENABLE_QT" OFF)
+option(ENABLE_UPDATE_CHECKER "Enable update checker" OFF)
 
 option(ENABLE_DEBUG_TOOLS "Enable debugging tools (maxwell disassembler, SPIRV translator, etc)" OFF)
 option(ENABLE_WERROR "Enable -Werror diagnostics" ON)
@@ -87,10 +100,6 @@ option(ENABLE_LSFG "Enable frame generation (LSFG and FSR 3 Fluid Motion)" ON)
 
 option(ENABLE_RESHADE "Enable ReShade FX post-processing effects" ON)
 
-# non-linux bundled qt are static
-if (YUZU_USE_BUNDLED_QT AND (APPLE OR NOT UNIX))
-    set(YUZU_STATIC_BUILD ON)
-endif()
 
 # TODO: does mingw need any of this anymore
 # static stuff
@@ -126,9 +135,6 @@ if (YUZU_STATIC_BUILD)
                 endif()
             endif()
         endfunction()
-
-        # msys2 quazip does not build a static lib
-        set(QuaZip-Qt6_FORCE_BUNDLED ON)
 
         set(YUZU_USE_BUNDLED_FFMPEG ON)
         set(YUZU_USE_BUNDLED_SDL3 ON)
@@ -194,13 +200,8 @@ endif()
 
 # Set runtime library to MD/MDd for all configurations
 if(MSVC)
-    if (YUZU_USE_BUNDLED_QT AND ARCHITECTURE_arm64)
-        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        set(libflag MT)
-    else()
-        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-        set(libflag MD)
-    endif()
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    set(libflag MD)
 
     # Force all projects (including external dependencies) to use the same runtime
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /${libflag}")
@@ -244,34 +245,20 @@ cmake_dependent_option(ENABLE_LIBUSB "Enable the use of LibUSB" ON "WIN32 OR LIN
 cmake_dependent_option(ENABLE_OPENGL "Enable OpenGL" ON "NOT (WIN32 AND ARCHITECTURE_arm64) AND NOT APPLE AND NOT ANDROID" OFF)
 mark_as_advanced(FORCE ENABLE_OPENGL)
 
-option(ENABLE_WEB_SERVICE "Enable web services (telemetry, etc.)" ON)
 option(ENABLE_WIFI_SCAN "Enable WiFi scanning" OFF)
 
-cmake_dependent_option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence" OFF "ENABLE_QT" OFF)
-
 option(YUZU_TESTS "Compile tests" "${BUILD_TESTING}")
-
-# Install udev rules on Linux (mainly for gyros)
-# Only acts on joysticks and nothing else.
-cmake_dependent_option(YUZU_INSTALL_UDEV_RULES "Install udev rules for gyro access" OFF "LINUX" OFF)
-
-option(YUZU_DOWNLOAD_ANDROID_VVL "Download validation layer binary for android" ON)
 
 option(YUZU_LEGACY "Apply patches that improve compatibility with older GPUs (e.g. Snapdragon 865) at the cost of performance" OFF)
 
 option(NIGHTLY_BUILD "Use Nightly qualifiers in the update checker and build metadata" OFF)
 
-cmake_dependent_option(YUZU_ROOM "Enable dedicated room functionality" ON "NOT ANDROID" OFF)
-cmake_dependent_option(YUZU_ROOM_STANDALONE "Enable standalone room executable" ON "YUZU_ROOM" OFF)
-
-cmake_dependent_option(YUZU_CMD "Compile the eden-cli executable" ON "NOT ANDROID" OFF)
+cmake_dependent_option(YUZU_CMD "Compile the glantine-cli executable" ON "NOT ANDROID" OFF)
 
 cmake_dependent_option(YUZU_CRASH_DUMPS "Compile crash dump (Minidump) support" OFF "WIN32 OR LINUX" OFF)
 
 option(YUZU_DOWNLOAD_TIME_ZONE_DATA "Always download time zone binaries" ON)
 set(YUZU_TZDB_PATH "" CACHE STRING "Path to a pre-downloaded timezone database")
-
-cmake_dependent_option(YUZU_USE_BUNDLED_MOLTENVK "Download bundled MoltenVK lib" ON "APPLE" OFF)
 
 option(YUZU_DISABLE_LLVM "Disable LLVM (useful for CI)" OFF)
 
@@ -282,30 +269,9 @@ endif()
 
 option(YUZU_USE_BUNDLED_OPENSSL "Download bundled OpenSSL build" ${DEFAULT_YUZU_USE_BUNDLED_OPENSSL})
 
-if (ANDROID AND YUZU_DOWNLOAD_ANDROID_VVL)
-    AddJsonPackage(vulkan-validation-layers)
-
-    set(abi ${CMAKE_ANDROID_ARCH_ABI})
-
-    set(vvl_lib_path "${CMAKE_CURRENT_SOURCE_DIR}/src/android/app/src/main/jniLibs/${abi}/")
-    file(COPY "${vulkan-validation-layers_SOURCE_DIR}/${abi}/libVkLayer_khronos_validation.so"
-        DESTINATION "${vvl_lib_path}")
-endif()
-
-if(EXISTS ${PROJECT_SOURCE_DIR}/hooks/pre-commit AND NOT EXISTS ${PROJECT_SOURCE_DIR}/.git/hooks/pre-commit)
-    if (IS_DIRECTORY ${PROJECT_SOURCE_DIR}/.git)
-        message(STATUS "Copying pre-commit hook")
-        file(COPY hooks/pre-commit DESTINATION ${PROJECT_SOURCE_DIR}/.git/hooks)
-    endif()
-endif()
-
 if (ARCHITECTURE_arm64 AND (ANDROID OR LINUX))
     set(HAS_NCE 1)
     add_compile_definitions(HAS_NCE=1)
-endif()
-
-if (YUZU_ROOM)
-    add_compile_definitions(YUZU_ROOM)
 endif()
 
 if (UNIX AND NOT (LINUX OR WIN32))
@@ -453,28 +419,26 @@ endif()
 # nlohmann
 AddJsonPackage(nlohmann)
 
-if (NOT YUZU_STATIC_ROOM)
-    # zlib
-    AddJsonPackage(zlib)
+# zlib
+AddJsonPackage(zlib)
 
-    if (ZLIB_ADDED)
-        add_library(ZLIB::ZLIB ALIAS zlibstatic)
+if (ZLIB_ADDED)
+    add_library(ZLIB::ZLIB ALIAS zlibstatic)
+endif()
+
+# Opus
+AddJsonPackage(opus)
+
+if (Opus_ADDED)
+    if (MSVC AND CXX_CLANG)
+        target_compile_options(opus PRIVATE
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-implicit-function-declaration>
+        )
     endif()
+endif()
 
-    # Opus
-    AddJsonPackage(opus)
-
-    if (Opus_ADDED)
-        if (MSVC AND CXX_CLANG)
-            target_compile_options(opus PRIVATE
-                $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-implicit-function-declaration>
-            )
-        endif()
-    endif()
-
-    if (NOT TARGET Opus::opus)
-        add_library(Opus::opus ALIAS opus)
-    endif()
+if (NOT TARGET Opus::opus)
+    add_library(Opus::opus ALIAS opus)
 endif()
 
 if(NOT TARGET Boost::headers)
@@ -544,111 +508,39 @@ if (ARCHITECTURE_x86 OR ARCHITECTURE_x86_64)
     find_package(xbyak)
 endif()
 
-if (NOT YUZU_STATIC_ROOM)
-    find_package(libusb)
-    find_package(VulkanMemoryAllocator)
-    find_package(VulkanUtilityLibraries)
-    find_package(SimpleIni)
-    find_package(sirit)
-    find_package(gamemode)
-    find_package(frozen)
+find_package(libusb)
+find_package(VulkanMemoryAllocator)
+find_package(VulkanUtilityLibraries)
+find_package(SimpleIni)
+find_package(sirit)
+find_package(gamemode)
+find_package(frozen)
 
-    if (ARCHITECTURE_riscv64)
-        find_package(biscuit)
-    endif()
-
-    if (ENABLE_WEB_SERVICE OR ENABLE_UPDATE_CHECKER)
-        find_package(cpp-jwt)
-    endif()
-
-    if (ARCHITECTURE_arm64 OR DYNARMIC_TESTS)
-        find_package(oaknut)
-    endif()
-
-    if (NOT ANDROID)
-        find_package(SDL3)
-    endif()
-
-    if (USE_DISCORD_PRESENCE)
-        find_package(DiscordRPC)
-    endif()
-
-    if (ENABLE_CUBEB)
-        find_package(cubeb)
-    endif()
-
-    if (YUZU_TESTS OR DYNARMIC_TESTS)
-        find_package(Catch2)
-    endif()
+if (ARCHITECTURE_riscv64)
+    find_package(biscuit)
 endif()
 
-# Qt stuff
-if (ENABLE_QT)
-    if (YUZU_USE_BUNDLED_QT)
-        AddQt(Eden-CI/Qt 6.11.1)
-    else()
-        message(STATUS "Using system Qt")
-        if (NOT Qt6_DIR)
-            set(Qt6_DIR "" CACHE PATH "Additional path to search for Qt6 libraries like C:/Qt/6.8.3/msvc2022_64/lib/cmake/Qt6")
-        endif()
-        list(APPEND CMAKE_PREFIX_PATH "${Qt6_DIR}")
-    endif()
-
-    find_package(Qt6 REQUIRED COMPONENTS Core)
-
-    if (NOT DEFINED QT_TARGET_PATH)
-        get_target_property(qtcore_path Qt6::Core LOCATION_Release)
-        string(FIND "${qtcore_path}" "/bin/" qtcore_path_bin_pos REVERSE)
-        string(FIND "${qtcore_path}" "/lib/" qtcore_path_lib_pos REVERSE)
-        if (qtcore_path_bin_pos GREATER qtcore_path_lib_pos)
-            string(SUBSTRING "${qtcore_path}" 0 ${qtcore_path_bin_pos} QT_TARGET_PATH)
-        else()
-            string(SUBSTRING "${qtcore_path}" 0 ${qtcore_path_lib_pos} QT_TARGET_PATH)
-        endif()
-    endif()
-
-    if (NOT DEFINED QT_HOST_PATH)
-        set(QT_HOST_PATH "${QT_TARGET_PATH}")
-    endif()
-
-    message(STATUS "Using target Qt at ${QT_TARGET_PATH}")
-    message(STATUS "Using host Qt at ${QT_HOST_PATH}")
-
-    ## Components ##
-
-    # Best practice is to ask for all components at once, so they are from the same version
-    set(YUZU_QT_COMPONENTS Core Widgets Charts Concurrent Gui)
-    if (LINUX OR FREEBSD)
-        list(APPEND YUZU_QT_COMPONENTS DBus)
-        # yes Qt, we get it
-        set(QT_NO_PRIVATE_MODULE_WARNING ON)
-        list(APPEND YUZU_QT_OPTIONAL GuiPrivate)
-    endif()
-
-    if (YUZU_USE_QT_MULTIMEDIA)
-        list(APPEND YUZU_QT_COMPONENTS Multimedia)
-    endif()
-
-    if (YUZU_USE_QT_WEB_ENGINE)
-        list(APPEND YUZU_QT_COMPONENTS WebEngineCore WebEngineWidgets)
-    endif()
-
-    if (ENABLE_QT_TRANSLATION)
-        list(APPEND YUZU_QT_COMPONENTS LinguistTools)
-    endif()
-
-    find_package(Qt6 REQUIRED COMPONENTS ${YUZU_QT_COMPONENTS} OPTIONAL_COMPONENTS ${YUZU_QT_OPTIONAL})
-    set(QT_MAJOR_VERSION 6)
-    # Qt6 sets cxx_std_17 and we need to undo that
-    set_target_properties(Qt6::Platform PROPERTIES INTERFACE_COMPILE_FEATURES "")
-
-    ## Qt Externals ##
-
-    # QuaZip
-    AddJsonPackage(quazip)
+if (ENABLE_UPDATE_CHECKER)
+    find_package(cpp-jwt)
 endif()
 
-if (NOT YUZU_STATIC_ROOM AND NOT (YUZU_USE_BUNDLED_FFMPEG OR YUZU_USE_EXTERNAL_FFMPEG))
+if (ARCHITECTURE_arm64 OR DYNARMIC_TESTS)
+    find_package(oaknut)
+endif()
+
+if (NOT ANDROID)
+    find_package(SDL3)
+endif()
+
+if (ENABLE_CUBEB)
+    find_package(cubeb)
+endif()
+
+if (YUZU_TESTS OR DYNARMIC_TESTS)
+    find_package(Catch2)
+endif()
+
+if (NOT (YUZU_USE_BUNDLED_FFMPEG OR YUZU_USE_EXTERNAL_FFMPEG))
     # Use system installed FFmpeg
     find_package(FFmpeg REQUIRED QUIET COMPONENTS ${FFmpeg_COMPONENTS})
 
@@ -709,41 +601,4 @@ if (ENABLE_DEBUG_TOOLS)
     add_subdirectory(tools/maxwell-disas)
     add_subdirectory(tools/maxwell-spirv)
     add_subdirectory(tools/maxwell-ir)
-endif()
-
-# Set yuzu project or yuzu-cmd project as default StartUp Project in Visual Studio depending on whether QT is enabled or not
-if(ENABLE_QT)
-    set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT yuzu)
-else()
-    set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT yuzu-cmd)
-endif()
-
-# Installation instructions
-# =========================
-
-# Install freedesktop.org metadata files, following those specifications:
-# https://specifications.freedesktop.org/desktop-entry-spec/desktop-entry-spec-latest.html
-# https://specifications.freedesktop.org/icon-theme-spec/icon-theme-spec-latest.html
-# https://specifications.freedesktop.org/shared-mime-info-spec/shared-mime-info-spec-latest.html
-# https://www.freedesktop.org/software/appstream/docs/
-
-# TODO: Icon/install handling n such should be put into dist/CMakeLists.txt
-if(ENABLE_QT AND UNIX AND NOT APPLE)
-    install(FILES "dist/dev.eden_emu.eden.desktop"
-        DESTINATION "share/applications")
-    install(FILES "dist/dev.eden_emu.eden.svg"
-        DESTINATION "share/icons/hicolor/scalable/apps")
-
-    # TODO: these files need to be updated.
-    install(FILES "dist/dev.eden_emu.eden.xml"
-        DESTINATION "share/mime/packages")
-    install(FILES "dist/dev.eden_emu.eden.metainfo.xml"
-        DESTINATION "share/metainfo")
-endif()
-
-if (YUZU_INSTALL_UDEV_RULES)
-    include(GNUInstallDirs)
-
-    install(FILES "dist/72-eden-input.rules"
-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/udev/rules.d")
 endif()

@@ -36,7 +36,6 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
         {"user", required_argument, 0, 'u'},
         {"version", no_argument, 0, 'v'},
         {"input-profile", no_argument, 0, 'i'},
-        {"null-render", no_argument, 0, 'n'},
         {"singlecore", no_argument, 0, 's'},
         {"filter", no_argument, 0, 'x'},
         {0, 0, 0, 0},
@@ -44,7 +43,7 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
     };
 
     while (optind < argc) {
-        if (int arg = getopt_long(argc, argv, "dc:fhg:m:p:u:vinsx", long_options, &option_index); arg != -1) {
+        if (int arg = getopt_long(argc, argv, "dc:fhg:m:p:u:visx", long_options, &option_index); arg != -1) {
             switch (char(arg)) {
             case 'd':
                 p.override_gdb_port = uint16_t(atoi(optarg));
@@ -116,9 +115,6 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
             case 'v':
                 p.print_version = true;
                 break;
-            case 'n':
-                p.force_null_render = true;
-                break;
             case 's':
                 p.force_single_core = true;
                 break;
@@ -176,12 +172,9 @@ void ApplyLaunchParams(LaunchParams const& lp) noexcept {
     if (lp.force_single_core) {
         Settings::values.use_multi_core = false;
     }
-    if (lp.force_null_render) {
-        Settings::values.renderer_backend = Settings::RendererBackend::Null;
-    }
 
     if (lp.print_version) {
-        LOG_INFO(Frontend, "Eden {} {}", Common::g_scm_branch, Common::g_scm_desc);
+        LOG_INFO(Frontend, "MacGlantine {} {}", Common::g_scm_branch, Common::g_scm_desc);
     }
     if (lp.print_help) {
         LOG_INFO(Frontend,

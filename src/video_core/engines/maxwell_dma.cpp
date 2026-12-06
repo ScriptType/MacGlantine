@@ -12,9 +12,12 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/draw_prep.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_prov.h"
 #include "video_core/renderer_base.h"
 #include "video_core/textures/decoders.h"
 
@@ -45,7 +48,13 @@ void MaxwellDMA::ConsumeSinkImpl(Core::System& system) {
 void MaxwellDMA::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
     if (method >= NUM_REGS) {
         // Ampere copy (Switch 2) can use methods past this register file; don't write past it.
-        LOG_DEBUG(HW_GPU, "Ignoring MaxwellDMA method {:#x} past the register file", method);
+        VideoCommon::Nx2Diag::NoteKey(
+            VideoCommon::Nx2Diag::Counter::DmaMethodDropped, method,
+            [&] { return fmt::format("{:#x}", method); },
+            [&] {
+                return fmt::format("DMA method {:#x} past the register file ignored (arg {:#x})",
+                                   method, method_argument);
+            });
         return;
     }
 
@@ -63,6 +72,11 @@ void MaxwellDMA::CallMultiMethod(Core::System& system, u32 method, const u32* ba
 }
 
 void MaxwellDMA::Launch() {
+    if (prep != nullptr) [[unlikely]] {
+        // Draw prep: the copy runs on the back with these registers (a mirror engine).
+        prep->DmaLaunch(*this);
+        return;
+    }
     LOG_TRACE(Render_OpenGL, "DMA copy {:#x} -> {:#x}", static_cast<GPUVAddr>(regs.offset_in), GPUVAddr(regs.offset_out));
     // EDEN_NX2_TRACE_DST=<hex>: also log copies writing within 32 MiB above that GPU address.
     static const u64 trace_destination = [] {
@@ -93,6 +107,59 @@ void MaxwellDMA::Launch() {
 
     // TODO(Subv): Perform more research and implement all features of this engine.
     const LaunchDMA& launch = regs.launch_dma;
+    if (VideoCommon::g_prep_check_writes) [[unlikely]] {
+        // Draw-prep verify (the census formula): the destination rows, a block linear one as
+        // its packed bytes from the start (approximate).
+        const u64 rows = launch.multi_line_enable ? std::max<u32>(regs.line_count, 1) : 1;
+        const u64 line_bytes =
+            launch.remap_enable ? u64{regs.line_length_in} *
+                                      (regs.remap_const.component_size_minus_one + 1) *
+                                      (regs.remap_const.num_dst_components_minus_one + 1)
+                                : u64{regs.line_length_in};
+        const bool dst_pitch = launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH;
+        // The pitch is signed (as PrepChannel::DmaLaunch predicts it).
+        const s64 span = dst_pitch ? static_cast<s64>(rows - 1) * s64{regs.pitch_out} : 0;
+        const u64 bytes = !dst_pitch ? rows * line_bytes
+                          : span >= 0 ? static_cast<u64>(span) + line_bytes
+                                      : static_cast<u64>(-span) + line_bytes;
+        VideoCommon::PrepBackWrite(VideoCommon::PrepWrite::Dma,
+                                   GPUVAddr(regs.offset_out) - (span < 0 ? static_cast<u64>(-span) : 0),
+                                   bytes);
+    }
+    if (VideoCommon::Prov::On()) {
+        // A pitch destination's rows are explicit-copy writes (not the padding between them);
+        // past MaxRows padded rows, the bounding range is only a candidate (kind 0).
+        constexpr u64 MaxRows = 256;
+        const bool dst_pitch = launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH;
+        const u64 rows = launch.multi_line_enable ? std::max<u32>(regs.line_count, 1) : 1;
+        const bool packed = rows == 1 || regs.pitch_out == regs.line_length_in;
+        const u64 lines = packed ? 1 : rows;
+        const u64 line_length = packed ? rows * regs.line_length_in : regs.line_length_in;
+        const auto& origin = VideoCommon::Prov::CurrentOrigin();
+        const u64 seq = VideoCommon::Prov::Write(
+            "cpy", fmt::format(R"("t":"dma","src":"{:x}","dst":"{:x}","len":{},"lines":{},)"
+                               R"("pin":{},"pout":{},"ml":{},"sp":{},"dp":{},"remap":{},)"
+                               R"("sub":{},"pbe":{},"mac":{})",
+                               GPUVAddr(regs.offset_in), GPUVAddr(regs.offset_out),
+                               regs.line_length_in, regs.line_count, regs.pitch_in, regs.pitch_out,
+                               launch.multi_line_enable.Value(),
+                               launch.src_memory_layout == LaunchDMA::MemoryLayout::PITCH ? 1 : 0,
+                               dst_pitch ? 1 : 0, launch.remap_enable.Value(), origin.sub,
+                               origin.pbe, origin.mac));
+        if (dst_pitch && !launch.remap_enable && lines <= MaxRows) {
+            for (u64 line = 0; line < lines; ++line) {
+                if (const auto daddr = memory_manager.GpuToCpuAddress(
+                        GPUVAddr(regs.offset_out) + line * regs.pitch_out)) {
+                    VideoCommon::Prov::NoteWrite(*daddr, line_length, 1, seq);
+                }
+            }
+        } else if (dst_pitch && !launch.remap_enable) {
+            if (const auto daddr = memory_manager.GpuToCpuAddress(regs.offset_out)) {
+                VideoCommon::Prov::NoteWrite(
+                    *daddr, (lines - 1) * regs.pitch_out + regs.line_length_in, 0, seq);
+            }
+        }
+    }
     ASSERT(launch.interrupt_type == LaunchDMA::InterruptType::NONE);
 
     if (launch.multi_line_enable) {
@@ -128,12 +195,29 @@ void MaxwellDMA::Launch() {
         if (regs.launch_dma.remap_enable != 0 && is_const_a_dst) {
             const u32 component_size = regs.remap_const.component_size_minus_one + 1;
             ASSERT(component_size == 1 || component_size == 2 || component_size == 4);
-            if (component_size == 4) {
-                accelerate.BufferClear(regs.offset_out, regs.line_length_in, regs.remap_const.remap_consta_value);
+            if (component_size == 4 &&
+                accelerate.BufferClearInPlace(regs.offset_out, regs.line_length_in,
+                                              regs.remap_const.remap_consta_value)) {
+                ReleaseSemaphore();
+                return;
             }
+            const bool buffer_cleared =
+                component_size == 4 &&
+                accelerate.BufferClear(regs.offset_out, regs.line_length_in,
+                                       regs.remap_const.remap_consta_value);
             read_buffer.resize_destructive(regs.line_length_in * sizeof(u32));
-            std::ranges::fill(std::span<u32>(reinterpret_cast<u32*>(read_buffer.data()), regs.line_length_in), regs.remap_const.remap_consta_value);
-            memory_manager.WriteBlockUnsafe(regs.offset_out, reinterpret_cast<u8*>(read_buffer.data()), static_cast<size_t>(regs.line_length_in) * component_size);
+            // count x component_size bytes go out: an 8- or 16-bit component repeats in each word.
+            const u32 value = regs.remap_const.remap_consta_value;
+            const u32 fill = component_size == 1   ? (value & 0xffU) * 0x01010101U
+                             : component_size == 2 ? (value & 0xffffU) * 0x00010001U
+                                                   : value;
+            std::ranges::fill(std::span<u32>(reinterpret_cast<u32*>(read_buffer.data()), regs.line_length_in), fill);
+            // Guest memory gets the fill too, and the caches that hold it hear of the write (the
+            // texture cache's images over it; the buffer cache unless it cleared on the GPU).
+            memory_manager.WriteBlock(regs.offset_out, reinterpret_cast<u8*>(read_buffer.data()),
+                                      static_cast<size_t>(regs.line_length_in) * component_size,
+                                      buffer_cleared ? VideoCommon::CacheType::NoBufferCache
+                                                     : VideoCommon::CacheType::All);
         } else {
             memory_manager.FlushCaching();
             const auto convert_linear_2_blocklinear_addr = [](u64 address) {

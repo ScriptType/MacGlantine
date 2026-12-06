@@ -5,8 +5,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <system_error>
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/find.hpp>
@@ -52,10 +55,13 @@ constexpr char ACC_SAVE_AVATORS_BASE_PATH[] = "system/save/8000000000000010/su/a
 
 ProfileManager::ProfileManager() {
     ParseUserSaveFile();
+    OpenCurrentUser();
+}
 
+void ProfileManager::OpenCurrentUser() {
     // Create an user if none are present
     if (user_count == 0) {
-        CreateNewUser(UUID::MakeRandom(), "Eden");
+        CreateNewUser(UUID::MakeRandom(), "MacGlantine");
         WriteUserSaveFile();
     }
 
@@ -68,6 +74,10 @@ ProfileManager::ProfileManager() {
         Settings::values.current_user = 0;
     }
 
+    // Exactly the current user is open: another one chosen since the last call is closed.
+    for (ProfileInfo& profile : profiles) {
+        profile.is_open = false;
+    }
     OpenUser(*GetUser(current));
 }
 
@@ -396,19 +406,37 @@ bool ProfileManager::SetProfileBaseAndData(Common::UUID uuid, const ProfileBase&
 void ProfileManager::ParseUserSaveFile() {
     const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
                          "profiles.dat");
+    user_save_file_locked = false;
+    user_save_file_damaged = false;
+
+    std::error_code error;
+    const auto status = std::filesystem::status(save_path, error);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        LOG_WARNING(Service_ACC, "No profiles.dat yet... Generating new user 'MacGlantine' with random "
+                                 "UUID.");
+        return;
+    }
 
     const FS::IOFile save(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
 
-    if (!save.IsOpen()) {
-        LOG_WARNING(Service_ACC, "Failed to load profile data from save data... Generating new "
-                                 "user 'Eden' with random UUID.");
+    if (error || !std::filesystem::is_regular_file(status) || !save.IsOpen()) {
+        // Only a missing file is a new NAND. One that is there but won't open (another program
+        // holds it, no permission) still names the users whose saves are on disk, so the default
+        // user made for this session must not be written over it.
+        user_save_file_locked = true;
+        LOG_ERROR(Service_ACC,
+                  "Could not open {}: using a temporary user 'MacGlantine' this session and leaving the "
+                  "file as it is",
+                  Common::FS::PathToUTF8String(save_path));
         return;
     }
 
     ProfileDataRaw data;
     if (!save.ReadObject(data)) {
-        LOG_WARNING(Service_ACC, "profiles.dat is smaller than expected... Generating new user "
-                                 "'Eden' with random UUID.");
+        user_save_file_damaged = true;
+        LOG_ERROR(Service_ACC, "profiles.dat is smaller than expected... Generating new user "
+                               "'MacGlantine' with random UUID, the old file is kept as "
+                               "profiles.dat.unreadable");
         return;
     }
 
@@ -428,6 +456,12 @@ void ProfileManager::ParseUserSaveFile() {
 
     std::stable_partition(profiles.begin(), profiles.end(),
                           [](const ProfileInfo& profile) { return profile.user_uuid.IsValid(); });
+    if (user_count == 0) {
+        // Usually a write that stopped part way (older builds wrote the file in place).
+        user_save_file_damaged = true;
+        LOG_ERROR(Service_ACC, "profiles.dat holds no user... Generating new user 'MacGlantine' with "
+                               "random UUID, the old file is kept as profiles.dat.unreadable");
+    }
 }
 
 void ProfileManager::WriteUserSaveFile() {
@@ -455,12 +489,14 @@ void ProfileManager::WriteUserSaveFile() {
     const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
                          "profiles.dat");
 
-    if (FS::IsFile(save_path) && !FS::RemoveFile(save_path)) {
-        LOG_WARNING(Service_ACC, "Could not remove existing profiles.dat");
+    const auto path_string = Common::FS::PathToUTF8String(save_path);
+
+    if (user_save_file_locked) {
+        LOG_ERROR(Service_ACC,
+                  "Not writing {}: it could not be read this session, and replacing it would "
+                  "lose its users",
+                  path_string);
         return;
-    } else {
-        LOG_INFO(Service_ACC, "Writing profiles.dat to {}",
-                 Common::FS::PathToUTF8String(save_path));
     }
 
     if (!FS::CreateParentDirs(save_path)) {
@@ -470,13 +506,47 @@ void ProfileManager::WriteUserSaveFile() {
         return;
     }
 
-    FS::IOFile save(save_path, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
+    // Two managers (the frontend's and acc's) share the file and its temporary.
+    static std::mutex write_mutex;
+    std::scoped_lock lock{write_mutex};
 
-    if (!save.IsOpen() || !save.SetSize(sizeof(ProfileDataRaw)) || !save.WriteObject(raw)) {
-        LOG_WARNING(Service_ACC, "Failed to write save data to file... No changes to user data "
-                                 "made in current session will be saved.");
+    std::error_code error;
+    if (user_save_file_damaged) {
+        auto unreadable = save_path;
+        unreadable += ".unreadable";
+        std::filesystem::rename(save_path, unreadable, error);
+        if (error && error != std::errc::no_such_file_or_directory) {
+            LOG_WARNING(Service_ACC, "Could not keep the unreadable {}: {}", path_string,
+                        error.message());
+            return;
+        }
+        user_save_file_damaged = false;
+    }
+
+    // Written beside profiles.dat and renamed over it once complete: a process that ends during
+    // the write keeps the previous users instead of an empty or missing file, which the next
+    // start would replace with a new random user and leave every save behind.
+    auto temporary = save_path;
+    temporary += ".tmp";
+    bool written = false;
+    {
+        FS::IOFile save(temporary, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
+        written = save.IsOpen() && save.WriteObject(raw) && save.Commit();
+    }
+    if (!written) {
+        LOG_WARNING(Service_ACC, "Failed to write {}... No changes to user data made in current "
+                                 "session will be saved.",
+                    Common::FS::PathToUTF8String(temporary));
+        std::filesystem::remove(temporary, error);
         return;
     }
+    std::filesystem::rename(temporary, save_path, error);
+    if (error) {
+        LOG_WARNING(Service_ACC, "Could not replace {}: {}", path_string, error.message());
+        std::filesystem::remove(temporary, error);
+        return;
+    }
+    LOG_INFO(Service_ACC, "Wrote profiles.dat to {}", path_string);
 
     is_save_needed = false;
 }
@@ -485,6 +555,9 @@ void ProfileManager::ResetUserSaveFile()
 {
     RemoveAllProfiles();
     ParseUserSaveFile();
+    // ParseUserSaveFile adds every user closed: open the current one as the constructor does, or
+    // a frontend that resets once the config names the NAND leaves games no open user.
+    OpenCurrentUser();
 }
 
 std::vector<UUID> ProfileManager::FindExistingProfileUUIDs()
@@ -539,6 +612,12 @@ std::vector<std::string> ProfileManager::FindGoodProfiles()
 
 std::vector<std::string> ProfileManager::FindOrphanedProfiles()
 {
+    // With profiles.dat unopened every real user would look orphaned, and the dialog tells the
+    // player to delete orphans.
+    if (user_save_file_locked) {
+        return {};
+    }
+
     std::vector<std::string> good_uuids = FindGoodProfiles();
 
     namespace fs = std::filesystem;
@@ -552,7 +631,20 @@ std::vector<std::string> ProfileManager::FindOrphanedProfiles()
     Common::FS::IterateDirEntries(
         path,
         [&good_uuids, &orphaned_profiles](const std::filesystem::directory_entry& entry) -> bool {
-            const std::string uuid = entry.path().stem().string();
+            const std::string uuid = entry.path().filename().string();
+
+            // Only a user ID names a profile folder here. Anything else, such as a title folder
+            // copied in by hand, is neither reported nor removed.
+            const auto is_hex = [](char c) {
+                return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+            };
+            if (uuid.size() != 32 || !std::ranges::all_of(uuid, is_hex)) {
+                // Most often a title's save folder copied in one level too high: say where it is,
+                // as the game won't find it there.
+                LOG_WARNING(Service_ACC, "Ignoring {} in the user saves: not a user ID folder",
+                            Common::FS::PathToUTF8String(entry.path()));
+                return true;
+            }
 
             bool override = false;
 
@@ -573,16 +665,21 @@ std::vector<std::string> ProfileManager::FindOrphanedProfiles()
                         if (file.is_regular_file() || Common::FS::IsSymlink(file.path()))
                             return false;
                     }
-                } catch (const fs::filesystem_error& e) {
+                } catch (const fs::filesystem_error&) {
                     // if we get an error--no worries, just pretend it's not empty
-                    return true;
+                    return false;
                 }
 
                 return true;
             }();
 
             if (is_empty) {
-                fs::remove_all(entry);
+                std::error_code error;
+                fs::remove_all(entry, error);
+                if (error) {
+                    LOG_WARNING(Service_ACC, "Could not remove the empty profile folder {}: {}",
+                                Common::FS::PathToUTF8String(entry.path()), error.message());
+                }
                 return true;
             }
 

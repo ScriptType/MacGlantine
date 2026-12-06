@@ -46,6 +46,12 @@ public:
                                                    const FrontendAppletParameters& params);
     void RequestExit();
     void OperationModeChanged();
+    /// AM's start is done: its window system is set up and has taken the pending application.
+    [[nodiscard]] bool Started();
+    /// At a session's end: drops an application AM never took (while its kernel still exists).
+    /// False: a guest thread was ended inside SetWindowSystem (the lock is held, or the window
+    /// system of the ended thread is still set); the system must not be used again.
+    [[nodiscard]] bool EndSession();
 
 public:
     void SetWindowSystem(WindowSystem* window_system);

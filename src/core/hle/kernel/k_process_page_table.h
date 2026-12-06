@@ -140,6 +140,11 @@ public:
         R_RETURN(m_page_table.MapPageGroup(addr, pg, state, perm));
     }
 
+    Result TryMapPageGroup(KProcessAddress addr, const KPageGroup& pg, KMemoryState state,
+                           KMemoryPermission perm) {
+        R_RETURN(m_page_table.TryMapPageGroup(addr, pg, state, perm));
+    }
+
     Result UnmapPageGroup(KProcessAddress address, const KPageGroup& pg, KMemoryState state) {
         R_RETURN(m_page_table.UnmapPageGroup(address, pg, state));
     }

@@ -48,6 +48,9 @@ std::optional<OutAttr> OutputAttrPointer(EmitContext& ctx, IR::Attribute attr) {
         const u32 index{IR::GenericAttributeIndex(attr)};
         const u32 element{IR::GenericAttributeElement(attr)};
         const GenericElementInfo& info{ctx.output_generics.at(index).at(element)};
+        if (!Sirit::ValidId(info.id)) {
+            return std::nullopt; // output pruned, nothing downstream reads it
+        }
         if (info.num_components == 1) {
             return info.id;
         } else {
@@ -81,6 +84,7 @@ std::optional<OutAttr> OutputAttrPointer(EmitContext& ctx, IR::Attribute attr) {
         if (index >= ctx.profile.max_user_clip_distances) {
             LOG_WARNING(Shader, "Ignoring clip distance store {} >= {} supported", index,
                         ctx.profile.max_user_clip_distances);
+            NoteDegraded(Degraded::ClipStoreIgnored);
             return std::nullopt;
         }
         const Id clip_num{ctx.Const(index)};
@@ -95,6 +99,7 @@ std::optional<OutAttr> OutputAttrPointer(EmitContext& ctx, IR::Attribute attr) {
     case IR::Attribute::ViewportIndex:
         if (!ctx.profile.support_multi_viewport) {
             LOG_WARNING(Shader, "Ignoring viewport index store on non-supporting driver");
+            NoteDegraded(Degraded::ClipStoreIgnored);
             return std::nullopt;
         }
         if (ctx.profile.support_viewport_index_layer_non_geometry ||
@@ -422,13 +427,6 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, [[maybe_un
         value = ctx.OpBitcast(output->type, value);
     }
 
-    static constexpr IR::Attribute cd0 = IR::Attribute::ClipDistance0;
-    static constexpr IR::Attribute cd7 = IR::Attribute::ClipDistance7;
-
-    if (attr >= cd0 && attr <= cd7) {
-        const u32 idx = (u32) attr - (u32) cd0;
-        clip_distance_written.set(idx);
-    }
     ctx.OpStore(output->pointer, value);
 }
 
@@ -488,22 +486,8 @@ void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
 
 void EmitSetFragColor(EmitContext& ctx, u32 index, u32 component, Id value) {
     const Id component_id{ctx.Const(component)};
-    const AttributeType type{ctx.runtime_info.color_output_types[index]};
-    if (type == AttributeType::Float) {
-        const Id pointer{ctx.OpAccessChain(ctx.output_f32, ctx.frag_color.at(index), component_id)};
-        ctx.OpStore(pointer, value);
-    } else if (type == AttributeType::UnsignedInt) {
-        const Id pointer{ctx.OpAccessChain(ctx.output_u32, ctx.frag_color.at(index), component_id)};
-        ctx.OpStore(pointer, ctx.OpBitcast(ctx.U32[1], value));
-    } else if (type == AttributeType::SignedInt) {
-        const Id output_s32{ctx.TypePointer(spv::StorageClass::Output, ctx.S32[1])};
-        const Id pointer{ctx.OpAccessChain(output_s32, ctx.frag_color.at(index), component_id)};
-        ctx.OpStore(pointer, ctx.OpBitcast(ctx.S32[1], value));
-    } else {
-        // Disabled or unknown, treat as float
-        const Id pointer{ctx.OpAccessChain(ctx.output_f32, ctx.frag_color.at(index), component_id)};
-        ctx.OpStore(pointer, value);
-    }
+    const Id pointer{ctx.OpAccessChain(ctx.output_f32, ctx.frag_color.at(index), component_id)};
+    ctx.OpStore(pointer, value);
 }
 
 void EmitSetSampleMask(EmitContext& ctx, Id value) {
@@ -512,13 +496,43 @@ void EmitSetSampleMask(EmitContext& ctx, Id value) {
 }
 
 void EmitSetFragDepth(EmitContext& ctx, Id value) {
-    if (!ctx.runtime_info.convert_depth_mode || ctx.profile.support_native_ndc) {
-        ctx.OpStore(ctx.frag_depth, value);
-        return;
+    Id depth{value};
+    if (ctx.runtime_info.convert_depth_mode && !ctx.profile.support_native_ndc) {
+        const Id unit{ctx.Const(0.5f)};
+        depth = ctx.OpFma(ctx.F32[1], depth, unit, unit);
     }
-    const Id unit{ctx.Const(0.5f)};
-    const Id new_depth{ctx.OpFma(ctx.F32[1], value, unit, unit)};
-    ctx.OpStore(ctx.frag_depth, new_depth);
+    if (ctx.runtime_info.quantize_frag_depth_d24) {
+        // Two passes that compute the same depth a few float ULPs apart store the same D24 value
+        // on the guest, so an equal depth test between them passes there; keep that on the host.
+        // Fixed-function depth stays a float, so FragCoord.z passes through unrounded to keep
+        // matching it.
+        const Id f32{ctx.F32[1]};
+        const Id max_unorm{ctx.Const(16777215.0f)};
+        const Id half{ctx.Const(0.5f)};
+        const Id one{ctx.Const(1.0f)};
+        const Id clamped{ctx.OpNMin(f32, ctx.OpNMax(f32, depth, ctx.f32_zero_value), one)};
+        // The product can round to the wrong side of a half. d * (2^24 - 1) - guess is
+        // (d * 2^24 - guess) - d, where the first part and its sum with +-0.5 are exact, so
+        // comparing that against d picks the nearest code without relying on fma fusion.
+        const Id guess{ctx.OpRoundEven(f32, ctx.OpFMul(f32, clamped, max_unorm))};
+        const Id scaled{ctx.OpFMul(f32, clamped, ctx.Const(16777216.0f))};
+        const Id residual{ctx.OpFSub(f32, scaled, guess)};
+        const Id residual_up{ctx.OpFSub(f32, residual, half)};
+        const Id residual_down{ctx.OpFAdd(f32, residual, half)};
+        for (const Id exact : {residual, residual_up, residual_down}) {
+            ctx.Decorate(exact, spv::Decoration::NoContraction);
+        }
+        const Id up{ctx.OpFOrdGreaterThan(ctx.U1, residual_up, clamped)};
+        const Id down{ctx.OpFOrdLessThan(ctx.U1, residual_down, clamped)};
+        const Id step{ctx.OpSelect(f32, up, one,
+                                   ctx.OpSelect(f32, down, ctx.OpFNegate(f32, one),
+                                                ctx.f32_zero_value))};
+        const Id rounded{ctx.OpFDiv(f32, ctx.OpFAdd(f32, guess, step), max_unorm)};
+        const Id frag_z{ctx.OpLoad(f32, ctx.OpAccessChain(ctx.input_f32, ctx.input_position,
+                                                          ctx.Const(2u)))};
+        depth = ctx.OpSelect(f32, ctx.OpFOrdEqual(ctx.U1, depth, frag_z), depth, rounded);
+    }
+    ctx.OpStore(ctx.frag_depth, depth);
 }
 
 void EmitGetZFlag(EmitContext&) {
@@ -612,6 +626,13 @@ Id EmitResolutionDownFactor(EmitContext& ctx) {
     }
 }
 
+Id EmitStorageBufferBase(EmitContext& ctx, const IR::Value& index, Id fallback) {
+    if (ctx.storage_bases_first == ~0U) {
+        return fallback;
+    }
+    return ctx.StorageBufferHostBase(index.U32());
+}
+
 Id EmitRenderArea(EmitContext& ctx) {
     if (ctx.profile.unified_descriptor_binding) {
         const Id pointer_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.F32[4])};
@@ -623,16 +644,29 @@ Id EmitRenderArea(EmitContext& ctx) {
     }
 }
 
+// A dynamic index past the array is undefined in SPIR-V (a driver that keeps the array in
+// scratch memory reads or writes wherever the offset points). Out-of-range words go to the spare
+// word past the end; the frontend already turns such loads into zero.
+static Id LocalPointer(EmitContext& ctx, Id word_offset) {
+    const Id index{ctx.OpUMin(ctx.U32[1], word_offset, ctx.Const(ctx.local_memory_words))};
+    return ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, index, ctx.Const(0U));
+}
+
 Id EmitLoadLocal(EmitContext& ctx, Id word_offset) {
-    const Id pointer{
-        ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, word_offset, ctx.Const(0U))};
-    return ctx.OpLoad(ctx.U32[1], pointer);
+    if (!Sirit::ValidId(ctx.local_memory)) {
+        // No local memory declared (size 0): every word is out of range and reads 0.
+        return ctx.Const(0U);
+    }
+    return ctx.OpLoad(ctx.U32[1], LocalPointer(ctx, word_offset));
 }
 
 void EmitWriteLocal(EmitContext& ctx, Id word_offset, Id value) {
-    const Id pointer{
-        ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, word_offset, ctx.Const(0U))};
-    ctx.OpStore(pointer, value);
+    if (!Sirit::ValidId(ctx.local_memory)) {
+        // No local memory declared (size 0): a dynamic store that survived the frontend has
+        // nowhere to land (an out-of-range word goes to the spare word, which nothing reads).
+        return;
+    }
+    ctx.OpStore(LocalPointer(ctx, word_offset), value);
 }
 
 } // namespace Shader::Backend::SPIRV

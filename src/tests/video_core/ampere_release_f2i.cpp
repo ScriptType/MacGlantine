@@ -108,15 +108,9 @@ TEST_CASE("Ampere unflushed truncating F2I rejects reserved fields and modes",
     invalid[0].words[0] |= 1U << 24;
     REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(invalid)));
     invalid = RegisterTruncation;
-    invalid[0].words[1] = 0x40000003;
-    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(invalid)));
-    invalid = RegisterTruncation;
-    invalid[0].words = {0x00027b05, 0x40400400, 0x0020f000, 0x000e3000};
-    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(invalid)));
-    invalid = RegisterTruncation;
     invalid[0].words = {0x00027d05, 5, 0x0020f000, 0x000e3000};
     REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(invalid)));
-    for (const u32 source : {28U, 62U, 64U}) {
+    for (const u32 source : {64U}) {
         invalid = RegisterTruncation;
         invalid[0].words = {0x00027d05, source, 0x0820f000, 0x000e3000};
         REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(invalid)));

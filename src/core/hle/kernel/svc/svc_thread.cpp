@@ -12,6 +12,7 @@
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc.h"
+#include "video_core/nx2_perf_counters.h"
 
 namespace Kernel::Svc {
 namespace {
@@ -118,6 +119,43 @@ void ExitThread(Core::System& system) {
 }
 
 /// Sleep the current thread
+namespace {
+u64 SteadyNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+/// Perf mode: a positive-timeout sleep of `requested` ns from `start` that ran again at `ran`,
+/// made runnable at `runnable` (KThread::TakeSleepRunnableStamp; 0 or 1: no stamp).
+void CountGuestSleep(u64 requested, u64 start, u64 ran, u64 runnable) {
+    namespace Perf = VideoCommon::Nx2Perf;
+    using Perf::Counter;
+    const u64 actual = ran - start;
+    const u64 overshoot = actual > requested ? actual - requested : 0;
+    Perf::Add(Counter::GuestSleeps);
+    Perf::Add(requested <= 20'000      ? Counter::GuestSleepReqLe20Us
+              : requested <= 50'000    ? Counter::GuestSleepReqLe50Us
+              : requested <= 100'000   ? Counter::GuestSleepReqLe100Us
+              : requested <= 1'000'000 ? Counter::GuestSleepReqLe1Ms
+                                       : Counter::GuestSleepReqGt1Ms);
+    Perf::Add(Counter::GuestSleepRequestedNs, requested);
+    Perf::Add(Counter::GuestSleepActualNs, actual);
+    Perf::Add(Counter::GuestSleepOvershootNs, overshoot);
+    Perf::Add(overshoot < 50'000      ? Counter::GuestSleepOverLt50Us
+              : overshoot < 200'000   ? Counter::GuestSleepOverLt200Us
+              : overshoot < 1'000'000 ? Counter::GuestSleepOverLt1Ms
+                                      : Counter::GuestSleepOverGe1Ms);
+    if (runnable > 1 && runnable >= start) {
+        const u64 to_runnable = runnable - start;
+        Perf::Add(Counter::GuestSleepWoken);
+        Perf::Add(Counter::GuestSleepRunnableNs, to_runnable);
+        Perf::Add(Counter::GuestSleepWakeOvershootNs,
+                  to_runnable > requested ? to_runnable - requested : 0);
+    }
+}
+} // Anonymous namespace
+
 void SleepThread(Core::System& system, s64 ns) {
     auto& kernel = system.Kernel();
     const auto yield_type = static_cast<Svc::YieldType>(ns);
@@ -142,7 +180,18 @@ void SleepThread(Core::System& system, s64 ns) {
 
         // Sleep.
         // NOTE: Nintendo does not check the result of this sleep.
-        static_cast<void>(GetCurrentThread(kernel).Sleep(kernel, timeout));
+        namespace Perf = VideoCommon::Nx2Perf;
+        KThread& thread = GetCurrentThread(kernel);
+        u64 start = 0;
+        if (Perf::enabled) {
+            thread.ArmSleepRunnableStamp();
+            start = SteadyNs();
+        }
+        static_cast<void>(thread.Sleep(kernel, timeout));
+        if (Perf::enabled) {
+            CountGuestSleep(static_cast<u64>(ns), start, SteadyNs(),
+                            thread.TakeSleepRunnableStamp());
+        }
     } else if (yield_type == Svc::YieldType::WithoutCoreMigration) {
         KScheduler::YieldWithoutCoreMigration(kernel);
     } else if (yield_type == Svc::YieldType::WithCoreMigration) {

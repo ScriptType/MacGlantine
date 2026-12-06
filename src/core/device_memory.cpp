@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_direct_hook.h"
 #include "core/device_memory.h"
 #include "hle/kernel/board/nintendo/nx/k_system_control.h"
 
@@ -14,8 +15,18 @@ constexpr size_t VirtualReserveSize = 1ULL << 39;
 
 DeviceMemory::DeviceMemory()
     : buffer{Kernel::Board::Nintendo::Nx::KSystemControl::Init::GetIntendedMemorySize(),
-             VirtualReserveSize, Common::HostMemory::BackingMode::Deferred} {}
+             VirtualReserveSize, Common::HostMemory::BackingMode::Deferred} {
+    const u64 pages = buffer.BackingSize() >> 12;
+    map_refs = std::make_unique<std::atomic<u8>[]>(pages);
+    Common::Nx2Direct::g_map_refs_pages = pages;
+    Common::Nx2Direct::g_map_refs = map_refs.get();
+}
 
-DeviceMemory::~DeviceMemory() = default;
+DeviceMemory::~DeviceMemory() {
+    if (Common::Nx2Direct::g_map_refs == map_refs.get()) {
+        Common::Nx2Direct::g_map_refs = nullptr;
+        Common::Nx2Direct::g_map_refs_pages = 0;
+    }
+}
 
 } // namespace Core

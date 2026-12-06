@@ -23,6 +23,13 @@ enum class Opcode {
 };
 
 namespace Detail {
+/// Number of IR opcodes (entries of opcodes.inc).
+inline constexpr size_t NUM_OPCODES = 0
+#define OPCODE(...) +1
+#include "opcodes.inc"
+#undef OPCODE
+    ;
+
 struct OpcodeMeta {
     std::string_view name;
     Type type;
@@ -57,12 +64,12 @@ static constexpr Type F64x2{Type::F64x2};
 static constexpr Type F64x3{Type::F64x3};
 static constexpr Type F64x4{Type::F64x4};
 
-extern OpcodeMeta META_TABLE[534];
+extern OpcodeMeta META_TABLE[NUM_OPCODES];
 constexpr size_t CalculateNumArgsOf(Opcode op) noexcept {
     const auto& arg_types = META_TABLE[size_t(op)].arg_types;
     return size_t(std::distance(arg_types.begin(), std::ranges::find(arg_types, Type::Void)));
 }
-extern u8 NUM_ARGS[534];
+extern u8 NUM_ARGS[NUM_OPCODES];
 } // namespace Detail
 
 /// Get return type of an opcode

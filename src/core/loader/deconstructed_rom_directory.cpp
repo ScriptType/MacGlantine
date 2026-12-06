@@ -5,9 +5,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <cstring>
 #include <string_view>
+#include "common/string_util.h"
 #include "common/logging.h"
 #include "common/random.h"
 #include "common/settings.h"
@@ -93,31 +95,68 @@ FileSys::VirtualFile FindLooseRomFS(const FileSys::VirtualDir& exefs_dir) {
             LOG_INFO(Loader, "Using RomFS directory next to the ExeFS");
             return FileSys::CreateRomFS(romfs_dir);
         }
+        // Some base dumps carry only the executable and leave every file in an update, so the
+        // base has no romfs at all (<root>/base/exefs, <root>/updates/<version>/romfs). A null
+        // RomFS makes OpenDataStorageByCurrentProcess fail and the game panic without saying
+        // where the data is: use the newest update's, if the executable is of the same build.
+        // Only for the <root>/base/exefs layout: a flat dump's neighbours are other things.
+        const auto root =
+            Common::ToLower(parent->GetName()) == "base" ? parent->GetParentDirectory() : nullptr;
+        const auto updates = root != nullptr ? root->GetSubdirectory("updates") : nullptr;
+        if (updates != nullptr) {
+            FileSys::VirtualDir newest{};
+            u64 newest_version{0};
+            for (const auto& candidate : updates->GetSubdirectories()) {
+                const std::string name = candidate->GetName();
+                u64 version{0};
+                const auto parsed =
+                    std::from_chars(name.data(), name.data() + name.size(), version);
+                if (parsed.ec == std::errc{} && parsed.ptr == name.data() + name.size() &&
+                    version >= newest_version) {
+                    newest_version = version;
+                    newest = candidate;
+                }
+            }
+            const auto romfs_dir = newest != nullptr ? newest->GetSubdirectory("romfs") : nullptr;
+            if (romfs_dir != nullptr) {
+                // A program of another build boots against the update's data and then writes to
+                // unmapped memory in a loop, which is worse than refusing.
+                const auto main_size = [](const FileSys::VirtualDir& dir) -> u64 {
+                    const auto main = dir != nullptr ? dir->GetFile("main") : nullptr;
+                    return main != nullptr ? main->GetSize() : 0;
+                };
+                const u64 base_size = main_size(exefs_dir);
+                const u64 update_size = main_size(newest->GetSubdirectory("exefs"));
+                if (base_size == 0 || base_size != update_size) {
+                    LOG_ERROR(Loader,
+                              "Base RomFS is absent and the update RomFS is not of the same "
+                              "build (base main {} bytes, update main {} bytes). Load the "
+                              "update's exefs instead of the base one.",
+                              base_size, update_size);
+                    return nullptr;
+                }
+                LOG_INFO(Loader, "Base RomFS is absent, using the update RomFS (version {})",
+                         newest_version);
+                return FileSys::CreateRomFS(romfs_dir);
+            }
+        }
     }
     return nullptr;
 }
 
-// The display version of a dump without control data, from its RomFS: Nintendo EPD titles name
-// their resource size tables after it (System/Resource/ResourceSizeTable.Product.180.* in Mario
-// Kart World 1.8.0). A hotfix can keep its minor version's tables (Product.110 in a 1.1.1).
-std::string RomFSProductVersion(const FileSys::VirtualDir& romfs_dir) {
-    if (romfs_dir == nullptr) {
-        return {};
-    }
-    const auto system_dir = romfs_dir->GetSubdirectory("System");
-    const auto resource_dir = system_dir != nullptr ? system_dir->GetSubdirectory("Resource") : nullptr;
-    if (resource_dir == nullptr) {
-        return {};
-    }
-    constexpr std::string_view Prefix = "ResourceSizeTable.Product.";
+// The newest three-digit tag in a directory's file names of the form <prefix>NNN.<anything>.
+std::string NewestProductTag(const FileSys::VirtualDir& dir, std::string_view prefix) {
     std::string best;
-    for (const auto& file : resource_dir->GetFiles()) {
+    if (dir == nullptr) {
+        return best;
+    }
+    for (const auto& file : dir->GetFiles()) {
         const std::string file_name = file->GetName();
-        if (!file_name.starts_with(Prefix) || file_name.size() < Prefix.size() + 4) {
+        if (!file_name.starts_with(prefix) || file_name.size() < prefix.size() + 4) {
             continue;
         }
-        const std::string_view digits = std::string_view{file_name}.substr(Prefix.size(), 3);
-        if (file_name[Prefix.size() + 3] != '.' ||
+        const std::string_view digits = std::string_view{file_name}.substr(prefix.size(), 3);
+        if (file_name[prefix.size() + 3] != '.' ||
             !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) {
             continue;
         }
@@ -125,15 +164,35 @@ std::string RomFSProductVersion(const FileSys::VirtualDir& romfs_dir) {
             best = version;
         }
     }
+    return best;
+}
+
+// The display version of a dump without control data, from its RomFS: Nintendo EPD titles name
+// their resource size tables after it (System/Resource/ResourceSizeTable.Product.180.* in Mario
+// Kart World 1.8.0), and some name their game data list instead (GameData/GameDataList.Product.320.*
+// in a 3.2.0). A hotfix can keep its minor version's tables (Product.110 in a 1.1.1).
+std::string RomFSProductVersion(const FileSys::VirtualDir& romfs_dir) {
+    if (romfs_dir == nullptr) {
+        return {};
+    }
+    const auto system_dir = romfs_dir->GetSubdirectory("System");
+    std::string best = NewestProductTag(
+        system_dir != nullptr ? system_dir->GetSubdirectory("Resource") : nullptr,
+        "ResourceSizeTable.Product.");
+    if (const auto game_data = NewestProductTag(romfs_dir->GetSubdirectory("GameData"),
+                                                "GameDataList.Product.");
+        game_data > best) {
+        best = game_data;
+    }
     if (best.empty()) {
         return {};
     }
     return fmt::format("{}.{}.{}", best[0], best[1], best[2]);
 }
 
-// Loose ExeFS dumps carry no control data, but icon/nacp sidecars can be dropped next to the
-// ExeFS or in the game folder above it (<game>/exefs/main, <game>/base/exefs/main and
-// <game>/updates/<title id>/exefs/main layouts).
+// Loose ExeFS dumps carry no control data, but a nacp sidecar can be dropped next to the ExeFS
+// or in the game folder above it (<game>/exefs/main, <game>/base/exefs/main and
+// <game>/updates/<title id>/exefs/main layouts). Icons are taken from game files only.
 std::vector<FileSys::VirtualDir> FindSidecarDirs(const FileSys::VirtualDir& exefs_dir) {
     const auto equals_ignore_case = [](const std::string& a, std::string_view b) {
         return a.size() == b.size() &&
@@ -180,37 +239,6 @@ AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys
             title_id = metadata.GetTitleID();
     }
 
-    // Icon
-    FileSys::VirtualFile icon_file = nullptr;
-    for (const auto& sidecar_dir : sidecar_dirs) {
-        for (const auto& language : FileSys::LANGUAGE_NAMES) {
-            icon_file = sidecar_dir->GetFile("icon_" + std::string(language) + ".dat");
-            if (icon_file != nullptr) {
-                break;
-            }
-        }
-        if (icon_file != nullptr) {
-            icon_data = icon_file->ReadAllBytes();
-            break;
-        }
-    }
-
-    if (icon_data.empty()) {
-        // Any png, jpeg, or bmp file
-        for (const auto& sidecar_dir : sidecar_dirs) {
-            const auto& files = sidecar_dir->GetFiles();
-            const auto icon_iter =
-                std::find_if(files.begin(), files.end(), [](const FileSys::VirtualFile& f) {
-                    return f->GetExtension() == "png" || f->GetExtension() == "jpg" ||
-                           f->GetExtension() == "bmp" || f->GetExtension() == "jpeg";
-                });
-            if (icon_iter != files.end()) {
-                icon_data = (*icon_iter)->ReadAllBytes();
-                break;
-            }
-        }
-    }
-
     // Metadata
     FileSys::VirtualFile nacp_file = nullptr;
     for (const auto& sidecar_dir : sidecar_dirs) {
@@ -233,19 +261,24 @@ AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys
         name = control->GetApplicationName();
     }
 
-    romfs = FindLooseRomFS(file_dir);
-    if (const auto title_dir = file_dir->GetParentDirectory()) {
-        romfs_version = RomFSProductVersion(title_dir->GetSubdirectory("romfs"));
-    }
+    // The RomFS and its version tag are looked up on first use (ReadRomFS, ReadDisplayVersion,
+    // Load): building a loose RomFS walks the whole romfs/ tree, which listing does not need.
+    romfs_search_dir = file_dir;
+    version_probe_dir = file_dir;
 }
 
 AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(
-    FileSys::VirtualDir directory, bool override_update_)
+    FileSys::VirtualDir directory, bool override_update_, bool apply_installed_update_)
     : AppLoader(directory->GetFile("main"))
     , dir(std::move(directory))
     , override_update(override_update_)
+    , apply_installed_update(apply_installed_update_)
 {
-    romfs = FindLooseRomFS(dir);
+    romfs_search_dir = dir;
+}
+
+void AppLoader_DeconstructedRomDirectory::ResolveRomFS() {
+    std::call_once(romfs_resolved, [this] { romfs = FindLooseRomFS(romfs_search_dir); });
 }
 
 FileType AppLoader_DeconstructedRomDirectory::IdentifyType(const FileSys::VirtualFile& dir_file) {
@@ -287,7 +320,7 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
     if (override_update) {
         const FileSys::PatchManager patch_manager(
             metadata.GetTitleID(), system.GetFileSystemController(), system.GetContentProvider());
-        dir = patch_manager.PatchExeFS(dir);
+        dir = patch_manager.PatchExeFS(dir, apply_installed_update);
     }
 
     // Reread in case PatchExeFS affected the main.npdm
@@ -304,6 +337,7 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
 
     // Loose-ExeFS loads bypass the NCA/NSP loaders, which are the ones that normally apply
     // LayeredFS to the RomFS; apply it here so mods in user/load/<titleid>/ work too.
+    ResolveRomFS();
     if (romfs != nullptr) {
         const FileSys::PatchManager patch_manager(metadata.GetTitleID(),
                                                   system.GetFileSystemController(),
@@ -369,8 +403,11 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
         ? ::Settings::values.rng_seed.GetValue() : Common::Random::Random64(0)) << 12) & 0xfff000;
 
     // Setup the process code layout
-    if (process.LoadFromMetadata(system.Kernel(), metadata, code_size, fastmem_base, aslr_offset).IsError()) {
-        return {ResultStatus::ErrorUnableToParseKernelMetadata, {}};
+    if (const Result load_result = process.LoadFromMetadata(system.Kernel(), metadata, code_size, fastmem_base, aslr_offset);
+        load_result.IsError()) {
+        return {load_result == Kernel::ResultDirectMemoryNeedsRestart ? ResultStatus::ErrorDirectMemoryNeedsRestart
+                                                                      : ResultStatus::ErrorUnableToParseKernelMetadata,
+                {}};
     }
 
     // Load NSO modules
@@ -414,20 +451,12 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
 }
 
 ResultStatus AppLoader_DeconstructedRomDirectory::ReadRomFS(FileSys::VirtualFile& out_dir) {
+    ResolveRomFS();
     if (romfs == nullptr) {
         return ResultStatus::ErrorNoRomFS;
     }
 
     out_dir = romfs;
-    return ResultStatus::Success;
-}
-
-ResultStatus AppLoader_DeconstructedRomDirectory::ReadIcon(std::vector<u8>& out_buffer) {
-    if (icon_data.empty()) {
-        return ResultStatus::ErrorNoIcon;
-    }
-
-    out_buffer = icon_data;
     return ResultStatus::Success;
 }
 
@@ -458,6 +487,14 @@ ResultStatus AppLoader_DeconstructedRomDirectory::ReadDisplayVersion(std::string
         version = control->GetVersionString();
         return ResultStatus::Success;
     }
+    std::call_once(version_probed, [this] {
+        if (version_probe_dir == nullptr) {
+            return;
+        }
+        if (const auto title_dir = version_probe_dir->GetParentDirectory()) {
+            romfs_version = RomFSProductVersion(title_dir->GetSubdirectory("romfs"));
+        }
+    });
     if (!romfs_version.empty()) {
         version = romfs_version;
         return ResultStatus::Success;

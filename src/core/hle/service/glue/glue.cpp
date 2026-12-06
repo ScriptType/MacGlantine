@@ -43,6 +43,9 @@ void LoopProcess(Core::System& system) {
     server_manager->RegisterNamedService("time:u", std::make_shared<Time::StaticService>(system, Service::PSC::Time::StaticServiceSetupInfo{0, 0, 0, 0, 0, 0}, time, "time:u"));
     server_manager->RegisterNamedService("time:a", std::make_shared<Time::StaticService>(system, Service::PSC::Time::StaticServiceSetupInfo{1, 1, 0, 1, 0, 0}, time, "time:a"));
     server_manager->RegisterNamedService("time:r", std::make_shared<Time::StaticService>(system, Service::PSC::Time::StaticServiceSetupInfo{0, 0, 0, 0, 1, 0}, time, "time:r"));
+    // Settings applied while the time services were starting (the manager above may have read
+    // the ones from before).
+    system.ReplayTimeSettings();
     ServerManager::RunServer(std::move(server_manager));
 }
 

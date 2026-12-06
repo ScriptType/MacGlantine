@@ -4,12 +4,12 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <string_view>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
-#include <cstring>
 #include <list>
 #include <memory>
 #include <utility>
@@ -20,7 +20,7 @@
 #include "common/settings_enums.h"
 #include "core/core.h"
 #include "core/core_timing.h"
-#include "core/hardware_properties.h"
+#include "core/gpu_dirty_memory_manager.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/service/nvdrv/nvdata.h"
@@ -37,7 +37,10 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_thread.h"
+#include "video_core/gpu_timestamp.h"
 #include "video_core/host1x/host1x.h"
+#include "video_core/nx2_perf_counters.h"
+#include "video_core/nx2_upcensus.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
@@ -47,16 +50,12 @@
 namespace Tegra {
 
 namespace {
-constexpr u64 GpuClockMultiplier(Settings::GpuClock clock) {
-    switch (clock) {
-    case Settings::GpuClock::Boost:
-        return 256;
-    case Settings::GpuClock::Overclock:
-        return 512;
-    default:
-        return 1;
-    }
-}
+/// EDEN_NX2_GPU_TS=ns: Switch 2 titles get report timestamps in nanoseconds (upstream
+/// 2940d9fab0). Unset or ticks: GPU ticks for every title, as before.
+const bool nx2_timestamps_ns = [] {
+    const char* const value = std::getenv("EDEN_NX2_GPU_TS");
+    return value != nullptr && std::string_view{value} == "ns";
+}();
 } // Anonymous namespace
 
 struct GPU::Impl {
@@ -68,7 +67,11 @@ struct GPU::Impl {
         , is_async{is_async_}
     {}
 
-    ~Impl() = default;
+    ~Impl() {
+        if (UpCensus::on) {
+            UpCensus::Dump("stop");
+        }
+    }
 
     std::shared_ptr<Control::ChannelState> CreateChannel(s32 channel_id) {
         auto channel_state = std::make_shared<Tegra::Control::ChannelState>(channel_id);
@@ -150,7 +153,10 @@ struct GPU::Impl {
 
     void WaitForSyncOperation(const u64 fence) {
         std::unique_lock lck{sync_request_mutex};
-        sync_request_cv.wait(lck, [this, fence] { return CurrentSyncRequestFence() >= fence; });
+        sync_request_cv.wait(lck, [this, fence] {
+            return shutting_down.load(std::memory_order_relaxed) ||
+                   CurrentSyncRequestFence() >= fence;
+        });
     }
 
     void WaitForIdle() {
@@ -174,11 +180,20 @@ struct GPU::Impl {
     }
 
     [[nodiscard]] u64 GetTicks() const {
-        const u64 gpu_tick = system.CoreTiming().GetGPUTicks();
-        return gpu_tick / GpuClockMultiplier(Settings::values.gpu_clock.GetValue());
+        UpCensus::Add(UpCensus::C::TsReads);
+        const bool ampere = nx2_timestamps_ns && g_nx2_ampere.load(std::memory_order_relaxed);
+        return ReadGpuTimestamp(system.CoreTiming(), ampere, Settings::values.gpu_clock.GetValue(),
+                                ampere_anchor.load(std::memory_order_relaxed));
     }
 
     void RendererFrameEndNotify() {
+        UpCensus::OnPresent();
+        if (nx2_timestamps_ns) {
+            ampere_anchor.store(
+                AmpereAnchor::At(static_cast<u64>(system.CoreTiming().GetGlobalTimeNs().count()),
+                                 Settings::values.gpu_clock.GetValue()),
+                std::memory_order_relaxed);
+        }
         system.GetPerfStats().EndGameFrame();
     }
 
@@ -192,9 +207,9 @@ struct GPU::Impl {
 
     void NotifyShutdown() {
         gpu_thread.NotifyShutdown();
-        std::unique_lock lk{sync_mutex};
+        std::unique_lock lk{sync_request_mutex};
         shutting_down.store(true, std::memory_order::relaxed);
-        sync_cv.notify_all();
+        sync_request_cv.notify_all();
     }
 
     /// Obtain the CPU Context
@@ -212,11 +227,21 @@ struct GPU::Impl {
 
     /// Push GPU command entries to be processed
     void PushGPUEntries(s32 channel, Tegra::CommandList&& entries) {
+        entries.lookahead_submit_ns = ComputeLookaheadNowNs();
         gpu_thread.SubmitList(channel, std::move(entries), is_async);
     }
 
     void RunInOrder(std::function<void()>&& func) {
         gpu_thread.Run(std::move(func), is_async);
+    }
+
+    bool TryRunInOrder(std::function<void()>&& func) {
+        return gpu_thread.TryRun(std::move(func));
+    }
+
+    void RunPageTableChange(MemoryManager& memory, GPUVAddr addr, u64 size,
+                            std::function<void()>&& func) {
+        gpu_thread.RunPageTableChange(memory, addr, size, std::move(func), is_async);
     }
 
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
@@ -242,24 +267,23 @@ struct GPU::Impl {
             raster_area.completed_generation = 0;
             return raster_area;
         }
-        static const bool unsafe_preemptive_reads = [] {
-            const char* value = std::getenv("EDEN_NX2_UNSAFE_PREEMPTIVE_READS");
-            return value != nullptr && std::strcmp(value, "1") == 0;
-        }();
-        if (unsafe_preemptive_reads && g_nx2_ampere.load(std::memory_order_relaxed) &&
-            system.GetCurrentHostThreadID() < Core::Hardware::NUM_CPU_CORES) {
-            auto area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
-            if (area.preemtive) {
-                [[maybe_unused]] static const bool reported = [] {
-                    LOG_WARNING(HW_GPU,
-                                "Unsafe NX2 preemptive CPU read bypass active: skipping ordered completion");
-                    return true;
-                }();
-                area.completed_generation = 0;
-                return area;
-            }
-        }
         return gpu_thread.ReadMemory(addr, size, is_async);
+    }
+
+    VideoCore::RasterizerDownloadArea ReadAndInvalidate(DAddr addr, u64 size) {
+        if (gpu_thread.IsCurrentThread() || VideoCommon::GpuSplit::IsBackThread()) {
+            // Guest read faults never arrive here; flush and invalidate in place.
+            auto area = OnCPURead(addr, size);
+            renderer->ReadRasterizer()->OnCacheInvalidation(addr, size);
+            return area;
+        }
+        return gpu_thread.ReadMemory(addr, size, is_async, true);
+    }
+
+    bool TryReadInvalidation(DAddr addr, u64 size, u64 generation) {
+        return generation != 0 &&
+               renderer->ReadRasterizer()->TryReadInvalidation(
+                   addr, size, [&] { return gpu_thread.ReadbackGeneration() == generation; });
     }
 
     /// Notify rasterizer that any caches of the specified region should be invalidated
@@ -270,6 +294,8 @@ struct GPU::Impl {
             VideoCore::RasterizerInterface* rasterizer = renderer->ReadRasterizer();
             if (!rasterizer->TryCacheInvalidation(addr, size)) {
                 const u64 fence = RequestSyncOperation([rasterizer, addr, size] {
+                    VideoCommon::Nx2Perf::ReadbackSiteScope readback_site{
+                        VideoCommon::Nx2Perf::ReadbackSite::Invalidate};
                     rasterizer->FlushRegion(addr, size, VideoCommon::CacheType::BufferCache);
                     rasterizer->OnCacheInvalidation(addr, size);
                 });
@@ -287,12 +313,25 @@ struct GPU::Impl {
         return renderer->ReadRasterizer()->OnCPUWrite(addr, size);
     }
 
+    void RunSynchronized(std::function<void()>&& action) {
+        const u64 fence = RequestSyncOperation(std::move(action));
+        gpu_thread.TickGPU(is_async);
+        WaitForSyncOperation(fence);
+    }
+
+    bool TryTransferGpuOwnership(DAddr addr, u64 size, const std::function<bool(u64&)>& cpu_chunks, u8* predicted, bool cpu_read) {
+        // The rasterizer brackets only the change itself (BeginAsyncGuestWrite).
+        return renderer->ReadRasterizer()->TryTransferGpuOwnership(addr, size, cpu_chunks,
+                                                                   predicted, cpu_read);
+    }
+
     /// Notify rasterizer that any caches of the specified region should be flushed and invalidated
     void FlushAndInvalidateRegion(DAddr addr, u64 size) {
         gpu_thread.FlushAndInvalidateRegion(addr, size, is_async);
     }
 
-    void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers, std::vector<Service::Nvidia::NvFence>&& fences) {
+    void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers, std::vector<Service::Nvidia::NvFence>&& fences,
+                          std::shared_ptr<VideoCore::FrameCapture> capture) {
         const size_t num_fences{fences.size()};
         size_t current_request_counter{};
         if (num_fences != 0) {
@@ -308,13 +347,13 @@ struct GPU::Impl {
         }
         pending_composite_fence = RequestSyncOperation(
             [this, current_request_counter, num_fences, composite_layers = std::move(layers),
-             composite_fences = std::move(fences)] {
+             composite_fences = std::move(fences), capture = std::move(capture)] {
                 if (num_fences == 0) {
-                    renderer->Composite(composite_layers);
+                    renderer->Composite(composite_layers, capture.get());
                     return;
                 }
                 auto& syncpoint_manager = system.Host1x().GetSyncpointManager();
-                const auto executer = [this, current_request_counter, composite_layers]() {
+                const auto executer = [this, current_request_counter, composite_layers, capture]() {
                     {
                         std::unique_lock<std::mutex> lk(request_swap_mutex);
                         if (--request_swap_counters[current_request_counter] != 0) {
@@ -322,7 +361,7 @@ struct GPU::Impl {
                         }
                         free_swap_counters.push_back(current_request_counter);
                     }
-                    renderer->Composite(composite_layers);
+                    renderer->Composite(composite_layers, capture.get());
                 };
                 for (size_t i = 0; i < num_fences; i++) {
                     syncpoint_manager.RegisterGuestAction(composite_fences[i].id,
@@ -374,13 +413,11 @@ struct GPU::Impl {
 
     std::array<std::list<u32>, Service::Nvidia::MaxSyncPoints> syncpt_interrupts;
 
-    std::mutex sync_mutex;
     std::mutex device_mutex;
-
-    std::condition_variable sync_cv;
 
     std::list<std::function<void()>> sync_requests;
     std::atomic<u64> current_sync_fence{};
+    std::atomic<AmpereAnchor> ampere_anchor{}; ///< EDEN_NX2_GPU_TS=ns: the last present
     u64 last_sync_fence{};
     std::mutex sync_request_mutex;
     std::condition_variable sync_request_cv;
@@ -432,6 +469,18 @@ void GPU::BindRenderer(std::unique_ptr<VideoCore::RendererBase> renderer) {
 
 void GPU::FlushCommands() {
     impl->FlushCommands();
+}
+
+bool GPU::EndCommandEpoch() {
+    return impl->renderer->ReadRasterizer()->EndCommandEpoch();
+}
+
+VideoCore::IdleDebt GPU::IdleDebtState() {
+    return impl->renderer->ReadRasterizer()->IdleDebtState();
+}
+
+VideoCore::EpochPay GPU::PayCommandEpoch() {
+    return impl->renderer->ReadRasterizer()->PayCommandEpoch();
 }
 
 void GPU::InvalidateGPUCache() {
@@ -515,8 +564,9 @@ const VideoCore::ShaderNotify& GPU::ShaderNotify() const {
 }
 
 void GPU::RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
-                           std::vector<Service::Nvidia::NvFence>&& fences) {
-    impl->RequestComposite(std::move(layers), std::move(fences));
+                           std::vector<Service::Nvidia::NvFence>&& fences,
+                           std::shared_ptr<VideoCore::FrameCapture> capture) {
+    impl->RequestComposite(std::move(layers), std::move(fences), std::move(capture));
 }
 
 void GPU::WaitForComposite() {
@@ -571,6 +621,14 @@ VideoCore::RasterizerDownloadArea GPU::OnCPURead(PAddr addr, u64 size) {
     return impl->OnCPURead(addr, size);
 }
 
+VideoCore::RasterizerDownloadArea GPU::ReadAndInvalidate(DAddr addr, u64 size) {
+    return impl->ReadAndInvalidate(addr, size);
+}
+
+bool GPU::TryReadInvalidation(DAddr addr, u64 size, u64 generation) {
+    return impl->TryReadInvalidation(addr, size, generation);
+}
+
 u64 GPU::ReadbackGeneration() const {
     return impl->gpu_thread.ReadbackGeneration();
 }
@@ -595,12 +653,48 @@ void GPU::RunInOrder(std::function<void()>&& func) {
     impl->RunInOrder(std::move(func));
 }
 
+bool GPU::TryRunInOrder(std::function<void()>&& func) {
+    return impl->TryRunInOrder(std::move(func));
+}
+
+void GPU::RunPageTableChange(MemoryManager& memory, GPUVAddr addr, u64 size,
+                             std::function<void()>&& func) {
+    impl->RunPageTableChange(memory, addr, size, std::move(func));
+}
+
 void GPU::InvalidateRegion(DAddr addr, u64 size, bool preserve_gpu_writes) {
     impl->InvalidateRegion(addr, size, preserve_gpu_writes);
 }
 
 bool GPU::OnCPUWrite(DAddr addr, u64 size) {
     return impl->OnCPUWrite(addr, size);
+}
+
+void GPU::RunSynchronized(std::function<void()>&& action) {
+    impl->RunSynchronized(std::move(action));
+}
+
+bool GPU::TryTransferGpuOwnership(DAddr addr, u64 size, const std::function<bool(u64&)>& cpu_chunks, u8* predicted, bool cpu_read) {
+    return impl->TryTransferGpuOwnership(addr, size, cpu_chunks, predicted, cpu_read);
+}
+
+VideoCore::QueryReadEarly GPU::EarlyQueryRead(DAddr addr, u64 size) {
+    return impl->renderer->ReadRasterizer()->EarlyQueryRead(addr, size);
+}
+
+bool GPU::WaitReadTick(u64 tick) {
+    return impl->renderer->ReadRasterizer()->WaitReadTick(tick);
+}
+
+void GPU::CollectedCpuChunks(DAddr page, u64& mask, bool page_locked) {
+    for (auto& manager : impl->system.GetGPUDirtyMemoryManager()) {
+        // The lookup takes the manager's lock and walks its buffers: skipped when it has nothing
+        // collected, which is only conclusive with the page's CachedWriteLock held
+        // (AnyCollected).
+        if (!page_locked || manager.AnyCollected()) {
+            manager.CollectedChunks(page, mask);
+        }
+    }
 }
 
 void GPU::FlushAndInvalidateRegion(DAddr addr, u64 size) {

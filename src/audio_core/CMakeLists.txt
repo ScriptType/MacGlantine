@@ -45,7 +45,10 @@ add_library(audio_core STATIC
     in/audio_in.h
     in/audio_in_system.cpp
     in/audio_in_system.h
+    opus/batch_decoder.cpp
+    opus/batch_decoder.h
     opus/hardware_opus.cpp
+    opus/opus_error.h
     opus/hardware_opus.h
     opus/decoder_manager.cpp
     opus/decoder_manager.h
@@ -204,7 +207,9 @@ add_library(audio_core STATIC
     renderer/voice/voice_info.cpp
     renderer/voice/voice_info.h
     renderer/voice/voice_state.h
+    sink/input_processing.h
     sink/null_sink.h
+    sink/silent_input_stream.h
     sink/sink.h
     sink/sink_details.cpp
     sink/sink_details.h

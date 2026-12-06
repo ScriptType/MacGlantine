@@ -4,6 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
+
+#include "common/logging.h"
 #include "common/scope_exit.h"
 
 #include "core/core.h"
@@ -94,14 +97,27 @@ ServerManager::ServerManager(Core::System& system)
     m_wakeup_holder->LinkToMultiWait(std::addressof(m_deferred_list));
 }
 
-ServerManager::~ServerManager() {
+void ServerManager::Stop() {
+    if (std::exchange(m_stop_done, true)) {
+        return;
+    }
     // Signal stop.
     m_stop_source.request_stop();
-    m_wakeup_event->Signal(m_system.Kernel());
+    if (!m_loop_skipped.load(std::memory_order_acquire)) {
+        m_wakeup_event->Signal(m_system.Kernel());
 
-    // Wait for processing to stop.
-    m_stopped.Wait();
+        // Wait for processing to stop. A request handler that never returns keeps it waiting:
+        // logged every 5 s (freeing the server under the handler is no way out).
+        for (int waited = 5; !m_stopped.WaitFor(std::chrono::seconds{5}); waited += 5) {
+            LOG_ERROR(Service, "Server of {} has not stopped after {} s: a request is still "
+                               "being handled", m_first_name, waited);
+        }
+    }
     m_threads.clear();
+}
+
+ServerManager::~ServerManager() {
+    Stop();
 
     // Clean up ports.
     auto port_it = m_servers.begin();
@@ -153,6 +169,9 @@ Result ServerManager::RegisterSession(Kernel::KServerSession* server_session,
 Result ServerManager::RegisterNamedService(const std::string& service_name,
                                            SessionRequestHandlerFactory&& handler_factory,
                                            u32 max_sessions) {
+    if (m_first_name.empty()) {
+        m_first_name = service_name;
+    }
     // Add the new server to sm: and get the moved server port.
     Kernel::KServerPort* server_port{};
     R_ASSERT(m_system.ServiceManager().RegisterService(std::addressof(server_port), service_name,
@@ -186,6 +205,9 @@ Result ServerManager::RegisterNamedService(const std::string& service_name,
 Result ServerManager::ManageNamedPort(const std::string& service_name,
                                       SessionRequestHandlerFactory&& handler_factory,
                                       u32 max_sessions) {
+    if (m_first_name.empty()) {
+        m_first_name = service_name;
+    }
     // Create a new port.
     auto* port = Kernel::KPort::Create(m_system.Kernel());
     port->Initialize(m_system.Kernel(), max_sessions, false, 0);
@@ -259,6 +281,15 @@ Result ServerManager::LoopProcess() {
     };
 
     R_RETURN(this->LoopProcessImpl());
+}
+
+void ServerManager::SkipLoop() {
+    m_stop_source.request_stop();
+    m_wakeup_event->Signal(m_system.Kernel());
+    m_threads.clear();
+    m_loop_skipped.store(true, std::memory_order_release);
+    // As if the loop had run and ended, should a destructor wait for it anyway.
+    m_stopped.Set();
 }
 
 void ServerManager::LinkToDeferredList(MultiWaitHolder* holder) {
@@ -403,6 +434,7 @@ Result ServerManager::CompleteSyncRequest(Session* session) {
 
     R_ASSERT(res);
     R_ASSERT(service_res);
+    session->GetContext()->RunAfterReply();
 
     // We succeeded, so we can process future messages on this session.
     this->LinkToDeferredList(session);

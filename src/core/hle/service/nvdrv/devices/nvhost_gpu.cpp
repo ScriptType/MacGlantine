@@ -7,9 +7,12 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
+#include "common/nx2_frame_timeline.h"
 #include "common/assert.h"
 #include "common/logging.h"
+#include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
@@ -24,6 +27,8 @@
 #include "video_core/engines/puller.h"
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
+#include "video_core/nx2_prov.h"
+#include "video_core/nx2_bind_diag.h"
 
 namespace Service::Nvidia::Devices {
 namespace {
@@ -32,6 +37,51 @@ Tegra::CommandHeader BuildFenceAction(Tegra::Engines::Puller::FenceOperation op,
     result.op.Assign(op);
     result.syncpoint_id.Assign(syncpoint_id);
     return {result.raw};
+}
+
+/// Provenance: the submitting guest thread's call stack, up to 16 frames as [module, offset]
+/// (pc, lr, then the x29 frame-record chain). Module list read once per window.
+std::string ProvBacktrace(Kernel::KThread& thread) {
+    Kernel::KProcess* const process = thread.GetOwnerProcess();
+    if (process == nullptr || !process->Is64Bit()) {
+        return "[]";
+    }
+    static std::mutex mutex;
+    static u64 modules_window{};
+    static Loader::AppLoader::Modules modules;
+    std::scoped_lock lock{mutex};
+    if (modules_window != VideoCommon::Prov::Window()) {
+        modules_window = VideoCommon::Prov::Window();
+        modules = Core::FindModules(process);
+    }
+    const auto context = thread.GetContext();
+    auto& memory = process->GetMemory();
+    std::string result = "[";
+    const auto add = [&](u64 address) {
+        auto it = modules.upper_bound(address);
+        const bool known = it != modules.begin();
+        if (known) {
+            --it;
+        }
+        result += fmt::format(R"({}[{},"{:x}"])", result.size() > 1 ? "," : "",
+                              VideoCommon::Prov::Quote(known ? it->second : "?"),
+                              known ? address - it->first : address);
+    };
+    add(context.pc);
+    add(context.lr);
+    u64 fp = context.fp;
+    for (int frame = 2; frame < 16 && fp != 0 && fp % 8 == 0 &&
+                        memory.IsValidVirtualAddressRange(fp, 16);
+         ++frame) {
+        const u64 lr = memory.Read64(fp + 8);
+        fp = memory.Read64(fp);
+        if (lr == 0) {
+            break;
+        }
+        add(lr);
+    }
+    result += ']';
+    return result;
 }
 } // namespace
 
@@ -441,6 +491,9 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
 
     const auto bind_id = channel_state->bind_id;
     const auto enqueue = [&](Tegra::CommandList&& list, const char* origin) {
+        Common::FrameTimeline::Record(Common::FrameTimeline::Ev::GpfifoSubmit,
+                                      static_cast<u64>(bind_id), list.command_lists.size(),
+                                      params.flags.raw);
         Tegra::GpfifoCapture::RecordEnqueue(capture_id, bind_id, origin, list);
         gpu.PushGPUEntries(bind_id, std::move(list));
     };
@@ -450,14 +503,26 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             LOG_TRACE(Service_NVDRV, "nx2 GPFIFO entry raw={:#018x} addr={:#x} size={:#x}", entry.raw,
                      entry.addr.Value(), entry.size.Value());
         }
-        static const bool check = std::getenv("EDEN_NX2_PB_CHECK") != nullptr;
-        if (check) {
+        static const char* const check = std::getenv("EDEN_NX2_PB_CHECK");
+        if (check != nullptr) {
+            const bool keep_words = check[0] == '2';
+            entries.pb_submit_ns = Tegra::PbCheckNowNs();
+            Tegra::Nx2EnableGpuWriteCounts();
             std::vector<u32> words;
             for (const auto& entry : entries.command_lists) {
+                entries.submit_write_counts.push_back(Tegra::PbGpuWriteCount(
+                    *channel_state->memory_manager, entry.addr.Value(), entry.size.Value()));
                 words.resize(entry.size);
                 system.ApplicationMemory().ReadBlock(entry.addr.Value(), words.data(),
                                                      words.size() * sizeof(u32));
+                // After the read: GPU data the read waited for is in the submitted words; only
+                // data still on its way makes a later change the GPU's.
+                entries.submit_pending.push_back(Tegra::PbGpuWritePending(
+                    *channel_state->memory_manager, entry.addr.Value(), entry.size.Value()));
                 entries.submit_hashes.push_back(Tegra::HashPushbufferWords(words));
+                if (keep_words) {
+                    entries.submit_words.push_back(words);
+                }
             }
         }
     }
@@ -479,6 +544,24 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
     u32 increment{(flags.fence_increment.Value() != 0 ? 2 : 0) +
                   (flags.increment_value.Value() != 0 ? params.fence.value : 0)};
     params.fence.value = syncpoint_manager.IncrementSyncpointMaxExt(channel_syncpoint, increment);
+    if (VideoCommon::Prov::On()) {
+        std::string list = "[";
+        for (const auto& entry : entries.command_lists) {
+            list += fmt::format(R"({}["{:x}",{}])", list.size() > 1 ? "," : "",
+                                u64{entry.addr.Value()}, u64{entry.size.Value()});
+        }
+        list += ']';
+        Kernel::KThread* const thread = ProvIoctlThread();
+        entries.prov_sub = VideoCommon::Prov::Write(
+            "sub", fmt::format(R"("ch":{},"n":{},"flags":"{:x}","fence":[{},{}],"e":{},"tid":{},)"
+                               R"("bt":{},"who":"submitter")",
+                               bind_id, entries.command_lists.size(), flags.raw, params.fence.id,
+                               params.fence.value, list,
+                               thread != nullptr ? fmt::format("{}", thread->GetThreadId())
+                                                 : std::string{"null"},
+                               thread != nullptr ? ProvBacktrace(*thread) : std::string{"[]"}));
+        entries.prov_sub_window = VideoCommon::Prov::Window();
+    }
     enqueue(std::move(entries), "guest");
 
     if (g_nx2_driver && !flags.fence_increment.Value() && increment > 0) {
@@ -590,6 +673,10 @@ Kernel::KEvent* nvhost_gpu::QueryEvent(u32 event_id) {
             if (event == nullptr) {
                 event = events_interface.CreateEvent(fmt::format("GpuChannelNx2Event{}", event_id));
             }
+            VideoCommon::Nx2Diag::NoteKey(
+                VideoCommon::Nx2Diag::Counter::GpuEventWithoutProducer, event_id,
+                [&] { return fmt::format("{}", event_id); },
+                [] { return std::string{"nvhost-gpu channel event handed out, nothing signals it"}; });
             LOG_WARNING(Service_NVDRV, "(STUBBED) Switch 2 channel event {}", event_id);
             return event;
         }

@@ -5,9 +5,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging.h"
+#include "common/nx2_direct_hook.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/device_memory.h"
@@ -17,6 +21,7 @@
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/svc_results.h"
+#include "video_core/nx2_perf_counters.h"
 
 namespace Kernel {
 
@@ -207,8 +212,181 @@ void KMemoryManager::FinalizeOptimizedMemory(u64 process_id, Pool pool) {
     }
 }
 
+void KMemoryManager::DeferClose(KPhysicalAddress address, size_t num_pages, u64 tick) {
+    {
+        // The count first: a drain that sees the entry sees it counted.
+        std::scoped_lock lk{m_deferred_mutex};
+        m_deferred_pages.fetch_add(num_pages, std::memory_order_release);
+        if (m_deferred.empty() || tick < m_min_tick.load(std::memory_order_relaxed)) {
+            m_min_tick.store(tick, std::memory_order_relaxed);
+        }
+        m_deferred.push_back({address, num_pages, tick});
+    }
+    m_held_total_pages.fetch_add(num_pages, std::memory_order_relaxed);
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RetireHeldKib,
+                              num_pages * (PageSize >> 10));
+}
+
+bool KMemoryManager::TryClose(KPhysicalAddress address, size_t num_pages) {
+    // Every pool the range reaches, try-locked in index order; none busy, or nothing is closed.
+    PoolArray<bool> needed{};
+    for (KPhysicalAddress at = address; at < address + num_pages * PageSize;) {
+        auto& manager = this->GetManager(at);
+        needed[static_cast<size_t>(manager.GetPool())] = true;
+        at += manager.GetPageOffsetToEnd(at) * PageSize;
+    }
+    size_t locked = 0;
+    for (; locked < needed.size(); ++locked) {
+        if (needed[locked] && !m_pool_locks[locked].TryLock()) {
+            break;
+        }
+    }
+    const bool all = locked == needed.size();
+    if (all) {
+        this->MarkDirty(address, num_pages);
+        while (num_pages) {
+            auto& manager = this->GetManager(address);
+            const size_t cur_pages = (std::min)(num_pages, manager.GetPageOffsetToEnd(address));
+            manager.Close(address, cur_pages);
+            num_pages -= cur_pages;
+            address += cur_pages * PageSize;
+        }
+    }
+    for (size_t i = 0; i < locked; ++i) {
+        if (needed[i]) {
+            m_pool_locks[i].Unlock();
+        }
+    }
+    return all;
+}
+
+void KMemoryManager::DrainDeferred(bool try_locks) {
+    if (m_deferred_pages.load(std::memory_order_acquire) == 0) [[likely]] {
+        return;
+    }
+    // GPU ticks complete in order, so BackingTickDone is monotone in the tick (done(t) implies
+    // done(u) for every u <= t): while the oldest held one is not done, none is.
+    if (!Common::Nx2Direct::BackingTickDone(m_min_tick.load(std::memory_order_relaxed))) {
+        return;
+    }
+    // From the swap to the last close (an allocation that failed waits for it to end).
+    m_draining.fetch_add(1, std::memory_order_acq_rel);
+    SCOPE_EXIT {
+        m_draining.fetch_sub(1, std::memory_order_acq_rel);
+    };
+    // Taken out under the leaf mutex; the tick hook and Close run outside it, and the entries
+    // still in flight (or, with `try_locks`, over a busy pool) go back.
+    std::vector<DeferredClose> entries;
+    {
+        std::scoped_lock lk{m_deferred_mutex};
+        entries.swap(m_deferred);
+    }
+    const auto done = std::partition(entries.begin(), entries.end(), [](const DeferredClose& e) {
+        return !Common::Nx2Direct::BackingTickDone(e.tick);
+    });
+    // The done suffix in place: closed ones dropped, ones over a busy pool (`try_locks`) kept.
+    auto kept = done;
+    for (auto it = done; it != entries.end(); ++it) {
+        if (try_locks && !this->TryClose(it->address, it->num_pages)) {
+            *kept++ = *it; // the next drain
+            continue;
+        }
+        if (!try_locks) {
+            this->Close(it->address, it->num_pages);
+        }
+        m_deferred_pages.fetch_sub(it->num_pages, std::memory_order_release);
+        m_released_total_pages.fetch_add(it->num_pages, std::memory_order_relaxed);
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RetireReleasedKib,
+                                  it->num_pages * (PageSize >> 10));
+    }
+    entries.erase(kept, entries.end());
+    std::scoped_lock lk{m_deferred_mutex};
+    if (m_deferred.empty()) {
+        m_deferred.swap(entries); // the list gets its capacity back
+    } else {
+        m_deferred.insert(m_deferred.end(), entries.begin(), entries.end());
+    }
+    // An empty list leaves m_min_tick stale on purpose: the empty fast path comes first, and
+    // the next DeferClose into the empty list sets it.
+    if (!m_deferred.empty()) {
+        u64 min_tick = ~u64{0};
+        for (const DeferredClose& entry : m_deferred) {
+            min_tick = (std::min)(min_tick, entry.tick);
+        }
+        m_min_tick.store(min_tick, std::memory_order_relaxed);
+    }
+}
+
+bool KMemoryManager::WaitDraining(std::chrono::steady_clock::time_point deadline) {
+    while (m_draining.load(std::memory_order_acquire) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void KMemoryManager::ReclaimDeferred() {
+    // Drain, wait out drains elsewhere (pages a drain took out are in neither the list nor the
+    // free lists until it ends), then drain again: a try-lock drain may have put done entries
+    // back over a pool that was busy.
+    this->DrainDeferred();
+    this->WaitDraining(std::chrono::steady_clock::now() + std::chrono::milliseconds{2});
+    this->DrainDeferred();
+}
+
+void KMemoryManager::DrainDeferredAtShutdown() {
+    // The renderer is gone (its tick hook null: every hold reads done), so all of them close.
+    // Drain, wait out drains elsewhere (one shared 1 s deadline), drain what they put back.
+    this->DrainDeferred();
+    const bool waited =
+        this->WaitDraining(std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    this->DrainDeferred();
+    if (!waited) {
+        LOG_CRITICAL(Kernel, "nx2direct: session end: a drain of held pages did not end in 1 s");
+    }
+    const u64 held = m_held_total_pages.load(std::memory_order_relaxed);
+    const u64 released = m_released_total_pages.load(std::memory_order_relaxed);
+    if (const u64 left = m_deferred_pages.load(std::memory_order_acquire); left != 0) {
+        LOG_CRITICAL(Kernel, "nx2direct: session end: {} pages still held for GPU work ({} KiB "
+                             "held, {} KiB released over the session)",
+                     left, held * (PageSize >> 10), released * (PageSize >> 10));
+    } else if (held != 0) {
+        LOG_INFO(Kernel, "nx2direct: session end: {} KiB held for GPU work over the session, all "
+                         "released",
+                 held * (PageSize >> 10));
+    }
+}
+
+void KMemoryManager::NoteAllocationFailure() {
+    if (const u64 held = m_deferred_pages.load(std::memory_order_acquire); held != 0) {
+        static std::atomic<bool> logged{};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            LOG_CRITICAL(Kernel, "nx2direct: an allocation failed while {} pages are held for GPU "
+                                 "work in flight",
+                         held);
+        }
+    }
+}
+
 KPhysicalAddress KMemoryManager::AllocateAndOpenContinuous(size_t num_pages, size_t align_pages,
                                                            u32 option) {
+    this->DrainDeferred(); // pages held for GPU work that completed return first
+    KPhysicalAddress result = this->AllocateAndOpenContinuousOnce(num_pages, align_pages, option);
+    if (result == 0 && num_pages != 0) {
+        // Always once more: a drain elsewhere may just have freed what this needs.
+        this->ReclaimDeferred();
+        result = this->AllocateAndOpenContinuousOnce(num_pages, align_pages, option);
+    }
+    if (result == 0 && num_pages != 0) {
+        this->NoteAllocationFailure();
+    }
+    return result;
+}
+
+KPhysicalAddress KMemoryManager::AllocateAndOpenContinuousOnce(size_t num_pages,
+                                                               size_t align_pages, u32 option) {
     // Early return if we're allocating no pages.
     if (num_pages == 0) {
         return 0;
@@ -319,6 +497,20 @@ Result KMemoryManager::AllocatePageGroupImpl(KPageGroup* out, size_t num_pages, 
 }
 
 Result KMemoryManager::AllocateAndOpen(KPageGroup* out, size_t num_pages, u32 option, bool random) {
+    this->DrainDeferred(); // pages held for GPU work that completed return first
+    Result result = this->AllocateAndOpenOnce(out, num_pages, option, random);
+    if (result.IsError()) {
+        this->ReclaimDeferred(); // always once more, as AllocateAndOpenContinuous
+        result = this->AllocateAndOpenOnce(out, num_pages, option, random);
+    }
+    if (result.IsError()) {
+        this->NoteAllocationFailure();
+    }
+    R_RETURN(result);
+}
+
+Result KMemoryManager::AllocateAndOpenOnce(KPageGroup* out, size_t num_pages, u32 option,
+                                           bool random) {
     ASSERT(out != nullptr);
     ASSERT(out->GetNumPages() == 0);
 
@@ -357,6 +549,20 @@ Result KMemoryManager::AllocateAndOpen(KPageGroup* out, size_t num_pages, u32 op
 
 Result KMemoryManager::AllocateForProcess(KPageGroup* out, size_t num_pages, u32 option,
                                           u64 process_id, u8 fill_pattern) {
+    this->DrainDeferred(); // pages held for GPU work that completed return first
+    Result result = this->AllocateForProcessOnce(out, num_pages, option, process_id, fill_pattern);
+    if (result.IsError()) {
+        this->ReclaimDeferred(); // always once more, as AllocateAndOpenContinuous
+        result = this->AllocateForProcessOnce(out, num_pages, option, process_id, fill_pattern);
+    }
+    if (result.IsError()) {
+        this->NoteAllocationFailure();
+    }
+    R_RETURN(result);
+}
+
+Result KMemoryManager::AllocateForProcessOnce(KPageGroup* out, size_t num_pages, u32 option,
+                                              u64 process_id, u8 fill_pattern) {
     ASSERT(out != nullptr);
     ASSERT(out->GetNumPages() == 0);
 

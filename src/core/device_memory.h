@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
+
 #include "common/host_memory.h"
 #include "common/typed_address.h"
 
@@ -66,6 +69,8 @@ public:
     }
 
     Common::HostMemory buffer;
+    /// Common::Nx2Direct::g_map_refs: guest mappings per backing page.
+    std::unique_ptr<std::atomic<u8>[]> map_refs;
 };
 
 } // namespace Core

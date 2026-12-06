@@ -111,8 +111,30 @@ public:
     /// Clears all resources in use by the kernel instance.
     void Shutdown();
 
-    /// Close all active services in use by the kernel instance.
+    /// Stops all services in use by the kernel instance (their servers stay allocated).
     void CloseServices();
+
+    /// Stops and frees all servers: after the guest cores stopped, before sm and the subsystems
+    /// their handlers use are reset.
+    void DestroyServices();
+
+    /// The host service startups (RunOnHostCoreProcess in Services): counted from their spawn
+    /// (BeginHostServiceStartup, on the spawning thread), marked in their thread
+    /// (MarkHostServiceStartupThread) and ended once their host thread closed its KThread
+    /// (EndHostServiceStartup, in RunHostThreadFunc). WaitHostServiceStartups waits until none runs: after
+    /// CloseServices each one returns (its loop stopped or its server refused) or, blocked on a
+    /// service that will never register, parks for good (AbandonHostServiceStartupIfClosed)
+    /// without touching sm or a server again.
+    void BeginHostServiceStartup();
+    void MarkHostServiceStartupThread();
+    void EndHostServiceStartup();
+    void AbandonHostServiceStartupIfClosed();
+    void WaitHostServiceStartups();
+
+    /// Waits for the exit worker's queued tasks: a finished thread's last Close must not race
+    /// the teardown of services, GPU and kernel. A task that has not finished within 30 s ends
+    /// the process with a CRITICAL log.
+    void DrainExitWorker();
 
     /// Retrieves a shared pointer to the system resource limit instance.
     const KResourceLimit* GetSystemResourceLimit() const;

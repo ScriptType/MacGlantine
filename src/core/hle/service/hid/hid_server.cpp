@@ -4,7 +4,13 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+
+#include <fmt/ranges.h>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -132,8 +138,9 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
         {210, C<&IHidServer::EndPermitVibrationSession>, "EndPermitVibrationSession"},
         {211, C<&IHidServer::IsVibrationDeviceMounted>, "IsVibrationDeviceMounted"},
         {212, C<&IHidServer::SendVibrationValueInBool>, "SendVibrationValueInBool"},
-        {213, &IHidServer::SendNx2VibrationValue, "SendNx2VibrationValue"},
-        {214, C<&IHidServer::SendNx2VibrationValues>, "SendNx2VibrationValues (guessed)"},
+        {213, C<&IHidServer::SendVibrationValueInMode>, "SendVibrationValueInMode"},
+        {214, C<&IHidServer::SendNx2VibrationValues>, "SendVibrationValuesInMode"},
+        {220, C<&IHidServer::IsOunceVibrationDeviceMounted>, "IsOunceVibrationDeviceMounted"},
         {300, C<&IHidServer::ActivateConsoleSixAxisSensor>, "ActivateConsoleSixAxisSensor"},
         {301, C<&IHidServer::StartConsoleSixAxisSensor>, "StartConsoleSixAxisSensor"},
         {302, C<&IHidServer::StopConsoleSixAxisSensor>, "StopConsoleSixAxisSensor"},
@@ -1071,24 +1078,82 @@ Result IHidServer::IsVibrationDeviceMounted(
     R_SUCCEED();
 }
 
-void IHidServer::SendNx2VibrationValue(HLERequestContext& ctx) {
-    IPC::RequestParser rp{ctx};
-    const u16 mode = rp.Pop<u16>();
-    if (mode != 2) {
-        LOG_WARNING(Service_HID, "Unsupported vibration mode {}", mode);
-        IPC::ResponseBuilder rb{ctx, 2};
-        rb.Push(ResultUnknown);
-        return;
+Result IHidServer::SendNx2VibrationValues(
+    u64 unknown, AppletResourceUserId aruid,
+    InArray<Core::HID::VibrationDeviceHandle, BufferAttr_HipcPointer> vibration_handles,
+    InArray<Core::HID::VibrationValue, BufferAttr_HipcPointer> vibration_values) {
+    LOG_DEBUG(Service_HID, "called, unknown={}, applet_resource_user_id={}", unknown, aruid.pid);
+
+    // Unlike 206 this never fails: rumble is best effort and the command is only known from
+    // captures, so an unexpected handle or layout shouldn't return an error a game may treat as
+    // fatal.
+    const auto count = (std::min)(vibration_handles.size(), vibration_values.size());
+    for (std::size_t i = 0; i < count; i++) {
+        const auto result = GetResourceManager()->SendVibrationValue(
+            aruid.pid, vibration_handles[i], vibration_values[i]);
+        if (result.IsError()) {
+            LOG_DEBUG(Service_HID, "failed to send vibration {}, result={:#x}", i, result.raw);
+        }
     }
-    const auto handle = rp.PopRaw<Core::HID::VibrationDeviceHandle>();
-    const auto value = rp.PopRaw<Core::HID::VibrationValue>();
-    const auto result = GetResourceManager()->SendVibrationValue(ctx.GetPID(), handle, value);
-    IPC::ResponseBuilder rb{ctx, 2};
-    rb.Push(result);
+
+    R_SUCCEED();
 }
 
-Result IHidServer::SendNx2VibrationValues() {
-    LOG_DEBUG(Service_HID, "(STUBBED) called");
+Result IHidServer::SendVibrationValueInMode(std::array<u8, 0x18> raw,
+                                            ClientAppletResourceUserId aruid) {
+    // Two layouts are proposed for the 0x18 bytes before the aruid, both with the value at 0x08:
+    // a mode at 0x00 and the handle at 0x04 (most decoders), or the handle at 0x00 and a u32 mode
+    // at 0x04. A handle's first byte is its npad style, which the modes seen in 214 (0 and 2)
+    // can't pass for, so the first offset holding a valid handle wins. Requests that fit neither
+    // are dropped, as 213 was before.
+    Core::HID::VibrationDeviceHandle handle{};
+    Core::HID::VibrationValue value{};
+    std::memcpy(&value, raw.data() + 0x08, sizeof(value));
+    const bool is_value_valid = std::isfinite(value.low_amplitude) &&
+                                std::isfinite(value.high_amplitude) &&
+                                std::isfinite(value.low_frequency) &&
+                                std::isfinite(value.high_frequency);
+    constexpr std::array<std::size_t, 2> handle_offsets{0x04, 0x00};
+    const bool has_handle = std::ranges::any_of(handle_offsets, [&](std::size_t offset) {
+        std::memcpy(&handle, raw.data() + offset, sizeof(handle));
+        return IsVibrationHandleValid(handle).IsSuccess();
+    });
+
+    static std::once_flag logged;
+    std::call_once(logged, [&raw] {
+        LOG_INFO(Service_HID, "first request: {:02x}", fmt::join(raw, ""));
+    });
+
+    if (!is_value_valid || !has_handle) {
+        R_SUCCEED();
+    }
+
+    const auto result = GetResourceManager()->SendVibrationValue(aruid.pid, handle, value);
+    if (result.IsError()) {
+        LOG_DEBUG(Service_HID, "failed to send vibration, result={:#x}", result.raw);
+    }
+    R_SUCCEED();
+}
+
+Result IHidServer::IsOunceVibrationDeviceMounted(
+    Out<bool> out_is_mounted, Core::HID::VibrationDeviceHandle vibration_device_handle,
+    ClientAppletResourceUserId aruid) {
+    LOG_DEBUG(Service_HID,
+              "called, npad_type={}, npad_id={}, device_index={}, applet_resource_user_id={}",
+              vibration_device_handle.npad_type, vibration_device_handle.npad_id,
+              vibration_device_handle.device_index, aruid.pid);
+
+    // Like IsVibrationDeviceMounted, but a handle this doesn't recognise reads as not mounted
+    // instead of failing, as 214 treats them.
+    *out_is_mounted = false;
+    if (IsVibrationHandleValid(vibration_device_handle).IsSuccess()) {
+        const NpadVibrationBase* device =
+            GetResourceManager()->GetVibrationDevice(vibration_device_handle);
+        if (device != nullptr) {
+            *out_is_mounted = device->IsVibrationMounted();
+        }
+    }
+
     R_SUCCEED();
 }
 

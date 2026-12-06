@@ -22,6 +22,7 @@
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
 #include "network/network.h"
+#include "video_core/nx2_bind_diag.h"
 #include <common/settings.h>
 
 namespace Service::Sockets {
@@ -38,6 +39,16 @@ bool IsConnectionBased(Type type) {
         UNIMPLEMENTED_MSG("Unimplemented type={}", type);
         return false;
     }
+}
+
+/// Whether flight mode keeps a socket on the loopback interface, the only one it leaves a
+/// console. Games build socket pairs from loopback TCP sockets with no network at all.
+bool LoopbackOnly(bool is_connection_based) {
+    return is_connection_based && Settings::values.airplane_mode.GetValue();
+}
+
+bool IsLoopback(const Network::SockAddrIn& address) {
+    return address.ip[0] == 127;
 }
 
 template <typename T>
@@ -520,6 +531,10 @@ void BSD_USA::EventFd(HLERequestContext& ctx) {
     const u32 flags = rp.Pop<u32>();
 
     LOG_WARNING(Service, "(STUBBED) called. initval={}, flags={}", initval, flags);
+    VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::EventfdFakeSuccess, [&] {
+        return fmt::format("bsd EventFd(initval {}, flags {:#x}): success, no descriptor", initval,
+                           flags);
+    });
 
     BuildErrnoResponse(ctx, Errno::SUCCESS);
 }
@@ -562,20 +577,18 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
 
     LOG_INFO(Service, "New socket fd={}", fd);
 
+    descriptor.is_connection_based = IsConnectionBased(type);
+
+    // A loopback-only socket is a host one even in a room: room TCP is only stubbed.
     auto room_member = Network::GetRoomMember().lock();
-    if (room_member && room_member->IsConnected()) {
+    if (!LoopbackOnly(descriptor.is_connection_based) && room_member &&
+        room_member->IsConnected()) {
         descriptor.socket = std::make_shared<Network::ProxySocket>();
     } else {
         descriptor.socket = std::make_shared<Network::Socket>();
     }
 
     descriptor.socket->Initialize(Translate(domain), Translate(type), Translate(protocol));
-    descriptor.is_connection_based = IsConnectionBased(type);
-
-    if (Settings::values.airplane_mode.GetValue() && descriptor.is_connection_based) {
-        LOG_ERROR(Service, "Airplane mode is enabled, cannot create socket");
-        return {-1, Errno::NOTCONN};
-    }
 
     return {fd, Errno::SUCCESS};
 }
@@ -686,8 +699,16 @@ Errno BSD_USA::BindImpl(s32 fd, std::span<const u8> addr) {
     }
 
     auto addr_in = GetValue<SockAddrIn>(addr);
+    auto host_addr = Translate(addr_in);
+    if (LoopbackOnly(file_descriptors[fd]->is_connection_based) && !IsLoopback(host_addr)) {
+        // The wildcard names every interface the console has, which is loopback alone.
+        if (host_addr.ip != Network::IPv4Address{}) {
+            return Errno::ADDRNOTAVAIL;
+        }
+        host_addr.ip = {127, 0, 0, 1};
+    }
 
-    return Translate(file_descriptors[fd]->socket->Bind(Translate(addr_in)));
+    return Translate(file_descriptors[fd]->socket->Bind(host_addr));
 }
 
 Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {
@@ -702,8 +723,12 @@ Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {
     }
 
     auto addr_in = GetValue<SockAddrIn>(addr);
+    const auto host_addr = Translate(addr_in);
+    if (LoopbackOnly(file_descriptors[fd]->is_connection_based) && !IsLoopback(host_addr)) {
+        return Errno::NETUNREACH;
+    }
 
-    const Errno result = Translate(file_descriptors[fd]->socket->Connect(Translate(addr_in)));
+    const Errno result = Translate(file_descriptors[fd]->socket->Connect(host_addr));
 
     if (result == Errno::ISCONN) {
         LOG_DEBUG(Service, "returned ISCONN - socket already connected");
@@ -764,6 +789,18 @@ Errno BSD_USA::ListenImpl(s32 fd, s32 backlog) {
     if (!file_descriptors[fd]->socket) {
         LOG_WARNING(Service, "Uninitialized socket");
         return Errno::BADF;
+    }
+    if (LoopbackOnly(file_descriptors[fd]->is_connection_based)) {
+        // The host would bind an unbound listener to the wildcard address.
+        const auto [name, name_errno] = file_descriptors[fd]->socket->GetSockName();
+        if (name_errno != Network::Errno::SUCCESS || name.portno == 0) {
+            const Network::SockAddrIn loopback{
+                .family = Network::Domain::INET, .ip = {127, 0, 0, 1}, .portno = 0};
+            if (const auto bind_errno = file_descriptors[fd]->socket->Bind(loopback);
+                bind_errno != Network::Errno::SUCCESS) {
+                return Translate(bind_errno);
+            }
+        }
     }
     return Translate(file_descriptors[fd]->socket->Listen(backlog));
 }

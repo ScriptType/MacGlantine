@@ -8,6 +8,7 @@
 #include <limits>
 #include <random>
 #include <regex>
+#include <utility>
 #include <openssl/evp.h>
 #include "common/assert.h"
 #include "common/fs/path_util.h"
@@ -1249,12 +1250,16 @@ const ExternalContentProvider* ContentProviderUnion::GetExternalProvider() const
 ManualContentProvider::~ManualContentProvider() = default;
 
 void ManualContentProvider::AddEntry(TitleType title_type, ContentRecordType content_type, u64 title_id, VirtualFile file) {
+    std::scoped_lock lk{mutex};
+    ++generation;
     entries.insert_or_assign({title_type, content_type, title_id}, file);
 }
 
 void ManualContentProvider::AddEntryWithVersion(TitleType title_type, ContentRecordType content_type,
                                                 u64 title_id, u32 version,
                                                 const std::string& version_string, VirtualFile file) {
+    std::scoped_lock lk{mutex};
+    ++generation;
     if (title_type == TitleType::Update) {
         auto it = std::find_if(multi_version_entries.begin(), multi_version_entries.end(), [title_id, version](const ExternalUpdateEntry& entry) {
             return entry.title_id == title_id && entry.version == version;
@@ -1320,8 +1325,57 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
 }
 
 void ManualContentProvider::ClearAllEntries() {
-    entries.clear();
-    multi_version_entries.clear();
+    decltype(entries) old_entries;
+    decltype(multi_version_entries) old_versions;
+    {
+        std::scoped_lock lk{mutex};
+        ++generation;
+        old_entries.swap(entries);
+        old_versions.swap(multi_version_entries);
+    }
+}
+
+bool ManualContentProvider::ReplaceEntries(ManualContentProvider& other, u64 expected_generation,
+                                           bool fence_owner) {
+    // The replaced entries are destroyed after the lock is released.
+    decltype(entries) old_entries;
+    decltype(multi_version_entries) old_versions;
+    {
+        std::scoped_lock lk{mutex, other.mutex};
+        if ((boot_fence && !fence_owner) || generation != expected_generation) {
+            return false;
+        }
+        ++generation;
+        old_entries = std::exchange(entries, std::move(other.entries));
+        old_versions = std::exchange(multi_version_entries, std::move(other.multi_version_entries));
+        other.entries.clear();
+        other.multi_version_entries.clear();
+    }
+    return true;
+}
+
+u64 ManualContentProvider::Generation() const {
+    std::scoped_lock lk{mutex};
+    return generation;
+}
+
+void ManualContentProvider::SetBootFence(bool raised) {
+    std::scoped_lock lk{mutex};
+    boot_fence = raised;
+}
+
+bool ManualContentProvider::IsBootFenced() const {
+    std::scoped_lock lk{mutex};
+    return boot_fence;
+}
+
+bool ManualContentProvider::RunIfNotFenced(const std::function<void()>& fn) {
+    std::scoped_lock lk{mutex};
+    if (boot_fence) {
+        return false;
+    }
+    fn();
+    return true;
 }
 
 void ManualContentProvider::Refresh() {}
@@ -1339,6 +1393,7 @@ VirtualFile ManualContentProvider::GetEntryUnparsed(u64 title_id, ContentRecordT
 }
 
 VirtualFile ManualContentProvider::GetEntryRaw(u64 title_id, ContentRecordType type) const {
+    std::scoped_lock lk{mutex};
     const auto iter =
         std::find_if(entries.begin(), entries.end(), [title_id, type](const auto& entry) {
             const auto content_type = std::get<1>(entry.first);
@@ -1362,6 +1417,7 @@ std::vector<ContentProviderEntry> ManualContentProvider::ListEntriesFilter(
     std::optional<u64> title_id) const {
     std::vector<ContentProviderEntry> out;
 
+    std::scoped_lock lk{mutex};
     for (const auto& entry : entries) {
         const auto [e_title_type, e_content_type, e_title_id] = entry.first;
         if ((title_type == std::nullopt || e_title_type == *title_type) &&
@@ -1378,6 +1434,7 @@ std::vector<ContentProviderEntry> ManualContentProvider::ListEntriesFilter(
 
 std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 title_id) const {
     std::vector<ExternalUpdateEntry> out;
+    std::scoped_lock lk{mutex};
 
     for (const auto& entry : multi_version_entries) {
         if (entry.title_id == title_id) {
@@ -1393,6 +1450,7 @@ std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 t
 }
 
 VirtualFile ManualContentProvider::GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const {
+    std::scoped_lock lk{mutex};
     for (const auto& entry : multi_version_entries) {
         if (entry.title_id == title_id && entry.version == version) {
             if (auto const p = entry.files[size_t(type)])

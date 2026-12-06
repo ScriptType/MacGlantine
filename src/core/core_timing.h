@@ -14,8 +14,7 @@
 #include <optional>
 #include <string>
 #include <thread>
-
-#include <boost/heap/fibonacci_heap.hpp>
+#include <vector>
 
 #include "common/common_types.h"
 #include "common/thread.h"
@@ -102,6 +101,11 @@ public:
     void ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                        const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
 
+    /// Replaces every scheduled instance of event_type with one at the new time (one lock, one
+    /// heap fix-up; KHardwareTimer::EnableInterrupt).
+    void RescheduleEvent(std::chrono::nanoseconds ns_into_future,
+                         const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
+
     /// Schedules an event which will automatically re-schedule itself with the given time, until
     /// unscheduled
     void ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
@@ -125,11 +129,20 @@ public:
     /// Returns the current CNTPCT tick value.
     u64 GetClockTicks() const;
 
+    /// Whether GetClockTicks is the wall clock's GetCNTPCT unchanged (multicore, no clock scaling,
+    /// no sync_core_speed): then a guest can compute it from the host counter itself.
+    bool ClockTicksAreWallClock() const;
+
     /// Returns the current GPU tick value.
     u64 GetGPUTicks() const;
 
     [[nodiscard]] std::chrono::microseconds GetGlobalTimeUs() const noexcept;
     [[nodiscard]] std::chrono::nanoseconds GetGlobalTimeNs() const noexcept;
+
+    /// Global time (GetGlobalTimeNs) at which emulation last resumed from a pause.
+    [[nodiscard]] std::chrono::nanoseconds GetPauseEndTime() const noexcept {
+        return std::chrono::nanoseconds{pause_end_time.load(std::memory_order_relaxed)};
+    }
 
     /// Checks for events manually and returns time in nanoseconds for next event, threadsafe.
     std::optional<s64> Advance();
@@ -142,14 +155,17 @@ public:
 
     void Reset();
 
-    using heap_t = boost::heap::fibonacci_heap<CoreTiming::Event, boost::heap::compare<std::greater<>>>;
-    heap_t event_queue;
+    /// Pushes an event into the heap (basic_lock held).
+    void PushEvent(Event&& event);
+
+    /// A min-heap (std::push_heap / pop_heap with std::greater) in a flat vector.
+    std::vector<Event> event_queue;
     s64 global_timer = 0;
 #ifdef _WIN32
     s64 timer_resolution_ns;
 #endif
     u64 event_fifo_id = 0;
-    s64 pause_end_time{};
+    std::atomic<s64> pause_end_time{};
     /// Cycle timing
     u64 cpu_ticks{};
     s64 downcount{};

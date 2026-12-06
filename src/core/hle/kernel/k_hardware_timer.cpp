@@ -56,14 +56,22 @@ void KHardwareTimer::DoTask() {
 }
 
 void KHardwareTimer::EnableInterrupt(s64 wakeup_time) {
-    this->DisableInterrupt();
-
+    // Already armed for that time: its event is queued, or popped with DoTask about to run
+    // (which re-arms).
+    if (m_wakeup_time == wakeup_time) {
+        return;
+    }
     m_wakeup_time = wakeup_time;
-    m_kernel.System().CoreTiming().ScheduleEvent(std::chrono::nanoseconds{m_wakeup_time},
-                                                 m_event_type, true);
+    // Replaces the queued event in place (one lock) instead of an unschedule and a schedule.
+    m_kernel.System().CoreTiming().RescheduleEvent(std::chrono::nanoseconds{m_wakeup_time},
+                                                   m_event_type, true);
 }
 
 void KHardwareTimer::DisableInterrupt() {
+    // Not armed: nothing queued (every arm goes through EnableInterrupt).
+    if (!this->GetInterruptEnabled()) {
+        return;
+    }
     m_kernel.System().CoreTiming().UnscheduleEvent(m_event_type,
                                                    Core::Timing::UnscheduleEventType::NoWait);
     m_wakeup_time = (std::numeric_limits<s64>::max)();

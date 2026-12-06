@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 
@@ -18,14 +20,55 @@ enum class QueryFlagBits : u32 {
     IsInvalidated = 1 << 6,      ///< Indicates the value of th query has been nullified.
     IsOrphan = 1 << 7,           ///< Indicates the query has not been set by a guest query.
     IsFence = 1 << 8,            ///< Indicates the query is a fence.
+    IsDirectWritten = 1 << 9,    ///< Its value (and timestamp) went into direct guest memory on
+                                 ///< the GPU timeline (direct storage buffers): the CPU writes
+                                 ///< none.
 };
 DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
+
+// QueryBase::flags is also accessed by std::atomic_ref (PublishFinalValue).
+static_assert(std::atomic_ref<QueryFlagBits>::is_always_lock_free &&
+              std::atomic_ref<QueryFlagBits>::required_alignment <= alignof(QueryFlagBits));
 
 class QueryBase {
 public:
     DAddr guest_address{};
     QueryFlagBits flags{};
     u64 value{};
+    /// The host GPU copied the value its fence writes into the cache buffer (SamplesStreamer
+    /// PresyncWrites): ValueInStream. Invalidating the query stores ValueInvalidated, which
+    /// stays (CPU threads invalidate while the GPU thread sets it: it sets only from
+    /// ValueNotInStream, by compare-exchange). Not in `flags`, which the fencing thread changes:
+    /// accessed with std::atomic_ref only (QueryCacheBase::ClassifyReportOperand).
+    static constexpr u8 ValueNotInStream = 0, ValueInStream = 1, ValueInvalidated = 2;
+    u8 value_in_stream{ValueNotInStream};
+    /// Why value_in_stream was not set (the cond_nis_* counters; the recording thread only).
+    /// MissNoHost: no host query behind the report (no draw was counted for it) and nothing its
+    /// fence adds; with a carried count or phantom samples it is MissAmend / MissPhantom.
+    static constexpr u8 MissNone = 0, MissSlots = 1, MissAccumulated = 2, MissAmend = 3,
+                        MissPhantom = 4, MissNoHost = 5;
+    u8 stream_miss{MissNone};
+    /// Phantom samples the written report adds to `value` (async shader building: draws it
+    /// dropped since the guest's reset; set by the samples streamer's WriteCounter). Such a
+    /// report is written by the CPU (WriteReport), never compared or copied raw on the GPU.
+    u32 phantom{};
+
+    /// Sets IsFinalValueSynced once `value` holds the final value, by a release RMW: the
+    /// fencing thread does it (PopUnsyncedQueries) without the cache's locks.
+    void PublishFinalValue() noexcept {
+        SetFlags(QueryFlagBits::IsFinalValueSynced);
+    }
+
+    /// ORs `bits` into `flags` by an atomic RMW: the flags of a query other threads can see (the
+    /// fencing thread's PublishFinalValue, readers on vCPU threads) change only this way, or a
+    /// plain `|=` here could undo a concurrent PublishFinalValue.
+    void SetFlags(QueryFlagBits bits) noexcept {
+        std::atomic_ref<QueryFlagBits> ref{flags};
+        QueryFlagBits current = ref.load(std::memory_order_relaxed);
+        while (!ref.compare_exchange_weak(current, current | bits, std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+        }
+    }
 
 protected:
     // Default constructor
@@ -65,6 +108,8 @@ public:
     u32 size_banks{};
     size_t start_slot{};
     size_t size_slots{};
+    /// The operation writing its report may add a nonzero amend value (GPU thread only).
+    bool amend_nonzero{};
 };
 
 } // namespace VideoCommon

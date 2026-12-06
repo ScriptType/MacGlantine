@@ -3,326 +3,433 @@
 
 #include "yuzu_cmd/nx2_sampler.h"
 
-#ifdef _WIN32
+#if defined(__APPLE__)
 
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
-#include <set>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <tlhelp32.h>
-#include <dbghelp.h>
+#include "video_core/nx2_perf_counters.h"
 
 namespace Nx2Sampler {
 namespace {
 
-constexpr size_t MaxDepth = 40;
+constinit std::atomic<bool> stop_requested{};
 
-struct Sample {
-    unsigned thread;
-    unsigned depth;
-    std::array<DWORD64, MaxDepth> frames;
+// Owns the sampler threads: at exit (static destruction, after SDL_AppQuit shut the system
+// down) it stops and joins them, so none outlives the process teardown mid-sample.
+struct Runner {
+    std::vector<std::thread> threads;
+
+    ~Runner() {
+        stop_requested.store(true, std::memory_order_relaxed);
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+    }
 };
 
-struct Target {
-    HANDLE handle;
-    std::string name;
-};
-
-double EnvSeconds(const char* name, double fallback) {
-    const char* text = std::getenv(name);
-    return text != nullptr ? std::strtod(text, nullptr) : fallback;
+bool Stopping() {
+    return stop_requested.load(std::memory_order_relaxed);
 }
 
-std::vector<std::string> SplitNames(const char* text) {
-    std::vector<std::string> names;
-    std::string current;
-    for (const char* c = text; *c != '\0'; ++c) {
-        if (*c == ',') {
-            names.push_back(current);
-            current.clear();
-        } else {
-            current += *c;
+// Sleeps in short steps; false once the process is shutting down.
+bool SleepFor(std::chrono::duration<double> duration) {
+    const auto end = std::chrono::steady_clock::now() +
+                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration);
+    while (std::chrono::steady_clock::now() < end) {
+        if (Stopping()) {
+            return false;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
-    if (!current.empty()) {
-        names.push_back(current);
-    }
-    return names;
+    return !Stopping();
 }
 
-bool Matches(const std::string& thread_name, const std::vector<std::string>& patterns) {
-    for (const auto& pattern : patterns) {
-        if (!pattern.empty() && pattern.back() == '*') {
-            if (thread_name.compare(0, pattern.size() - 1, pattern, 0, pattern.size() - 1) == 0) {
-                return true;
-            }
-        } else if (thread_name == pattern) {
-            return true;
-        }
-    }
-    return false;
+unsigned long long MonoRawNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return static_cast<unsigned long long>(ts.tv_sec) * 1'000'000'000ULL +
+           static_cast<unsigned long long>(ts.tv_nsec);
 }
 
-std::vector<Target> FindThreads(const std::vector<std::string>& patterns) {
-    using GetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-    const auto get_description = reinterpret_cast<GetThreadDescriptionFn>(
-        GetProcAddress(GetModuleHandleA("KernelBase.dll"), "GetThreadDescription"));
-    std::vector<Target> targets;
-    if (get_description == nullptr) {
-        return targets;
-    }
-    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        return targets;
-    }
-    THREADENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    const DWORD self = GetCurrentThreadId();
-    for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
-        if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == self) {
-            continue;
-        }
-        const HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
-                                             THREAD_QUERY_LIMITED_INFORMATION,
-                                         FALSE, entry.th32ThreadID);
-        if (handle == nullptr) {
-            continue;
-        }
-        PWSTR wide{};
-        std::string name;
-        if (SUCCEEDED(get_description(handle, &wide)) && wide != nullptr) {
-            char buffer[256]{};
-            WideCharToMultiByte(CP_UTF8, 0, wide, -1, buffer, sizeof(buffer) - 1, nullptr,
-                                nullptr);
-            name = buffer;
-            LocalFree(wide);
-        }
-        if (Matches(name, patterns)) {
-            targets.push_back({handle, name});
-        } else {
-            CloseHandle(handle);
-        }
-    }
-    CloseHandle(snapshot);
-    return targets;
-}
-
-// Walks a suspended thread's stack from its context. Nothing here may allocate: the thread
-// could be paused holding the heap lock.
-unsigned Walk(CONTEXT context, std::array<DWORD64, MaxDepth>& frames) {
-    unsigned depth = 0;
-    while (depth < MaxDepth && context.Rip != 0) {
-        frames[depth++] = context.Rip;
-        DWORD64 image_base{};
-        const PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
-        if (function == nullptr) {
-            // A leaf function (no unwind data): its return address is on top of the stack. JIT
-            // code has none either; past the first frame, stop there.
-            if (depth != 1) {
-                break;
+// EDEN_NX2_FAULT_PROBE=1: a thread that every 2 ms takes one zero-fill page fault and one
+// mprotect (both need this process's VM map lock) and logs their latency per second. Long
+// latencies mean another thread or the kernel holds the map lock (or the system is short of
+// memory), which stalls every thread that faults.
+void FaultProbe() {
+    const size_t page = static_cast<size_t>(getpagesize());
+    const size_t region = size_t{1} << 30;
+    using clock = std::chrono::steady_clock;
+    const auto us = [](clock::duration d) {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()) / 1000.0;
+    };
+    char* base = nullptr;
+    size_t offset = region;
+    std::vector<double> faults, protects;
+    auto window = clock::now();
+    while (!Stopping()) {
+        if (offset + page > region) {
+            if (base) {
+                munmap(base, region);
             }
-            context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
-            context.Rsp += 8;
-            continue;
-        }
-        PVOID handler_data{};
-        DWORD64 establisher_frame{};
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip, function, &context,
-                         &handler_data, &establisher_frame, nullptr);
-    }
-    return depth;
-}
-
-struct Symbolizer {
-    using SymInitializeFn = BOOL(WINAPI*)(HANDLE, PCSTR, BOOL);
-    using SymSetOptionsFn = DWORD(WINAPI*)(DWORD);
-    using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PSYMBOL_INFO);
-
-    Symbolizer() {
-        const HMODULE dbghelp = LoadLibraryA("dbghelp.dll");
-        if (dbghelp == nullptr) {
-            return;
-        }
-        const auto set_options =
-            reinterpret_cast<SymSetOptionsFn>(GetProcAddress(dbghelp, "SymSetOptions"));
-        const auto initialize =
-            reinterpret_cast<SymInitializeFn>(GetProcAddress(dbghelp, "SymInitialize"));
-        from_address = reinterpret_cast<SymFromAddrFn>(GetProcAddress(dbghelp, "SymFromAddr"));
-        if (set_options == nullptr || initialize == nullptr || from_address == nullptr) {
-            from_address = nullptr;
-            return;
-        }
-        set_options(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
-        if (!initialize(GetCurrentProcess(), nullptr, TRUE)) {
-            from_address = nullptr;
-        }
-    }
-
-    const std::string& Name(DWORD64 address) {
-        const auto [it, is_new] = cache.try_emplace(address);
-        if (!is_new) {
-            return it->second;
-        }
-        if (from_address != nullptr) {
-            alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 1024]{};
-            auto* const symbol = reinterpret_cast<SYMBOL_INFO*>(buffer);
-            symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-            symbol->MaxNameLen = 1024;
-            DWORD64 displacement{};
-            if (from_address(GetCurrentProcess(), address, &displacement, symbol)) {
-                it->second.assign(symbol->Name, std::min<size_t>(symbol->NameLen, 160));
-                return it->second;
+            void* const mapped = mmap(nullptr, region, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (mapped == MAP_FAILED) {
+                std::fprintf(stderr, "nx2 fault probe: mmap failed\n");
+                return;
             }
+            base = static_cast<char*>(mapped);
+            offset = 0;
         }
-        HMODULE module{};
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(address), &module)) {
-            char path[MAX_PATH] = "?";
-            GetModuleFileNameA(module, path, sizeof(path));
-            const char* base = std::strrchr(path, '\\');
-            it->second = std::string{base != nullptr ? base + 1 : path} + "!?";
-        } else {
-            it->second = "(jit)";
-        }
-        return it->second;
-    }
-
-    SymFromAddrFn from_address{};
-    std::unordered_map<DWORD64, std::string> cache;
-};
-
-void Report(const std::vector<Target>& targets, const std::vector<Sample>& samples,
-            const char* path) {
-    Symbolizer symbolizer;
-    std::FILE* const file = std::fopen(path, "w");
-    if (file == nullptr) {
-        return;
-    }
-    for (unsigned thread = 0; thread < targets.size(); ++thread) {
-        std::map<std::string, unsigned> self;
-        std::map<std::string, unsigned> inclusive;
-        std::map<std::string, unsigned> self_caller;
-        unsigned total = 0;
-        for (const Sample& sample : samples) {
-            if (sample.thread != thread || sample.depth == 0) {
-                continue;
-            }
-            ++total;
-            const std::string& top = symbolizer.Name(sample.frames[0]);
-            ++self[top];
-            if (sample.depth > 1) {
-                ++self_caller[top + "  <-  " + symbolizer.Name(sample.frames[1])];
-            }
-            std::set<std::string> seen;
-            for (unsigned i = 0; i < sample.depth; ++i) {
-                const std::string& name = symbolizer.Name(sample.frames[i]);
-                if (seen.insert(name).second) {
-                    ++inclusive[name];
+        const auto t0 = clock::now();
+        *reinterpret_cast<volatile char*>(base + offset) = 1;
+        const auto t1 = clock::now();
+        mprotect(base + offset, page, PROT_READ | PROT_WRITE);
+        const auto t2 = clock::now();
+        offset += page;
+        faults.push_back(us(t1 - t0));
+        protects.push_back(us(t2 - t1));
+        if (t2 - window >= std::chrono::seconds{1}) {
+            const auto stats = [](std::vector<double>& v, double& p50, double& p99, double& mx,
+                                  double& avg) {
+                std::sort(v.begin(), v.end());
+                p50 = v[v.size() / 2];
+                p99 = v[v.size() * 99 / 100];
+                mx = v.back();
+                avg = 0;
+                for (double x : v) {
+                    avg += x;
                 }
-            }
+                avg /= static_cast<double>(v.size());
+            };
+            double f50, f99, fmx, favg, m50, m99, mmx, mavg;
+            stats(faults, f50, f99, fmx, favg);
+            stats(protects, m50, m99, mmx, mavg);
+            std::fprintf(stderr,
+                         "nx2 fault probe: %zu faults avg %.1f us p50 %.1f p99 %.1f max %.0f | "
+                         "mprotect avg %.1f p50 %.1f p99 %.1f max %.0f\n",
+                         faults.size(), favg, f50, f99, fmx, mavg, m50, m99, mmx);
+            faults.clear();
+            protects.clear();
+            window = t2;
         }
-        const auto print = [&](const char* title, const std::map<std::string, unsigned>& counts,
-                               size_t limit) {
-            std::vector<std::pair<unsigned, std::string>> sorted;
-            for (const auto& [name, count] : counts) {
-                sorted.emplace_back(count, name);
-            }
-            std::sort(sorted.rbegin(), sorted.rend());
-            std::fprintf(file, "-- %s\n", title);
-            for (size_t i = 0; i < (std::min)(limit, sorted.size()); ++i) {
-                std::fprintf(file, "%6u %5.1f%% %s\n", sorted[i].first,
-                             100.0 * sorted[i].first / (std::max)(total, 1U),
-                             sorted[i].second.c_str());
-            }
-        };
-        std::fprintf(file, "=== thread \"%s\": %u samples\n", targets[thread].name.c_str(), total);
-        print("self (where the thread is)", self, 60);
-        print("self <- caller", self_caller, 50);
-        print("inclusive (on the stack)", inclusive, 90);
-        std::fprintf(file, "\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
     }
-    std::fclose(file);
-
-    // <out>.folded: every distinct stack with its count, root first ("thread;a;b;c count").
-    std::map<std::string, unsigned> folded;
-    for (const Sample& sample : samples) {
-        std::string line = targets[sample.thread].name;
-        for (unsigned i = sample.depth; i-- > 0;) {
-            line += ';';
-            line += symbolizer.Name(sample.frames[i]);
-        }
-        ++folded[line];
-    }
-    if (std::FILE* const out = std::fopen((std::string{path} + ".folded").c_str(), "w")) {
-        for (const auto& [line, count] : folded) {
-            std::fprintf(out, "%s %u\n", line.c_str(), count);
-        }
-        std::fclose(out);
+    if (base) {
+        munmap(base, region);
     }
 }
 
-void Run(std::vector<std::string> patterns, double start, double seconds, std::string out) {
-    std::this_thread::sleep_for(std::chrono::duration<double>(start));
-    const std::vector<Target> targets = FindThreads(patterns);
-    std::fprintf(stderr, "nx2 sampler: %zu threads match, sampling %.0f s\n", targets.size(),
-                 seconds);
-    if (targets.empty()) {
-        return;
+// Finds the thread by name. Returns a send right the caller deallocates, or MACH_PORT_NULL.
+mach_port_t FindThread(const std::string& name) {
+    thread_act_array_t threads{};
+    mach_msg_type_number_t count{};
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        return MACH_PORT_NULL;
     }
-    std::vector<Sample> samples;
-    samples.reserve(static_cast<size_t>(seconds * 1100.0) * targets.size() + 16);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
-    while (std::chrono::steady_clock::now() < deadline &&
-           samples.size() + targets.size() <= samples.capacity()) {
-        for (unsigned i = 0; i < targets.size(); ++i) {
-            const HANDLE handle = targets[i].handle;
-            if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
+    mach_port_t target = MACH_PORT_NULL;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        char buffer[64]{};
+        // pthread_getname_np validates the pthread_t, so a thread exiting meanwhile is harmless.
+        if (target == MACH_PORT_NULL) {
+            if (pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+                pt && pthread_getname_np(pt, buffer, sizeof(buffer)) == 0 && name == buffer) {
+                target = threads[i];
                 continue;
             }
-            CONTEXT context{};
-            context.ContextFlags = CONTEXT_FULL;
-            if (GetThreadContext(handle, &context)) {
-                Sample& sample = samples.emplace_back();
-                sample.thread = i;
-                sample.depth = Walk(context, sample.frames);
-            }
-            ResumeThread(handle);
         }
-        Sleep(1);
+        mach_port_deallocate(mach_task_self(), threads[i]);
     }
-    Report(targets, samples, out.c_str());
-    std::fprintf(stderr, "nx2 sampler: %zu samples written to %s\n", samples.size(), out.c_str());
-    for (const auto& target : targets) {
-        CloseHandle(target.handle);
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads),
+                  count * sizeof(thread_act_t));
+    return target;
+}
+
+// EDEN_NX2_PC_SAMPLE=<thread name>: for EDEN_NX2_SAMPLE_SECONDS s (default 10), suspends that
+// thread ~1000 times a second and records its PC with its scheduler state (running or
+// waiting), to find where a thread blocks without a system call frame (page faults,
+// exceptions). With EDEN_NX2_PERF_TRIGGER it starts at the perf window's first present
+// (`nx2perf sampler_begin/sampler_end` give the sampled span); otherwise
+// EDEN_NX2_SAMPLE_START s (default 60) after start-up. Results go to stderr.
+//
+// Between suspend and resume only kernel calls run (no allocation, no locks), so a target
+// paused holding the heap or a pthread lock can't deadlock the sampler. If the target exits, its
+// port turns into a dead name (we hold the send right, so the name isn't reused) and
+// thread_suspend fails, which ends the sampling.
+void PcSample(std::string name, double start, double seconds) {
+    if (VideoCommon::Nx2Perf::enabled) {
+        while (VideoCommon::Nx2Perf::window_begin_ns.load(std::memory_order_acquire) == 0) {
+            if (!SleepFor(std::chrono::milliseconds{2})) {
+                return;
+            }
+        }
+    } else if (!SleepFor(std::chrono::duration<double>(start))) {
+        return;
     }
+    const mach_port_t target = FindThread(name);
+    if (target == MACH_PORT_NULL) {
+        std::fprintf(stderr, "nx2 pc sample: no thread %s\n", name.c_str());
+        return;
+    }
+    struct Key {
+        uintptr_t pc;
+        int state;
+        bool operator<(const Key& o) const {
+            return pc != o.pc ? pc < o.pc : state < o.state;
+        }
+    };
+    std::map<Key, unsigned> hits;
+    std::map<int, unsigned> states;
+    std::map<std::string, unsigned> chains;
+    if (VideoCommon::Nx2Perf::enabled) {
+        std::fprintf(stderr, "nx2perf sampler_begin mono_ns=%llu thread=%s\n", MonoRawNs(),
+                     name.c_str());
+    }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    unsigned total = 0;
+    while (std::chrono::steady_clock::now() < end && !Stopping()) {
+        // Read the scheduling state before suspending: a suspended thread never reports running.
+        thread_basic_info_data_t info{};
+        mach_msg_type_number_t info_count = THREAD_BASIC_INFO_COUNT;
+        const bool got_info = thread_info(target, THREAD_BASIC_INFO,
+                                          reinterpret_cast<thread_info_t>(&info),
+                                          &info_count) == KERN_SUCCESS;
+        if (thread_suspend(target) != KERN_SUCCESS) {
+            break;
+        }
+        arm_thread_state64_t ts{};
+        mach_msg_type_number_t ts_count = ARM_THREAD_STATE64_COUNT;
+        const bool got_state = thread_get_state(target, ARM_THREAD_STATE64,
+                                                reinterpret_cast<thread_state_t>(&ts),
+                                                &ts_count) == KERN_SUCCESS;
+        const bool waiting = got_state && got_info && info.run_state == TH_STATE_WAITING &&
+                             !(info.flags & TH_FLAGS_SWAPPED);
+        // While suspended, copy the caller chain (LR, then frame records) without faulting.
+        uintptr_t rets[14]{};
+        if (waiting) {
+            constexpr uintptr_t mask = 0x0000ffffffffffffULL;
+            rets[0] = static_cast<uintptr_t>(arm_thread_state64_get_lr(ts)) & mask;
+            uintptr_t fp = static_cast<uintptr_t>(arm_thread_state64_get_fp(ts)) & mask;
+            for (int depth = 1; depth < 14 && fp && !(fp & 7); ++depth) {
+                uintptr_t frame[2]{};
+                mach_vm_size_t got = 0;
+                if (mach_vm_read_overwrite(mach_task_self(), fp, sizeof(frame),
+                                           reinterpret_cast<mach_vm_address_t>(frame),
+                                           &got) != KERN_SUCCESS ||
+                    got != sizeof(frame)) {
+                    break;
+                }
+                rets[depth] = frame[1] & mask;
+                fp = frame[0] & mask;
+            }
+        }
+        thread_resume(target);
+        if (waiting) {
+            std::string chain;
+            for (int depth = 0; depth < 14 && rets[depth]; ++depth) {
+                Dl_info dl{};
+                chain += dladdr(reinterpret_cast<void*>(rets[depth]), &dl) && dl.dli_sname
+                             ? dl.dli_sname
+                             : "?";
+                chain += " < ";
+            }
+            ++chains[chain];
+        }
+        if (got_state && got_info) {
+            const int state = info.run_state * 16 + (info.flags & 0xf);
+            ++hits[{static_cast<uintptr_t>(arm_thread_state64_get_pc(ts)), state}];
+            ++states[state];
+            ++total;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds{900});
+    }
+    mach_port_deallocate(mach_task_self(), target);
+    if (VideoCommon::Nx2Perf::enabled) {
+        std::fprintf(stderr, "nx2perf sampler_end mono_ns=%llu samples=%u\n", MonoRawNs(), total);
+    }
+    std::fprintf(stderr, "nx2 pc sample %s: %u samples\n", name.c_str(), total);
+    {
+        std::vector<std::pair<unsigned, std::string>> c;
+        for (const auto& [k, n] : chains) {
+            c.push_back({n, k});
+        }
+        std::sort(c.rbegin(), c.rend());
+        for (size_t i = 0; i < std::min<size_t>(c.size(), 25); ++i) {
+            std::fprintf(stderr, "nx2 pc sample chain %5u %s\n", c[i].first, c[i].second.c_str());
+        }
+    }
+    for (const auto& [state, n] : states) {
+        std::fprintf(stderr, "nx2 pc sample state run_state %d flags %d: %u\n", state / 16,
+                     state % 16, n);
+    }
+    // Per symbol and state, plus the hottest PCs.
+    std::map<std::pair<std::string, int>, unsigned> by_symbol;
+    std::vector<std::pair<unsigned, Key>> top;
+    for (const auto& [key, n] : hits) {
+        Dl_info dl{};
+        std::string symbol = "?";
+        if (dladdr(reinterpret_cast<void*>(key.pc), &dl) && dl.dli_sname) {
+            symbol = dl.dli_sname;
+        }
+        by_symbol[{symbol, key.state}] += n;
+        top.push_back({n, key});
+    }
+    std::vector<std::pair<unsigned, std::pair<std::string, int>>> sorted;
+    for (const auto& [k, n] : by_symbol) {
+        sorted.push_back({n, k});
+    }
+    std::sort(sorted.rbegin(), sorted.rend());
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 60); ++i) {
+        std::fprintf(stderr, "nx2 pc sample sym %5u state %d/%d %s\n", sorted[i].first,
+                     sorted[i].second.second / 16, sorted[i].second.second % 16,
+                     sorted[i].second.first.c_str());
+    }
+    std::sort(top.rbegin(), top.rend());
+    for (size_t i = 0; i < std::min<size_t>(top.size(), 40); ++i) {
+        Dl_info dl{};
+        const char* image = "?";
+        uintptr_t image_offset = 0;
+        if (dladdr(reinterpret_cast<void*>(top[i].second.pc), &dl)) {
+            image = dl.dli_fname;
+            image_offset = top[i].second.pc - reinterpret_cast<uintptr_t>(dl.dli_fbase);
+        }
+        std::fprintf(stderr, "nx2 pc sample pc %5u state %d/%d %s+%#lx %s\n", top[i].first,
+                     top[i].second.state / 16, top[i].second.state % 16, image,
+                     static_cast<unsigned long>(image_offset),
+                     dl.dli_sname ? dl.dli_sname : "?");
+    }
+}
+
+struct ThreadTime {
+    std::string name;
+    uint64_t user_ns;
+    uint64_t sys_ns;
+};
+
+// User and system CPU time of every thread of this process, by kernel thread id.
+std::map<uint64_t, ThreadTime> ThreadTimes() {
+    std::map<uint64_t, ThreadTime> times;
+    thread_act_array_t threads{};
+    mach_msg_type_number_t count{};
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        return times;
+    }
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        thread_identifier_info_data_t id{};
+        mach_msg_type_number_t id_count = THREAD_IDENTIFIER_INFO_COUNT;
+        thread_extended_info_data_t info{};
+        mach_msg_type_number_t info_count = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&id),
+                        &id_count) == KERN_SUCCESS &&
+            thread_info(threads[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&info),
+                        &info_count) == KERN_SUCCESS) {
+            std::string name{info.pth_name, strnlen(info.pth_name, sizeof(info.pth_name))};
+            std::replace(name.begin(), name.end(), ' ', '_');
+            times[id.thread_id] = {name.empty() ? "?" : name, info.pth_user_time,
+                                   info.pth_system_time};
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads),
+                  count * sizeof(thread_act_t));
+    return times;
+}
+
+uint64_t ProcessCpuNs(bool user) {
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    const timeval& tv = user ? usage.ru_utime : usage.ru_stime;
+    return static_cast<uint64_t>(tv.tv_sec) * 1'000'000'000ULL +
+           static_cast<uint64_t>(tv.tv_usec) * 1000ULL;
+}
+
+// With EDEN_NX2_PERF_TRIGGER: reads every thread's CPU time at the perf window's first and last
+// present (polled every millisecond) and prints, after `nx2perf window_end`, one
+// `nx2perf thread` line per thread with the CPU time it used inside the window, then
+// `nx2perf process` (getrusage, so it includes threads that exited meanwhile).
+void WindowCpuTimes() {
+    const auto wait_for = [](const std::atomic<u64>& mark) {
+        while (mark.load(std::memory_order_acquire) == 0) {
+            if (Stopping()) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        return true;
+    };
+    if (!wait_for(VideoCommon::Nx2Perf::window_begin_ns)) {
+        return;
+    }
+    const unsigned long long begin_ns = MonoRawNs();
+    const uint64_t begin_user = ProcessCpuNs(true), begin_sys = ProcessCpuNs(false);
+    const auto begin = ThreadTimes();
+    if (!wait_for(VideoCommon::Nx2Perf::window_end_ns)) {
+        return;
+    }
+    const unsigned long long end_ns = MonoRawNs();
+    const uint64_t end_user = ProcessCpuNs(true), end_sys = ProcessCpuNs(false);
+    const auto end = ThreadTimes();
+    for (const auto& [id, t] : end) {
+        const auto it = begin.find(id);
+        const uint64_t user = t.user_ns - (it != begin.end() ? it->second.user_ns : 0);
+        const uint64_t sys = t.sys_ns - (it != begin.end() ? it->second.sys_ns : 0);
+        std::fprintf(stderr,
+                     "nx2perf thread name=%s tid=%llu cpu_us=%llu user_us=%llu sys_us=%llu%s\n",
+                     t.name.c_str(), static_cast<unsigned long long>(id),
+                     static_cast<unsigned long long>((user + sys) / 1000),
+                     static_cast<unsigned long long>(user / 1000),
+                     static_cast<unsigned long long>(sys / 1000),
+                     it != begin.end() ? "" : " new=1");
+    }
+    const uint64_t user = end_user - begin_user, sys = end_sys - begin_sys;
+    std::fprintf(stderr,
+                 "nx2perf process cpu_us=%llu user_us=%llu sys_us=%llu wall_us=%llu threads=%zu "
+                 "exited=%zu\n",
+                 static_cast<unsigned long long>((user + sys) / 1000),
+                 static_cast<unsigned long long>(user / 1000),
+                 static_cast<unsigned long long>(sys / 1000), (end_ns - begin_ns) / 1000,
+                 end.size(),
+                 static_cast<size_t>(std::count_if(begin.begin(), begin.end(), [&](const auto& b) {
+                     return !end.contains(b.first);
+                 })));
 }
 
 } // Anonymous namespace
 
 void StartFromEnvironment() {
-    const char* names = std::getenv("EDEN_NX2_SAMPLE");
-    if (names == nullptr || *names == '\0') {
-        return;
+    static Runner runner;
+    if (VideoCommon::Nx2Perf::enabled) {
+        runner.threads.emplace_back(WindowCpuTimes);
     }
-    const char* out = std::getenv("EDEN_NX2_SAMPLE_OUT");
-    std::thread{Run, SplitNames(names), EnvSeconds("EDEN_NX2_SAMPLE_START", 60.0),
-                EnvSeconds("EDEN_NX2_SAMPLE_SECONDS", 30.0),
-                std::string{out != nullptr ? out : "nx2_samples.txt"}}
-        .detach();
+    if (const char* name = std::getenv("EDEN_NX2_PC_SAMPLE"); name && *name) {
+        const auto env_seconds = [](const char* var, double fallback) {
+            const char* text = std::getenv(var);
+            return text ? std::strtod(text, nullptr) : fallback;
+        };
+        runner.threads.emplace_back(PcSample, std::string{name},
+                                    env_seconds("EDEN_NX2_SAMPLE_START", 60.0),
+                                    env_seconds("EDEN_NX2_SAMPLE_SECONDS", 10.0));
+    }
+    const char* probe = std::getenv("EDEN_NX2_FAULT_PROBE");
+    if (probe != nullptr && probe[0] == '1') {
+        runner.threads.emplace_back(FaultProbe);
+    }
 }
 
 } // namespace Nx2Sampler

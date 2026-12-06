@@ -52,7 +52,12 @@ public:
     }
 
     void OnGpuReady() {
+        guest_released = true;
         gpu_barrier->Sync();
+    }
+    /// The guest cores were released this session (OnGpuReady).
+    bool GuestReleased() const {
+        return guest_released;
     }
 
     void Initialize();
@@ -96,6 +101,7 @@ private:
     static constexpr std::size_t max_cycle_runs = 5;
 
     std::optional<Common::Barrier> gpu_barrier{};
+    std::atomic_bool guest_released{};
     struct CoreData {
         std::shared_ptr<Common::Fiber> host_context;
         std::jthread host_thread;

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include "core/memory.h"
 #include "common/container/unordered_map.h"
 #include <vector>
 
@@ -430,6 +431,7 @@ public:
         if (async) {
             return value;
         }
+        Core::Memory::BackingWriteScope backing_write;
         std::memcpy(host_ptr, &value, sizeof(u64));
 
         if (timestamp) {

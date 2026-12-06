@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <map>
@@ -15,6 +17,7 @@
 #include <type_traits>
 // TODO: find out which don't require stable iters
 #include <unordered_map>
+#include <unordered_set>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <vector>
@@ -35,6 +38,7 @@
 #include "video_core/compatible_formats.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
+#include "video_core/nx2_inval_skip.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/descriptor_table.h"
@@ -51,6 +55,10 @@ struct ChannelState;
 }
 } // namespace Tegra
 
+namespace Shader {
+enum class TextureType : u32;
+}
+
 namespace VideoCommon {
 
 using Tegra::Texture::TICEntry;
@@ -58,10 +66,184 @@ using Tegra::Texture::TSCEntry;
 using VideoCore::Surface::PixelFormat;
 using namespace Common::Literals;
 
+/// EDEN_NX2_TC_CHURN=1: every 600 frames, what the created images are (shape, request) and why
+/// no cached image was reused at their addresses (the image deleted there before, by reason;
+/// images still there that the lookup skipped), deletions by reason and the idle resident images.
+/// Diagnostics only.
+inline bool TcChurnCensus() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_TC_CHURN");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
+/// EDEN_NX2_TC_OVERLAP_EVICT=<frames> (default 2, 0 = off): a render target made over older
+/// images it can neither join nor alias deletes those it overwrites: last used at least that
+/// many frames ago (never one used in the current frame) and sharing more guest bytes with it
+/// than both images' padding (rows and tiles that hold no texel), single-level 2D images only.
+/// Nothing is downloaded, so one that holds the only copy of GPU writes goes only when newer
+/// GPU writes already replaced them (ContentsSuperseded: images over all of its range, but the
+/// share EDEN_NX2_TC_COVER_TOL allows, that a recorded draw, full clear or dispatch wrote after
+/// it; binding one for writing is no write, and the new target itself does not count, it may
+/// never be written); such an image otherwise stays for the collector. Inexact in one respect:
+/// a recorded write counts for the whole range of the image it went into, whichever texels it
+/// reached. Games that
+/// allocate each frame's targets from a transient heap whose offsets shift with the view (OoT:
+/// ~12 targets, ~50 MiB a frame while the camera moves) otherwise leave every older generation
+/// resident (2026-12-03: 46 GB in 9 minutes, the system's GPU memory limit, device lost).
+/// An image made again where one of the same shape was deleted as overwritten (this way or by
+/// the collector, among the last RecentEvictions such deletions) is marked Recurring: no new
+/// target deletes it again, and the collector keeps it IdleFrames like an image that can be
+/// loaded again (small images only: EDEN_NX2_TC_RECUR_MIB). Small placements that come back
+/// are kept, as the cache did before. OoT's small
+/// dynamic shadow maps take one of a handful of sizes each frame, also in a view that stands
+/// still; deleting and remaking them cost ~6 images a frame there (heavy scene +0.3 ms,
+/// 2026-12-04).
+/// 2 frames, not 1: an image a descriptor still names every frame is used at most one frame ago
+/// when the next frame's targets are made. OoT's light tables keep naming shadow maps of earlier
+/// placements; deleted at 1 frame, each was made again (and cleared) every frame it was named.
+inline u64 TcOverlapEvictFrames() {
+    static const u64 frames = [] {
+        const char* const value = std::getenv("EDEN_NX2_TC_OVERLAP_EVICT");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : u64{2};
+    }();
+    return frames;
+}
+
+/// EDEN_NX2_TC_RECUR_MIB=<n> (default 1, 0 = any size): only images of at most n MiB guest size
+/// are marked Recurring (EDEN_NX2_TC_OVERLAP_EVICT). The churn it is for is in shadow maps of
+/// 40 KiB. Without a limit large targets at placements the game returns to stay for IdleFrames
+/// too: OoT's heavy scene gains 0.06 ms (11.48 against 11.54, same session), but while the
+/// camera moves device memory peaks at 8-10 GB instead of 5 and the 60 Hz share of frames over
+/// 20 ms rises (turn 1.6 % against 0.4-0.6 %, walk 1.9 % against 0.5-0.7 %; 2026-12-04).
+inline u64 TcRecurMib() {
+    static const u64 mib = [] {
+        const char* const value = std::getenv("EDEN_NX2_TC_RECUR_MIB");
+        return value != nullptr ? (std::min)(std::strtoull(value, nullptr, 10), u64{1} << 20)
+                                : u64{1};
+    }();
+    return mib;
+}
+
+/// EDEN_NX2_TC_COVER_TOL=<n> (default 0 = exact: every byte must be covered): the share of an
+/// image's guest range that may lie under no evidence where EDEN_NX2_TC_OVERLAP_EVICT, the
+/// collector and EDEN_NX2_TC_STALE_SKIP decide by coverage. With n, 1/n of a GPU-written image
+/// may be under no newer GPU-written image and it still counts as overwritten (deleted without
+/// a write-back), and 1/2n of a new image may be under no GPU-written range and it is still
+/// zeroed instead of uploaded. The images of a transient heap leave such bytes between them
+/// (allocation alignment) and at its end. Inexact: texels of the old image in the uncovered
+/// share are lost with it, guest bytes in the uncovered share of the new one are not loaded.
+/// Off by default: in OoT (2026-12-04, house and forest scenes) n = 8 freed ~10 % more image
+/// memory (4.5 against 5.0 GB device memory at most) and changed no frame time or upload rate.
+inline u64 TcCoverTol() {
+    static const u64 share = [] {
+        const char* const value = std::getenv("EDEN_NX2_TC_COVER_TOL");
+        const u64 n = value != nullptr ? std::strtoull(value, nullptr, 10) : u64{0};
+        // 1 would accept an image nothing covers; anything huge is exact.
+        return n == 1 ? u64{2} : n > (u64{1} << 20) ? u64{0} : n;
+    }();
+    return share;
+}
+
+/// EDEN_NX2_TC_STALE_SKIP=<frames> (default 8, 0 = off): a new render target or texture whose
+/// guest range the GPU wrote last is not uploaded from guest memory, which holds nothing current
+/// there (GPU writes stay in the host images). "Wrote last": all of the range (but the share
+/// EDEN_NX2_TC_COVER_TOL allows, none by default) lies under live images of one level and layer whose guest memory is stale (GPU-written and not CPU-modified, or made this way
+/// themselves and not written by the guest since) or, for a render target only, under ranges of
+/// such images deleted without a write-back in the last <frames> frames. The image is zeroed
+/// instead: a render target by its first pass's load op (a deferred full clear of it replaces
+/// that), anything else by a clear before its first use. An alias copy that writes the whole new
+/// image makes the upload unnecessary as well (exact). Inexact where the evidence is a deleted
+/// range: no tracked image is left there to see a guest write, so a render target the guest
+/// first filled from the CPU within <frames> frames of a target's deletion there starts zeroed
+/// instead. Known writes drop the evidence (WriteMemory, direct storage writes, downloads,
+/// remaps). Live evidence is as exact as page tracking.
+inline u64 TcStaleSkipFrames() {
+    static const u64 frames = [] {
+        const char* const value = std::getenv("EDEN_NX2_TC_STALE_SKIP");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : u64{8};
+    }();
+    return frames;
+}
+
+/// EDEN_NX2_TC_RELOCATE (default 1, 0 = off): an image a new render target overwrites
+/// (EDEN_NX2_TC_OVERLAP_EVICT) is not destroyed at once but parked for ParkFrames frames (at most
+/// ParkBytes in all), and a new single-level 2D image of exactly its shape takes it over
+/// instead of being made: the host image, its views and the framebuffers built on them stay.
+/// OoT's per-frame targets keep their shapes while their addresses shift, so each takes over one
+/// from two frames before. The image starts like a new one at its new address (nothing of the
+/// old contents is used: zeroed, fully cleared or uploaded whole before its first use).
+inline bool TcRelocate() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_TC_RELOCATE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
+/// EDEN_NX2_FEEDBACK_EXACT (default on, =0 off): the depth feedback-loop check
+/// (CheckFeedbackLoop) caches its answer per render targets and per "a view of this draw is of
+/// the depth target's image" (found by FillImageViews in its walk) instead of per descriptor
+/// table address and limit, which two draws with different textures share. Off: the cached
+/// answer of the pass's first draw can stand for draws it is wrong for (MKW: 320 draws a frame
+/// sampled the depth target without the barrier). The exact answers end 0.4-3.5 more render
+/// passes a frame, at no measurable cost (late frames, margins and uncapped frame time equal).
+inline bool FeedbackExact() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEEDBACK_EXACT");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
+/// EDEN_NX2_FEEDBACK_VERIFY=1: each cached answer of the depth feedback-loop check is compared
+/// with the walk over the draw's views. Counted: feedback_verify (answers checked),
+/// feedback_verify_missed (cached "no barrier", the draw samples the depth target),
+/// feedback_verify_needless (cached "barrier", it does not).
+inline bool FeedbackVerifyOn() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_FEEDBACK_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
+/// EDEN_NX2_LT_REJECT_EARLY (default on, =0 off): a handle table element whose view the
+/// descriptor writer binds as the null image (ImageView::TableBindable false: an unused entry
+/// left over in the table, such as the colour target being rendered under a depth-compare table)
+/// is rejected by FillImageViews right after its lookup: no full prepare (no alias copy; only
+/// the LRU stamp and a CPU-written image's upload are kept) and no RT clip width check against
+/// the render targets. The feedback-loop barrier check still sees it (its result is cached
+/// across draws by serials only). Exact: nothing samples it. Counted: lt_rejected (elements,
+/// each pass), lt_rejected_alias_skips (of those, visits to an image with a newer alias: a full
+/// prepare would have copied; repeats count again, the image stays stale),
+/// lt_reject_mismatch (the writer disagrees; must stay 0).
+inline bool LtRejectEarly() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_LT_REJECT_EARLY");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
 struct ImageViewInOut {
     u32 index{};
     bool blacklist{};
+    /// A handle table element (light tables): FillImageViews reuses the view of a table
+    /// element before it with the same index.
+    bool table{};
+    /// A table element's descriptor: the type it samples and whether it depth-compares.
+    bool table_depth{};
+    Shader::TextureType table_type{};
+    /// A table element whose view the descriptor writer replaces by the null image (the view
+    /// lacks the type, or a depth compare would read a view that cannot compare), set by
+    /// FillImageViews (EDEN_NX2_LT_REJECT_EARLY): no full prepare, no RT clip width check.
+    bool rejected{};
     ImageViewId id{};
+    // Raw TIC min_lod_clamp and mip_lod_bias, set by FillImageViews; the sampler applies them.
+    u16 tic_min_lod_clamp{};
+    u16 tic_mip_lod_bias{};
 };
 
 struct AsyncDecodeContext {
@@ -132,6 +314,31 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     u64 uploaded_bytes{};    ///< Guest bytes those uploads read
     u64 largest_upload{};    ///< Largest of them
     u64 layer_uploads{};     ///< Of them, uploads of only the written layers
+    u64 zero_cleared_images{}; ///< Sparse images cleared on the GPU where unwritten, not uploaded
+    u64 zero_cleared_bytes{};  ///< Unwritten guest bytes those would have read
+    // Per run: images created without memory and what was lost to that.
+    u64 created_sparse_layers{};    ///< SparseLayers images
+    u64 created_unwritten_sparse{}; ///< UnwrittenSparse images
+    u64 created_unbacked{};         ///< Other unbacked images (too big to back)
+    u64 omitted_written_layers{};   ///< Written layers of SparseLayers images left without memory
+    u64 unbacked_views{};           ///< Views of unbacked images (not SparseLayers)
+    u64 unbacked_written_views{};   ///< Of them, of images over written sparse blocks
+    u64 unnotified_sparse_layers{}; ///< Layers found written without a write notification
+    u64 unnotified_unwritten{};     ///< UnwrittenSparse images found written that way
+    u64 gpu_write_sparse_layers{};  ///< Layers given memory for a GPU write (copy, render)
+    /// Staging of SparseLayers uploads the GPU may still read: (tick, bytes as the pool allocates
+    /// them, a power of two). Over SparseStagingLimit, UploadLayers waits for the oldest ticks
+    /// that were already submitted, so the pool reuses their buffers. It never submits the
+    /// command buffer being recorded (a draw may be half set up): staging of the current tick
+    /// may go over the limit.
+    std::deque<std::pair<u64, u64>> sparse_staging;
+    u64 sparse_staging_bytes{};
+    u64 sparse_staging_waits{};   ///< Waits for the GPU that took (600-frame log)
+    u64 sparse_staging_flushes{}; ///< Submits of the current tick it made (600-frame log)
+    u64 sparse_staging_tick{};    ///< Tick sparse_staging_tick_bytes counts
+    u64 sparse_staging_tick_bytes{};
+    u64 sparse_staging_tick_peak{}; ///< Most staging one tick took (600-frame log)
+    static constexpr u64 SparseStagingLimit = u64{512} << 20;
     bool native_thresholds_applied{};
     u64 native_critical_memory{};
     u64 native_expected_memory{};
@@ -141,6 +348,108 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     std::vector<u8> astc_scan_buffer;
     u64 images_deleted{};
     std::map<u64, std::pair<u32, GPUVAddr>> created_shapes;
+    // Last 600 frames (TickFrame's log).
+    u64 overlap_evictions{};   ///< EDEN_NX2_TC_OVERLAP_EVICT: images a new render target overwrote
+    /// TcChurnCensus: GPU-written eviction candidates [0..3] and stale-skip candidates [4..7] by
+    /// the share of their range under no evidence: none, up to 1/16, up to 1/8, more.
+    std::array<u64, 8> cover_census{};
+    u64 gc_superseded{};       ///< Collector: GPU-written images dropped, newer writes over them
+    u64 gc_ordered_writebacks{}; ///< Collector: older overlapping images written back first
+    u64 stale_skips{};         ///< EDEN_NX2_TC_STALE_SKIP: creations not uploaded from guest memory
+    u64 stale_skip_bytes{};    ///< ... their guest bytes
+    u64 stale_skip_textures{}; ///< ... of them texture requests
+    u64 stale_zero_loads{};    ///< ... zeroed by the first pass's load op
+    u64 stale_zero_clears{};   ///< ... zeroed by an explicit clear
+    u64 stale_guest_writes{};  ///< ... written by the guest before their first use (uploaded)
+    u64 stale_texture_dropped_only{}; ///< TcChurnCensus: textures only deleted ranges covered
+    u64 alias_skips{};         ///< Creations not uploaded: an alias copy wrote all of the image
+    u64 images_relocated{};    ///< EDEN_NX2_TC_RELOCATE: new images that took over a parked one
+    u64 images_recurring{};    ///< EDEN_NX2_TC_OVERLAP_EVICT: new images marked Recurring
+    /// EDEN_NX2_TC_OVERLAP_EVICT: where it deleted images lately and what they were (a ring).
+    struct RecentEviction {
+        DAddr cpu_addr;
+        u64 shape; ///< EvictionShape
+    };
+    static constexpr size_t RecentEvictions = 1024;
+    std::array<RecentEviction, RecentEvictions> recent_evictions{};
+    size_t recent_evictions_next = 0;
+    size_t recent_evictions_used = 0;
+    [[nodiscard]] static u64 EvictionShape(const ImageInfo& info) noexcept {
+        return (u64{static_cast<u32>(info.format)} << 40) | (u64{info.size.width} << 20) |
+               u64{info.size.height};
+    }
+    /// An overwritten image goes (overlap eviction, or the collector's superseded ones).
+    void NoteEvicted(const ImageBase& image) noexcept {
+        recent_evictions[recent_evictions_next] = {image.cpu_addr, EvictionShape(image.info)};
+        recent_evictions_next = (recent_evictions_next + 1) % RecentEvictions;
+        recent_evictions_used = (std::min)(recent_evictions_used + 1, RecentEvictions);
+    }
+    /// EDEN_NX2_TC_RELOCATE: overwritten images taken out of the cache (UnlinkImage), with the
+    /// frame they were parked in; TickFrame destroys those older than ParkFrames.
+    struct ParkedImage {
+        ImageId id;
+        u64 frame;
+        u64 bytes;
+    };
+    std::vector<ParkedImage> parked_images;
+    u64 parked_bytes{};
+    static constexpr u64 ParkFrames = 2;
+    static constexpr u64 ParkBytes = 256_MiB;
+    /// Collector, with memory below "expected": frames an image that needs no download and is
+    /// not superseded stays after its last use (10 s at 60 fps).
+    static constexpr u64 IdleFrames = 600;
+    /// EDEN_NX2_TC_STALE_SKIP: guest ranges of GPU-written images deleted without a write-back,
+    /// with the frame of the deletion (pruned by age in TickFrame), and their bounds.
+    struct GpuDroppedRange {
+        DAddr begin;
+        DAddr end;
+        u64 frame;
+    };
+    std::vector<GpuDroppedRange> gpu_dropped_ranges;
+    DAddr gpu_dropped_begin = ~DAddr{};
+    DAddr gpu_dropped_end{};
+    /// A bound render target is waiting to be zeroed by its pass's load op (GetFramebuffer).
+    bool rt_zero_pending{};
+    /// UpdateRenderTargets is preparing the bound targets (PrepareImage).
+    bool rt_prepare{};
+    /// TcChurnCensus: reasons for DeleteImage (churn_reason, set by the deleting site).
+    enum ChurnReason : u8 {
+        ChurnOther,
+        ChurnGc,
+        ChurnUnmap,
+        ChurnJoined,
+        ChurnJoinIgnored,
+        ChurnUnwrittenSparse,
+        ChurnOverlapEvict,
+        ChurnReasonCount
+    };
+    static constexpr size_t ChurnRequestCount = 4; ///< ImageRequest values
+    struct ChurnShape {
+        u32 count{};
+        std::array<u32, ChurnRequestCount> requests{};
+        std::array<u32, ChurnReasonCount> redo{}; ///< Created where an image was deleted before
+        u32 coexist{};          ///< Created with other images left at the same address
+        u32 coexist_remapped{}; ///< ... one of them Remapped (the lookup skips those)
+        u32 coexist_same{};     ///< ... one of them with the same format and size
+        u32 joined{};           ///< Created over overlaps it absorbed
+        u32 aliased{};          ///< ... with alias overlaps
+        u32 bad_overlap{};      ///< ... with bad overlaps (kept beside it)
+        u32 overlaps{};         ///< Overlapping images found (sum)
+        u32 fake_cpu{};         ///< Without a device address (InsertImage's invalid space)
+        u32 stale{};            ///< Not uploaded (EDEN_NX2_TC_STALE_SKIP)
+        u32 evicted{};          ///< Images it overwrote and deleted (sum)
+        u32 relocated{};        ///< Took over an overwritten image (EDEN_NX2_TC_RELOCATE)
+        u64 uncovered{};        ///< Guest bytes no GPU-written range covered (sum)
+        std::unordered_set<GPUVAddr> addrs;
+        GPUVAddr min_addr = ~GPUVAddr{};
+        GPUVAddr max_addr{};
+        std::vector<std::pair<GPUVAddr, DAddr>> samples;
+    };
+    std::map<u64, ChurnShape> churn_shapes;
+    ::Common::unordered_map<GPUVAddr, u8> churn_deleted_at; ///< Last deletion's reason (run)
+    std::array<u32, ChurnReasonCount> churn_deletes{};      ///< Deletions by reason (600 frames)
+    u8 churn_reason = ChurnOther;
+    u32 churn_detail_left = 48; ///< "TC evict"/"TC texture" lines left in this 600-frame period
 
     static constexpr s64 DEFAULT_EXPECTED_MEMORY = 1_GiB + 125_MiB;
     static constexpr s64 DEFAULT_CRITICAL_MEMORY = 1_GiB + 625_MiB;
@@ -169,6 +478,30 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
 
     /// Gives the written layers of a SparseLayers image memory and uploads them.
     void RefreshSparseLayers(Image& image);
+
+    /// SparseLayers and UnwrittenSparse images: marks what was written to their sparse blocks
+    /// since the last check without the texture cache being told (see Nx2SparseWriteGeneration).
+    void CheckSparseWrites(Image& image);
+
+    /// SparseLayers images about to be written on the GPU (copies, render targets, storage
+    /// writes): gives the `layers` without memory some and uploads them first, as a backed image
+    /// would hold them. Layers past the image's are ignored.
+    void PrepareSparseLayersWrite(Image& image, std::span<const u32> layers);
+
+    /// Records `bytes` of staging for a SparseLayers image in sparse_staging, first waiting for
+    /// already submitted ticks while that would go over SparseStagingLimit. With only the current
+    /// tick outstanding it submits it first, unless a draw or dispatch is being set up.
+    void ChargeSparseStaging(const Image& image, u64 bytes);
+
+public:
+    /// Set by the pipelines from the first command a submit would lose (geometry buffer binds,
+    /// the descriptor queue) until the draw or dispatch is recorded: nothing may submit then.
+    bool draw_setup_in_progress{};
+
+private:
+
+    /// PrepareSparseLayersWrite for `count` layers from `base` (-1: to the last).
+    void PrepareSparseLayersWrite(Image& image, s32 base, s32 count);
 
     /// Image::BindLayers, with the memory it binds counted in total_used_memory.
     std::vector<u32> BindSparseLayers(Image& image, std::span<const u32> layers);
@@ -212,11 +545,26 @@ public:
     /// Mark an image as modified from the GPU
     void MarkModification(ImageId id) noexcept;
 
+    /// A shader writes `view` (storage image): its layers of a SparseLayers image get memory first.
+    void MarkModification(const ImageViewBase& view);
+
     /// Fill image_view_ids with the graphics/compute images in indices
     void FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist = true);
 
     /// Handle feedback loops during draws.
     void CheckFeedbackLoop(std::span<const ImageViewInOut> views);
+
+    /// RT clip width, before a draw's UpdateRenderTargets(false): the image and
+    /// subresource each render target takes at its clip width (the one the lookup would pick,
+    /// or the one bound) against the draw's sampled views. A target whose level and layer
+    /// ranges both intersect a sampled view of the same image is blocked for good
+    /// (rt_clip_feedback_blocked) and marked dirty: the lookup then takes its register shape at
+    /// the point it would with the rule off. Read-only otherwise. Counts
+    /// rt_clip_width_feedback_{overlap,disjoint}, rt_clip_width_blocked.
+    void RtClipWidthPreCheck(std::span<const ImageViewInOut> views);
+
+    /// The guest range under a view: its image, or its buffer range (draw-prep verify).
+    [[nodiscard]] std::pair<GPUVAddr, u64> ViewGuestRange(ImageViewId id) const noexcept;
 
     /// Get the sampler from the graphics/compute descriptor table in the specified index
     Sampler* GetSampler(u32 index, bool compute);
@@ -239,7 +587,82 @@ public:
 
     /// Update bound render targets and upload memory if necessary
     /// @param is_clear True when the render targets are being used for clears
-    void UpdateRenderTargets(bool is_clear);
+    /// @param writes_depth_stencil False when the draw cannot write its depth/stencil target
+    ///        (WritesDepthStencil): the target is not marked modified (EDEN_NX2_DS_READONLY_NOMOD)
+    void UpdateRenderTargets(bool is_clear, bool writes_depth_stencil = true);
+
+    /// Unbuilt-pipeline draw skip: the targets of `slot_mask` (colour slots 0-7, bit 8 the
+    /// depth/stencil target; bound by the last UpdateRenderTargets(false)) were written by a
+    /// recorded draw. Stamps the levels of views over all layers of their image
+    /// (ImageBase::drawn_levels_*).
+    void NoteDrawn(u32 slot_mask);
+
+    /// A draw, full clear or dispatch that will execute was recorded (not one under a GPU
+    /// predicate, with a count only the GPU has, or waiting for a pipeline build that can still
+    /// fail): it wrote the bound render
+    /// targets of `slot_mask` (colour slots 0-7, bit 8 the depth/stencil target) and, with
+    /// `storage_images` (a draw or dispatch), the storage images its descriptors marked for
+    /// writing since its SynchronizeDescriptors. Stamps ImageBase::written_tick, the evidence
+    /// ContentsSuperseded goes by (images of one level and layer only), and ends GuestLoaded
+    /// (GuestIsStale). A recorded write counts for the image's whole guest range: which texels
+    /// it reaches is not known.
+    void NoteRecordedWrites(u32 slot_mask, bool storage_images);
+
+    /// Every bound render target was stamped by NoteRecordedWrites in this frame since the
+    /// targets last changed, and no storage image write is pending: another draw into them adds
+    /// nothing. (Once a frame is enough: what a write supersedes was last used frames ago. An
+    /// image reloaded from guest memory in between keeps GuestLoaded until the next frame,
+    /// which errs toward an upload.)
+    [[nodiscard]] bool DrawWritesNoted() const noexcept {
+        return noted_writes_full && noted_writes_serial == render_targets_serial &&
+               noted_writes_tick == frame_tick && storage_writes_pending.empty();
+    }
+
+    /// Unbuilt-pipeline draw skip: the draw whose targets TargetDrawnRejects looked up last was
+    /// dropped; `slot_mask` (as NoteDrawn's) are the targets it would have written. Stamps their
+    /// images (ImageBase::skipped_tick) for the guest readback count (DownloadMemory).
+    void NoteSkipped(u32 slot_mask);
+
+    /// The drawn-target history of `image`: `levels` written in this frame.
+    void StampDrawn(ImageBase& image, u32 levels);
+
+    /// Unbuilt-pipeline draw skip, called by a guest clear under the cache's lock after
+    /// UpdateRenderTargets(true): the bound target `slot` (colour slot, or NUM_RT for
+    /// depth/stencil) was cleared over a `width` x `height` area of `layers` layers from layer 0.
+    /// Stamps its image (ImageBase::cleared_tick) when that covers all of level 0.
+    void NoteCleared(u32 slot, u32 width, u32 height, u32 layers);
+
+    /// Unbuilt-pipeline draw skip, before the draw's UpdateRenderTargets(false): whether the
+    /// target `index` (colour slot, or NUM_RT for depth/stencil) it will bind was written by a
+    /// draw in the previous frame (NoteDrawn: the target is redrawn every frame), was fully
+    /// cleared earlier in this frame (NoteCleared: it is rewritten every frame, not a cache
+    /// updated in parts) and was never read back by the guest. The bound view
+    /// when the render targets are not dirty, else a lookup-only FindImage accepted only for an
+    /// exact image; false whenever the target is not certain, for a view over part of the
+    /// layers or more than one level, and for a 3D image. Looks up only (no image is made).
+    [[nodiscard]] bool TargetDrawnBeforeThisFrame(u32 index) {
+        return TargetDrawnRejects(index) == 0;
+    }
+
+    /// Unbuilt-pipeline draw skip rejection reasons of TargetDrawnBeforeThisFrame (0: drawn).
+    enum DrawnReject : u32 {
+        DrawnRtCount = 1U << 0,         ///< slot past rt_control.count
+        DrawnClipHit = 1U << 2,         ///< bound target is a clip-width hit
+        DrawnNoView = 1U << 3,          ///< no bound view / no target in the registers
+        DrawnPartialView = 1U << 4,     ///< view over part of the layers or several levels
+        DrawnDirtyClipShape = 1U << 5,  ///< dirty: the lookup would try a clip-width shape
+        DrawnDirtyNotFound = 1U << 6,   ///< dirty: no existing image (the bind would make one)
+        DrawnDirtyNotExact = 1U << 7,   ///< dirty: the image found is not exactly the target
+        Drawn3DLevel = 1U << 8,         ///< 3D image or level out of range
+        DrawnGuestRead = 1U << 9,       ///< read back (forced_flushed, dma_downloaded)
+        DrawnNoHistoryClean = 1U << 10, ///< bound target not written last frame
+        DrawnNoHistoryDirty = 1U << 11, ///< looked-up target not written last frame
+        DrawnNotCleared = 1U << 12,     ///< target not fully cleared earlier this frame
+    };
+    static constexpr u32 NUM_DRAWN_REJECTS = 13;
+
+    /// TargetDrawnBeforeThisFrame's reasons, every one that applies (for the census).
+    [[nodiscard]] u32 TargetDrawnRejects(u32 index);
 
     /// Find a framebuffer with the currently bound render targets
     /// UpdateRenderTargets should be called before this
@@ -247,6 +670,36 @@ public:
 
     /// Mark images in a range as modified from the CPU
     void WriteMemory(DAddr cpu_addr, size_t size);
+
+    /// A direct storage binding writes [cpu_addr, cpu_addr + size) of
+    /// guest memory: images over it are re-uploaded at their next use (which waits for the
+    /// write). GPU-modified images are kept: their content is not in guest memory.
+    void DirectWriteMemory(DAddr cpu_addr, size_t size);
+
+    /// Some GPU-modified image overlaps [cpu_addr, cpu_addr + size).
+    [[nodiscard]] bool AnyGpuModifiedIn(DAddr cpu_addr, size_t size);
+
+    /// D3.2: an async download (buffer or image readback) that writes guest memory at its fence
+    /// is queued over [addr, addr + size). Any thread (its own mutex, not the cache's): a page
+    /// must not go direct before such a write landed (it would overwrite newer direct bytes).
+    [[nodiscard]] bool FenceWritePendingIn(DAddr addr, size_t size) {
+        std::scoped_lock lock{fence_write_mutex};
+        if (fence_write_unknown != 0) {
+            return true;
+        }
+        const auto overlaps = [&](const std::pair<DAddr, DAddr>& range) {
+            return range.first < addr + size && addr < range.second;
+        };
+        if (std::ranges::any_of(fence_writes_uncommitted, overlaps)) {
+            return true;
+        }
+        for (const auto& batch : fence_writes_committed) {
+            if (std::ranges::any_of(batch, overlaps)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
@@ -258,6 +711,12 @@ public:
 
     /// Remove images in a region
     void UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size);
+
+    /// A 2D-engine copy of one whole depth slice between two cached 3D images (by its address
+    /// inside the volume); false when it is not one (the generic blit then runs).
+    bool CopyVolumeSlice(const Tegra::Engines::Fermi2D::Surface& dst,
+                         const Tegra::Engines::Fermi2D::Surface& src,
+                         const Tegra::Engines::Fermi2D::Config& copy);
 
     /// Blit an image with the given parameters
     bool BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
@@ -296,6 +755,9 @@ public:
     /// Return true when a CPU region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(DAddr addr, size_t size);
 
+    /// True when an image of the cache overlaps the CPU region (EDEN_NX2_GUEST_PROF).
+    [[nodiscard]] bool HasImageInRegion(DAddr addr, size_t size);
+
     [[nodiscard]] bool IsRescaling() const noexcept;
 
     [[nodiscard]] bool IsRescaling(const ImageViewBase& image_view) const noexcept;
@@ -304,7 +766,11 @@ public:
     void CreateChannel(Tegra::Control::ChannelState& channel) final override;
 
     /// Prepare an image to be used
-    void PrepareImage(ImageId image_id, bool is_modification, bool invalidate);
+    /// `written_base_layer`/`written_layers` (-1: all): the layers a modification writes, which a
+    /// SparseLayers image gives memory first. `lru_touch` false: no LRU touch (the
+    /// EDEN_NX2_TEXPREP_VERIFY prepare of a lazily stamped draw use).
+    void PrepareImage(ImageId image_id, bool is_modification, bool invalidate,
+                      s32 written_base_layer = 0, s32 written_layers = -1, bool lru_touch = true);
 
     Common::SpinRecursiveMutex mutex;
 
@@ -345,7 +811,17 @@ private:
     /// Runs the Garbage Collector.
     void RunGarbageCollector();
 
-    /// Find or create an image view in the guest descriptor table
+    /// The frame tick of `image`'s lru_stamp (its low 32 bits), at most
+    /// frame_tick.
+    [[nodiscard]] u64 LruStamp(const ImageBase& image) const noexcept {
+        return frame_tick - static_cast<u32>(static_cast<u32>(frame_tick) - image.lru_stamp);
+    }
+
+    /// Find or create the image view of guest descriptor `index` (read again on every call);
+    /// `tic_new`: the descriptor changed, so views and images may have been created.
+    ImageViewId LookupImageView(u32 index, bool compute, bool& tic_new);
+
+    /// LookupImageView, then prepare the view's image
     ImageViewId VisitImageView(u32 index, bool compute);
 
     /// Find or create a framebuffer with the given render target parameters
@@ -365,7 +841,8 @@ private:
 
     /// Find or create an image from the given parameters
     [[nodiscard]] ImageId FindOrInsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
-                                            RelaxedOptions options = RelaxedOptions{});
+                                            RelaxedOptions options = RelaxedOptions{},
+                                            ImageRequest request = ImageRequest::Other);
 
     /// Find an image from the given parameters
     [[nodiscard]] ImageId FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
@@ -373,11 +850,86 @@ private:
 
     /// Create an image from the given parameters
     [[nodiscard]] ImageId InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
-                                      RelaxedOptions options);
+                                      RelaxedOptions options,
+                                      ImageRequest request = ImageRequest::Other);
 
     /// Create a new image and join perfectly matching existing images
     /// Remove joined images from the cache
-    [[nodiscard]] ImageId JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr);
+    [[nodiscard]] ImageId JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr,
+                                     ImageRequest request);
+
+    /// Guest bytes of `image` that hold no texel (row and tile padding).
+    [[nodiscard]] static u64 GuestPadding(const ImageBase& image) noexcept {
+        return image.guest_size_bytes -
+               (std::min)(image.guest_size_bytes, image.unswizzled_size_bytes);
+    }
+
+    /// Both GPU-written, and a write into `newer` was recorded (ImageBase::written_tick) after
+    /// `older` was last written or bound for writing.
+    [[nodiscard]] static bool WroteAfter(const ImageBase& newer, const ImageBase& older) noexcept;
+
+    /// The bytes of [begin, begin + size) under none of `ranges` (which it sorts).
+    [[nodiscard]] static u64 UncoveredBytes(DAddr begin, u64 size,
+                                            std::span<std::pair<DAddr, DAddr>> ranges);
+
+    /// The guest bytes of `image` that no overlapping image written after it (WroteAfter)
+    /// covers; none once it was found overwritten before such images went (Overwritten).
+    [[nodiscard]] u64 BytesNotSuperseded(const ImageBase& image) const;
+
+    /// A GPU-written image whose contents newer GPU writes replaced: images that overlap it
+    /// without fitting it and were written after it cover all of its guest range (all but 1/n
+    /// with EDEN_NX2_TC_COVER_TOL=n: the bytes between the images of a heap, a sliver at its end), or
+    /// did before they went (Overwritten). On the console they share that memory, so nothing
+    /// can still expect its old contents: it is deleted without a write-back.
+    [[nodiscard]] bool ContentsSuperseded(const ImageBase& image) const {
+        const u64 tolerance = TcCoverTol();
+        return BytesNotSuperseded(image) <=
+               (tolerance != 0 ? image.guest_size_bytes / tolerance : 0);
+    }
+
+    /// `writer` is about to stop being evidence (it is written back and loses GpuModified, or
+    /// it goes): the images it overwrote together with the other newer ones keep that as
+    /// Overwritten.
+    void KeepSupersession(const ImageBase& writer);
+
+    /// EDEN_NX2_TC_STALE_SKIP: guest memory under `image` holds nothing current: the image has
+    /// GPU writes that were not written back (GuestLoaded: loaded whole from guest memory, or
+    /// emptied for a full clear, and no write recorded since: one only bound for writing is not
+    /// evidence), or it was made over such a range and the guest did not write it since
+    /// (StaleGuest).
+    [[nodiscard]] static bool GuestIsStale(const ImageBase& image) noexcept {
+        return (image.IsSafeGpuCopy() && False(image.flags & ImageFlagBits::GuestLoaded)) ||
+               True(image.flags & ImageFlagBits::StaleGuest);
+    }
+
+    /// EDEN_NX2_TC_STALE_SKIP: `image` (GuestIsStale) is being deleted without a write-back.
+    void NoteGpuDropped(const ImageBase& image);
+
+    /// EDEN_NX2_TC_STALE_SKIP: a guest write reached [cpu_addr, cpu_addr + size).
+    void ForgetGpuDropped(DAddr cpu_addr, size_t size);
+
+    /// EDEN_NX2_TC_STALE_SKIP: the guest bytes of [cpu_addr, cpu_addr + size) that lie under
+    /// neither one of `overlaps` whose guest memory is stale (GuestIsStale) nor, with `dropped`,
+    /// a range deleted without a write-back in the last TcStaleSkipFrames() frames.
+    [[nodiscard]] u64 BytesNotGpuWritten(DAddr cpu_addr, u64 size,
+                                         std::span<const ImageId> overlaps, bool dropped) const;
+
+    /// EDEN_NX2_TC_STALE_SKIP: a download wrote [cpu_addr, cpu_addr + size) back, guest memory
+    /// there is current again (no image or dropped range there says otherwise any more).
+    void NoteWrittenBack(DAddr cpu_addr, u64 size);
+
+    /// The memory manager a downloaded image is written back through (ChooseWriteBackMemory), or
+    /// null when no live address space maps it. `hold` keeps it alive unless it is the bound one.
+    Tegra::MemoryManager* WriteBackMemory(const ImageBase& image,
+                                          std::shared_ptr<Tegra::MemoryManager>& hold);
+    /// Swizzles a downloaded image into guest memory through WriteBackMemory's memory manager.
+    /// False, writing nothing, when there is none.
+    bool WriteBackImage(const ImageBase& image, std::span<const BufferImageCopy> copies,
+                        std::span<const u8> data);
+
+    /// EDEN_NX2_TC_STALE_SKIP: zero the bound render targets that wait for it (rt_zero_pending)
+    /// through `framebuffer`'s next pass, or with a clear where that is not possible.
+    void ZeroPendingTargets(Framebuffer& framebuffer);
 
     [[nodiscard]] ImageId FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr);
 
@@ -397,6 +949,65 @@ private:
 
     /// Find or create a view for a render target with the given image parameters
     [[nodiscard]] ImageViewId FindRenderTargetView(const ImageInfo& info, GPUVAddr gpu_addr);
+
+    /// RT clip width: the clip-width shape a render target lookup takes instead of its
+    /// register shape, when an image or level of that shape exists there.
+    /// `count`: adds the rt_clip_width_skip_* / _hits counters (the lookup; not the pre-check).
+    [[nodiscard]] std::optional<ImageInfo> RtClipWidthInfo(const ImageInfo& info,
+                                                           GPUVAddr gpu_addr, bool count = true);
+
+    /// RT clip width: whether the image or level a clip-width lookup found (`view`) has
+    /// the guest layout of the target (`info`, its register shape): block size at its level,
+    /// tile width spacing, samples. Counts rt_clip_width_skip_layout when not.
+    [[nodiscard]] bool RtClipWidthLayoutMatches(ImageViewId view, const ImageInfo& info,
+                                                GPUVAddr gpu_addr);
+    /// ... the check alone (read-only), on the image found.
+    [[nodiscard]] bool RtClipWidthLayoutFits(const ImageBase& image, const ImageInfo& info,
+                                             GPUVAddr gpu_addr) const;
+
+    /// RT clip width: whether a render target taken at the clip width (rt_clip_hits)
+    /// makes the framebuffer's render area smaller than with its register shape.
+    [[nodiscard]] bool RtClipWidthShrinks();
+
+    /// RT clip width, after the lookup (CheckFeedbackLoop): clip-width targets still
+    /// bound over a sampled level and layer of their image (rt_clip_width_overlap_after, the
+    /// gate: must stay 0). Counts only.
+    void RtClipWidthFeedback(std::span<const ImageViewInOut> views);
+
+    /// Before CheckFeedbackLoop reads its cached answer: EDEN_NX2_FEEDBACK_EXACT moves the
+    /// serial the answer is cached under when this draw's views may change it;
+    /// EDEN_NX2_FEEDBACK_VERIFY checks an answer about to be reused against the views' walk.
+    /// Out of line so that CheckFeedbackLoop keeps its control flow (PGO profile).
+    void FeedbackKey(std::span<const ImageViewInOut> views) noexcept;
+
+    /// RT clip width: a render target lookup an overlap draw gave back
+    /// (RtClipWidthPreCheck): its address space and address, and register shape at the clip
+    /// width it took.
+    struct RtClipBlocked {
+        size_t as_id;
+        GPUVAddr gpu_addr;
+        PixelFormat format;
+        u32 width;
+        u32 height;
+        u32 clip_width;
+        /// The register shape's guest size: an unmap over any of [gpu_addr, gpu_addr + size)
+        /// drops the entry (not part of the key).
+        u64 size = 0;
+        bool operator==(const RtClipBlocked& other) const {
+            return as_id == other.as_id && gpu_addr == other.gpu_addr &&
+                   format == other.format && width == other.width && height == other.height &&
+                   clip_width == other.clip_width;
+        }
+    };
+    /// Whether `key` is blocked (a hit moves it to the back: the list drops its oldest).
+    [[nodiscard]] bool RtClipIsBlocked(const RtClipBlocked& key);
+    /// Blocks render target `index` (NUM_RT: depth) at its registers' shape and clip width, and
+    /// marks it dirty: the next lookup takes the register shape.
+    void RtClipBlock(size_t index);
+
+    /// EDEN_NX2_GPU_CENSUS: a render target lookup with a narrower image or mip level at its
+    /// address (GpuCensus::NoteRtClip; no behaviour change).
+    void CensusRtClip(const ImageInfo& info, GPUVAddr gpu_addr, bool depth);
 
     /// Iterates over all the images in a region calling func
     template <typename Func>
@@ -434,6 +1045,10 @@ private:
     /// Uploads a large plain 2D image in chunks; false if it does not qualify.
     bool UploadInChunks(Image& image);
 
+    /// Clears a large 2D image over partly written Switch 2 sparse blocks and uploads only the
+    /// written ones; false if it does not qualify.
+    bool UploadWrittenSparse(Image& image);
+
     /// Records a GPU remap of a small part of a large 2D image for a partial re-upload instead of
     /// marking the whole image remapped (which replaces it). False if the image does not qualify.
     bool MarkPartialRemap(ImageBase& image, Tegra::MemoryManager& memory, GPUVAddr gpu_addr,
@@ -442,13 +1057,37 @@ private:
     /// Tracks the pages of a partial write again and forgets them.
     void RestorePartialPages(ImageBase& image);
 
-    /// Uploads the block rows the recorded pages cover. Returns false if the layout is not handled.
-    bool RefreshPartialContents(Image& image);
+    /// Uploads the block rows the given pages and remapped ranges (taken from the image) cover.
+    /// Returns false if the layout is not handled.
+    bool RefreshPartialContents(Image& image, std::span<const u32> dirty_pages,
+                                std::span<const std::pair<u64, u64>> remapped);
 
     bool ReplaceUnwrittenSparse(ImageId image_id);
 
     /// Delete image from the cache
     void DeleteImage(ImageId image, bool immediate_delete = false);
+
+    /// Takes an untracked, unregistered image out of everything that names it by address or
+    /// relation: its allocation entry, the bound render targets, the descriptor maps, other
+    /// images' alias and overlap lists. Its views and framebuffers stay. False (asserted) when
+    /// its allocation entry is missing.
+    bool UnlinkImage(ImageId image_id);
+
+    /// The rest of DeleteImage for an unlinked image: its framebuffers, views and host image.
+    void DestroyImage(ImageId image_id, bool immediate_delete = false);
+
+    /// EDEN_NX2_TC_RELOCATE: nothing ties `image_id`'s host image to its contents or place
+    /// (rescaled, decoding, sparse, aliases, a queued download), so another image may take it.
+    [[nodiscard]] bool CanPark(ImageId image_id) const;
+
+    /// EDEN_NX2_TC_RELOCATE: parks an untracked, unregistered image (CanPark) instead of
+    /// deleting it.
+    void ParkImage(ImageId image_id);
+
+    /// EDEN_NX2_TC_RELOCATE: a parked image of exactly the shape `info`, moved to the given
+    /// address and reset to a new image's state (unregistered, CPU-modified) for JoinImages to
+    /// finish; null if there is none.
+    [[nodiscard]] ImageId TakeParked(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr);
 
     /// Remove image views references from the cache
     void RemoveImageViewReferences(std::span<const ImageViewId> removed_views);
@@ -475,8 +1114,9 @@ private:
     [[nodiscard]] std::pair<FramebufferId, ImageViewId> RenderTargetFromImage(
         ImageId, const ImageViewInfo& view_info);
 
-    /// Returns true if the current clear parameters clear the whole image of a given image view
-    [[nodiscard]] bool IsFullClear(ImageViewId id);
+    /// Returns true if the current clear parameters clear the whole image of a given image view,
+    /// bound as color target `index` (NUM_RT: depth-stencil): geometry and every aspect
+    [[nodiscard]] bool IsFullClear(ImageViewId id, size_t index);
 
     [[nodiscard]] std::pair<u32, u32> PrepareDmaImage(ImageId dst_id, GPUVAddr base_addr,
                                                       bool mark_as_modified);
@@ -512,11 +1152,23 @@ private:
     u64 last_feedback_loop_serial = 0;
     u64 last_feedback_texture_serial = 0;
     bool last_feedback_loop_result = false;
+    // FillImageViews' last walk: a view of the depth target's image (other than the target's
+    // own view), and the render targets it compared with; the same of the draw before
+    // (FeedbackKey).
+    bool feedback_fill_depth = false;
+    bool feedback_key_depth = false;
+    u64 feedback_fill_serial = 0;
+    u64 feedback_key_serial = 0;
     FramebufferId last_framebuffer_id{};
     u64 last_framebuffer_serial = 0;
 
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;
+    /// EDEN_NX2_INVAL_SKIP: the 4 KiB pages page_table's map views cover.
+    InvalSkip::PageFlags inval_image_pages{InvalSkip::ImageBit};
+    /// After a map view over [addr, addr + size) left page_table: unflags its pages no other
+    /// map view covers.
+    void InvalSkipUnmarkImagePages(DAddr addr, size_t size);
     ::Common::unordered_map<ImageId, boost::container::small_vector<ImageViewId, 16>> sparse_views;
 
     DAddr virtual_invalid_space{};
@@ -556,6 +1208,17 @@ private:
 
     std::vector<PendingDownload> uncommitted_downloads;
     std::deque<std::vector<PendingDownload>> committed_downloads;
+    /// The device ranges those downloads write at their fence, batched as they are (D3.2;
+    /// fence_write_unknown: queued ones whose range didn't translate contiguously).
+    std::mutex fence_write_mutex;
+    std::vector<std::pair<DAddr, DAddr>> fence_writes_uncommitted;
+    std::deque<std::vector<std::pair<DAddr, DAddr>>> fence_writes_committed;
+    std::deque<u32> fence_write_unknown_committed;
+    u32 fence_write_unknown_uncommitted{};
+    u32 fence_write_unknown{};
+    void NoteFenceWrite(GPUVAddr gpu_addr, size_t size);
+    void CommitFenceWrites();
+    void PopFenceWrites();
     std::vector<AsyncBuffer> uncommitted_async_buffers;
     std::deque<std::vector<AsyncBuffer>> async_buffers;
     std::deque<AsyncBuffer> async_buffers_death_ring;
@@ -582,6 +1245,8 @@ private:
 
     u64 modification_tick = 0;
     u64 frame_tick = 0;
+    /// SynchronizeAliases calls that copied from an alias (FillImageViews' repeat skip).
+    u64 alias_syncs = 0;
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
@@ -603,6 +1268,45 @@ private:
     };
     boost::container::small_vector<JoinCopy, 4> join_copies_to_do;
     ::Common::unordered_map<ImageId, size_t> join_alias_indices;
+    /// EDEN_NX2_GPU_CENSUS: FillImageViews' last view list (TIC index, view), graphics and
+    /// compute.
+    std::array<std::vector<std::pair<u32, ImageViewId>>, 2> census_last_views;
+    /// EDEN_NX2_GPU_CENSUS: the request (GpuCensus::ImageUse) of the lookup under way, which an
+    /// image it makes takes before its join copies.
+    u8 census_request_use = 0;
+    /// EDEN_NX2_GPU_CENSUS (step 7c): JoinImages' upload of the image it creates is under way,
+    /// with that many joined overlaps, at an address where an image of 4 MiB or more was
+    /// already created in the frame (census_pair); the frame's such addresses.
+    bool census_creating = false;
+    size_t census_join_count = 0;
+    bool census_pair = false;
+    u64 census_creations_tick = ~0ULL;
+    std::vector<GPUVAddr> census_creations;
+    /// RT clip width: the bound render targets (bits 0-7 color, 8 depth) whose lookup
+    /// took the clip-width shape; and the rule held back while RescaleRenderTargets redoes them.
+    u32 rt_clip_hits = 0;
+    /// The image TargetDrawnRejects looked up per target slot (NUM_RT: depth/stencil), for
+    /// NoteSkipped.
+    std::array<ImageId, NUM_RT + 1> skip_eval_images{};
+    /// Storage images marked for writing by the descriptors of the draw or dispatch being
+    /// configured (MarkModification of a view), for NoteRecordedWrites; an image that goes
+    /// meanwhile is taken out (UnlinkImage).
+    boost::container::small_vector<ImageId, 8> storage_writes_pending;
+    /// NoteRecordedWrites: the slots it stamped in frame noted_writes_tick since the targets
+    /// became those of noted_writes_serial, and whether these are all the bound ones.
+    u64 noted_writes_serial = ~u64{0};
+    u64 noted_writes_tick = ~u64{0};
+    u32 noted_writes_mask = 0;
+    bool noted_writes_full = false;
+    /// NoteDrawn: the targets and slots it stamped last in frame noted_tick.
+    RenderTargets noted_targets{};
+    u32 noted_mask = 0;
+    u64 noted_tick = ~u64{0};
+    bool rt_clip_blocked = false;
+    /// RT clip width: lookups that keep their register shape (RtClipWidthPreCheck),
+    /// least recently used first, at most RtClipBlockedCap; dropped by an unmap of their range.
+    std::vector<RtClipBlocked> rt_clip_feedback_blocked;
+    static constexpr size_t RtClipBlockedCap = 256;
 };
 
 } // namespace VideoCommon

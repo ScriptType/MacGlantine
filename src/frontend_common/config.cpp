@@ -13,6 +13,7 @@
 #include "common/settings_common.h"
 #include "common/settings_enums.h"
 #include "config.h"
+#include "frontend_common/atomic_file.h"
 
 #ifdef _WIN32
 #include "common/string_util.h"
@@ -35,6 +36,9 @@ void Config::Initialize(const std::string& config_name) {
     case ConfigType::GlobalConfig:
         config_loc = FS::PathToUTF8String(fs_config_loc / config_file);
         void(FS::CreateParentDir(config_loc));
+        // Temporaries of atomic config writes a crash left behind (this and per-game configs).
+        FrontendCommon::RemoveStaleTempFiles(fs_config_loc);
+        FrontendCommon::RemoveStaleTempFiles(fs_config_loc / "custom");
         SetUpIni();
         Reload();
         break;
@@ -56,12 +60,15 @@ void Config::Initialize(const std::optional<std::string> config_path) {
     const std::filesystem::path default_sdl_config_path =
         FS::GetEdenPath(FS::EdenPath::ConfigDir) / "sdl2-config.ini";
     config_loc = config_path.value_or(FS::PathToUTF8String(default_sdl_config_path));
-    void(FS::CreateParentDir(config_loc));
+    read_only = config_path.has_value();
+    if (!read_only) {
+        void(FS::CreateParentDir(config_loc));
+    }
     SetUpIni();
     Reload();
 }
 
-void Config::WriteToIni() const {
+bool Config::WriteToIni() const {
     std::string config_type;
     switch (type) {
     case ConfigType::GlobalConfig:
@@ -74,25 +81,26 @@ void Config::WriteToIni() const {
         config_type = "Input Profile";
         break;
     }
+    if (write_suppressed || read_only) {
+        return true; // SaveAllValues writes once, at its end; an explicit file is never written.
+    }
     LOG_INFO(Config, "Writing {} configuration to: {}", config_type, config_loc);
-    FILE* fp = nullptr;
-#ifdef _WIN32
-    fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb");
-#else
-    fp = fopen(config_loc.c_str(), "wb");
-#endif
 
-    if (fp == nullptr) {
+    // Written to a temporary file and renamed over the old one, so a full disk or a crash
+    // cannot leave a truncated config (game folders, added games) behind.
+    std::string data;
+    const auto result =
+        config->Save(data, false) >= 0
+            ? FrontendCommon::WriteFileAtomically(Common::FS::ToU8String(config_loc), data, true)
+            : FrontendCommon::WriteResult::Failed;
+    const bool ok = result != FrontendCommon::WriteResult::Failed;
+    if (!ok) {
         LOG_ERROR(Frontend, "Config file could not be saved!");
-        return;
+    } else if (result == FrontendCommon::WriteResult::NotDurable) {
+        LOG_WARNING(Frontend, "Config file saved, but its folder could not be flushed to the disk");
     }
-
-    CSimpleIniA::FileWriter writer(fp);
-    const SI_Error rc = config->Save(writer, false);
-    if (rc < 0) {
-        LOG_ERROR(Frontend, "Config file could not be saved!");
-    }
-    fclose(fp);
+    last_write_ok = last_write_ok && ok; // Sticky until ResetWriteStatus.
+    return ok;
 }
 
 void Config::SetUpIni() {
@@ -103,18 +111,20 @@ void Config::SetUpIni() {
     FILE* fp = nullptr;
 #ifdef _WIN32
     _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
-    if (fp == nullptr) {
+    if (fp == nullptr && !read_only) {
         fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
     }
 #else
     fp = fopen(config_loc.c_str(), "rb");
-    if (fp == nullptr) {
+    if (fp == nullptr && !read_only) {
         fp = fopen(config_loc.c_str(), "wb");
     }
 #endif
 
     if (fp == nullptr) {
-        LOG_ERROR(Frontend, "Config file could not be loaded!");
+        // An explicit file (-c) is read only: a missing one is not created, defaults apply.
+        LOG_ERROR(Frontend, "Config file {} could not be loaded{}", config_loc,
+                  read_only ? " (not created: explicit config path); running on defaults" : "!");
         return;
     }
 
@@ -1079,7 +1089,9 @@ void Config::SetArrayIndex(const int index) {
     const int array_index = index + 1;
 
     // You can't exceed the known max size of the array by more than 1
-    ASSERT(array_stack.front().size + 1 >= array_index);
+    // (of the innermost array: nested arrays such as DisabledAddOns/<n>/disabled asserted on
+    // every entry past the outer array's size)
+    ASSERT(array_stack.back().size + 1 >= array_index);
 
     // Change the config array size to the current index since you may want
     // to reduce the number of elements that you read back from the config

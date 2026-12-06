@@ -31,6 +31,14 @@ bool BasicSetting::UsingGlobal() const {
 
 void BasicSetting::SetGlobal(bool global) {}
 
+bool BasicSetting::LoadGlobalString(const std::string& input) {
+    return false;
+}
+
+bool BasicSetting::AcceptsString(const std::string& input) const {
+    return false;
+}
+
 bool BasicSetting::Save() const {
     return save;
 }

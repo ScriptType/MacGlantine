@@ -65,7 +65,19 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
                                                            ContentRecordType type) const {
     const auto res_title_id = GetBaseTitleIDWithProgramIndex(title_id, program_index);
 
-    return OpenPatchedRomFS(res_title_id, type);
+    // A NUP container or a loose dump carries its own data, which the content provider has no
+    // entry for (or has another version's, when the title is installed too): its program 0 is
+    // the loader's RomFS, as OpenCurrentProcess gives it.
+    const bool own_program =
+        file != nullptr && !updatable && program_index == 0 && type == ContentRecordType::Program;
+    if (own_program) {
+        return file;
+    }
+    auto romfs = OpenPatchedRomFS(res_title_id, type);
+    if (romfs == nullptr && file != nullptr && !updatable && program_index == 0) {
+        return file;
+    }
+    return romfs;
 }
 
 VirtualFile RomFSFactory::Open(u64 title_id, StorageId storage, ContentRecordType type) const {

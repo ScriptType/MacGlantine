@@ -3,6 +3,7 @@
 
 #include <memory>
 
+#include "common/nx2_frame_timeline.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
@@ -23,6 +24,7 @@ void InnerFence::Queue(VideoCore::RasterizerInterface& rasterizer) {
     }
     // Get the current tick so we can wait for it
     wait_tick = scheduler.CurrentTick();
+    Common::FrameTimeline::Record(Common::FrameTimeline::Ev::FenceQueued, wait_tick);
     rasterizer.FlushCommands();
     if (scheduler.CurrentTick() == wait_tick) {
         scheduler.Flush();
@@ -40,6 +42,8 @@ void InnerFence::Wait() {
     if (is_stubbed) {
         return;
     }
+    // Queue submitted wait_tick on the recording thread, so this (the fencing thread) never
+    // flushes here and waits for the GPU itself: no submission timeout counts as completion.
     scheduler.Wait(wait_tick);
 }
 
@@ -49,12 +53,20 @@ FenceManager::FenceManager(VideoCore::RasterizerInterface& rasterizer_, Tegra::G
     : GenericFenceManager{rasterizer_, gpu_, texture_cache_, buffer_cache_, query_cache_},
       scheduler{scheduler_} {}
 
+FenceManager::~FenceManager() {
+    // First: the fencing thread calls IsFenceSignaled and WaitFence until it is joined.
+    StopFenceThread();
+}
+
 Fence FenceManager::CreateFence(bool is_stubbed) {
     return std::make_shared<InnerFence>(scheduler, is_stubbed);
 }
 
 void FenceManager::QueueFence(Fence& fence) {
     fence->Queue(rasterizer);
+    // Right after the fence was counted (SignalFence, under its guard): its tick, for the waits
+    // of MME DMA reads and their diagnostics.
+    query_cache.NoteFenceQueued(fence->WaitTick());
 }
 
 bool FenceManager::IsFenceSignaled(Fence& fence) const {

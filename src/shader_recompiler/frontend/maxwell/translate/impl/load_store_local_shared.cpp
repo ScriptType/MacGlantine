@@ -157,6 +157,7 @@ void TranslatorVisitor::STL(u64 insn) {
         if (offset.U32() >= env.LocalMemorySize()) {
             LOG_WARNING(Shader, "Storing local memory at {:#x} with a size of {:#x}, dropping",
                         offset.U32(), env.LocalMemorySize());
+            NoteDegraded(Degraded::LocalStoreDropped);
             return;
         }
     }

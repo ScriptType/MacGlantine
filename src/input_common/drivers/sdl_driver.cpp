@@ -3,7 +3,9 @@
 // SPDX-FileCopyrightText: 2018 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <numbers>
 #include "common/logging.h"
 #include "common/math_util.h"
@@ -90,7 +92,40 @@ public:
                                 SDL_Gamepad* game_controller)
                 : guid{guid_}, port{port_}, sdl_joystick{joystick, &SDL_CloseJoystick},
                     sdl_controller{game_controller, &SDL_CloseGamepad} {
+        UpdateAxisSigns();
         EnableMotion();
+    }
+
+    /// Stick axes are read from joystick events, which skip the gamepad mapping's axis
+    /// inversion ("lefty:a1~"). Controllers whose mapping inverts an axis (Xbox pads on macOS)
+    /// then had their sticks reversed up and down; the sign puts the mapping's inversion back.
+    void UpdateAxisSigns() {
+        axis_signs.fill(1.0f);
+        if (!sdl_controller) {
+            return;
+        }
+        for (const SDL_GamepadBinding& binding : GetBindings(sdl_controller.get())) {
+            if (binding.input_type != SDL_GAMEPAD_BINDTYPE_AXIS ||
+                binding.output_type != SDL_GAMEPAD_BINDTYPE_AXIS) {
+                continue;
+            }
+            const auto output = binding.output.axis.axis;
+            if (output != SDL_GAMEPAD_AXIS_LEFTX && output != SDL_GAMEPAD_AXIS_LEFTY &&
+                output != SDL_GAMEPAD_AXIS_RIGHTX && output != SDL_GAMEPAD_AXIS_RIGHTY) {
+                continue;
+            }
+            const int axis = binding.input.axis.axis;
+            if (axis >= 0 && static_cast<size_t>(axis) < axis_signs.size() &&
+                binding.input.axis.axis_min > binding.input.axis.axis_max) {
+                axis_signs[static_cast<size_t>(axis)] = -1.0f;
+            }
+        }
+    }
+
+    float AxisSign(int axis) const {
+        return axis >= 0 && static_cast<size_t>(axis) < axis_signs.size()
+                   ? axis_signs[static_cast<size_t>(axis)]
+                   : 1.0f;
     }
 
     void EnableMotion() {
@@ -98,6 +133,7 @@ public:
             return;
         }
         SDL_Gamepad* controller = sdl_controller.get();
+        last_motion_report = std::chrono::steady_clock::now();
         if (HasMotion()) {
             SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_ACCEL, false);
             SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_GYRO, false);
@@ -115,16 +151,39 @@ public:
             }
         }
 
-        LOG_INFO(Input, "Controller motion capabilities: accel={} gyro={}", has_accel, has_gyro);
+        // EnableMotion is also called to recover a stalled sensor, so only log when the reported
+        // capabilities actually change instead of on every restart.
+        if (!motion_capabilities_logged || logged_accel != has_accel || logged_gyro != has_gyro) {
+            LOG_INFO(Input, "Controller motion capabilities: accel={} gyro={}", has_accel,
+                     has_gyro);
+            motion_capabilities_logged = true;
+            logged_accel = has_accel;
+            logged_gyro = has_gyro;
+        }
     }
 
     bool HasMotion() const {
         return has_gyro || has_accel;
     }
 
+    /// A connected controller with sensors that sent no report for a while: some controllers
+    /// stop reporting when another program changes their sensor mode, or after they reconnect.
+    /// Returns the number of this restart when EnableMotion should restart them (0 otherwise),
+    /// backing off up to MaxMotionStallRetry while they stay silent.
+    std::size_t TakeMotionStall(std::chrono::steady_clock::time_point now) {
+        std::scoped_lock lock{mutex};
+        if (!sdl_controller || !HasMotion() || now - last_motion_report < motion_stall_retry) {
+            return 0;
+        }
+        motion_stall_retry = (std::min)(motion_stall_retry * 2, MaxMotionStallRetry);
+        return ++motion_stall_restarts;
+    }
+
     bool UpdateMotion(SDL_GamepadSensorEvent event) {
         constexpr float gravity_constant = 9.80665f;
         std::scoped_lock lock{mutex};
+        last_motion_report = std::chrono::steady_clock::now();
+        motion_stall_retry = InitialMotionStallRetry;
         const u64 sensor_timestamp = event.sensor_timestamp != 0 ? event.sensor_timestamp
                                                                  : event.timestamp;
 
@@ -133,6 +192,9 @@ public:
             return false;
         }
         if (sensor_timestamp < last_motion_update) {
+            // The sensor clock went back (a reconnected controller starts it again from zero).
+            // Follow it instead of dropping every report until it passes the old value.
+            last_motion_update = sensor_timestamp;
             return false;
         }
 
@@ -163,16 +225,20 @@ public:
         // Motion data is invalid
         if (motion.accel_x == 0 && motion.gyro_x == 0 && motion.accel_y == 0 &&
             motion.gyro_y == 0 && motion.accel_z == 0 && motion.gyro_z == 0) {
-            if (motion_error_count++ < 200) {
+            if (motion_error_count++ < motion_restart_threshold) {
                 return false;
             }
-            // Try restarting the sensor
+            // Try restarting the sensor. Back off exponentially so a sensor that keeps reporting
+            // zeros isn't toggled several times a second for the whole session.
             motion_error_count = 0;
+            motion_restart_threshold =
+                (std::min)(motion_restart_threshold * 2, MaxMotionRestartThreshold);
             EnableMotion();
             return false;
         }
 
         motion_error_count = 0;
+        motion_restart_threshold = InitialMotionRestartThreshold;
         motion.delta_timestamp = time_difference;
         return true;
     }
@@ -292,8 +358,17 @@ public:
     }
 
     void SetSDLJoystick(SDL_Joystick* joystick, SDL_Gamepad* controller) {
+        {
+            // A reattached controller starts its sensor clock again: forget the old connection's.
+            std::scoped_lock lock{mutex};
+            last_motion_update = 0;
+            motion_error_count = 0;
+            motion_restart_threshold = InitialMotionRestartThreshold;
+            motion_stall_restarts = 0;
+        }
         sdl_joystick.reset(joystick);
         sdl_controller.reset(controller);
+        UpdateAxisSigns();
     }
 
     bool IsJoyconLeft() const {
@@ -390,10 +465,22 @@ private:
     int port;
     std::unique_ptr<SDL_Joystick, decltype(&SDL_CloseJoystick)> sdl_joystick;
     std::unique_ptr<SDL_Gamepad, decltype(&SDL_CloseGamepad)> sdl_controller;
+    std::array<float, 16> axis_signs{};
     mutable std::mutex mutex;
 
     u64 last_motion_update{};
+    static constexpr std::size_t InitialMotionRestartThreshold = 200;
+    static constexpr std::size_t MaxMotionRestartThreshold = 200 * 64;
     std::size_t motion_error_count{};
+    std::size_t motion_restart_threshold{InitialMotionRestartThreshold};
+    static constexpr std::chrono::milliseconds InitialMotionStallRetry{1000};
+    static constexpr std::chrono::milliseconds MaxMotionStallRetry{8000};
+    std::chrono::steady_clock::time_point last_motion_report{};
+    std::chrono::milliseconds motion_stall_retry{InitialMotionStallRetry};
+    std::size_t motion_stall_restarts{};
+    bool motion_capabilities_logged{false};
+    bool logged_accel{false};
+    bool logged_gyro{false};
     bool has_gyro{false};
     bool has_accel{false};
     bool has_vibration{false};
@@ -567,9 +654,29 @@ void SDLDriver::CloseJoystick(SDL_Joystick* sdl_joystick) {
     }
 }
 
-void SDLDriver::PumpEvents() const {
-    if (initialized) {
-        SDL_PumpEvents();
+void SDLDriver::PumpEvents() {
+    if (!initialized) {
+        return;
+    }
+    SDL_PumpEvents();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_motion_stall_check < std::chrono::milliseconds{250}) {
+        return;
+    }
+    last_motion_stall_check = now;
+    std::scoped_lock lock{joystick_map_mutex};
+    for (const auto& [guid, joysticks] : joystick_map) {
+        for (const auto& joystick : joysticks) {
+            if (const std::size_t restart = joystick->TakeMotionStall(now); restart != 0) {
+                // Quiet once it has backed off: a pad that never reports would log for ever.
+                if (restart <= 8) {
+                    LOG_INFO(Input,
+                             "Motion sensor of {} port {} stopped reporting, restart {}",
+                             joystick->GetControllerName(), joystick->GetPort(), restart);
+                }
+                joystick->EnableMotion();
+            }
+        }
     }
 }
 
@@ -599,7 +706,8 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
     case SDL_EVENT_JOYSTICK_AXIS_MOTION: {
         if (const auto joystick = GetSDLJoystickBySDLID(event.jaxis.which)) {
             const PadIdentifier identifier = joystick->GetPadIdentifier();
-            SetAxis(identifier, event.jaxis.axis, event.jaxis.value / 32767.0f);
+            SetAxis(identifier, event.jaxis.axis,
+                    joystick->AxisSign(event.jaxis.axis) * (event.jaxis.value / 32767.0f));
         }
         break;
     }
@@ -643,7 +751,7 @@ void SDLDriver::CloseJoysticks() {
 SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
     // Set our application name. Currently passed to DBus by SDL and visible to the user through
     // their desktop environment.
-    SDL_SetHint(SDL_HINT_APP_NAME, "Eden");
+    SDL_SetHint(SDL_HINT_APP_NAME, "MacGlantine");
 
     // Disable raw input. When enabled this setting causes SDL to die when a web applet opens
     SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, Settings::values.enable_raw_input ? "1" : "0");
@@ -684,8 +792,11 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
 
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH_PLAYER_LED, "1");
     // Disable hidapi driver for xbox. Already default on Windows, this causes conflict with native
-    // driver on Linux.
+    // driver on Linux. macOS keeps it: without it SDL falls back to the GameController (MFi)
+    // driver, whose stick Y axis comes out inverted here.
+#ifndef __APPLE__
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
+#endif
 
     // If the frontend is going to manage the event loop, then we don't start one here
     start_thread = SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0;

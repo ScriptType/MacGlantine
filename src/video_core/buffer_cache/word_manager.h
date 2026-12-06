@@ -18,12 +18,21 @@
 #include "common/common_types.h"
 #include "common/div_ceil.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/nx2_direct.h"
+#include "video_core/nx2_inval_skip.h"
 
 namespace VideoCommon {
 
 constexpr u64 PAGES_PER_WORD = 64;
 constexpr u64 BYTES_PER_PAGE = Core::DEVICE_PAGESIZE;
 constexpr u64 BYTES_PER_WORD = PAGES_PER_WORD * BYTES_PER_PAGE;
+
+/// CPU state of the pages a range touches.
+struct CpuPageCoverage {
+    bool any_modified;  ///< Some page is CPU modified
+    bool all_modified;  ///< Every page is CPU modified
+    bool any_untracked; ///< Some page is write-unprotected (only exact when none is modified)
+};
 
 enum class Type {
     CPU,
@@ -121,6 +130,11 @@ struct WordManager {
         [[maybe_unused]] std::span<u64> cached_words = Span(Type::CachedCPU);
         std::vector<std::pair<VAddr, u64>> ranges;
         IterateWords(dirty_addr - cpu_addr, size, [&](size_t index, u64 mask) {
+            if (!enable && (type == Type::CPU || type == Type::CachedCPU)) {
+                // Direct pages stay CPU modified and untracked: never write-protected for the
+                // buffer cache, and its copies of them are always re-read from guest memory.
+                mask &= ~DirectWord(index);
+            }
             if (type == Type::CPU || type == Type::CachedCPU) {
                 CollectChangedRanges(!enable, index, untracked_words[index], mask, ranges);
             }
@@ -131,11 +145,16 @@ struct WordManager {
                 if (type == Type::CPU)
                     cached_words[index] &= ~mask;
             } else {
+                if (type == Type::CPU || type == Type::CachedCPU)
+                    InvalSkip::NoteTrackerClear(std::popcount(state_words[index] & mask));
                 if (type == Type::CPU)
                     cached_words[index] &= ~(state_words[index] & mask);
                 state_words[index] &= ~mask;
                 if (type == Type::CPU || type == Type::CachedCPU)
                     untracked_words[index] &= ~mask;
+            }
+            if (type == Type::CPU || type == Type::CachedCPU) {
+                PublishNoOp(index, mask);
             }
         });
         if (!ranges.empty()) {
@@ -165,19 +184,59 @@ struct WordManager {
                  (pending_pointer - pending_offset) * BYTES_PER_PAGE);
         };
         std::vector<std::pair<VAddr, u64>> ranges;
+        // Sync fast bit 1: a word with nothing modified in the range (and, clearing CPU state,
+        // nothing untracked) is left as it is: its pass reports nothing, collects no range and
+        // clears no bit. EDEN_NX2_SYNC_FAST=verify: the pass runs and must change nothing.
+        const bool skip_clean = !Nx2Perf::sync_fast_verify;
+        const bool verify_clean = Nx2Perf::sync_fast_verify;
+        const bool cpu_type = type == Type::CPU || type == Type::CachedCPU;
+        bool verify_failed = false;
+        u64 verify_checks = 0;
+        // legacycost: pages tracked again by this pass, CPU-modified / untracked only.
+        u64 rearm_dirty = 0;
+        u64 rearm_clean = 0;
         IterateWords(offset, size, [&](size_t index, u64 mask) {
             if (type == Type::GPU)
                 mask &= ~untracked_words[index];
             const u64 word = state_words[index] & mask;
+            const bool clean =
+                word == 0 && (!clear || !cpu_type || (untracked_words[index] & mask) == 0);
+            if (clean && skip_clean) {
+                return;
+            }
             if (clear) {
+                const bool check = clean && verify_clean;
+                const u64 state_before = check ? state_words[index] : 0;
+                const u64 untracked_before = check ? untracked_words[index] : 0;
+                const u64 cached_before = check ? cached_words[index] : 0;
+                const size_t ranges_before = ranges.size();
+                // Direct pages are reported, never cleared (see ChangeRegionState).
+                const u64 clear_mask = type == Type::CPU || type == Type::CachedCPU
+                                           ? mask & ~DirectWord(index)
+                                           : mask;
                 if (type == Type::CPU || type == Type::CachedCPU) {
-                    CollectChangedRanges(true, index, untracked_words[index], mask, ranges);
+                    CollectChangedRanges(true, index, untracked_words[index], clear_mask, ranges);
+                    InvalSkip::NoteTrackerClear(std::popcount(state_words[index] & clear_mask));
+                    if (Nx2Perf::enabled) {
+                        const u64 rearm = untracked_words[index] & clear_mask;
+                        rearm_dirty += static_cast<u64>(std::popcount(rearm & word));
+                        rearm_clean += static_cast<u64>(std::popcount(rearm & ~word));
+                    }
                 }
-                state_words[index] &= ~mask;
+                state_words[index] &= ~clear_mask;
                 if (type == Type::CPU || type == Type::CachedCPU)
-                    untracked_words[index] &= ~mask;
+                    untracked_words[index] &= ~clear_mask;
                 if (type == Type::CPU)
-                    cached_words[index] &= ~word;
+                    cached_words[index] &= ~(word & clear_mask);
+                if (type == Type::CPU || type == Type::CachedCPU)
+                    PublishNoOp(index, clear_mask);
+                if (check) [[unlikely]] {
+                    ++verify_checks;
+                    verify_failed |= state_words[index] != state_before ||
+                                     untracked_words[index] != untracked_before ||
+                                     cached_words[index] != cached_before ||
+                                     ranges.size() != ranges_before;
+                }
             }
             const size_t base_offset = index * PAGES_PER_WORD;
             IteratePages(word, [&](size_t pages_offset, size_t pages_size) {
@@ -200,6 +259,18 @@ struct WordManager {
         if (!ranges.empty()) {
             ApplyCollectedRanges(ranges, 1);
         }
+        if ((rearm_dirty | rearm_clean) != 0) {
+            Nx2Perf::Add(Nx2Perf::Counter::LcRearmDirty, rearm_dirty);
+            Nx2Perf::Add(Nx2Perf::Counter::LcRearmClean, rearm_clean);
+        }
+        if (verify_checks != 0) [[unlikely]] {
+            Nx2Perf::Add(Nx2Perf::Counter::SyncFastCheckWord, verify_checks);
+        }
+        if (verify_failed) [[unlikely]] {
+            Nx2Perf::SyncFastVerifyFail(Nx2Perf::Counter::SyncFastVerifyWord,
+                                        "clean word changed by its pass", query_cpu_range,
+                                        static_cast<u64>(size));
+        }
     }
 
     /// @brief Returns true when a region has been modified
@@ -217,6 +288,83 @@ struct WordManager {
             return (state_words[index] & mask) != 0 ? (result = true) : false;
         });
         return result;
+    }
+
+    /// Whether every page of the region is of `type` (stops at the first that is not).
+    [[nodiscard]] bool IsRegionAll(Type type, u64 offset, u64 size) const noexcept {
+        const std::span<const u64> state_words = Span(type);
+        bool all = true;
+        IterateWords(offset, size, [&](size_t index, u64 mask) {
+            all = (state_words[index] & mask) == mask;
+            return !all;
+        });
+        return all;
+    }
+
+    /// EDEN_NX2_SYNC_FAST bit 2: whether a page of the region is CPU modified or untracked
+    /// (stops at the first such word).
+    [[nodiscard]] bool AnyCpuModifiedOrUntracked(u64 offset, u64 size) const noexcept {
+        const std::span<const u64> cpu_words = Span(Type::CPU);
+        const std::span<const u64> untracked_words = Span(Type::Untracked);
+        bool result = false;
+        IterateWords(offset, size, [&](size_t index, u64 mask) {
+            result = ((cpu_words[index] | untracked_words[index]) & mask) != 0;
+            return result;
+        });
+        return result;
+    }
+
+    /// EDEN_NX2_INVAL_SKIP: whether every page of the region is CPU modified, untracked and not
+    /// cached-CPU (marking it CPU modified changes no word and notifies nothing).
+    [[nodiscard]] bool AllCpuModifiedUntracked(u64 offset, u64 size) const noexcept {
+        const std::span<const u64> cpu_words = Span(Type::CPU);
+        const std::span<const u64> untracked_words = Span(Type::Untracked);
+        const std::span<const u64> cached_words = Span(Type::CachedCPU);
+        bool all = true;
+        IterateWords(offset, size, [&](size_t index, u64 mask) {
+            all = (cpu_words[index] & mask) == mask && (untracked_words[index] & mask) == mask &&
+                  (cached_words[index] & mask) == 0;
+            return !all;
+        });
+        return all;
+    }
+
+    /// AllCpuModifiedUntracked for the pages `mask` of word `index`.
+    [[nodiscard]] bool AllCpuModifiedUntrackedWord(size_t index, u64 mask) const noexcept {
+        return (Span(Type::CPU)[index] & mask) == mask &&
+               (Span(Type::Untracked)[index] & mask) == mask &&
+               (Span(Type::CachedCPU)[index] & mask) == 0;
+    }
+
+    /// EDEN_NX2_INVAL_SKIP=verify: appends the CPU, untracked and cached-CPU bits of each page
+    /// of the region (bits 0, 1, 2).
+    void AppendCpuState(u64 offset, u64 size, std::vector<u8>& out) const {
+        const std::span<const u64> cpu_words = Span(Type::CPU);
+        const std::span<const u64> untracked_words = Span(Type::Untracked);
+        const std::span<const u64> cached_words = Span(Type::CachedCPU);
+        IterateWords(offset, size, [&](size_t index, u64 mask) {
+            for (; mask != 0; mask &= mask - 1) {
+                const int bit = std::countr_zero(mask);
+                out.push_back(static_cast<u8>(((cpu_words[index] >> bit) & 1) |
+                                              (((untracked_words[index] >> bit) & 1) << 1) |
+                                              (((cached_words[index] >> bit) & 1) << 2)));
+            }
+        });
+    }
+
+    /// @brief Accumulates the CPU state of the pages a region touches into `result`. Returns true
+    /// once some but not all pages are known to be modified (nothing else matters then).
+    bool AccumulateCpuCoverage(u64 offset, u64 size, CpuPageCoverage& result) const noexcept {
+        const std::span<const u64> cpu_words = Span(Type::CPU);
+        const std::span<const u64> untracked_words = Span(Type::Untracked);
+        IterateWords(offset, size, [&](size_t index, u64 mask) {
+            const u64 word = cpu_words[index] & mask;
+            result.any_modified |= word != 0;
+            result.all_modified &= word == mask;
+            result.any_untracked |= (untracked_words[index] & mask) != 0;
+            return result.any_modified && !result.all_modified;
+        });
+        return result.any_modified && !result.all_modified;
     }
 
     /// @brief Returns a begin end pair with the inclusive modified region
@@ -254,6 +402,7 @@ struct WordManager {
             untracked_words[word_index] |= cached_bits;
             cpu_words[word_index] |= cached_bits;
             cached_words[word_index] = 0;
+            PublishNoOp(word_index, cached_bits);
         }
         if (!ranges.empty()) {
             ApplyCollectedRanges(ranges, -1);
@@ -293,6 +442,7 @@ struct WordManager {
             }
         }
         coalesced.emplace_back(cur_addr, cur_size);
+        InvalSkip::t_tracker_notifications += coalesced.size();
         // Use batch API to reduce lock acquisitions and contention.
         tracker->UpdatePagesCachedBatch(coalesced, delta);
         ranges.clear();
@@ -307,8 +457,28 @@ struct WordManager {
         u64 changed_bits = (add_to_tracker ? current_bits : ~current_bits) & new_bits;
         VAddr addr = cpu_addr + word_index * BYTES_PER_WORD;
         IteratePages(changed_bits, [&](size_t offset, size_t size) {
+            ++InvalSkip::t_tracker_notifications;
             tracker->UpdatePagesCachedCount(addr + offset * BYTES_PER_PAGE, size * BYTES_PER_PAGE, add_to_tracker ? 1 : -1);
         });
+    }
+
+    /// Invalidation skip: publishes for the pages `mask` of word `index` whether marking them
+    /// CPU modified would change them (InvalSkip::TrackerBit: not CPU modified, not untracked or
+    /// cached-CPU). After every change of their CPU, untracked or cached-CPU bits.
+    void PublishNoOp(size_t index, u64 mask) const noexcept {
+        if (mask == 0) {
+            return;
+        }
+        const std::span<const u64> cpu_words = Span(Type::CPU);
+        const std::span<const u64> untracked_words = Span(Type::Untracked);
+        const std::span<const u64> cached_words = Span(Type::CachedCPU);
+        const u64 noop = cpu_words[index] & untracked_words[index] & ~cached_words[index];
+        InvalSkip::PublishTracker(cpu_addr / BYTES_PER_PAGE + index * PAGES_PER_WORD, mask, noop);
+    }
+
+    /// Direct pages (VideoCommon::Nx2Direct::Pages) of this manager's word `index`.
+    [[nodiscard]] u64 DirectWord(size_t index) const noexcept {
+        return Nx2Direct::Pages::Word(cpu_addr / BYTES_PER_WORD + index);
     }
 
     std::span<u64> Span(Type type) noexcept {

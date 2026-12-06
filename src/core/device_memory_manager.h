@@ -16,6 +16,8 @@
 #include <span>
 
 #include "common/common_types.h"
+#include "common/fiber_tls.h"
+#include "common/nx2_direct_hook.h"
 #include "common/range_mutex.h"
 #include "common/scratch_buffer.h"
 #include "common/sparse_large_vector.h"
@@ -30,6 +32,32 @@ class DeviceMemory;
 
 namespace Memory {
 class Memory;
+}
+
+/// Bumped (NoteTrackedAgain) each time a cache takes pages' CPU writes and treats them as clean
+/// from then on, before it reads their guest memory: pages tracked again (UpdatePagesCachedCount
+/// with a positive delta) and texture refreshes of pages that stayed tracked. A CPU store into a
+/// cached page marks it (Memory's HandleRasterizerWrite, OnCPUWrite) before it stores; a cache
+/// taking the page in between reads the old bytes. A store that sees this changed after it stored
+/// marks its pages again (MarkAgainIfTracked in memory.cpp). Own cache line (128 bytes on Apple
+/// Silicon): bumped by the GPU thread, read by every core's cached stores.
+alignas(128) inline std::atomic<u64> g_pages_tracked_generation{};
+
+/// Before the caller reads guest memory it takes as clean: a CPU store whose check after it
+/// stored doesn't see this stored before that read.
+inline void NoteTrackedAgain() {
+    g_pages_tracked_generation.fetch_add(1, std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    // KickDeferScope: another thread re-protected pages and has not kicked the vCPUs yet:
+    // pages this caller takes as clean may be among them (tracked again here without a protection
+    // change), so the kick comes now, before the caller reads them. This thread's own owed kick
+    // comes at its scope's end, before it reads.
+    if (Common::Nx2Direct::g_kicks_owed.load(std::memory_order_acquire) >
+        (Common::Nx2Direct::t_kick_owed ? 1U : 0U)) [[unlikely]] {
+        if (const auto kick = Common::Nx2Direct::g_kick_cross) {
+            kick();
+        }
+    }
 }
 
 template <typename DTraits>
@@ -77,7 +105,7 @@ public:
     template <typename Func>
     void ApplyOpOnPAddr(PAddr address, Common::ScratchBuffer<u32>& buffer, Func&& operation) {
         DAddr subbits = DAddr(address & page_mask);
-        const u32 base = compressed_device_addr[(address >> page_bits)];
+        const u32 base = LoadDeviceOf(address >> page_bits);
         if ((base >> MULTI_FLAG_BITS) == 0) [[likely]] {
             const DAddr d_address = (DAddr(base) << page_bits) + subbits;
             operation(d_address);
@@ -97,7 +125,7 @@ public:
 
     PAddr GetPhysicalRawAddressFromDAddr(DAddr address) const {
         PAddr subbits = PAddr(address & page_mask);
-        auto paddr = tracked_entries[(address >> page_bits)].compressed_physical_ptr;
+        auto paddr = LoadPhysical(address >> page_bits);
         if (paddr == 0) {
             return 0;
         }
@@ -110,6 +138,83 @@ public:
     template <typename T>
     T Read(DAddr address) const;
 
+    /// The guest DRAM backing every device page maps into (host_memory.cpp): its host base and
+    /// size. Direct windows import parts of it (direct storage buffers).
+    [[nodiscard]] u8* PhysicalBase() const noexcept {
+        return reinterpret_cast<u8*>(physical_base);
+    }
+    [[nodiscard]] size_t PhysicalSize() const noexcept {
+        return physical_size;
+    }
+
+    /// The host range of [src_addr, src_addr + size) if its pages are consecutive in the DRAM
+    /// backing (walks them: the continuity runs are only kept for preallocated regions) and all
+    /// belong to the process leases protect (the one registered under the current lease domain,
+    /// Common::Nx2Direct::g_lease_domain), else nullptr. `unleasable` is set when a mapped page
+    /// fails the owner check (the walk stops there, contiguous or not); a range that is only not
+    /// contiguous (or has unmapped pages) leaves it false. Does not read the memory.
+    u8* HostSpan(const DAddr src_addr, const std::size_t size, bool& unleasable);
+
+    /// Some backing page of [addr, addr + size) has more than one device mapping (or a page is
+    /// unmapped): such a range is not shadow-writer eligible (a draw could write one backing
+    /// through two device ranges).
+    [[nodiscard]] bool AnyBackingMultiMapped(DAddr addr, size_t size) const noexcept {
+        if (size == 0) {
+            return false;
+        }
+        const size_t last = (addr + size - 1) >> page_bits;
+        for (size_t page = addr >> page_bits; page <= last; ++page) {
+            const u32 physical = LoadPhysical(page);
+            if (physical == 0 || (LoadDeviceOf(physical - 1U) >> MULTI_FLAG_BITS) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// `func(begin, size)` for each run of mapped device pages in [addr, addr + size) whose owner
+    /// fails HostSpan's lease check (the pages to take out of direct, not the whole range).
+    template <typename Func>
+    void ForEachUnleasable(DAddr addr, size_t size, Func&& func) const {
+        if (size == 0) {
+            return;
+        }
+        const u64 asid = CurrentLeaseAsid();
+        size_t run_first = 0;
+        size_t run_count = 0;
+        const size_t last = (addr + size - 1) >> page_bits;
+        for (size_t page = addr >> page_bits; page <= last; ++page) {
+            if (LoadPhysical(page) != 0 && !OwnerLeasable(page, asid)) {
+                run_first = run_count == 0 ? page : run_first;
+                ++run_count;
+            } else if (run_count != 0) {
+                func(DAddr{run_first} << page_bits, run_count << page_bits);
+                run_count = 0;
+            }
+        }
+        if (run_count != 0) {
+            func(DAddr{run_first} << page_bits, run_count << page_bits);
+        }
+    }
+
+    /// How many bytes from src_addr (at most size) lie on pages consecutive in the backing.
+    size_t HostContiguousPrefix(const DAddr src_addr, const std::size_t size);
+
+    /// The first MappingGeneration; it only grows (a 64-bit count of a few bumps per mapping
+    /// change never wraps).
+    static constexpr u64 FIRST_MAPPING_GENERATION = 2;
+    /// A generation no MappingGeneration ever equals: a caller with no walk to vouch for passes
+    /// it (BufferCache::EnsureDirect then always walks again).
+    static constexpr u64 FORCE_REWALK_GENERATION = 0;
+    static_assert(FORCE_REWALK_GENERATION < FIRST_MAPPING_GENERATION);
+
+    /// Changes whenever device pages are mapped or unmapped (caches of HostSpan results), and
+    /// with the lease domain (Common::Nx2Direct::SetLeaseDomain): odd while Map/Unmap rewrite the
+    /// entries or the domain changes, even while they are stable (a seqlock).
+    [[nodiscard]] u64 MappingGeneration() const noexcept {
+        return mapping_generation.load(std::memory_order_acquire);
+    }
+
     u8* GetSpan(const DAddr src_addr, const std::size_t size);
     const u8* GetSpan(const DAddr src_addr, const std::size_t size) const;
 
@@ -118,16 +223,43 @@ public:
     void WriteBlock(DAddr address, const void* src_pointer, size_t size);
     void WriteBlockUnsafe(DAddr address, const void* src_pointer, size_t size);
 
+    /// A process whose page table the hypervisor runs becomes the one leases protect, under the
+    /// lease domain of its attachment, with a fresh ASID (never one given out before: device
+    /// pages another process left behind keep theirs) that is never given out again.
     Asid RegisterProcess(Memory::Memory* memory);
     void UnregisterProcess(Asid id);
+    /// Whether `id` is still registered for `memory` (not unregistered, not given to another).
+    [[nodiscard]] bool IsProcess(Asid id, const Memory::Memory* memory) const noexcept {
+        return Process(id.id) == memory;
+    }
 
     void UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta);
 
     // New batch API to update multiple ranges with a single lock acquisition.
     void UpdatePagesCachedBatch(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
 
+    /// Direct guest memory: guest accesses to these pages fault while the GPU uses them (`mode`
+    /// 1: writes, 2: every access, 0: none). Revocations take effect once acknowledged.
+    /// `expected_offset`: the DRAM backing offset (PhysicalBase-relative) the caller resolved
+    /// `addr` to, consecutive for the range: a page now mapping another backing page is a miss
+    /// (pa) and its guest entry is left alone; runs break where the backing does. Returns, for
+    /// mode 1 or 2, the pages whose guest mapping it could not protect.
+    Common::Nx2Direct::LeaseMiss MarkLeased(DAddr addr, size_t size, u8 mode, u64 expected_offset);
+    /// Waits until no vCPU can use a TLB entry from before the last revocation.
+    void AcknowledgeLeases();
+
     /// Traps the next guest CPU read of these pages, to learn which GPU writes the CPU reads.
     void ArmReadTraps(DAddr addr, size_t size);
+
+    /// EDEN_NX2_DIRECT_AUDIT: of the device pages set in `word(0 .. num_words - 1)` (64 pages a
+    /// word), the mapped ones whose owner no lease protects; `first_bad` gets the first one's
+    /// address. Under the mapping lock (a Map is seen whole). Slow: a page walk. With an
+    /// EDEN_NX2_DIRECT_TEST=foreign range it also retires them (test runs only).
+    u64 AuditDirectOwners(u64 (*word)(u64), u64 num_words, DAddr& first_bad);
+
+    /// EDEN_NX2_DIRECT_TEST=foreign:...,stale: the foreign range turns foreign now, as a remap
+    /// would (the generation moves) but without the Map-time retire.
+    void ActivateTestForeign();
 
 private:
     struct TranslationEntry {
@@ -150,10 +282,11 @@ private:
     /// This thread's translations, emptied when Map or Unmap ran since they were made.
     TranslationCache& Translations() {
         const u64 current = translation_generation.load(std::memory_order_acquire);
-        if (t_cache.owner != this || t_cache.generation != current) {
-            t_cache = TranslationCache{.owner = this, .generation = current};
+        TranslationCache& cache = *Common::FiberSafeTls([] { return &t_cache; });
+        if (cache.owner != this || cache.generation != current) {
+            cache = TranslationCache{.owner = this, .generation = current};
         }
-        return t_cache;
+        return cache;
     }
 
     // Internal helper that performs the update assuming the caller already holds the necessary lock.
@@ -194,9 +327,31 @@ private:
 
     void InnerGatherDeviceAddresses(Common::ScratchBuffer<u32>& buffer, PAddr address);
 
+    /// EDEN_NX2_DIRECT_TEST=foreign: [addr, addr + size) overlaps the range taken as foreign.
+    [[nodiscard]] bool TestForeign(DAddr addr, size_t size) const noexcept {
+        return test_foreign_end != 0 && addr < test_foreign_end &&
+               test_foreign_begin < addr + size &&
+               test_foreign_active.load(std::memory_order_relaxed);
+    }
+    const u64 test_foreign_begin{Common::Nx2Direct::Test().foreign_begin};
+    const u64 test_foreign_end{Common::Nx2Direct::Test().foreign_end};
+    /// With EDEN_NX2_DIRECT_TEST=stale off from the start, ActivateTestForeign turns it on.
+    std::atomic<bool> test_foreign_active{!Common::Nx2Direct::Test().stale};
+
     std::unique_ptr<DeviceMemoryManagerAllocator<Traits>> impl;
 
     const uintptr_t physical_base;
+    const size_t physical_size;
+    /// Even while the mappings are stable, odd while Map/Unmap rewrite them (a seqlock for
+    /// lookups remembered by generation).
+    std::atomic<u64> mapping_generation{FIRST_MAPPING_GENERATION};
+    /// The process leases protect (RegisterProcess of the hypervisor's page table, cleared by its
+    /// UnregisterProcess), its ASID and the lease domain it was registered under; written under
+    /// mapping_guard, with the generation bumped by 2 (cached HostSpan answers go).
+    static constexpr u64 NO_LEASE_ASID = ~u64{0};
+    std::atomic<u64> lease_asid{NO_LEASE_ASID};
+    std::atomic<u64> lease_incarnation{};
+    std::atomic<Memory::Memory*> lease_process{};
     DeviceInterface* device_inter;
 
     struct TrackedEntry {
@@ -207,11 +362,6 @@ private:
     Common::SparseLargeVector<u32> compressed_device_addr;
     Common::SparseLargeVector<TrackedEntry> tracked_entries;
 
-    // Process memory interfaces
-
-    std::deque<size_t> id_pool;
-    std::deque<Memory::Memory*> registered_processes;
-
     // Memory protection management
 
     static constexpr size_t guest_max_as_bits = 39;
@@ -219,18 +369,104 @@ private:
     static constexpr size_t guest_mask = guest_as_size - 1ULL;
     static constexpr size_t asid_start_bit = guest_max_as_bits;
 
+    // Process memory interfaces
+
+    /// ASIDs a TrackedEntry can hold (the bits above the guest VA).
+    static constexpr size_t MAX_ASIDS = size_t{1} << (64 - asid_start_bit);
+    /// The registered processes by ASID, in chunks that never move once allocated: Map,
+    /// MarkLeased and the cache counters read them without a lock while RegisterProcess adds
+    /// (a deque's block map was reallocated under them). Written by Register/UnregisterProcess
+    /// only, which their caller serializes (nvdrv's session lock).
+    static constexpr size_t PROCESS_CHUNK_BITS = 12;
+    static constexpr size_t PROCESS_CHUNK = size_t{1} << PROCESS_CHUNK_BITS;
+    std::array<std::atomic<std::atomic<Memory::Memory*>*>, MAX_ASIDS / PROCESS_CHUNK>
+        process_chunks{};
+    size_t process_count{}; ///< ASIDs given out so far (the next fresh one)
+    std::deque<size_t> id_pool;
+    [[nodiscard]] Memory::Memory* Process(size_t asid) const noexcept {
+        if (asid >= MAX_ASIDS) [[unlikely]] {
+            return nullptr;
+        }
+        const std::atomic<Memory::Memory*>* const chunk =
+            process_chunks[asid >> PROCESS_CHUNK_BITS].load(std::memory_order_acquire);
+        return chunk != nullptr ? chunk[asid & (PROCESS_CHUNK - 1)].load(std::memory_order_acquire)
+                                : nullptr;
+    }
+    void SetProcess(size_t asid, Memory::Memory* memory);
+
+    /// lease_asid while its registration's lease domain is the current one, else NO_LEASE_ASID.
+    [[nodiscard]] u64 CurrentLeaseAsid() const noexcept {
+        const u64 incarnation = lease_incarnation.load(std::memory_order_acquire);
+        if (incarnation == 0 ||
+            incarnation != Common::Nx2Direct::g_lease_domain.load(std::memory_order_acquire)) {
+            return NO_LEASE_ASID;
+        }
+        return lease_asid.load(std::memory_order_relaxed);
+    }
+    /// A device page entry's CPU backing belongs to `asid` (CurrentLeaseAsid) at a guest VA.
+    [[nodiscard]] static bool LeaseOwner(VAddr cpu_backing_address, u64 asid) noexcept {
+        return (cpu_backing_address >> asid_start_bit) == asid &&
+               (cpu_backing_address & guest_mask) != 0;
+    }
+    /// The lease check of one device page (HostSpan, ForEachUnleasable, the audit): its owner is
+    /// `asid` (CurrentLeaseAsid) and it is not in an EDEN_NX2_DIRECT_TEST=foreign range.
+    [[nodiscard]] bool OwnerLeasable(size_t page, u64 asid) const noexcept {
+        return asid != NO_LEASE_ASID && LeaseOwner(LoadBacking(page), asid) &&
+               !TestForeign(DAddr{page} << page_bits, page_size);
+    }
+
+    /// The fields Map/Unmap/InsertCPUBacking store atomically (release), read without the lock
+    /// (HostSpan, GetPointer, MarkLeased and the other walks: seqlock readers, validated by the
+    /// mapping generation where it matters) with matching atomic loads, so the walks are free of
+    /// data races. Relaxed: a plain load on arm64 (LDR, no barrier).
+    [[nodiscard]] u32 LoadPhysical(size_t page) const noexcept {
+        return std::atomic_ref<u32>(const_cast<u32&>(tracked_entries[page].compressed_physical_ptr))
+            .load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] VAddr LoadBacking(size_t page) const noexcept {
+        return std::atomic_ref<VAddr>(const_cast<VAddr&>(tracked_entries[page].cpu_backing_address))
+            .load(std::memory_order_relaxed);
+    }
+    /// The physical-to-device reverse map's word of a backing page (a device page, or
+    /// MULTI_FLAG and a list), read without the lock (ApplyOpOnPAddr); stored atomically under
+    /// mapping_guard.
+    [[nodiscard]] u32 LoadDeviceOf(size_t backing_page) const noexcept {
+        return std::atomic_ref<u32>(const_cast<u32&>(compressed_device_addr[backing_page]))
+            .load(std::memory_order_acquire);
+    }
+    void StoreDeviceOf(size_t backing_page, u32 value) noexcept {
+        std::atomic_ref<u32>(compressed_device_addr.GetAndFault(backing_page))
+            .store(value, std::memory_order_release);
+    }
+    [[nodiscard]] u32 LoadContinuity(size_t page) const noexcept {
+        return std::atomic_ref<u32>(const_cast<u32&>(tracked_entries[page].continuity_tracker))
+            .load(std::memory_order_relaxed);
+    }
+    /// The run counts' stores (under mapping_guard), atomic for GetSpan's and WalkBlock's
+    /// readers without the lock.
+    void StoreContinuity(size_t page, u32 value) noexcept {
+        std::atomic_ref<u32>(tracked_entries.GetUnchecked(page).continuity_tracker)
+            .store(value, std::memory_order_relaxed);
+    }
+
     std::pair<Asid, VAddr> ExtractCPUBacking(size_t page_index) {
-        auto content = tracked_entries[page_index].cpu_backing_address;
+        auto content = LoadBacking(page_index);
         const VAddr address = content & guest_mask;
         const Asid asid{static_cast<size_t>(content >> asid_start_bit)};
         return std::make_pair(asid, address);
     }
 
-    constexpr void InsertCPUBacking(size_t page_index, VAddr address, Asid asid) {
-        tracked_entries.GetUnchecked(page_index).cpu_backing_address = address | (asid.id << asid_start_bit);
+    /// An atomic store (MarkLeased reads the field without the lock, a seqlock read).
+    void InsertCPUBacking(size_t page_index, VAddr address, Asid asid) {
+        std::atomic_ref<VAddr>(tracked_entries.GetUnchecked(page_index).cpu_backing_address)
+            .store(address | (asid.id << asid_start_bit), std::memory_order_release);
     }
 
-    std::atomic<u64> translation_generation{1}; ///< Bumped by Map and Unmap
+    /// Starts past every earlier manager's: one built where a destroyed one was must not match
+    /// the translations a thread kept for that one (Translations compares owner and generation).
+    static inline std::atomic<u64> next_generation_base{1};
+    /// Bumped by Map and Unmap
+    std::atomic<u64> translation_generation{next_generation_base.fetch_add(1ULL << 32)};
     using CounterType = u8;
     using CounterAtomicType = std::atomic_uint8_t;
     static constexpr size_t subentries = 8 / sizeof(CounterType);

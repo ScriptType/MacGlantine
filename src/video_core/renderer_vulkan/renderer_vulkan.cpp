@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fmt/ranges.h>
@@ -110,13 +111,7 @@ std::string BuildCommaSeparatedExtensions(
 } // Anonymous namespace
 
 Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
-    const std::vector<VkPhysicalDevice> devices = instance.EnumeratePhysicalDevices();
-    const u32 device_index = Settings::values.vulkan_device.GetValue();
-    if (device_index >= u32(devices.size())) {
-        LOG_ERROR(Render_Vulkan, "Invalid device index {}!", device_index);
-        throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
-    }
-    const vk::PhysicalDevice physical_device(devices[device_index], dld);
+    const vk::PhysicalDevice physical_device(SelectPhysicalDevice(instance, dld), dld);
     return Device(*instance, physical_device, surface, dld);
 }
 
@@ -201,10 +196,12 @@ RendererVulkan::~RendererVulkan() {
     void(device.GetLogical().WaitIdle());
 }
 
-void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers,
+                               const VideoCore::FrameCapture* capture) {
     SCOPE_EXIT {
         render_window.OnFrameDisplayed();
     };
+    scheduler.ReportBreakSites();
 
     RenderAppletCaptureLayer(framebuffers);
 
@@ -212,10 +209,10 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         return;
     }
 
-    RenderScreenshot(framebuffers);
+    RenderScreenshot(framebuffers, capture);
     Frame* frame = present_manager.GetRenderFrame();
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
                                render_window.GetFramebufferLayout(),
                                present_manager.SwapchainImageCount(),
@@ -282,7 +279,8 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     auto dst_buffer = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
     blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format);
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    VideoCommon::Nx2Perf::BreakSite nx2_site{VideoCommon::Nx2Perf::Counter::SiteRbScreen};
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Readback);
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
         DownloadColorImage(cmdbuf, *frame.image, *dst_buffer,
                            VkExtent3D{layout.width, layout.height, 1});
@@ -296,7 +294,17 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     return dst_buffer;
 }
 
-void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {
+void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers,
+                                      const VideoCore::FrameCapture* capture) {
+    if (capture != nullptr) {
+        const auto layers = Tegra::FilterLayerStack(
+            framebuffers, Service::Nvnflinger::LayerStackId::Default, screenshot_layer_scratch);
+        const auto& layout = capture->layout;
+        const auto dst_buffer = RenderToBuffer(layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
+                                               layout.width * layout.height * 4);
+        std::memcpy(capture->bits, dst_buffer.Mapped().data(), dst_buffer.Mapped().size());
+        std::thread{capture->callback, false}.detach();
+    }
     if (!renderer_settings.screenshot_requested) {
         return;
     }
@@ -326,7 +334,8 @@ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
     const auto dst_buffer =
         CreateWrappedBuffer(memory_allocator, VideoCore::Capture::TiledSize, MemoryUsage::Download);
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    VideoCommon::Nx2Perf::BreakSite nx2_site{VideoCommon::Nx2Perf::Counter::SiteRbScreen};
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Readback);
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
         DownloadColorImage(cmdbuf, *applet_frame.image, *dst_buffer, CaptureImageExtent);
     });
@@ -359,11 +368,27 @@ void RendererVulkan::RenderAppletCaptureLayer(
 
     // The capture is drawn every frame. With one set of layer resources each frame waited for
     // the host GPU to finish the previous one; rotating through three lets the GPU thread stay
-    // ahead like the swapchain blit does.
+    // ahead like the swapchain blit does. When the host GPU is further behind, the next slot is
+    // still in use: skip this update and keep the last capture instead of blocking on it.
     constexpr size_t CaptureResourceSets = 3;
-    scheduler.RequestOutsideRenderPassOperationContext();
+    static_assert(CaptureResourceSets == std::tuple_size_v<decltype(applet_capture_ticks)>);
+    u64& slot_tick = applet_capture_ticks[applet_capture_slot];
+    if (slot_tick >= scheduler.CurrentTick()) {
+        // The slot's work was never submitted (e.g. hidden window, no present flush): submit it,
+        // or the slot would stay busy forever.
+        scheduler.Flush();
+    }
+    if (!scheduler.IsFree(slot_tick)) {
+        scheduler.GetMasterSemaphore().Refresh();
+        if (!scheduler.IsFree(slot_tick)) {
+            return;
+        }
+    }
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
     blit_applet.DrawToFrame(device, rasterizer, &applet_frame, capture_layers, VideoCore::Capture::Layout,
                             CaptureResourceSets, CaptureFormat);
+    slot_tick = scheduler.CurrentTick();
+    applet_capture_slot = (applet_capture_slot + 1) % CaptureResourceSets;
 }
 
 } // namespace Vulkan

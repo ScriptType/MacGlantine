@@ -66,7 +66,8 @@ public:
 
     // Currently tracked ExeFS patches:
     // - Game Updates
-    [[nodiscard]] VirtualDir PatchExeFS(VirtualDir exefs) const;
+    // (game updates unless apply_update is false, LayeredExeFS)
+    [[nodiscard]] VirtualDir PatchExeFS(VirtualDir exefs, bool apply_update = true) const;
 
     // Currently tracked NSO patches:
     // - IPS

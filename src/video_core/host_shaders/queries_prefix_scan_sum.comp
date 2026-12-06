@@ -84,6 +84,8 @@ uvec2 subgroupInclusiveAddUint64(uvec2 value) {
 void WriteResults(uvec2 results[LOCAL_RESULTS]) {
     const uint current_id = gl_LocalInvocationID.x;
     const uvec2 accum = accumulated_data;
+    // Every invocation has read the old accumulation before one stores the new one below.
+    barrier();
     for (uint i = 0; i < LOCAL_RESULTS; i++) {
         uvec2 base_data = current_id * LOCAL_RESULTS + i < min_accumulation_base ? accum : uvec2(0, 0);
         results[i] = AddUint64(results[i], base_data);
@@ -104,7 +106,9 @@ void WriteResults(uvec2 results[LOCAL_RESULTS]) {
     groupMemoryBarrier();
 
     if (current_id == base_id) {
-        uvec2 reset_value = output_data[max_accumulation_base - 1];
+        // A reset at the first slot (max_accumulation_base 0) leaves nothing to subtract.
+        uvec2 reset_value =
+            max_accumulation_base > 0 ? output_data[max_accumulation_base - 1] : uvec2(0, 0);
         // Calculate two complement / negate manually
         reset_value = AddUint64(uvec2(1,0), ~reset_value);
         accumulated_data = AddUint64(results[index], reset_value);
@@ -142,7 +146,7 @@ void main() {
     }
 
     // if we had less queries than our subgroup, just write down the results.
-    if (total_work <= gl_SubgroupSize * LOCAL_RESULTS) { // This condition is constant per dispatch.
+    if (total_work < gl_SubgroupSize * LOCAL_RESULTS) { // This condition is constant per dispatch.
         WriteResults(results);
         return;
     }

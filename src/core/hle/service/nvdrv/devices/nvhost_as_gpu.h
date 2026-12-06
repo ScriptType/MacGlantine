@@ -8,12 +8,12 @@
 #pragma once
 
 #include <bit>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include "common/container/unordered_set.h"
 #include <vector>
 
 #include "common/address_space.h"
@@ -113,8 +113,6 @@ private:
         u32 big_pages;
     };
     static_assert(sizeof(IoctlRemapEntry) == 20, "IoctlRemapEntry is incorrect size");
-
-    ::Common::unordered_set<s64_le> map_buffer_offsets{};
 
     struct IoctlMapBufferEx {
         MappingFlags flags{}; // bit0: fixed_offset, bit2: cacheable
@@ -221,7 +219,7 @@ private:
         bool initialised{};
         bool absolute_big_page_limit{}; //!< Switch 2 layout: big-page limit is va_range_end
     } vm;
-    std::unique_ptr<Tegra::MemoryManager> gmmu;
+    std::shared_ptr<Tegra::MemoryManager> gmmu;
 
     struct IoctlNx2SyncpointShimInfo {
         u64_le address;
@@ -236,9 +234,16 @@ private:
     void Nx2Map(u64 gpu_address, u64 cpu_address, u64 size);
     void Nx2Unmap(u64 gpu_address, u64 size);
     NvCore::SessionId nx2_session{};
+    /// The session's heap mapper (OnOpen); Nx2Release's queued unmaps hold it.
+    std::weak_ptr<NvCore::HeapMapper> nx2_mapper;
     struct Nx2DeviceRange {
         DAddr address;
         bool heap; ///< Mapped through the session's heap mapper (else an SMMU allocation)
+        bool shared{}; ///< A reference to the process's range in Nx2GpuMemoryRegistry
+        size_t asid{};
+        /// The shared range the reference is to (it can be larger than this entry's key).
+        u64 shared_cpu{};
+        u64 shared_size{};
     };
     std::map<std::pair<u64, u64>, Nx2DeviceRange> nx2_device_ranges;
     Nx2GpuMappingTable nx2_gpu_views;
@@ -248,8 +253,26 @@ private:
     // blocks get memory behind their device pages as the GPU writes them.
     void Nx2Sparse(u64 gpu_address, u64 size, bool create);
     void Nx2BackSparse(u64 gpu_address, u64 cpu_address, u64 size);
+    /// nx2:gpu 216: the region's device pages at the tile show the memory at cpu_address (0: none).
+    void Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size);
     void Nx2Reserve(u64 gpu_address, u64 size);
     std::map<u64, std::pair<u64, DAddr>> nx2_sparse_ranges; ///< GPU address -> (size, device)
+
+    // Draw prep worker: the GPU thread is the page tables' only writer. The legacy ioctls collect
+    // their GMMU changes (Nx2GmmuChange, under `mutex` or not) and Ioctl1 queues them in order
+    // with RunPageTableChange once the handler released `mutex` (see Nx2Map). Else they run at
+    // once, as before.
+    struct Nx2LegacyChange {
+        Tegra::MemoryManager* target;
+        u64 gpu_address;
+        u64 size;
+        std::function<void()> func;
+    };
+    void Nx2GmmuChange(u64 gpu_address, u64 size, std::function<void()>&& func);
+    void Nx2QueueLegacyChanges();
+    std::mutex nx2_legacy_mutex;       ///< Guards nx2_legacy_changes
+    std::mutex nx2_legacy_queue_mutex; ///< Keeps the changes' queue order
+    std::vector<Nx2LegacyChange> nx2_legacy_changes;
 };
 
 } // namespace Service::Nvidia::Devices

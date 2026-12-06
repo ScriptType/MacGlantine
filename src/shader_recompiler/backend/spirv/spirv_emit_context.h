@@ -21,8 +21,6 @@
 
 namespace Shader::Backend::SPIRV {
 
-static std::bitset<8> clip_distance_written;
-
 using Sirit::Id;
 
 class VectorTypes {
@@ -171,12 +169,21 @@ public:
     ~EmitContext();
 
     [[nodiscard]] Id Def(const IR::Value& value);
+    /// Info::write_bound_check: atomic maximum of a storage write's end into its binding's word.
+    void NoteStorageWrite(const IR::Value& binding, const IR::Value& offset, u32 bytes);
 
     [[nodiscard]] Id BitOffset8(const IR::Value& offset);
     [[nodiscard]] Id BitOffset16(const IR::Value& offset);
 
+    /// Word accesses of shared memory without the explicit workgroup layout (word index).
+    [[nodiscard]] Id SharedLoadWord(Id index);
+    void SharedStoreWord(Id index, Id value);
+    [[nodiscard]] Id SharedCompareExchangeWord(Id index, Id value, Id comparator);
+    /// Computes this workgroup's shared_spill_base, at the start of the program.
+    void InitSharedSpillBase();
+
     Id Const(u32 value) {
-        return CachedConstant(u32_constants, U32[1], value, value);
+        return CachedConstant(u32_constants, U32[1], value);
     }
 
     Id Const(u32 element_1, u32 element_2) {
@@ -210,23 +217,13 @@ public:
     }
 
     Id Const(f32 value) {
-        return CachedConstant(f32_constants, F32[1], std::bit_cast<u32>(value), value);
-    }
-
-    /// Sirit deduplicates constants, but by hashing a freshly allocated copy of their words on
-    /// every call; immediates are emitted over and over, so remember the ids of scalar constants.
-    /// Keys are bit patterns, like Sirit's (0.0f and -0.0f stay distinct).
-    template <typename T>
-    Id CachedConstant(::Common::unordered_map<u32, Id>& cache, Id type, u32 bits, T value) {
-        const auto [it, is_new]{cache.try_emplace(bits)};
-        if (is_new) {
-            it->second = Constant(type, value);
-        }
-        return it->second;
+        return CachedConstant(f32_constants, F32[1], value);
     }
 
     const Profile& profile;
     const RuntimeInfo& runtime_info;
+    const bool requires_coherent_global_memory;
+    const bool requires_coherent_image_memory;
     Stage stage{};
 
     Id void_id{};
@@ -241,9 +238,6 @@ public:
     VectorTypes S32;
     VectorTypes F16;
     VectorTypes F64;
-
-    ::Common::unordered_map<u32, Id> u32_constants;
-    ::Common::unordered_map<u32, Id> f32_constants;
 
     Id true_value{};
     Id false_value{};
@@ -274,6 +268,11 @@ public:
 
     std::array<UniformDefinitions, Info::MAX_CBUFS> cbufs{};
     std::array<StorageDefinitions, Info::MAX_SSBOS> ssbos{};
+    /// Info::storage_buffers_arrayed (Profile::route_loop): the storage buffer array variables
+    /// (ssbos is unused) and the pointer types of their elements, per view.
+    bool storage_arrays{};
+    StorageDefinitions ssbo_arrays{};
+    StorageDefinitions ssbo_element_pointers{};
     std::vector<TextureBufferDefinition> texture_buffers;
     std::vector<ImageBufferDefinition> image_buffers;
     std::vector<TextureDefinition> textures;
@@ -323,10 +322,16 @@ public:
     u32 texture_rescaling_index{};
     u32 image_rescaling_index{};
 
+    /// Storage buffer host bases: a member of rescaling_push_constants (StorageBufferBase).
+    u32 storage_bases_member_index{};
+    u32 storage_bases_first{~0U}; ///< Push constant word of storage buffer 0's base, ~0: none
     Id render_area_push_constant{};
+    bool render_area_merged{}; ///< A member of rescaling_push_constants
     u32 render_are_member_index{};
 
     Id local_memory{};
+    /// Words of local memory; the array has one spare word past them (DefineLocalMemory).
+    u32 local_memory_words{};
 
     bool uses_explicit_workgroup_layout{};
     Id shared_memory_u8{};
@@ -338,6 +343,26 @@ public:
 
     Id shared_memory_u32_type{};
 
+    /// Shared memory spill (Info::shared_spill_stride): every shared word access goes through
+    /// these functions of the word index, which pick workgroup memory or the spill buffer.
+    enum class SpillAtomic : u32 { IAdd, SMin, UMin, SMax, UMax, And, Or, Xor, Exchange, Count };
+    bool shared_spill{};
+    /// Extra memory semantics of EmitBarrier: UniformMemory/ImageMemory when the program
+    /// writes storage buffers/global memory/images.
+    u32 barrier_extra_semantics{};
+    u32 shared_spill_split{};  ///< Info::shared_spill_split
+    u32 shared_spill_stride{}; ///< Info::shared_spill_stride
+    Id num_workgroups{};
+    Id shared_spill_type{}; ///< Block struct of a u32 runtime array
+    Id shared_spill_u32{};  ///< StorageBuffer u32 pointer
+    Id shared_spill_buffer{};
+    Id shared_spill_base{}; ///< Private u32: buffer word of shared word 0 for this workgroup
+    Id shared_spill_load{};             ///< (index) -> u32
+    Id shared_spill_store{};            ///< (index, value)
+    Id shared_spill_compare_exchange{}; ///< (index, value, comparator) -> u32
+    /// (index, value) -> u32
+    std::array<Id, static_cast<size_t>(SpillAtomic::Count)> shared_spill_atomics{};
+
     Id shared_store_u8_func{};
     Id shared_store_u16_func{};
     Id increment_cas_shared{};
@@ -345,12 +370,29 @@ public:
     Id decrement_cas_shared{};
     Id decrement_cas_ssbo{};
     Id f32_add_cas{};
+    /// Profile::native_f32_add in effect: StorageAtomicAddF32 emits OpAtomicFAddEXT (as
+    /// OpAtomicFMinEXT, RewriteOpcodes) on the F32 view, except at subgroup_cas_sites; the count
+    /// of sites emitted so.
+    bool native_f32_add{};
+    u32 atomic_native_f32_add{};
     Id f16x2_add_cas{};
     Id f16x2_min_cas{};
     Id f16x2_max_cas{};
     Id f32x2_add_cas{};
     Id f32x2_min_cas{};
     Id f32x2_max_cas{};
+    /// Profile::atomic_subgroup: (index, value, ssbo) -> void wrappers of the float CAS loops
+    /// above, by the loop's id; the count of calls emitted through them and their opcodes.
+    std::vector<std::pair<u32, Id>> subgroup_cas;
+    /// The StorageAtomicAddF32 sites that call the wrapper (executed by every thread, word index
+    /// uniform by construction) and the count of those left on the plain loop, of which inside an
+    /// If or Loop (depth) and not uniform (uniform; a site may fail both).
+    std::vector<const IR::Inst*> subgroup_cas_sites;
+    u32 atomic_subgroup_rejected{};
+    u32 atomic_subgroup_rejected_depth{};
+    u32 atomic_subgroup_rejected_uniform{};
+    u32 atomic_subgroup_converted{};
+    std::vector<IR::Opcode> atomic_subgroup_variants;
 
     Id write_storage_cas_loop_func{};
 
@@ -360,6 +402,12 @@ public:
     Id write_global_func_u32{};
     Id write_global_func_u32x2{};
     Id write_global_func_u32x4{};
+    /// 32-bit global atomics on untracked addresses, routed to the storage buffer holding them.
+    enum class GlobalAtomic : size_t {
+        IAdd, SMin, UMin, SMax, UMax, Inc, Dec, And, Or, Xor, Exchange, AddF32, Count,
+    };
+    std::array<Id, static_cast<size_t>(GlobalAtomic::Count)> global_atomic_funcs{};
+    Id atomic_cas_global_func_u32{};
 
     bool need_input_position_indirect{};
     Id input_position{};
@@ -377,8 +425,41 @@ public:
     Id sample_mask{};
     Id frag_depth{};
 
+    std::array<Id, 2> software_matrix_functions{};
     std::vector<Id> interfaces;
     std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
+
+    // Task and mesh programs. Their stage buffer: the task's output region is the task payload
+    // (the mesh stage's input region); the mesh output regions live in workgroup memory until
+    // the epilogue copies them to the outputs. The two mesh instructions Sirit lacks are emitted
+    // as OpStore markers with these operands and replaced after assembly (PatchMeshInstructions).
+    struct MeshLineTarget {
+        Id variable;    ///< arrayed output
+        u32 element;    ///< vector element, or ~0 for a scalar output
+        bool is_float;  ///< bitcast the stage buffer word to F32
+    };
+    Id mesh_payload{};
+    Id mesh_payload_u32{};  ///< pointer type to one payload word
+    Id mesh_attributes{};
+    Id mesh_map{};
+    Id mesh_primitive_count{};
+    Id mesh_shared_u32{};   ///< pointer type to one workgroup word
+    Id mesh_primitive_indices{};
+    Id mesh_point_size{}; ///< PointSize output array of a mesh program, if any
+    MeshInfo mesh_info{};
+    u32 mesh_threads{};
+    u32 mesh_attribute_words{};
+    u32 mesh_map_bytes{};
+    u32 mesh_primitive_base{}; ///< first word of the per-primitive groups
+    std::vector<MeshLineTarget> mesh_vertex_targets;
+    std::vector<MeshLineTarget> mesh_primitive_targets;
+    std::array<Id, 2> mesh_outputs_marker{};
+    std::array<Id, 4> mesh_tasks_marker{};
+    Id mesh_trace_buffer{}; ///< Info::mesh_trace: u32 storage buffer (MESH_TRACE_BYTES)
+    Id mesh_trace_u32{};    ///< pointer type to one of its words
+    /// Info::write_bound_check: u32 storage buffer, a word per storage binding
+    Id write_bound_check_buffer{};
+    Id write_bound_check_u32{}; ///< pointer type to one of its words
 
     Id load_const_func_u8{};
     Id load_const_func_u16{};
@@ -396,6 +477,22 @@ public:
     bool uses_nonuniform_storage_texel_buffer{};
 
 private:
+    /// Sirit deduplicates constants, but by hashing a freshly allocated copy of their words on
+    /// every call; immediates are emitted over and over, so remember the ids of scalar constants.
+    /// Keys are bit patterns, like Sirit's (0.0f and -0.0f, and NaN payloads, stay distinct), so
+    /// the module and its ids are the ones Sirit alone would give.
+    template <typename T>
+    Id CachedConstant(::Common::unordered_map<u32, Id>& cache, Id type, T value) {
+        const auto [it, is_new]{cache.try_emplace(std::bit_cast<u32>(value))};
+        if (is_new) {
+            it->second = Constant(type, value);
+        }
+        return it->second;
+    }
+
+    ::Common::unordered_map<u32, Id> u32_constants;
+    ::Common::unordered_map<u32, Id> f32_constants;
+
     void DefineCommonTypes(const Info& info);
     void DefineCommonConstants();
     void DefineInterfaces(const IR::Program& program);
@@ -405,20 +502,35 @@ private:
     void DefineConstantBuffers(const Info& info, u32& binding);
     void DefineConstantBufferIndirectFunctions(const Info& info);
     void DefineStorageBuffers(const Info& info, u32& binding);
+    void DefineSubgroupCasFunctions(const IR::Program& program);
     void DefineTextureBuffers(const Info& info, u32& binding);
     void DefineImageBuffers(const Info& info, u32& binding);
     void DefineTextures(const Info& info, u32& binding, u32& scaling_index);
     void DefineImages(const Info& info, u32& binding, u32& scaling_index);
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
-    void DefineGlobalMemoryFunctions(const Info& info);
+    void DefineGlobalMemoryFunctions(const IR::Program& program);
     void DefineRescalingInput(const Info& info);
-    void DefineRescalingInputPushConstant();
+    void DefineRescalingInputPushConstant(const Info& info);
+
+public:
+    /// Storage buffer `index`'s host base (storage_bases_first set).
+    [[nodiscard]] Id StorageBufferHostBase(size_t index);
+    /// The same with a computed index.
+    [[nodiscard]] Id StorageBufferHostBase(Id index);
+    /// Storage buffer `index`'s variable for the `member` view (an element of the storage buffer
+    /// array with storage_arrays).
+    [[nodiscard]] Id StorageBuffer(size_t index, Id StorageDefinitions::*member);
+
+private:
     void DefineRescalingInputUniformConstant();
     void DefineRenderArea(const Info& info);
 
     void DefineInputs(const IR::Program& program);
     void DefineOutputs(const IR::Program& program);
+    void DefineMesh(const IR::Program& program);
+    void DefineMeshTrace(const Info& info, u32& binding);
+    void DefineWriteBoundCheck(const Info& info, u32& binding);
 };
 
 } // namespace Shader::Backend::SPIRV

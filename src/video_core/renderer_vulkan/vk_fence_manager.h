@@ -34,6 +34,11 @@ public:
 
     void Wait();
 
+    /// The host GPU tick it waits for (0: stubbed). Set by Queue.
+    u64 WaitTick() const noexcept {
+        return wait_tick;
+    }
+
 private:
     Scheduler& scheduler;
     u64 wait_tick = 0;
@@ -51,11 +56,22 @@ struct FenceManagerParams {
 
 using GenericFenceManager = VideoCommon::FenceManager<FenceManagerParams>;
 
+// MME DMA reads of report values wait for the fences that write them (QueryCacheBase::
+// FindPendingReportWrites): the generic fence manager counts fences only for a query cache that
+// takes the counts.
+static_assert(requires(QueryCache& cache) {
+    cache.FencesCommitted();
+    cache.NoteFenceCommitted();
+    cache.NoteFenceQueued(u64{});
+    cache.NoteFenceReleased();
+});
+
 class FenceManager final : public GenericFenceManager {
 public:
     explicit FenceManager(VideoCore::RasterizerInterface& rasterizer, Tegra::GPU& gpu,
                           TextureCache& texture_cache, BufferCache& buffer_cache,
                           QueryCache& query_cache, const Device& device, Scheduler& scheduler);
+    ~FenceManager() override;
 
 protected:
     Fence CreateFence(bool is_stubbed) override;

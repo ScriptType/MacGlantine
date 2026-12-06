@@ -30,7 +30,17 @@ nvhost_ctrl::nvhost_ctrl(Core::System& system_, EventInterface& events_interface
       syncpoint_manager{core_.GetSyncpointManager()} {}
 
 nvhost_ctrl::~nvhost_ctrl() {
+    // A wait still registered on Host1x's syncpoint manager would run after this device is gone,
+    // writing its event's status and signalling its freed KEvent: the fencing thread and Host1x's
+    // device lists increment host syncpoints after nvdrv is destroyed at shutdown, and anything
+    // does when the guest closes this device during play. Deregistering returns once an action
+    // already running has finished (it never takes events_mutex).
+    auto& host1x_syncpoint_manager = system.Host1x().GetSyncpointManager();
     for (auto& event : events) {
+        if (event.wait_handle != 0) {
+            host1x_syncpoint_manager.DeregisterHostAction(event.assigned_syncpt, event.wait_handle);
+            event.wait_handle = {};
+        }
         if (!event.registered) {
             continue;
         }
@@ -96,7 +106,8 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
     bool must_unmark_fail = !is_allocation;
     const u32 event_id = params.value.raw;
     SCOPE_EXIT {
-        if (must_unmark_fail) {
+        // event_id is the guest's word, checked against the table only further down.
+        if (must_unmark_fail && event_id < MaxNvEvents) {
             events[event_id].fails = 0;
         }
     };
@@ -283,12 +294,23 @@ NvResult nvhost_ctrl::IocCtrlClearEventWait(IocCtrlEventClearParams& params) {
     auto lock = NvEventsLock();
 
     auto& event = events[event_id];
-    if (event.status.exchange(EventState::Cancelling, std::memory_order_acq_rel) ==
-        EventState::Waiting) {
+    // A slot never registered, or unregistered since, has no KEvent to clear.
+    if (!event.registered) {
+        return NvResult::BadParameter;
+    }
+    const EventState previous =
+        event.status.exchange(EventState::Cancelling, std::memory_order_acq_rel);
+    // Deregistered whatever the state was: a callback that already moved the event to Signalling
+    // is still running, and returning before it ends would let a new wait reuse the slot and the
+    // old callback's last store mark it Signalled (the new wait then never signals). Deregistering
+    // waits for a running callback, which does not take events_mutex.
+    if (event.wait_handle != 0) {
         auto& host1x_syncpoint_manager = system.Host1x().GetSyncpointManager();
         host1x_syncpoint_manager.DeregisterHostAction(event.assigned_syncpt, event.wait_handle);
-        syncpoint_manager.UpdateMin(event.assigned_syncpt);
         event.wait_handle = {};
+    }
+    if (previous == EventState::Waiting) {
+        syncpoint_manager.UpdateMin(event.assigned_syncpt);
     }
     event.fails++;
     event.status.store(EventState::Cancelled, std::memory_order_release);
@@ -346,6 +368,13 @@ void nvhost_ctrl::FreeNvEvent(u32 event_id) {
     ASSERT(event.kevent);
     ASSERT(event.registered);
     ASSERT(!event.IsBeingUsed());
+    // Not in use: the wait's action already ran (or was cleared); a handle left from it no longer
+    // matches anything, but drop it so a stale one is never deregistered later.
+    if (event.wait_handle != 0) {
+        system.Host1x().GetSyncpointManager().DeregisterHostAction(event.assigned_syncpt,
+                                                                   event.wait_handle);
+        event.wait_handle = {};
+    }
     events_interface.FreeEvent(event.kevent);
     event.kevent = nullptr;
     event.status = EventState::Available;

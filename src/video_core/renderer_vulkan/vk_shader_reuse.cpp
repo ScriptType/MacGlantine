@@ -39,6 +39,10 @@ u32 TranslationReads::Ask(Shader::Environment& env, Query query, u32 arg0, u32 a
     }
     case Query::HasHLEMacroState:
         return env.HasHLEMacroState() ? 1 : 0;
+    case Query::StoragePointer:
+        return env.IsCbufStorageBufferPointer(arg0, arg1) ? 1 : 0;
+    case Query::StoragePointerTable:
+        return env.IsCbufIndirectStorageBufferPointer(arg0 & 0xff, arg1, arg0 >> 8) ? 1 : 0;
     }
     UNREACHABLE_MSG("Unknown environment query {}", static_cast<u32>(query));
 }
@@ -50,6 +54,13 @@ TranslationReads::Properties TranslationReads::PropertiesOf(const Shader::Enviro
     if (env.ShaderStage() == Shader::Stage::Geometry) {
         result.gp_passthrough_mask = env.GpPassthroughMask();
     }
+    // Task and mesh translation bakes the mesh registers and the primitive header into the
+    // program (topology, output limits, per-primitive outputs).
+    if (env.ShaderStage() == Shader::Stage::Task || env.ShaderStage() == Shader::Stage::Mesh) {
+        result.mesh_registers = env.MeshRegisters();
+        std::memcpy(result.mesh_primitive_header.data(), &env.MeshPrimitiveHeader(),
+                    sizeof(result.mesh_primitive_header));
+    }
     result.workgroup_size = env.WorkgroupSize();
     result.stage = env.ShaderStage();
     result.start_address = env.StartAddress();
@@ -57,6 +68,8 @@ TranslationReads::Properties TranslationReads::PropertiesOf(const Shader::Enviro
     result.local_memory_size = env.LocalMemorySize();
     result.shared_memory_size = env.SharedMemorySize();
     result.is_proprietary_driver = env.IsProprietaryDriver();
+    result.is_native_program = env.IsNativeProgram();
+    result.has_native_instructions = env.HasNativeInstructions();
     return result;
 }
 
@@ -91,6 +104,8 @@ RecordingEnvironment::RecordingEnvironment(Shader::Environment& inner_) : inner{
     // Shader::Environment's own accessors read these members.
     sph = inner->SPH();
     gp_passthrough_mask = inner->GpPassthroughMask();
+    mesh_registers = inner->MeshRegisters();
+    mesh_primitive_header = inner->MeshPrimitiveHeader();
     stage = inner->ShaderStage();
     start_address = inner->StartAddress();
     is_proprietary_driver = inner->IsProprietaryDriver();
@@ -105,6 +120,28 @@ u64 RecordingEnvironment::ReadInstruction(u32 address) {
 
 u32 RecordingEnvironment::TranslateProgramAddress(u32 address) const {
     return inner->TranslateProgramAddress(address);
+}
+
+// Native program properties follow from the code, like the instructions; Matches compares them.
+bool RecordingEnvironment::IsNativeProgram() const {
+    return inner->IsNativeProgram();
+}
+
+bool RecordingEnvironment::HasNativeInstructions() const {
+    return inner->HasNativeInstructions();
+}
+
+// Recorded: the answer comes from guest memory, and asking it again (Matches) stores it in a
+// reusing pipeline's environment, whose disk cache entry needs it on replay.
+bool RecordingEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
+    return AskAndRecord(TranslationReads::Query::StoragePointer, index, offset) != 0;
+}
+
+bool RecordingEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset,
+                                                              u32 indirect) {
+    ASSERT(index <= 0xff && indirect < (1U << 22));
+    return AskAndRecord(TranslationReads::Query::StoragePointerTable, index | (indirect << 8),
+                        offset) != 0;
 }
 
 u32 RecordingEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {

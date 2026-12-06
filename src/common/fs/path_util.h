@@ -37,6 +37,8 @@ enum class EdenPath {
 };
 
 // migration/compat dirs
+// Kept for the native Move-in: importing from Ryujinx, yuzu, Citron, Sudachi
+// and Suyu. Nothing reads them since the Qt app went; not dead code.
 enum EmuPath {
     CitronDir,
     CitronConfigDir,

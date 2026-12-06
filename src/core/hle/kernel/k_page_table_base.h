@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "common/common_funcs.h"
+#include "common/nx2_direct_hook.h"
 #include "common/page_table.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_dynamic_resource_manager.h"
@@ -246,6 +247,9 @@ public:
 
     Result FinalizeProcess();
     void Finalize();
+    /// Direct guest memory: one more reference on the backing runs an unmap reported GPU work
+    /// still in flight over, closed once their tick is done (KMemoryManager::DeferClose).
+    void HoldInFlight(const Common::Nx2Direct::InFlightList& in_flight);
 
     bool IsKernel() const {
         return m_is_kernel;
@@ -438,6 +442,9 @@ private:
 
     Result AllocateAndMapPagesImpl(PageLinkedList* page_list, KProcessAddress address,
                                    size_t num_pages, KMemoryPermission perm);
+    /// MapPageGroup's work, m_general_lock held.
+    Result MapPageGroupLocked(KProcessAddress address, const KPageGroup& pg, KMemoryState state,
+                              KMemoryPermission perm, size_t size, size_t num_pages);
     Result MapPageGroupImpl(PageLinkedList* page_list, KProcessAddress address,
                             const KPageGroup& pg, const KPageProperties properties, bool reuse_ll);
 
@@ -563,6 +570,10 @@ public:
                         KMemoryPermission perm);
     Result MapPageGroup(KProcessAddress address, const KPageGroup& pg, KMemoryState state,
                         KMemoryPermission perm);
+    /// MapPageGroup without waiting for the table lock: ResultBusy (nothing mapped) while another
+    /// thread holds it. For host threads a guest thread holding the lock may be waiting on.
+    Result TryMapPageGroup(KProcessAddress address, const KPageGroup& pg, KMemoryState state,
+                           KMemoryPermission perm);
     Result UnmapPageGroup(KProcessAddress address, const KPageGroup& pg, KMemoryState state);
 
     Result MakeAndOpenPageGroup(KPageGroup* out, KProcessAddress address, size_t num_pages,

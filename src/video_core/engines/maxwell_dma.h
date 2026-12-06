@@ -20,6 +20,10 @@ namespace Core {
 class System;
 }
 
+namespace VideoCommon {
+class PrepChannel;
+}
+
 namespace Tegra {
 class MemoryManager;
 }
@@ -85,6 +89,13 @@ public:
 
     virtual bool BufferClear(GPUVAddr src_address, u64 amount, u32 value) = 0;
 
+    /// A 32-bit fill of guest memory the renderer records on the GPU timeline itself (direct
+    /// guest memory, direct storage buffers): guest memory and the caches need nothing more.
+    virtual bool BufferClearInPlace([[maybe_unused]] GPUVAddr address,
+                                    [[maybe_unused]] u64 amount, [[maybe_unused]] u32 value) {
+        return false;
+    }
+
     virtual bool ImageToBuffer(const DMA::ImageCopy& copy_info, const DMA::ImageOperand& src,
                                const DMA::BufferOperand& dst) = 0;
 
@@ -99,6 +110,8 @@ public:
  */
 
 class MaxwellDMA final : public EngineInterface {
+    friend class VideoCommon::PrepChannel;
+
 public:
     struct PackedGPUVAddr {
         u32 upper;
@@ -267,6 +280,8 @@ private:
 
     MemoryManager& memory_manager;
     VideoCore::RasterizerInterface* rasterizer = nullptr;
+    /// Draw prep (draw_prep.h): the front engine sends its copies to the back.
+    VideoCommon::PrepChannel* prep{};
 
     Common::ScratchBuffer<u8> read_buffer;
     Common::ScratchBuffer<u8> write_buffer;

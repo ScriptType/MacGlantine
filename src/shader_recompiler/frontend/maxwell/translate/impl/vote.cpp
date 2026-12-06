@@ -48,6 +48,7 @@ void TranslatorVisitor::VOTE(u64 insn) {
 
 void TranslatorVisitor::VOTE_vtg(u64) {
     LOG_WARNING(Shader, "(STUBBED) called");
+    NoteDegraded(Degraded::StubbedInstruction);
 }
 
 } // namespace Shader::Maxwell

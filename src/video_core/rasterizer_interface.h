@@ -7,9 +7,12 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
+#include <vector>
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
@@ -29,18 +32,101 @@ struct ChannelState;
 }
 } // namespace Tegra
 
+namespace VideoCommon {
+class PrepChannel;
+}
+
 namespace VideoCore {
+
+struct NativeIndirectBuffer {
+    virtual ~NativeIndirectBuffer() = default;
+    u64 id{}; ///< Capture order (provenance records name snapshots by it)
+};
+
+/// Where a captured snapshot's words land in host memory, for a reader on another thread
+/// (draw prep's front): readable once is_free(context, tick) holds.
+struct NativeIndirectHostView {
+    const u8* data{};
+    u32 bytes{};
+    u64 tick{};
+    bool (*is_free)(const void* context, u64 tick){};
+    const void* context{};
+};
+
+/// What an accepted native indirect preflight (CanUseNativeDrawIndirect) checked, so another
+/// thread (draw prep's front) can evaluate the same checks for a later draw: the pipeline's
+/// descriptor footprint, checked against the parameter window (constant buffer 0 + 0x640, 12
+/// bytes, which moves every draw), and the storage bindings it made from descriptor words.
+struct NativeIndirectProof {
+    struct Handle {
+        u32 stage;
+        u32 bank;
+        u32 offset;
+        u64 bytes;
+    };
+    struct Storage {
+        u32 stage;
+        u32 bank;
+        u32 cbuf_offset;
+        u32 indirect_offset; ///< ~0: none
+    };
+    /// The storage buffer a descriptor's two words bind (for the mapping it was made with).
+    struct Binding {
+        u64 word0;
+        u64 word1;
+        GPUVAddr gpu_addr;
+        u32 size;
+        bool table_pointer; ///< Made as a table entry (EDEN_NX2_TABLE_PTR_REACH_MIB)
+    };
+    u32 max_draw_count{};
+    std::vector<Handle> handles;
+    std::vector<Storage> storages;
+    std::vector<Binding> bindings;
+};
 
 enum class LoadCallbackStage {
     Prepare,
     Build,
     Complete,
+    /// The shader precache builds compute programs from the game files (value = programs
+    /// done, total = programs to build). Sent between Build and Complete, only when the step
+    /// has work; VideoCommon::ShaderPrecache::RequestSkip ends it early.
+    Precache,
 };
 using DiskResourceLoadCallback = std::function<void(LoadCallbackStage, std::size_t, std::size_t)>;
+
+/// What RasterizerInterface::WaitQueryWrites found (for the caller's diagnostics).
+struct QueryReadWait {
+    bool reports{};   ///< The range held report values still to be written
+    bool waited{};    ///< ... and the read waited for the fence writing them
+    bool unfenced{};  ///< One of them is in no fence yet (not waited for; with
+                      ///< Maxwell3D::WaitQueryWritesFenced: a fence was made for it and waited)
+    u32 fence_seq{};  ///< That fence
+    u64 fence_tick{}; ///< The host GPU tick it waits for (0: stubbed or unknown)
+    u32 log_id{};     ///< Nonzero: logged as waited read #log_id
+};
+
+/// Early query read: how a guest CPU read fault goes on whose transfer the caches
+/// refused only for query results not written back (RasterizerInterface::EarlyQueryRead).
+enum class QueryReadEarly : u8 {
+    Ordered, ///< The ordered flush through the GPU thread, as before the early query read
+    Pass,    ///< The transfer once more, past the query results still to land (those due soon
+             ///< were waited for)
+};
+
+/// RasterizerInterface::PayCommandEpoch's outcome.
+enum class EpochPay : u8 { None, Paid };
+/// RasterizerInterface::IdleDebtState's answer.
+enum class IdleDebt : u8 { None, Due, Wait };
 
 class RasterizerInterface {
 public:
     virtual ~RasterizerInterface() = default;
+
+    /// The draw-prep front of a channel (draw_prep.h), which sends its calls to the back.
+    virtual VideoCommon::PrepChannel* AsPrep() {
+        return nullptr;
+    }
 
     /// Dispatches a draw invocation
     virtual void Draw(bool is_indexed, u32 instance_count) = 0;
@@ -57,6 +143,80 @@ public:
     /// Dispatches a compute shader invocation
     virtual void DispatchCompute() = 0;
 
+    virtual bool CanUseNativeDrawIndirect(u32 draw_count) { return false; }
+    /// CanUseNativeDrawIndirect; when it accepts, `proof` gets what the answer depended on.
+    virtual bool CanUseNativeDrawIndirectProven(u32 draw_count, NativeIndirectProof& proof) {
+        return CanUseNativeDrawIndirect(draw_count);
+    }
+    /// From any thread, lock-free: no direct GPU write into [addr, addr + size) is pending
+    /// (false: unsure).
+    virtual bool DirectWritesQuiet([[maybe_unused]] DAddr addr, [[maybe_unused]] u64 size) {
+        return false;
+    }
+    /// Draw prep's front (another thread than the one using the caches): whether the buffer
+    /// cache holds GPU-modified data over the bytes, read under its lock if that is free within
+    /// a short spin (nullopt: it stayed taken).
+    virtual std::optional<bool> FrontBufferGpuModified([[maybe_unused]] DAddr addr,
+                                                       [[maybe_unused]] u64 size) {
+        return std::nullopt;
+    }
+    /// From any thread, lock-free: whether a recorded direct GPU write over the bytes is still
+    /// pending (nullopt: unsure, a tick only the recording thread can place). `why` gets
+    /// DirectQuiet* bits for why DirectWritesQuiet did not answer.
+    virtual std::optional<bool> FrontDirectWritePending([[maybe_unused]] DAddr addr,
+                                                        [[maybe_unused]] u64 size,
+                                                        [[maybe_unused]] u32& why) {
+        return std::nullopt;
+    }
+    static constexpr u32 DirectQuietSpan = 1;   ///< The pend tree can't say for the range
+    static constexpr u32 DirectQuietStamp = 2;  ///< A stamp above free_through over its block
+    static constexpr u32 DirectQuietGpu = 4;    ///< The last write tick is past the GPU's
+    static constexpr u32 DirectQuietWindow = 8; ///< A record window is open
+    static constexpr u32 DirectQuietLate = 16;  ///< A late span may hold the last tick
+    /// Fills `view` for a snapshot this rasterizer captured (false: none).
+    virtual bool GetNativeIndirectHostView(const std::shared_ptr<NativeIndirectBuffer>& snapshot,
+                                           NativeIndirectHostView& view) {
+        return false;
+    }
+    virtual std::shared_ptr<NativeIndirectBuffer> CaptureNativeIndirectParameters(GPUVAddr source,
+                                                                                 u32 byte_size) {
+        return {};
+    }
+    /// A native array draw's command from the two words at `source` (count, first): read as 4
+    /// words {count, instances, first, base_instance}; the draw is DrawIndirect's host_command.
+    virtual std::shared_ptr<NativeIndirectBuffer> CaptureNativeArrayDraw(GPUVAddr source,
+                                                                        u32 instances,
+                                                                        u32 base_instance) {
+        return {};
+    }
+    virtual bool ReadNativeIndirectParameters(const std::shared_ptr<NativeIndirectBuffer>& snapshot,
+                                              std::span<u32> output) {
+        return false;
+    }
+    virtual bool TryReadNativeIndirectParameters(const std::shared_ptr<NativeIndirectBuffer>& snapshot,
+                                                 std::span<u32> output) {
+        return false;
+    }
+
+    virtual std::shared_ptr<NativeIndirectBuffer> CaptureNativeIndirectDimensions(GPUVAddr source) {
+        return {};
+    }
+    virtual bool ReadNativeIndirectDimensions(const std::shared_ptr<NativeIndirectBuffer>& snapshot,
+                                              std::span<u32, 3> output) {
+        return false;
+    }
+    /// `direct_guest`, when given and the copy is made: set to whether it writes guest memory
+    /// on the GPU timeline (direct pages) rather than a buffer cache copy.
+    virtual bool CopyNativeIndirectDimensions(const std::shared_ptr<NativeIndirectBuffer>& snapshot,
+                                              GPUVAddr destination, bool* direct_guest = nullptr) {
+        return false;
+    }
+    /// Whether a snapshot whose read failed is draw prep's null token: its capture (on the back)
+    /// made no snapshot, so its draw was dropped. False for every other snapshot.
+    virtual bool IsNullNativeToken(const std::shared_ptr<NativeIndirectBuffer>& snapshot) {
+        return false;
+    }
+
     /// Resets the counter of a query
     virtual void ResetCounter(VideoCommon::QueryType type) = 0;
 
@@ -71,11 +231,13 @@ public:
     /// Signal disabling of a uniform buffer
     virtual void DisableGraphicsUniformBuffer(size_t stage, u32 index) = 0;
 
-    /// Signal a GPU based semaphore as a fence
-    virtual void SignalFence(std::function<void()>&& func) = 0;
+    /// Signal a GPU based semaphore as a fence. Returns the sequence number of the fence that
+    /// runs `func` (FenceManager), or nothing when it ran already or fences are not counted.
+    virtual std::optional<u32> SignalFence(std::function<void()>&& func) = 0;
 
-    /// Send an operation to be done after a certain amount of flushes.
-    virtual void SyncOperation(std::function<void()>&& func) = 0;
+    /// Send an operation to be done after a certain amount of flushes. Returns the sequence
+    /// number of the fence that runs it, as SignalFence.
+    virtual std::optional<u32> SyncOperation(std::function<void()>&& func) = 0;
 
     /// Signal a GPU based syncpoint as a fence
     virtual void SignalSyncPoint(u32 value) = 0;
@@ -85,6 +247,14 @@ public:
 
     /// Release all pending fences.
     virtual void ReleaseFences(bool force = true) = 0;
+
+    /// Before the command processor reads [addr, addr + size) of `memory` at record time (MME
+    /// DMA reads): waits for report values their fences have not written there yet.
+    virtual QueryReadWait WaitQueryWrites([[maybe_unused]] Tegra::MemoryManager& memory,
+                                          [[maybe_unused]] GPUVAddr addr,
+                                          [[maybe_unused]] u64 size) {
+        return {};
+    }
 
     /// Notify rasterizer that all caches should be flushed to Switch memory
     virtual void FlushAll() = 0;
@@ -99,6 +269,12 @@ public:
 
     virtual RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) = 0;
 
+    /// Which caches own the region (EDEN_NX2_GUEST_PROF): bit 0 a buffer, bit 1 GPU-modified
+    /// buffer data, bit 2 an image, bit 3 a GPU-modified image.
+    virtual u32 GuestProfCacheOwner(DAddr addr, u64 size) {
+        return 0;
+    }
+
     /// Notify rasterizer that any caches of the specified region should be invalidated
     virtual void InvalidateRegion(DAddr addr, u64 size,
                                   VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
@@ -109,6 +285,13 @@ public:
                 InvalidateRegion(cpu_addr, size);
             }
         }
+    }
+
+    /// EDEN_NX2_INVAL_SKIP (MemoryManager::FlushCaching, before InnerInvalidation): drops the
+    /// ranges whose invalidation provably changes nothing, keeping the others at the front in
+    /// order. Returns how many are kept.
+    virtual size_t DropNoOpInvalidations(std::span<std::pair<DAddr, std::size_t>> ranges) {
+        return ranges.size();
     }
 
     /// Notify rasterizer that any caches of the specified region are desync with guest
@@ -125,13 +308,66 @@ public:
         return std::nullopt;
     }
 
+    /// Draw prep, back: a draw that is not made (conditional rendering) publishes its program
+    /// set's write signature, from the shader infos of its programs when they are known
+    /// (once per shader generation; nothing is bound or waited for).
+    virtual void PublishPrepSignature([[maybe_unused]] bool is_indexed) {}
+
     virtual bool TryCacheInvalidation(DAddr addr, u64 size) {
         if (MustFlushRegion(addr, size, VideoCommon::CacheType::BufferCache)) return false;
         OnCacheInvalidation(addr, size);
         return true;
     }
 
+    /// A read fault of a page inside an area a read fault just flushed (Memory::ReadInvalidateNCE):
+    /// invalidates the page without a GPU-thread round trip, but only if, under the caches' locks,
+    /// `fresh` (no GPU work published since that flush) holds and no cache has GPU-modified data
+    /// there. False: nothing changed, take the ordered flush (GPU::ReadAndInvalidate).
+    virtual bool TryReadInvalidation(DAddr addr, u64 size, const std::function<bool()>& fresh) {
+        return false;
+    }
+
     virtual bool OnCPUWrite(PAddr addr, u64 size) = 0;
+
+    /// A guest CPU store or read fault on a page the GPU caches protect (hypervisor): gives the
+    /// page to the CPU if that needs no wait (BufferCache::TransferGpuOwnership). False changes
+    /// nothing. `cpu_read`: the fault is a read, noted like a flushed read (GetFlushArea).
+    virtual bool TryTransferGpuOwnership(DAddr addr, u64 size, const std::function<bool(u64&)>& cpu_chunks, u8* predicted, bool cpu_read) {
+        return false;
+    }
+    virtual std::string DescribeGpuOwnership(DAddr addr, u64 size) {
+        return {};
+    }
+
+    /// Early query read, on a vCPU thread holding no cache or page lock: a read fault's
+    /// transfer of [addr, addr + size) was refused only for query results not written back.
+    /// Waits for the report fences there the host GPU finishes soon, then says Pass, or says
+    /// Ordered when only the ordered flush gives what the guest would see then.
+    virtual QueryReadEarly EarlyQueryRead(DAddr addr, u64 size) {
+        return QueryReadEarly::Ordered;
+    }
+
+    /// Read buffer wait, on a vCPU thread holding no cache or page lock: waits until the
+    /// host GPU completed the work noted at `tick` (a transfer's Mark / Used refusal), asking for
+    /// a submit if it is not submitted yet, up to a bound. True once completed.
+    virtual bool WaitReadTick(u64 tick) {
+        return false;
+    }
+
+    /// Read buffer wait, on the thread that records (an ordered read): the host GPU tick
+    /// a buffer download of [addr, addr + size)'s pages would wait for now, 0 if none.
+    virtual u64 PendingReadbackTick(DAddr addr, u64 size) {
+        return 0;
+    }
+
+    /// Applies the cache invalidations of guest CPU writes left to the GPU thread
+    /// (Nx2DeferCpuWrites). Called before the caches are used; no cache lock may be held.
+    virtual void ApplyDeferredCpuWrites() {}
+
+    /// Direct guest memory: makes the protections of the GPU work recorded so far take effect on
+    /// every vCPU, before a fence the guest may see (it can run at record time) lets the guest
+    /// write what that work still reads.
+    virtual void AcknowledgeDirectLeases() {}
 
     /// Sync memory between guest and host.
     virtual void InvalidateGPUCache() = 0;
@@ -159,6 +395,27 @@ public:
     /// Notify the rasterizer to send all written commands to the host GPU.
     virtual void FlushCommands() = 0;
 
+    /// Draw prep worker, the command list end of a park gated on the back: ends the command
+    /// epoch FlushCommands would end without its submit. True when the submit is owed
+    /// (PayCommandEpoch). Without epochs: FlushCommands.
+    virtual bool EndCommandEpoch() {
+        FlushCommands();
+        return false;
+    }
+
+    /// Makes the submit EndCommandEpoch left owed, unless one came since (None).
+    using EpochPay = VideoCore::EpochPay;
+
+    /// Draw prep worker (the back, at idle): no submit owed, one due now (the GPU finished all
+    /// submitted work, or the debt is 1 ms old), or one to wait for.
+    using IdleDebt = VideoCore::IdleDebt;
+    virtual IdleDebt IdleDebtState() {
+        return IdleDebt::None;
+    }
+    virtual EpochPay PayCommandEpoch() {
+        return EpochPay::None;
+    }
+
     /// Notify rasterizer that a frame is about to finish
     virtual void TickFrame() = 0;
 
@@ -174,6 +431,10 @@ public:
     }
 
     [[nodiscard]] virtual Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() = 0;
+
+    /// Direct guest memory: submits the work a guest CPU thread waits for if it asked
+    /// (DirectMemory::ServiceSubmitRequest). The recording thread calls it between work items.
+    virtual void ServiceSubmitRequest() {}
 
     virtual void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                           std::span<const u8> memory) = 0;

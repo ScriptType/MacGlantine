@@ -52,6 +52,10 @@ struct Record {
     u64 area_end{}, flush_end{}, cpu_return{};
     u32 docked_mode{}, gpu_accuracy{}, runtime_gpu_accuracy{}, dma_accuracy{}, cpu_accuracy{};
     bool preemptive_flag{}, split{};
+    bool host_sync{}; ///< The flush's query cache asked for a host sync (qrw_ordered_host_sync)
+    /// At the push, the GPU thread had signalled every command queued before and the back had
+    /// run all it was sent (qrw_ordered_idle, else qrw_ordered_busy)
+    bool pipeline_idle{};
 };
 
 inline std::optional<Record> Begin() {

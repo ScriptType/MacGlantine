@@ -10,6 +10,7 @@
 #include <functional>
 #include <thread>
 
+#include "common/fiber_tls.h"
 #include "common/logging.h"
 #include "core/hardware_properties.h"
 
@@ -86,7 +87,7 @@ struct State {
 
 inline State& ThreadState() {
     thread_local State state;
-    return state;
+    return *Common::FiberSafeTls([] { return &state; });
 }
 
 class Scope {

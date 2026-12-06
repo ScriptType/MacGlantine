@@ -18,12 +18,20 @@ layout(std430, binding = 1) writeonly buffer Result {
 
 layout(push_constant) uniform PushConstants {
     uint compare_to_zero;
+    uint compare_value; // 1: the u64 at data[0] against value_low/value_high
+    uint value_low;
+    uint value_high;
+    uint invert; // 1: the result inverted (hoisted predicates: 1 always means draw)
 };
 
 void main() {
-    if (compare_to_zero != 0u) {
-        result = (data[0] != 0u && data[1] != 0u) ? 1u : 0u;
+    uint value;
+    if (compare_value != 0u) {
+        value = (data[0] == value_low && data[1] == value_high) ? 1u : 0u;
+    } else if (compare_to_zero != 0u) {
+        value = (data[0] != 0u && data[1] != 0u) ? 1u : 0u;
     } else {
-        result = (data[0] == data[4] && data[1] == data[5]) ? 1u : 0u;
+        value = (data[0] == data[4] && data[1] == data[5]) ? 1u : 0u;
     }
+    result = value ^ invert;
 }

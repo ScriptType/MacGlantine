@@ -152,24 +152,24 @@ static constexpr u32 PageAlignSize(u32 size) {
     return static_cast<u32>((size + Core::Memory::YUZU_PAGEMASK) & ~Core::Memory::YUZU_PAGEMASK);
 }
 
-static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
-                        const std::vector<u8>& data) {
+static ResultStatus LoadNroImpl(Core::System& system, Kernel::KProcess& process,
+                                const std::vector<u8>& data) {
     if (data.size() < sizeof(NroHeader)) {
-        return {};
+        return ResultStatus::ErrorLoadingNRO;
     }
 
     // Read NSO header
     NroHeader nro_header{};
     std::memcpy(&nro_header, data.data(), sizeof(NroHeader));
     if (nro_header.magic != Common::MakeMagic('N', 'R', 'O', '0')) {
-        return {};
+        return ResultStatus::ErrorLoadingNRO;
     }
 
     // Build program image
     std::vector<u8> program_image(PageAlignSize(nro_header.file_size));
     std::memcpy(program_image.data(), data.data(), program_image.size());
     if (program_image.size() != PageAlignSize(nro_header.file_size)) {
-        return {};
+        return ResultStatus::ErrorLoadingNRO;
     }
 
     Kernel::CodeSet codeset;
@@ -279,10 +279,11 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
         ? ::Settings::values.rng_seed.GetValue() : Common::Random::Random64(0)) << 12) & 0xfff000;
 
     // Setup the process code layout
-    if (process
-            .LoadFromMetadata(system.Kernel(), FileSys::ProgramMetadata::GetDefault(), image_size, fastmem_base, aslr_offset)
-            .IsError()) {
-        return false;
+    if (const Result result = process.LoadFromMetadata(system.Kernel(), FileSys::ProgramMetadata::GetDefault(),
+                                                       image_size, fastmem_base, aslr_offset);
+        result.IsError()) {
+        return result == Kernel::ResultDirectMemoryNeedsRestart ? ResultStatus::ErrorDirectMemoryNeedsRestart
+                                                                : ResultStatus::ErrorLoadingNRO;
     }
 
     // Relocate code patch and copy to the program_image if running under NCE.
@@ -324,11 +325,11 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
         process.SetMainThreadHandleAddr(Kernel::KProcessAddress{config_addr + kMainThreadHandleValueOffset});
     }
 
-    return true;
+    return ResultStatus::Success;
 }
 
-bool AppLoader_NRO::LoadNro(Core::System& system, Kernel::KProcess& process,
-                            const FileSys::VfsFile& nro_file) {
+ResultStatus AppLoader_NRO::LoadNro(Core::System& system, Kernel::KProcess& process,
+                                    const FileSys::VfsFile& nro_file) {
     return LoadNroImpl(system, process, nro_file.ReadAllBytes());
 }
 
@@ -337,8 +338,8 @@ AppLoader_NRO::LoadResult AppLoader_NRO::Load(Kernel::KProcess& process, Core::S
         return {ResultStatus::ErrorAlreadyLoaded, {}};
     }
 
-    if (!LoadNro(system, process, *file)) {
-        return {ResultStatus::ErrorLoadingNRO, {}};
+    if (const ResultStatus status = LoadNro(system, process, *file); status != ResultStatus::Success) {
+        return {status, {}};
     }
 
     u64 program_id{};

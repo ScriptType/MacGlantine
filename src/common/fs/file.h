@@ -393,6 +393,16 @@ public:
     [[nodiscard]] size_t WriteString(std::span<const char> string) const;
 
     /**
+     * Reads up to data.size() bytes at offset with pread on the file's descriptor. It neither uses
+     * nor moves the stream position or buffer, so several threads may call it at once. Retries
+     * short reads and EINTR until the span is full, end-of-file or an error.
+     * Do not use it on a stream with unflushed writes: pread does not see them.
+     *
+     * @returns Number of bytes read.
+     */
+    [[nodiscard]] size_t ReadAt(std::span<u8> data, u64 offset) const;
+
+    /**
      * Attempts to flush any unwritten buffered data into the file.
      *
      * @returns True if the flush was successful, false otherwise.

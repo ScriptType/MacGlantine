@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <limits>
 #include <map>
+#include <optional>
 #include <type_traits>
 
 #include "common/common_types.h"
@@ -47,6 +50,28 @@ public:
             return 0;
         }
         return ContinuousSizeInternal(new_address);
+    }
+
+    /// The run of one value that contains `address`: GetContinuousSizeFrom(a) is `end - a` for
+    /// every `a` in [start, end) when `mapped`, else 0.
+    struct Run {
+        KeyTBase start;
+        KeyTBase end;
+        bool mapped;
+    };
+    [[nodiscard]] std::optional<Run> GetRunAt(KeyTBase address) const {
+        const KeyT new_address = static_cast<KeyT>(address);
+        if (new_address < 0) {
+            return std::nullopt;
+        }
+        const auto it = GetFirstElementBeforeOrOn(new_address);
+        if (it == container.end()) {
+            return Run{address, address + 1, false};
+        }
+        const auto it_end = std::next(it);
+        const KeyT end = it_end == container.end() ? (std::numeric_limits<KeyT>::max)() : it_end->first;
+        return Run{static_cast<KeyTBase>((std::max)(it->first, KeyT{0})), static_cast<KeyTBase>(end),
+                   it->second != null_value};
     }
 
     [[nodiscard]] ValueT GetValueAt(KeyT address) const {

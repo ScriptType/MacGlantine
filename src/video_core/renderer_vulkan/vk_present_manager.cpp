@@ -4,12 +4,29 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <map>
+#include <string_view>
+#include <utility>
+
+#include <fmt/format.h>
+
+#include "common/nx2_frame_timeline.h"
+#include "common/display_clock.h"
+#include "common/logging.h"
 #include "common/settings.h"
+#include "common/nx2_sched_class.h"
 #include "common/thread.h"
 #include "core/frontend/emu_window.h"
 #ifdef HAS_LSFG
 #include "video_core/renderer_vulkan/present/lsfg_common.h"
 #endif
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -111,6 +128,85 @@ bool CanBlitToSwapchain(const vk::PhysicalDevice& physical_device, VkFormat form
     };
 }
 
+/// EDEN_NX2_PRESENT_FAULT=pre:N,post:M,drop:K (test; any part may be left out): every Nth frame
+/// loses its surface once at the acquire, every Mth frame's present reports the loss (the
+/// frame is still handed to the driver, which cannot take back a drawable), and every Kth frame
+/// loses it at each attempt's acquire, so it is discarded. The counts are logged at shutdown:
+/// every frame ends in exactly one copy submit or one discard.
+namespace PresentFault {
+std::atomic<u64> frames{}, submits{}, discards{}, retired{}, losses{};
+
+struct Config {
+    u64 pre{}, post{}, drop{};
+};
+const Config& Get() {
+    static const Config config = [] {
+        Config result;
+        const char* const value = std::getenv("EDEN_NX2_PRESENT_FAULT");
+        const std::string_view text{value != nullptr ? value : ""};
+        if (const auto at = text.find("pre:"); at != text.npos) {
+            result.pre = std::strtoull(text.data() + at + 4, nullptr, 10);
+        }
+        if (const auto at = text.find("post:"); at != text.npos) {
+            result.post = std::strtoull(text.data() + at + 5, nullptr, 10);
+        }
+        if (const auto at = text.find("drop:"); at != text.npos) {
+            result.drop = std::strtoull(text.data() + at + 5, nullptr, 10);
+        }
+        return result;
+    }();
+    return config;
+}
+
+/// True when this frame takes the fault after its submit; the fault before it is thrown here,
+/// once per frame (the retry acquires again and goes on).
+bool Inject(bool after_submit) {
+    const Config& config = Get();
+    const u64 frame = frames.load(std::memory_order_relaxed);
+    if (after_submit) {
+        return config.post != 0 && frame % config.post == 0;
+    }
+    static u64 last_frame{};
+    if ((config.drop != 0 && frame % config.drop == 0) ||
+        (config.pre != 0 && frame % config.pre == 0 && std::exchange(last_frame, frame) != frame)) {
+        throw vk::Exception(VK_ERROR_SURFACE_LOST_KHR);
+    }
+    return false;
+}
+
+void Report() {
+    if (Get().pre == 0 && Get().post == 0 && Get().drop == 0) {
+        return;
+    }
+    LOG_INFO(Render_Vulkan,
+             "present faults: frames {} copy submits {} discards {} retired after submit {} "
+             "losses before submit {}",
+             frames.load(), submits.load(), discards.load(), retired.load(), losses.load());
+}
+} // namespace PresentFault
+
+// CLOCK_MONOTONIC_RAW ns, the clock of the nx2perf window bounds.
+u64 MonoRawNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return static_cast<u64>(ts.tv_sec) * 1'000'000'000ULL + static_cast<u64>(ts.tv_nsec);
+}
+
+// How long before its target vblank a frame is handed to vkQueuePresentKHR:
+// EDEN_NX2_VSYNC_LEAD_US, default half a refresh period (presents land mid-way between
+// vblanks, as far as possible from the compositor's latch either side).
+u64 PresentLeadNs(u64 period_ns) {
+    static const u64 lead_ns = [] {
+        const char* value = std::getenv("EDEN_NX2_VSYNC_LEAD_US");
+        return value ? std::strtoull(value, nullptr, 10) * 1000 : u64{0};
+    }();
+    return lead_ns ? lead_ns : period_ns / 2;
+}
+
+/// Perf-window present records kept at most (census capped windows run 15-20k presents); the
+/// buffer is reserved at the first record of the window, so it never grows inside it (1.5 MiB).
+constexpr size_t MaxPresentRecords = 32768;
+
 } // Anonymous namespace
 
 PresentManager::PresentManager(const vk::Instance& instance_,
@@ -162,12 +258,37 @@ PresentManager::PresentManager(const vk::Instance& instance_,
         free_queue.push_back(&frame);
     }
 
+    display_timing = device.IsGoogleDisplayTimingSupported();
+    instrument = VideoCommon::Nx2Perf::enabled;
+    present_wait = instrument && !display_timing && device.IsKhrPresentWaitSupported();
+    Common::DisplayClock::SetTargetTimePresents(display_timing);
+    static_cast<void>(Common::DisplayClock::Get()); // starts the display link early
+    const char* lead_env = std::getenv("EDEN_NX2_VSYNC_LEAD_US");
+    LOG_INFO(Render_Vulkan,
+             "display pacing {}: target-time presents {}, shown-time source {}, lead {} "
+             "(EDEN_NX2_VSYNC_LEAD_US)",
+             Common::DisplayClock::PacingEnabled()
+                 ? "on"
+                 : "off (EDEN_NX2_VSYNC_PACING unset without target-time presents, or 0)",
+             display_timing ? "VK_GOOGLE_display_timing" : "no (sleep to the target)",
+             display_timing ? "VK_GOOGLE_display_timing"
+                            : (present_wait ? "VK_KHR_present_wait" : "none"),
+             lead_env ? fmt::format("{} us", lead_env) : std::string{"half a refresh period"});
+
     if (use_present_thread) {
         present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
     }
+    if (present_wait) {
+        present_wait_thread =
+            std::jthread([this](std::stop_token token) { PresentWaitThread(token); });
+    }
 }
 
-PresentManager::~PresentManager() = default;
+PresentManager::~PresentManager() {
+    // The counts are final once the present thread has ended its last frame.
+    present_thread = {};
+    PresentFault::Report();
+}
 
 Frame* PresentManager::GetRenderFrame() {
 
@@ -331,7 +452,10 @@ void PresentManager::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
+    auto* const sched_slot =
+        Common::SchedClass::Register(Common::SchedClass::Role::Present, "VulkanPresent");
     while (!token.stop_requested()) {
+        Common::SchedClass::Tick(sched_slot);
         std::unique_lock lock{queue_mutex};
         // Wait for presentation frames
         frame_cv.wait(lock, token, [this] { return !present_queue.empty(); });
@@ -356,7 +480,11 @@ void PresentManager::PresentThread(std::stop_token token) {
 }
 
 void PresentManager::RecreateSwapchain(Frame* frame) {
-    swapchain.Create(*surface, frame->width, frame->height); // Pass raw pointer
+    {
+        // The present-wait thread may be waiting on the old swapchain.
+        std::scoped_lock lock{wait_mutex};
+        swapchain.Create(*surface, frame->width, frame->height); // Pass raw pointer
+    }
     SetImageCount();
 }
 
@@ -398,8 +526,13 @@ void PresentManager::DiscardFrame(Frame* frame) {
 
 void PresentManager::CopyToSwapchain(Frame* frame) {
     bool requires_recreation = false;
+    PresentFault::frames.fetch_add(1, std::memory_order_relaxed);
 
     for (u32 attempt = 0; attempt < MAX_PRESENT_ATTEMPTS; ++attempt) {
+        // Set once the frame's copy is queued. That submit waits on the frame's render_ready
+        // semaphore and signals its present_done fence, each once: the frame is retired by it,
+        // and a second submit or a discard would wait on a semaphore nothing signals again.
+        bool submitted = false;
         try {
             // Recreate surface and swapchain if needed.
             if (requires_recreation) {
@@ -410,30 +543,42 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
             }
 
             // Draw to swapchain.
-            return CopyToSwapchainImpl(frame);
+            return CopyToSwapchainImpl(frame, submitted);
         } catch (const vk::Exception& except) {
             if (except.GetResult() != VK_ERROR_SURFACE_LOST_KHR) {
                 throw;
             }
-
+            if (submitted) {
+                // Only the present was lost: the next frame recreates the swapchain before it
+                // acquires, and takes this present's id, so the records' ids stay dense.
+                swapchain.MarkOutDated();
+                --present_seq;
+                PresentFault::retired.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            PresentFault::losses.fetch_add(1, std::memory_order_relaxed);
             requires_recreation = true;
         }
     }
 
+    PresentFault::discards.fetch_add(1, std::memory_order_relaxed);
     DiscardFrame(frame);
 }
 
-void PresentManager::CopyToSwapchainImpl(Frame* frame) {
+void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
+    const u64 ready_ns = Common::DisplayClock::NowNs();
 
     // If the size of the incoming frames has changed, recreate the swapchain
     // to account for that.
-    const bool is_suboptimal = swapchain.NeedsRecreation();
+    // Also when the previous present reported out of date: don't acquire from it.
+    const bool is_suboptimal = swapchain.NeedsRecreation() || swapchain.IsOutDated();
     const bool size_changed =
         swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
     if (is_suboptimal || size_changed) {
         RecreateSwapchain(frame);
     }
 
+    PresentFault::Inject(false);
     while (swapchain.AcquireNextImage(!use_present_thread)) {
         RecreateSwapchain(frame);
     }
@@ -580,9 +725,257 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
             break;
         }
     }
+    submitted = true;
+    PresentFault::submits.fetch_add(1, std::memory_order_relaxed);
 
-    // Present
-    swapchain.Present(render_semaphore);
+    u32 queued = 0;
+    {
+        std::scoped_lock lock{queue_mutex};
+        queued = static_cast<u32>(present_queue.size());
+    }
+    const u64 target_ns = PaceToDisplay(Common::DisplayClock::NowNs(), queued != 0);
+    const u64 seq = ++present_seq;
+
+    // Present: at the target time where the driver supports it (VK_GOOGLE_display_timing),
+    // with an id for the shown-time instrumentation. The time asked for is a quarter period
+    // before the target vblank: exactly on it, an estimate a little early on the compositor's
+    // side shows the frame a vblank late.
+    VkPresentTimeGOOGLE present_time{
+        .presentID = static_cast<u32>(seq),
+        .desiredPresentTime = target_ns ? target_ns - target_period_ns / 4 : 0,
+    };
+    const VkPresentTimesInfoGOOGLE present_times{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+        .pNext = nullptr,
+        .swapchainCount = 1,
+        .pTimes = &present_time,
+    };
+    const VkPresentIdKHR present_id{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+        .pNext = nullptr,
+        .swapchainCount = 1,
+        .pPresentIds = &seq,
+    };
+    const void* next = nullptr;
+    if (display_timing) {
+        next = &present_times;
+    } else if (present_wait) {
+        next = &present_id;
+    }
+    const u64 present_ns = Common::DisplayClock::NowNs();
+    swapchain.Present(render_semaphore, next);
+    if (PresentFault::Inject(true)) {
+        throw vk::Exception(VK_ERROR_SURFACE_LOST_KHR);
+    }
+    Common::FrameTimeline::Record(Common::FrameTimeline::Ev::HostPresent, seq, queued);
+
+    if (instrument && !records_reported &&
+        RecordPresent(seq, ready_ns, present_ns, target_ns, queued)) {
+        if (present_wait) {
+            std::scoped_lock lock{wait_queue_mutex};
+            wait_queue.emplace_back(swapchain.Handle(), seq);
+            wait_cv.notify_one();
+        }
+    }
+}
+
+u64 PresentManager::PaceToDisplay(u64 now, bool behind) {
+    namespace Clock = Common::DisplayClock;
+    if (!Clock::PacingEnabled() || !swapchain.IsVsynced() ||
+        !Settings::values.use_speed_limit.GetValue() || Settings::SpeedLimit() == 0) {
+        last_target_ns = 0;
+        return 0;
+    }
+    // The guest's frame interval (its present's swap interval and rate, x speed): a 30 fps title
+    // gets every 2nd (4th at 120 Hz) vblank instead of 60 Hz slots.
+    const u64 interval = Clock::GuestFrameIntervalNs(Settings::SpeedLimit());
+    const Clock::Grid grid = Clock::Get();
+    const Clock::Cadence cadence = Clock::CadenceFor(grid, interval);
+    const u64 lead = PresentLeadNs(grid.period_ns);
+
+    // The first vblank this frame can still make, and never the previous frame's. The previous
+    // target sits on an older snapshot of the grid (phase and period move by nanoseconds between
+    // vblank reports): bound by half a period past it, so the next vblank still counts.
+    u64 earliest = now + lead;
+    if (last_target_ns != 0) {
+        earliest = (std::max)(earliest, last_target_ns + (grid.from_display ? grid.period_ns / 2
+                                                                            : grid.period_ns));
+    }
+    if (grid.from_display) {
+        earliest = Clock::NextVblank(grid, earliest);
+    }
+    u64 target = earliest;
+    target_period_ns = grid.period_ns;
+    if (last_target_ns != 0) {
+        u64 cadence_target = last_target_ns + cadence.tick_ns;
+        if (cadence.locked) {
+            cadence_target = Clock::NearestVblank(grid, cadence_target);
+        } else if (grid.from_display) {
+            cadence_target = Clock::NextVblank(grid, cadence_target);
+        }
+        // Lateness moves the cadence later; latency comes back only through catch-ups (a
+        // frame queued behind). Stepping back after a run of slack frames measured worse:
+        // the next late frame slipped again, a 1- and a 3-vblank frame each time.
+        if (cadence_target < earliest) {
+            ++slips; // late: shown at the first vblank still reachable
+        } else if (behind && cadence_target > earliest) {
+            ++catchups; // a frame queued behind this one: give back a vblank of latency
+        } else {
+            target = cadence_target;
+        }
+    }
+    last_target_ns = target;
+    Clock::SleepUntil(target > lead ? target - lead : 0);
+    return target;
+}
+
+bool PresentManager::RecordPresent(u64 seq, u64 ready_ns, u64 present_ns, u64 target_ns,
+                                   u32 queued) {
+    namespace Perf = VideoCommon::Nx2Perf;
+    const u64 begin = Perf::window_begin_ns.load(std::memory_order_acquire);
+    const u64 end = Perf::window_end_ns.load(std::memory_order_acquire);
+    if (records_reported || begin == 0) {
+        return false;
+    }
+    const u64 mono = MonoRawNs();
+    // Bounded in case the window never ends.
+    const bool recorded = (end == 0 || mono <= end) && records.size() < MaxPresentRecords;
+    if (recorded) {
+        std::scoped_lock lock{records_mutex};
+        if (records.capacity() < MaxPresentRecords) {
+            records.reserve(MaxPresentRecords);
+        }
+        records.push_back({seq, ready_ns, present_ns, target_ns, 0, queued});
+    }
+    if (display_timing) {
+        PollPresentTimes();
+    }
+    // Shown times arrive a few frames late: report 250 ms after the window.
+    if (end != 0 && mono > end + 250'000'000ULL) {
+        ReportPresents();
+    }
+    return recorded;
+}
+
+void PresentManager::PollPresentTimes() {
+    const auto& dld = device.GetDispatchLoader();
+    if (!dld.vkGetPastPresentationTimingGOOGLE) {
+        return;
+    }
+    const VkDevice dev = *device.GetLogical();
+    std::array<VkPastPresentationTimingGOOGLE, 64> timings{};
+    u32 count = static_cast<u32>(timings.size());
+    const VkResult result =
+        dld.vkGetPastPresentationTimingGOOGLE(dev, swapchain.Handle(), &count, timings.data());
+    ++google_feed.polls;
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+        ++google_feed.errors;
+        google_feed.last_error = static_cast<s32>(result);
+        return;
+    }
+    google_feed.timings += count;
+    for (u32 i = 0; i < count; ++i) {
+        if (timings[i].actualPresentTime == 0) {
+            ++google_feed.zero;
+        }
+        if (!SetShownTime(timings[i].presentID, timings[i].actualPresentTime)) {
+            ++google_feed.unmatched;
+        }
+    }
+}
+
+bool PresentManager::SetShownTime(u64 seq, u64 shown_ns) {
+    std::scoped_lock lock{records_mutex};
+    if (records.empty() || seq < records.front().seq) {
+        return false;
+    }
+    // Ids are dense from the first record's on: index straight in, check the id.
+    const u64 index = seq - records.front().seq;
+    if (index < records.size() && records[index].seq == seq) {
+        records[index].shown_ns = shown_ns;
+        return true;
+    }
+    return false;
+}
+
+void PresentManager::ReportPresents() {
+    std::scoped_lock lock{records_mutex};
+    records_reported = true;
+    const auto grid = Common::DisplayClock::Get();
+    const auto cadence = Common::DisplayClock::CadenceFor(
+        grid, Settings::SpeedLimit() ? 100'000'000'000ULL / 60 / Settings::SpeedLimit()
+                                     : 1'000'000'000ULL / 60);
+    std::map<u64, u64> histogram; // on-screen interval in vblanks -> count
+    u64 shown = 0, previous = 0;
+    for (const PresentRecord& r : records) {
+        std::fprintf(stderr,
+                     "nx2perf vsync_host seq=%llu ready_ns=%llu present_ns=%llu target_ns=%llu "
+                     "shown_ns=%llu queued=%u\n",
+                     static_cast<unsigned long long>(r.seq), static_cast<unsigned long long>(r.ready_ns),
+                     static_cast<unsigned long long>(r.present_ns),
+                     static_cast<unsigned long long>(r.target_ns),
+                     static_cast<unsigned long long>(r.shown_ns), r.queued);
+        if (r.shown_ns == 0) {
+            continue;
+        }
+        ++shown;
+        if (previous != 0 && r.shown_ns > previous) {
+            ++histogram[(r.shown_ns - previous + grid.period_ns / 2) / grid.period_ns];
+        }
+        previous = r.shown_ns;
+    }
+    fmt::memory_buffer hist;
+    for (const auto& [vblanks, count] : histogram) {
+        fmt::format_to(std::back_inserter(hist), "{}{}:{}", hist.size() ? "," : "", vblanks, count);
+    }
+    // The source is named only when it delivered shown times: a google source that returned
+    // none read as a histogram of nothing.
+    const char* shown_source = "none";
+    if (shown != 0) {
+        shown_source = display_timing ? "google" : (present_wait ? "present_wait" : "none");
+    }
+    std::string google;
+    if (display_timing) {
+        google = fmt::format(" google_polls={} google_errors={} google_last_error={} "
+                             "google_timings={} google_zero={} google_unmatched={}",
+                             google_feed.polls, google_feed.errors, google_feed.last_error,
+                             google_feed.timings, google_feed.zero, google_feed.unmatched);
+    }
+    const std::string summary = fmt::format(
+        "nx2perf vsync_summary period_ns={} hz={:.3f} display={} stride={} locked={} lead_ns={} "
+        "pacing={} target_time={} shown_source={} presents={} shown={} slips={} catchups={} "
+        "hist={}{}\n",
+        grid.period_ns, 1e9 / static_cast<double>(grid.period_ns), grid.from_display ? 1 : 0,
+        cadence.stride, cadence.locked ? 1 : 0, PresentLeadNs(grid.period_ns),
+        Common::DisplayClock::PacingEnabled() ? 1 : 0, display_timing ? 1 : 0, shown_source,
+        records.size(), shown, slips, catchups, fmt::to_string(hist), google);
+    std::fwrite(summary.data(), 1, summary.size(), stderr);
+    records.clear();
+}
+
+void PresentManager::PresentWaitThread(std::stop_token token) {
+    Common::SetCurrentThreadName("VulkanPresentWait");
+    const auto& dld = device.GetDispatchLoader();
+    const VkDevice dev = *device.GetLogical();
+    while (!token.stop_requested()) {
+        std::pair<VkSwapchainKHR, u64> entry;
+        {
+            std::unique_lock lock{wait_queue_mutex};
+            wait_cv.wait(lock, token, [this] { return !wait_queue.empty(); });
+            if (token.stop_requested()) {
+                return;
+            }
+            entry = wait_queue.front();
+            wait_queue.pop_front();
+        }
+        std::scoped_lock lock{wait_mutex};
+        if (entry.first != swapchain.Handle() || !dld.vkWaitForPresentKHR) {
+            continue;
+        }
+        if (dld.vkWaitForPresentKHR(dev, entry.first, entry.second, 100'000'000ULL) == VK_SUCCESS) {
+            SetShownTime(entry.second, Common::DisplayClock::NowNs());
+        }
+    }
 }
 
 } // namespace Vulkan

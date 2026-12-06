@@ -7,10 +7,15 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/device_memory.h"
+#ifdef HAS_HYPERVISOR
+#include "core/arm/hypervisor/hv_vm.h"
+#endif
 #include "core/hle/kernel/k_address_space_info.h"
 #include "core/hle/kernel/k_page_table_base.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_system_resource.h"
+#include "video_core/nx2_perf_counters.h"
 
 namespace Kernel {
 
@@ -90,6 +95,7 @@ void InvalidateInstructionCache(KernelCore& kernel, KPageTableBase* table, Addre
 }
 
 void ClearBackingRegion(Core::System& system, KPhysicalAddress addr, u64 size, u32 fill_value) {
+    Core::Memory::BackingWriteScope backing_write;
     system.DeviceMemory().buffer.ClearBackingRegion(GetInteger(addr) - Core::DramMemoryMap::Base,
                                                     size, fill_value);
 }
@@ -117,7 +123,8 @@ constexpr Common::MemoryPermission ConvertToMemoryPermission(KMemoryPermission p
     if (True(perm & KMemoryPermission::UserWrite)) {
         perms |= Common::MemoryPermission::Write;
     }
-#ifdef HAS_NCE
+#if defined(HAS_NCE) || defined(HAS_HYPERVISOR)
+    // Native execution (NCE, or Hypervisor.framework on macOS) needs code pages executable.
     if (True(perm & KMemoryPermission::UserExecute)) {
         perms |= Common::MemoryPermission::Execute;
     }
@@ -460,12 +467,70 @@ Result KPageTableBase::FinalizeProcess() {
     R_SUCCEED();
 }
 
+void KPageTableBase::HoldInFlight(const Common::Nx2Direct::InFlightList& in_flight) {
+    auto& mm = m_system.Kernel().MemoryManager();
+    // The mapping's own reference is still open here, so Open's precondition holds.
+    const auto hold = [&](KPhysicalAddress addr, size_t pages, u64 tick) {
+        mm.Open(addr, pages);
+        mm.DeferClose(addr, pages, tick);
+    };
+    size_t unheld = 0;
+    for (const Common::Nx2Direct::InFlightRun& run : in_flight) {
+        const KPhysicalAddress addr = Core::DramMemoryMap::Base + run.offset;
+        const size_t pages = run.size / PageSize;
+        if (this->IsHeapPhysicalAddress(addr, run.size)) [[likely]] {
+            hold(addr, pages, run.tick);
+            continue;
+        }
+        // Split into heap sub-runs (held) and the rest (not reference counted: not held).
+        for (size_t i = 0; i < pages;) {
+            const bool heap = this->IsHeapPhysicalAddress(addr + i * PageSize);
+            size_t j = i + 1;
+            while (j < pages && this->IsHeapPhysicalAddress(addr + j * PageSize) == heap) {
+                ++j;
+            }
+            if (heap) {
+                hold(addr + i * PageSize, j - i, run.tick);
+            } else {
+                unheld += j - i;
+            }
+            i = j;
+        }
+    }
+    if (unheld != 0) [[unlikely]] {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RetireUnheldKib,
+                                  unheld * (PageSize >> 10));
+        static std::atomic<bool> logged{};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            LOG_CRITICAL(Kernel, "nx2direct: {} unmapped pages with GPU work in flight are not "
+                                 "heap memory: not held",
+                         unheld);
+        }
+    }
+    mm.DrainDeferred();
+}
+
 void KPageTableBase::Finalize() {
+#ifdef HAS_HYPERVISOR
+    // The VM no longer runs this table (idempotent: a table not attached returns at once). Here
+    // and not only in KProcess::Finalize: the load-failure paths finalize the table without it.
+    Core::Hv::Vm::Get().Detach(m_impl);
+#endif
     this->FinalizeProcess();
 
     auto BlockCallback = [&](KProcessAddress addr, u64 size) {
         if (m_impl.fastmem_arena) {
             m_system.DeviceMemory().buffer.Unmap(GetInteger(addr), size, false);
+        }
+
+        // A mapped block gives its guest mappings up (direct guest memory's alias counts) before
+        // its pages are freed. Free blocks are skipped by their first page (no per-page walk).
+        if (const u64 page = GetInteger(addr) >> PageBits;
+            m_memory != nullptr && page < m_impl.entries.size() &&
+            m_impl.entries[page].Pointer(true) != 0) {
+            Common::Nx2Direct::InFlightList in_flight;
+            m_memory->RetireRegion(m_impl, addr, size, &in_flight);
+            this->HoldInFlight(in_flight); // before the block's pages are closed below
         }
 
         // Get physical pages.
@@ -2936,6 +3001,30 @@ Result KPageTableBase::MapPageGroup(KProcessAddress addr, const KPageGroup& pg, 
     // Lock the table.
     KScopedLightLock lk(m_general_lock);
 
+    R_RETURN(this->MapPageGroupLocked(addr, pg, state, perm, size, num_pages));
+}
+
+Result KPageTableBase::TryMapPageGroup(KProcessAddress addr, const KPageGroup& pg,
+                                       KMemoryState state, KMemoryPermission perm) {
+    ASSERT(!this->IsLockedByCurrentThread());
+
+    // Ensure this is a valid map request.
+    const size_t num_pages = pg.GetNumPages();
+    const size_t size = num_pages * PageSize;
+    R_UNLESS(this->CanContain(addr, size, state), ResultInvalidCurrentMemory);
+
+    // Lock the table, if it is free.
+    R_UNLESS(m_general_lock.TryLock(), ResultBusy);
+    SCOPE_EXIT {
+        m_general_lock.Unlock();
+    };
+
+    R_RETURN(this->MapPageGroupLocked(addr, pg, state, perm, size, num_pages));
+}
+
+Result KPageTableBase::MapPageGroupLocked(KProcessAddress addr, const KPageGroup& pg,
+                                          KMemoryState state, KMemoryPermission perm, size_t size,
+                                          size_t num_pages) {
     // Check if state allows us to map.
     size_t num_allocator_blocks;
     R_TRY(this->CheckMemoryState(std::addressof(num_allocator_blocks), addr, size,
@@ -3265,6 +3354,7 @@ Result KPageTableBase::WriteDebugMemory(KProcessAddress dst_address, KProcessAdd
     size_t tot_size = cur_size;
 
     auto PerformCopy = [&]() -> Result {
+        Core::Memory::BackingWriteScope backing_write; // into guest backing
         // Ensure the address is linear mapped.
         R_UNLESS(IsLinearMappedPhysicalAddress(cur_addr), ResultInvalidCurrentMemory);
 
@@ -3943,6 +4033,7 @@ Result KPageTableBase::CopyMemoryFromUserToLinear(
         size_t tot_size = cur_size;
 
         auto PerformCopy = [&]() -> Result {
+            Core::Memory::BackingWriteScope backing_write; // into guest backing
             // Ensure the address is linear mapped.
             R_UNLESS(IsLinearMappedPhysicalAddress(cur_addr), ResultInvalidCurrentMemory);
 
@@ -4038,6 +4129,7 @@ Result KPageTableBase::CopyMemoryFromKernelToLinear(KProcessAddress dst_addr, si
         size_t tot_size = cur_size;
 
         auto PerformCopy = [&]() -> Result {
+            Core::Memory::BackingWriteScope backing_write; // into guest backing
             // Ensure the address is linear mapped.
             R_UNLESS(IsLinearMappedPhysicalAddress(cur_addr), ResultInvalidCurrentMemory);
 
@@ -4193,6 +4285,7 @@ Result KPageTableBase::CopyMemoryFromHeapToHeap(
                 R_UNLESS(IsHeapPhysicalAddress(cur_dst_addr), ResultInvalidCurrentMemory);
 
                 // Copy the data.
+                Core::Memory::BackingWriteScope backing_write; // into guest backing
                 std::memcpy(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr),
                             GetHeapVirtualPointer(m_system.Kernel(), cur_src_addr), cur_copy_size);
 
@@ -4327,6 +4420,7 @@ Result KPageTableBase::CopyMemoryFromHeapToHeapWithoutCheckDestination(
                 R_UNLESS(IsHeapPhysicalAddress(cur_dst_addr), ResultInvalidCurrentMemory);
 
                 // Copy the data.
+                Core::Memory::BackingWriteScope backing_write; // into guest backing
                 std::memcpy(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr),
                             GetHeapVirtualPointer(m_system.Kernel(), cur_src_addr), cur_copy_size);
 
@@ -4592,7 +4686,7 @@ Result KPageTableBase::SetupForIpcServer(KProcessAddress* out_addr, size_t size,
     if (start_partial_page != 0) {
         // Ensure the page holds correct data.
         u8* const start_partial_virt = GetHeapVirtualPointer(m_system.Kernel(), start_partial_page);
-        if (send) {
+        if (Core::Memory::BackingWriteScope backing_write; send) {
             const size_t partial_offset = src_start - aligned_src_start;
             size_t copy_size, clear_size;
             if (src_end < mapping_src_start) {
@@ -4695,7 +4789,7 @@ Result KPageTableBase::SetupForIpcServer(KProcessAddress* out_addr, size_t size,
     if (end_partial_page != 0) {
         // Ensure the page holds correct data.
         u8* const end_partial_virt = GetHeapVirtualPointer(m_system.Kernel(), end_partial_page);
-        if (send) {
+        if (Core::Memory::BackingWriteScope backing_write; send) {
             const size_t copy_size = src_end - mapping_src_end;
             std::memcpy(end_partial_virt, GetHeapVirtualPointer(m_system.Kernel(), cur_block_addr),
                         copy_size);
@@ -5745,8 +5839,11 @@ Result KPageTableBase::Operate(PageLinkedList* page_list, KProcessAddress virt_a
         // Make a page group representing the region to unmap.
         this->MakePageGroup(pages_to_close, virt_addr, num_pages);
 
-        // Unmap.
-        m_memory->UnmapRegion(m_impl, virt_addr, num_pages * PageSize, separate_heap);
+        // Unmap. Backing GPU work is still in flight over is held (one more reference each,
+        // closed once its tick is done) before the mapping's references close below.
+        Common::Nx2Direct::InFlightList in_flight;
+        m_memory->UnmapRegion(m_impl, virt_addr, num_pages * PageSize, separate_heap, &in_flight);
+        this->HoldInFlight(in_flight);
 
         R_SUCCEED();
     }

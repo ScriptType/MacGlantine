@@ -147,6 +147,13 @@ s64 GetLaunchTimestamp(u64 title_id) {
     return 1767225600;
 }
 
+s64 GetLastLaunched(u64 title_id) {
+    std::scoped_lock lk{g_mutex};
+    Load();
+    const auto it = g_cache.find(title_id);
+    return it != g_cache.end() ? it->second : 0;
+}
+
 u64 GetLaunchCount(u64 title_id) {
     std::scoped_lock lk{g_mutex};
     Load();

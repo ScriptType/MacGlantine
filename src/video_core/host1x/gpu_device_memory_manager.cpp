@@ -3,6 +3,7 @@
 
 #include "core/device_memory_manager.inc"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/nx2_direct.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace Tegra {
@@ -16,6 +17,25 @@ struct MaxwellDeviceMethods {
     static inline void MarkRegionReadTrap(Core::Memory::Memory* interface, VAddr address,
                                           size_t size) {
         interface->RasterizerArmReadTraps(address, size);
+    }
+
+    static inline Common::Nx2Direct::LeaseMiss MarkRegionLeased(Core::Memory::Memory* interface,
+                                                                VAddr address, size_t size,
+                                                                u8 mode, u64 expected_offset) {
+        return interface->RasterizerMarkRegionLeased(address, size, mode, expected_offset);
+    }
+
+    static inline u64 LeaseDomain(const Core::Memory::Memory* interface) {
+        return interface->RasterizerLeaseDomain();
+    }
+
+    /// Device pages mapped to an owner no lease protects stop being direct.
+    static inline void RetireDirect(DAddr address, size_t size) {
+        VideoCommon::Nx2Direct::Pages::Retire(address, size);
+    }
+
+    static inline void AcknowledgeLeases(Core::Memory::Memory* interface) {
+        interface->RasterizerAcknowledgeLeases();
     }
 };
 

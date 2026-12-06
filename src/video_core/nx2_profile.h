@@ -3,9 +3,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -15,6 +18,8 @@
 
 // EDEN_NX2_GPU_PROFILE: time where the GPU thread spends its time. Each zone counts its own
 // (exclusive) time, nested zones excluded; every 10 s the thread logs each zone's share.
+// EDEN_NX2_GPU_PROFILE=2 also times each engine method call (Zone::Method), which runs millions
+// of times a second and costs a large part of what it measures.
 namespace VideoCommon::Nx2Profile {
 
 enum class Zone : u32 {
@@ -64,9 +69,28 @@ inline constexpr std::array<const char*, static_cast<size_t>(Zone::Count)> zone_
     "fence skipped", "method", "split drain", "split wait",
 };
 
+/// 0 off, 1 on (EDEN_NX2_GPU_PROFILE set), 2 with Zone::Method (EDEN_NX2_GPU_PROFILE=2); -1 until
+/// first read. Checked on every engine method write: a relaxed load, not a function-local
+/// static's guard, and read late enough for nx2_switches.txt to have set the variable.
+inline std::atomic<s8> profile_level{-1};
+
+inline s8 ProfileLevel() {
+    s8 level = profile_level.load(std::memory_order_relaxed);
+    if (level < 0) [[unlikely]] {
+        const char* value = std::getenv("EDEN_NX2_GPU_PROFILE");
+        level = value == nullptr ? 0 : std::atoi(value) >= 2 ? 2 : 1;
+        profile_level.store(level, std::memory_order_relaxed);
+    }
+    return level;
+}
+
 inline bool Enabled() {
-    static const bool enabled = std::getenv("EDEN_NX2_GPU_PROFILE") != nullptr;
-    return enabled;
+    return ProfileLevel() != 0;
+}
+
+/// Zone::Method only with EDEN_NX2_GPU_PROFILE=2.
+inline bool MethodZoneEnabled() {
+    return ProfileLevel() >= 2;
 }
 
 // Nanoseconds; from the host's own counter where the wall clock reads it directly (the zones
@@ -87,7 +111,8 @@ inline thread_local ThreadData t_data;
 
 class Scope {
 public:
-    explicit Scope(Zone zone_) : zone{zone_}, enabled{Enabled()} {
+    explicit Scope(Zone zone_)
+        : zone{zone_}, enabled{zone_ == Zone::Method ? MethodZoneEnabled() : Enabled()} {
         if (!enabled) {
             return;
         }
@@ -130,11 +155,36 @@ enum class Counter : u32 {
     AcquireWaits,   ///< Of AcquireChecks: not met yet (the channel waits)
 };
 
-/// Device pages (4 KiB) the native MME has DMA-read since start (GPU thread only; filled only
-/// while profiling): which buffer downloads anything on the GPU thread reads back.
-inline std::unordered_set<u64>& DmaReadPages() {
-    static std::unordered_set<u64> pages;
-    return pages;
+/// Device pages (4 KiB) the native MME has DMA-read since start (filled only while profiling):
+/// which buffer downloads anything on the GPU thread reads back. Inserted by the GPU thread and
+/// read by the buffer cache downloads (GPUBack in worker prep): every access holds the mutex,
+/// once per call. Cleared past 65536 pages, as Nx2Inline::dims_slots.
+inline std::unordered_set<u64> dma_read_pages;
+inline std::mutex dma_read_pages_mutex;
+
+/// Notes the device pages first..last (inclusive).
+inline void NoteDmaReadPages(u64 first, u64 last) {
+    std::scoped_lock lock{dma_read_pages_mutex};
+    for (u64 page = first; page <= last; ++page) {
+        if (dma_read_pages.size() > 65536) {
+            dma_read_pages.clear();
+        }
+        dma_read_pages.insert(page);
+    }
+}
+
+/// The bytes of the device range [addr, addr + size) on DMA-read pages (size > 0).
+inline u64 BytesOnDmaReadPages(u64 addr, u64 size) {
+    std::scoped_lock lock{dma_read_pages_mutex};
+    u64 bytes = 0;
+    for (u64 page = addr >> 12; page <= (addr + size - 1) >> 12; ++page) {
+        if (dma_read_pages.contains(page)) {
+            const u64 begin = (std::max)(addr, page << 12);
+            const u64 end = (std::min)(addr + size, (page + 1) << 12);
+            bytes += end - begin;
+        }
+    }
+    return bytes;
 }
 
 inline void Add(Counter counter, u64 amount) {

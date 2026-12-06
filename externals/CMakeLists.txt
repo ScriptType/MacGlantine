@@ -69,10 +69,6 @@ if (IOS)
 endif()
 AddJsonPackage(httplib)
 
-if (YUZU_STATIC_ROOM)
-    return()
-endif()
-
 # Oaknut
 if (ARCHITECTURE_arm64 OR DYNARMIC_TESTS)
     AddJsonPackage(oaknut)
@@ -93,20 +89,6 @@ AddDependentPackages(vulkan-headers vulkan-utility-libraries)
 
 # frozen
 AddJsonPackage(frozen)
-
-# DiscordRPC
-if (USE_DISCORD_PRESENCE)
-    if (ARCHITECTURE_arm64)
-        add_compile_definitions(RAPIDJSON_ENDIAN=RAPIDJSON_LITTLEENDIAN)
-    endif()
-
-    AddJsonPackage(discord-rpc)
-
-    if (DiscordRPC_ADDED)
-        target_include_directories(discord-rpc INTERFACE ${DiscordRPC_SOURCE_DIR}/include)
-        add_library(DiscordRPC::discord-rpc ALIAS discord-rpc)
-    endif()
-endif()
 
 # SimpleIni
 AddJsonPackage(simpleini)
@@ -166,11 +148,6 @@ if (NOT YUZU_USE_BUNDLED_SDL3)
 else()
     message(STATUS "Using bundled SDL3")
     AddJsonPackage(sdl3-ci)
-
-    # copy sdl java sources for consumption by Gradle
-    if (ANDROID)
-        file(COPY ${SDL3_SOURCE_DIR}/java DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/generated/sdl)
-    endif()
 endif()
 
 # Normalize SDL3 link target across package variants.
@@ -222,6 +199,11 @@ if (ENABLE_RESHADE)
     )
 
     target_include_directories(reshadefx SYSTEM PUBLIC ${reshade_SOURCE_DIR}/source)
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+        # Avoid pathological optimizer time in ReShade's symbol-table initialization.
+        set_source_files_properties(${reshade_SOURCE_DIR}/source/effect_symbol_table.cpp
+            PROPERTIES COMPILE_OPTIONS "-O0")
+    endif()
     target_include_directories(reshadefx PRIVATE ${RESHADEFX_SHIM_DIR})
     target_link_libraries(reshadefx PUBLIC SPIRV-Headers::SPIRV-Headers)
 
@@ -278,7 +260,7 @@ if (VulkanMemoryAllocator_ADDED)
 endif()
 
 # cpp-jwt
-if (ENABLE_WEB_SERVICE OR ENABLE_UPDATE_CHECKER)
+if (ENABLE_UPDATE_CHECKER)
     AddJsonPackage(cpp-jwt)
 endif()
 
@@ -308,10 +290,6 @@ if (NOT TARGET RenderDoc::API)
     add_library(renderdoc INTERFACE)
     target_include_directories(renderdoc SYSTEM INTERFACE ./renderdoc)
     add_library(RenderDoc::API ALIAS renderdoc)
-endif()
-
-if (ANDROID AND ARCHITECTURE_arm64)
-    AddJsonPackage(libadrenotools)
 endif()
 
 AddJsonPackage(gamemode)
@@ -432,19 +410,5 @@ if (YUZU_CRASH_DUMPS AND NOT TARGET libbreakpad_client)
             ${breakpad_SOURCE_DIR}/src/common/linux/safe_readlink.cc
             ${breakpad_SOURCE_DIR}/src/tools/linux/dump_syms/dump_syms.cc)
         target_link_libraries(dump_syms PRIVATE libbreakpad_client)
-    endif()
-endif()
-
-if (APPLE)
-    # moltenvk
-    if (NOT YUZU_USE_BUNDLED_MOLTENVK)
-        find_library(MOLTENVK_LIBRARY MoltenVK)
-    endif()
-
-    # TODO: kosmickrisp?
-    if (NOT MOLTENVK_LIBRARY OR YUZU_USE_BUNDLED_MOLTENVK)
-        AddJsonPackage(moltenvk)
-
-        set(MOLTENVK_LIBRARY "${moltenvk_SOURCE_DIR}/MoltenVK/dylib/macOS/libMoltenVK.dylib" CACHE STRING "" FORCE)
     endif()
 endif()

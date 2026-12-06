@@ -15,6 +15,10 @@
 #include "video_core/engines/engine_interface.h"
 #include "video_core/gpu.h"
 
+namespace VideoCommon {
+class PrepChannel;
+}
+
 namespace Tegra {
 class MemoryManager;
 }
@@ -39,6 +43,8 @@ class SoftwareBlitEngine;
     (offsetof(Tegra::Engines::Fermi2D::Regs, field_name) / sizeof(u32))
 
 class Fermi2D final : public EngineInterface {
+    friend class VideoCommon::PrepChannel;
+
 public:
     explicit Fermi2D(MemoryManager& memory_manager_);
     ~Fermi2D() override;
@@ -306,6 +312,8 @@ public:
 
 private:
     VideoCore::RasterizerInterface* rasterizer = nullptr;
+    /// Draw prep (draw_prep.h): the front engine sends its blits to the back.
+    VideoCommon::PrepChannel* prep{};
     std::unique_ptr<Blitter::SoftwareBlitEngine> sw_blitter;
     MemoryManager& memory_manager;
 

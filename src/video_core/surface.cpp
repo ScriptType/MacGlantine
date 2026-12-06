@@ -97,7 +97,19 @@ PixelFormat PixelFormatFromDepthFormat(Tegra::DepthFormat format) {
     }
 }
 
-PixelFormat PixelFormatFromRenderTargetFormat(Tegra::RenderTargetFormat format) {
+std::optional<PixelFormat> TryPixelFormatFromRenderTargetFormat(Tegra::RenderTargetFormat format) {
+    // 2D-engine-only 4-byte formats (commented out in RenderTargetFormat): Z8R8G8B8_UNORM (0xFD),
+    // O8R8G8B8_UNORM (0xFE), R32_UNORM (0xFF) and B8G8R8A8_UNORM (0x47). They took the
+    // A8B8G8R8_UNORM fallback, whose size is right, and keep it: Fermi2D copies them by it.
+    switch (static_cast<u32>(format)) {
+    case 0xFD:
+    case 0xFE:
+    case 0xFF:
+    case 0x47:
+        return PixelFormat::A8B8G8R8_UNORM;
+    default:
+        break;
+    }
     switch (format) {
     case Tegra::RenderTargetFormat::R32G32B32A32_FLOAT:
     case Tegra::RenderTargetFormat::R32G32B32X32_FLOAT:
@@ -200,9 +212,16 @@ PixelFormat PixelFormatFromRenderTargetFormat(Tegra::RenderTargetFormat format) 
     case Tegra::RenderTargetFormat::R8_UINT:
         return PixelFormat::R8_UINT;
     default:
-        UNIMPLEMENTED_MSG("Unimplemented format={}", format);
-        return PixelFormat::A8B8G8R8_UNORM;
+        return std::nullopt;
     }
+}
+
+PixelFormat PixelFormatFromRenderTargetFormat(Tegra::RenderTargetFormat format) {
+    if (const auto decoded = TryPixelFormatFromRenderTargetFormat(format)) {
+        return *decoded;
+    }
+    UNIMPLEMENTED_MSG("Unimplemented format={}", format);
+    return PixelFormat::A8B8G8R8_UNORM;
 }
 
 PixelFormat PixelFormatFromGPUPixelFormat(Service::android::PixelFormat format) {
@@ -214,6 +233,8 @@ PixelFormat PixelFormatFromGPUPixelFormat(Service::android::PixelFormat format) 
         return PixelFormat::R5G6B5_UNORM;
     case Service::android::PixelFormat::Bgra8888:
         return PixelFormat::B8G8R8A8_UNORM;
+    case Service::android::PixelFormat::Rgba1010102:
+        return PixelFormat::A2B10G10R10_UNORM;
     default:
         UNIMPLEMENTED_MSG("Unimplemented format={}", format);
         return PixelFormat::A8B8G8R8_UNORM;

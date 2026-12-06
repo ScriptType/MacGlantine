@@ -7,7 +7,9 @@
 #include <cstring>
 
 #include "common/algorithm.h"
+#include "common/alignment.h"
 #include "common/assert.h"
+#include "video_core/draw_prep.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
@@ -41,19 +43,42 @@ void State::ProcessData(const u32 data, const bool is_last_call) {
         return;
     }
     if (native_partial && is_linear && regs.line_count == 1) {
-        const u32 count = write_offset - flushed_offset;
-        if (count) {
-            rasterizer->AccelerateInlineToMemory(regs.dest.Address() + flushed_offset, count,
-                std::span<const u8>{inner_buffer.data() + flushed_offset, count});
-            flushed_offset = write_offset;
+        if (!defer_partial) {
+            FlushPartial();
         }
         return;
     }
     ProcessData(inner_buffer);
 }
 
+void State::FlushPartial() {
+    if (!native_partial || !is_linear || regs.line_count != 1) {
+        return;
+    }
+    const u32 count = write_offset - flushed_offset;
+    if (count == 0) {
+        return;
+    }
+    const GPUVAddr address = regs.dest.Address() + flushed_offset;
+    const u8* const words = inner_buffer.data() + flushed_offset;
+    if (memory_manager.IsContinuousRange(address, count)) {
+        rasterizer->AccelerateInlineToMemory(address, count, std::span<const u8>{words, count});
+    } else {
+        // One inline write takes one run of device memory: split at the 4 KiB pages.
+        for (u32 done = 0; done < count;) {
+            const u32 chunk = (std::min)(count - done,
+                static_cast<u32>(Common::AlignUp(address + done + 1, 4096) - (address + done)));
+            rasterizer->AccelerateInlineToMemory(address + done, chunk,
+                                                 std::span<const u8>{words + done, chunk});
+            done += chunk;
+        }
+    }
+    flushed_offset = write_offset;
+}
+
 void State::ProcessData(const u32* data, size_t num_data) {
     if (native_partial && is_linear && regs.line_count == 1) {
+        FlushPartial();
         const auto count = std::min<size_t>(num_data * sizeof(u32), copy_size - write_offset);
         if (count) {
             rasterizer->AccelerateInlineToMemory(regs.dest.Address() + write_offset, count,
@@ -76,30 +101,51 @@ void State::ProcessData(std::span<const u8> read_buffer) {
                                        regs.line_length_in);
             rasterizer->AccelerateInlineToMemory(dest_line, regs.line_length_in, buffer);
         }
+    } else if (auto* const prep = rasterizer->AsPrep()) {
+        // Draw prep: the back writes it at its place in the order.
+        prep->UploadBlockLinear(regs, read_buffer);
     } else {
-        u32 width = regs.dest.width;
-        u32 x_elements = regs.line_length_in;
-        u32 x_offset = regs.dest.x;
-        const u32 bpp_shift = Common::FoldRight(
-            4U, [](u32 x, u32 y) { return (std::min)(x, static_cast<u32>(std::countr_zero(y))); },
-            width, x_elements, x_offset, static_cast<u32>(address));
-        width >>= bpp_shift;
-        x_elements >>= bpp_shift;
-        x_offset >>= bpp_shift;
-        const u32 bytes_per_pixel = 1U << bpp_shift;
-        const std::size_t dst_size = Tegra::Texture::CalculateSize(
-            true, bytes_per_pixel, width, regs.dest.height, regs.dest.depth,
-            regs.dest.BlockHeight(), regs.dest.BlockDepth());
-
-        Tegra::Memory::GpuGuestMemoryScoped<u8,
-                                            Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
-            tmp(memory_manager, address, dst_size, &tmp_buffer);
-
-        Tegra::Texture::SwizzleSubrect(tmp, read_buffer, bytes_per_pixel, width, regs.dest.height,
-                                       regs.dest.depth, x_offset, regs.dest.y, x_elements,
-                                       regs.line_count, regs.dest.BlockHeight(),
-                                       regs.dest.BlockDepth(), regs.line_length_in);
+        WriteBlockLinear(memory_manager, regs, read_buffer, tmp_buffer);
     }
+}
+
+namespace {
+u32 BlockLinearBppShift(const Registers& regs) {
+    return Common::FoldRight(
+        4U, [](u32 x, u32 y) { return (std::min)(x, static_cast<u32>(std::countr_zero(y))); },
+        regs.dest.width, regs.line_length_in, regs.dest.x,
+        static_cast<u32>(regs.dest.Address()));
+}
+} // Anonymous namespace
+
+std::size_t State::BlockLinearSize(const Registers& regs) {
+    const u32 bpp_shift = BlockLinearBppShift(regs);
+    return Tegra::Texture::CalculateSize(true, 1U << bpp_shift, regs.dest.width >> bpp_shift,
+                                         regs.dest.height, regs.dest.depth,
+                                         regs.dest.BlockHeight(), regs.dest.BlockDepth());
+}
+
+void State::WriteBlockLinear(MemoryManager& memory_manager, const Registers& regs,
+                             std::span<const u8> read_buffer,
+                             Common::ScratchBuffer<u8>& tmp_buffer) {
+    const GPUVAddr address{regs.dest.Address()};
+    u32 width = regs.dest.width;
+    u32 x_elements = regs.line_length_in;
+    u32 x_offset = regs.dest.x;
+    const u32 bpp_shift = BlockLinearBppShift(regs);
+    width >>= bpp_shift;
+    x_elements >>= bpp_shift;
+    x_offset >>= bpp_shift;
+    const u32 bytes_per_pixel = 1U << bpp_shift;
+    const std::size_t dst_size = BlockLinearSize(regs);
+
+    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
+        tmp(memory_manager, address, dst_size, &tmp_buffer);
+
+    Tegra::Texture::SwizzleSubrect(tmp, read_buffer, bytes_per_pixel, width, regs.dest.height,
+                                   regs.dest.depth, x_offset, regs.dest.y, x_elements,
+                                   regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(),
+                                   regs.line_length_in, memory_manager.UsesNativeTiling());
 }
 
 } // namespace Tegra::Engines::Upload

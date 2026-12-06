@@ -8,6 +8,8 @@
 #include "common/scope_exit.h"
 #include "common/thread.h"
 #include "common/settings.h"
+#include "common/nx2_sched_class.h"
+#include "common/spin_recursive_mutex.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/cpu_manager.h"
@@ -17,6 +19,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2_perf_counters.h"
 
 namespace Core {
 
@@ -26,6 +29,7 @@ CpuManager::~CpuManager() = default;
 void CpuManager::Initialize() {
     num_cores = is_multicore ? Core::Hardware::NUM_CPU_CORES : 1;
     gpu_barrier.emplace(num_cores + 1);
+    guest_released = false;
     for (std::size_t core = 0; core < num_cores; core++)
         core_data[core].host_thread = std::jthread([this, core](std::stop_token token) {
             RunThread(token, core);
@@ -63,6 +67,9 @@ void CpuManager::ShutdownThreadFunction(Kernel::KernelCore& kernel) {
 
 void CpuManager::HandleInterrupt(Kernel::KernelCore& kernel) {
     auto core_index = kernel.CurrentPhysicalCoreIndex();
+    if (VideoCommon::Nx2Perf::wake_stamps) [[unlikely]] {
+        kernel.CurrentPhysicalCore().NoticeWake(); // a kick, or an interrupt outside Idle
+    }
     Kernel::KInterruptManager::HandleInterrupt(kernel, s32(core_index));
 }
 
@@ -173,8 +180,11 @@ void CpuManager::RunThread(std::stop_token token, std::size_t core) {
     system.RegisterCoreThread(core);
     std::string name = is_multicore ? ("CPUCore_" + std::to_string(core)) : std::string{"CPUThread"};
     Common::SetCurrentThreadName(name.c_str());
+    // EDEN_NX2_GPU_CENSUS: this thread's waits for GPU cache locks count as a guest CPU core's.
+    Common::SpinRecursiveMutex::t_wait_class = 3;
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
     Common::SetCurrentThreadToPerformanceCores();
+    Common::SchedClass::Register(Common::SchedClass::Role::Vcpu, name.c_str());
     auto& data = core_data[core];
     data.host_context = Common::Fiber::ThreadToFiber();
 

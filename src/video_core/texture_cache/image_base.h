@@ -56,6 +56,36 @@ enum class ImageFlagBits : u32 {
     /// A large array over Switch 2 sparse blocks: unbacked, each layer gets device memory when
     /// something is written to it (Image::BindLayers) and only those layers are uploaded.
     SparseLayers = 1 << 22,
+    /// Taken as a clip-width render target (RT clip width; counts its alias copies into
+    /// other images, rt_clip_width_sync_t_to_p).
+    RtClipWidth = 1 << 23,
+    /// aliased_images is not empty (kept with it: AddImageAlias, DeleteImage), so the draw's
+    /// trivial-prepare test (TextureCache::FillImageViews) reads flags only.
+    HasAliases = 1 << 24,
+    /// The GPU wrote its guest range last when it was made (EDEN_NX2_TC_STALE_SKIP): guest
+    /// memory holds nothing current. While it is also CpuModified (not used yet) its refresh
+    /// zeroes it instead of uploading. A guest write drops the flag.
+    StaleGuest = 1 << 25,
+    /// GPU-written, and images GPU-written after it had replaced its contents when one of them
+    /// went (TextureCache::ContentsSuperseded then no longer sees that one). A new GPU write or
+    /// a full clear drops the flag.
+    Overwritten = 1 << 26,
+    /// Made (or taken over from a parked image) without its creation upload: the host image
+    /// holds nothing of its own yet. Its first refresh (upload or zeroing) drops the flag; until
+    /// then a full clear does not stand in for it and nothing is presented from it.
+    FirstUse = 1 << 27,
+    /// Its contents were loaded from guest memory after its last GPU write (a guest write, then
+    /// a refresh): guest memory under it is current although GpuModified is still set. A GPU
+    /// write drops the flag.
+    GuestLoaded = 1 << 28,
+    /// Made where an overwritten image of the same shape was deleted shortly before
+    /// (EDEN_NX2_TC_OVERLAP_EVICT or the collector): the game comes back to this placement (a
+    /// small set of shadow-map sizes, say). A new render target does not delete it again, and
+    /// the collector keeps it for IdleFrames although newer writes superseded it.
+    Recurring = 1 << 29,
+    /// Its own address space mapped it to more than one device range when it was made (with
+    /// Sparse only when the texture says so).
+    NonContiguous = 1 << 30,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
@@ -100,9 +130,10 @@ struct ImageBase {
 
     ImageInfo info;
 
-    u32 guest_size_bytes = 0;
-    u32 unswizzled_size_bytes = 0;
-    u32 converted_size_bytes = 0;
+    // 64-bit: title 1's 8192x8192x68 BC6H array is 5.67 GiB.
+    u64 guest_size_bytes = 0;
+    u64 unswizzled_size_bytes = 0;
+    u64 converted_size_bytes = 0;
     u32 scale_rating = 0;
     u32 host_level_offset = 0; ///< Guest mip level held by host mip 0 (see TrimmedLevels).
     /// Pages (from the image's first page) the CPU wrote while the rest of a large image stays
@@ -113,19 +144,52 @@ struct ImageBase {
     /// Large layered images uploaded by layer: one bit per layer written since the last upload
     /// while CpuModified. Empty while CpuModified means the whole image.
     std::vector<u64> dirty_layers;
+    /// SparseLayers and UnwrittenSparse images: Tegra::Nx2SparseWriteGeneration when last checked
+    /// for written blocks, and (SparseLayers) each layer's written bytes then.
+    u64 sparse_write_generation{~u64{0}};
+    std::vector<u64> sparse_layer_written;
     u64 scale_tick = 0;
     bool has_scaled = false;
 
     size_t channel = 0;
+    /// The address space it was registered in: its GPU page tables hold it, write-backs go
+    /// through its memory manager.
+    size_t address_space = 0;
 
     ImageFlagBits flags = ImageFlagBits::CpuModified;
+    /// Low 32 bits of the frame tick of the image's last use
+    /// (insertion, LRU touch or the lazy draw stamp; TextureCache::LruStamp widens it); next to
+    /// flags, so the lazy draw use reads one cache line.
+    u32 lru_stamp = 0;
 
     GPUVAddr gpu_addr = 0;
     VAddr cpu_addr = 0;
     VAddr cpu_addr_end = 0;
 
     u64 modification_tick = 0;
+    /// Its modification_tick when a write into it was last recorded for certain (a draw,
+    /// full clear or dispatch that executes; TextureCache::NoteRecordedWrites); 0: never, and
+    /// always for an image of several levels or layers.
+    /// modification_tick alone also moves when it is only bound for writing.
+    u64 written_tick = 0;
+    /// Unbuilt-pipeline draw skip (async shader building; TextureCache::NoteDrawn):
+    /// mip levels a recorded graphics draw wrote (colour, or depth/stencil) over all layers in
+    /// frame drawn_levels_tick (drawn_levels_cur) and in the frame before it (drawn_levels_prev).
+    /// A draw is skipped only into levels written in the previous frame (redrawn every frame).
+    u32 drawn_levels_cur = 0;
+    u32 drawn_levels_prev = 0;
+    u64 drawn_levels_tick = 0;
+    /// The frame tick of the last draw into it dropped by async shader building (0: none).
+    u64 skipped_tick = 0;
+    /// The frame tick of its last full clear (all of level 0, every layer; TextureCache::
+    /// NoteCleared): a draw is skipped only into targets cleared earlier in the same frame.
+    u64 cleared_tick = 0;
     size_t lru_index = SIZE_MAX;
+    /// EDEN_NX2_GPU_CENSUS: how the image was last requested (GpuCensus::ImageUse).
+    u8 census_use = 0;
+    /// EDEN_NX2_GPU_CENSUS (step 7c): uploaded at its creation (4 MiB or more), its first use
+    /// not seen yet (up4m_first_*).
+    bool census_first_use = false;
 
     std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
 

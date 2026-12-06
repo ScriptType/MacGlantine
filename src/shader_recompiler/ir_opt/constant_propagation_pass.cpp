@@ -338,6 +338,29 @@ bool FoldXmadMultiply(IR::Block& block, IR::Inst& inst) {
     return true;
 }
 
+/// Replaces (BitFieldUExtract(a, 16, 16) << 16) + BitFieldUExtract(a, 0, 16) with a: what an XMAD
+/// multiplication by 1 leaves once its products by 0 and 1 are folded
+bool FoldHalvesRecombine(IR::Inst& inst) {
+    for (size_t arg = 0; arg < 2; ++arg) {
+        IR::Inst* const shl{inst.Arg(arg).TryInstRecursive()};
+        IR::Inst* const low{inst.Arg(1 - arg).TryInstRecursive()};
+        if (!shl || !low || shl->GetOpcode() != IR::Opcode::ShiftLeftLogical32 ||
+            shl->Arg(1) != IR::Value{16U} || low->GetOpcode() != IR::Opcode::BitFieldUExtract ||
+            low->Arg(1) != IR::Value{0U} || low->Arg(2) != IR::Value{16U}) {
+            continue;
+        }
+        IR::Inst* const high{shl->Arg(0).TryInstRecursive()};
+        if (!high || high->GetOpcode() != IR::Opcode::BitFieldUExtract ||
+            high->Arg(1) != IR::Value{16U} || high->Arg(2) != IR::Value{16U} ||
+            high->Arg(0).Resolve() != low->Arg(0).Resolve()) {
+            continue;
+        }
+        inst.ReplaceUsesWith(low->Arg(0));
+        return true;
+    }
+    return false;
+}
+
 template <typename T>
 void FoldAdd(IR::Block& block, IR::Inst& inst) {
     if (inst.HasAssociatedPseudoOperation()) {
@@ -352,10 +375,37 @@ void FoldAdd(IR::Block& block, IR::Inst& inst) {
         return;
     }
     if constexpr (std::is_same_v<T, u32>) {
+        if (FoldHalvesRecombine(inst)) {
+            return;
+        }
         if (FoldXmadMultiply(block, inst)) {
             return;
         }
         if (FoldXmadMultiplyAdd(block, inst)) {
+            return;
+        }
+    }
+}
+
+/// Folds products by 0 and 1. An XMAD multiplication by a 16-bit immediate leaves them behind (the
+/// cross term of the high halves), and Ocarina's IMAD.WIDE pointer + offset then hid the pointer
+/// from storage buffer tracking, which bound the offset word as the buffer instead.
+void FoldIMul32(IR::Inst& inst) {
+    if (FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return a * b; })) {
+        return;
+    }
+    for (size_t arg = 0; arg < 2; ++arg) {
+        const IR::Value factor{inst.Arg(arg)};
+        if (!factor.IsImmediate()) {
+            continue;
+        }
+        if (factor.U32() == 0) {
+            inst.ReplaceUsesWith(IR::Value{0U});
+            return;
+        }
+        if (factor.U32() == 1) {
+            const IR::Value other{inst.Arg(1 - arg)};
+            inst.ReplaceUsesWith(other);
             return;
         }
     }
@@ -724,6 +774,9 @@ bool FindGradient3DDerivatives(std::array<IR::Value, 3>& results, IR::Value coor
     }
     const auto check_through_shuffle = [](IR::Value input, IR::Value& result) {
         const IR::Value value_1{GetThroughCast(input.Resolve(), IR::Opcode::BitCastF32U32)};
+        if (value_1.IsImmediate()) {
+            return false;
+        }
         IR::Inst* const inst2{value_1.InstRecursive()};
         if (inst2->GetOpcode() == IR::Opcode::QuadBroadcast) {
             if (!inst2->Arg(1).Resolve().IsImmediate()) {
@@ -898,20 +951,17 @@ void FoldImageSampleImplicitLod(IR::Block& block, IR::Inst& inst) {
     inst.ReplaceUsesWith(new_gradient_instruction);
 }
 
+// Raw loads below are the fallback arm of a replacement. Later optimization passes
+// must retain them without wrapping the same dynamic access again.
+constexpr u32 RawHleCbufLoad = 1U << 31;
+
 void FoldConstBuffer(Environment& env, IR::Block& block, IR::Inst& inst) {
-    const IR::Value bank{inst.Arg(0)};
-    const IR::Value offset{inst.Arg(1)};
-    if (!bank.IsImmediate() || !offset.IsImmediate()) {
+    if (inst.Flags<u32>() & RawHleCbufLoad)
         return;
-    }
-    const auto bank_value = bank.U32();
-    const auto offset_value = offset.U32();
-    auto replacement = env.GetReplaceConstBuffer(bank_value, offset_value);
-    if (!replacement) {
-        return;
-    }
-    const auto new_attribute = [replacement]() {
-        switch (*replacement) {
+    const IR::U32 bank{inst.Arg(0)};
+    const IR::U32 offset{inst.Arg(1)};
+    const auto attribute = [](ReplaceConstant replacement) {
+        switch (replacement) {
         case ReplaceConstant::BaseInstance:
             return IR::Attribute::BaseInstance;
         case ReplaceConstant::BaseVertex:
@@ -919,14 +969,69 @@ void FoldConstBuffer(Environment& env, IR::Block& block, IR::Inst& inst) {
         case ReplaceConstant::DrawID:
             return IR::Attribute::DrawID;
         default:
-            throw NotImplementedException("Not implemented replacement variable {}", *replacement);
+            throw NotImplementedException("Unknown constant buffer replacement");
         }
-    }();
+    };
+    const auto opcode = inst.GetOpcode();
+    const bool vector = opcode == IR::Opcode::GetCbufU32x2;
+    const bool narrow = opcode == IR::Opcode::GetCbufU8 || opcode == IR::Opcode::GetCbufS8 ||
+                        opcode == IR::Opcode::GetCbufU16 || opcode == IR::Opcode::GetCbufS16;
+    if (bank.IsImmediate() && offset.IsImmediate() && !vector && !narrow) {
+        const auto replacement = env.GetReplaceConstBuffer(bank.U32(), offset.U32() & ~3U);
+        if (!replacement)
+            return;
+        IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+        const auto value = ir.GetAttributeU32(attribute(*replacement));
+        inst.ReplaceUsesWith(opcode == IR::Opcode::GetCbufF32
+                                 ? IR::Value{ir.BitCast<IR::F32>(value)}
+                                 : IR::Value{value});
+        return;
+    }
+    const u32 binding = bank.IsImmediate() ? bank.U32() : 0;
+    std::array<std::optional<ReplaceConstant>, 3> replacements;
+    bool any{};
+    for (u32 i = 0; i < replacements.size(); ++i) {
+        replacements[i] = env.GetReplaceConstBuffer(binding, 0x640 + i * 4);
+        any |= replacements[i].has_value();
+    }
+    if (!any)
+        return;
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
-    if (inst.GetOpcode() == IR::Opcode::GetCbufU32) {
-        inst.ReplaceUsesWith(ir.GetAttributeU32(new_attribute));
+    const auto word = [&](const IR::U32& byte_offset) {
+        IR::U32 value = ir.GetCbuf(bank, byte_offset);
+        value.InstRecursive()->SetFlags(RawHleCbufLoad);
+        for (u32 i = 0; i < replacements.size(); ++i) {
+            if (!replacements[i])
+                continue;
+            if (byte_offset.IsImmediate() && (byte_offset.U32() & ~3U) != 0x640 + i * 4)
+                continue;
+            const auto at_word =
+                ir.IEqual(ir.BitwiseAnd(byte_offset, ir.Imm32(~3U)), ir.Imm32(0x640 + i * 4));
+            const auto condition = bank.IsImmediate()
+                                       ? at_word
+                                       : ir.LogicalAnd(at_word, ir.IEqual(bank, ir.Imm32(binding)));
+            value = IR::U32{
+                ir.Select(condition, ir.GetAttributeU32(attribute(*replacements[i])), value)};
+        }
+        return value;
+    };
+    if (vector) {
+        const IR::U32 aligned = offset.IsImmediate() ? ir.Imm32(offset.U32() & ~7U)
+                                                     : ir.BitwiseAnd(offset, ir.Imm32(~7U));
+        const IR::U32 next = offset.IsImmediate() ? ir.Imm32((offset.U32() & ~7U) + 4)
+                                                  : IR::U32{ir.IAdd(aligned, ir.Imm32(4))};
+        inst.ReplaceUsesWith(ir.CompositeConstruct(word(aligned), word(next)));
+    } else if (narrow) {
+        const bool byte = opcode == IR::Opcode::GetCbufU8 || opcode == IR::Opcode::GetCbufS8;
+        const bool sign = opcode == IR::Opcode::GetCbufS8 || opcode == IR::Opcode::GetCbufS16;
+        const auto shift =
+            ir.ShiftLeftLogical(ir.BitwiseAnd(offset, ir.Imm32(byte ? 3 : 2)), ir.Imm32(3));
+        inst.ReplaceUsesWith(
+            ir.BitFieldExtract(word(offset), shift, ir.Imm32(byte ? 8 : 16), sign));
+    } else if (opcode == IR::Opcode::GetCbufF32) {
+        inst.ReplaceUsesWith(ir.BitCast<IR::F32>(word(offset)));
     } else {
-        inst.ReplaceUsesWith(ir.GetAttribute(new_attribute));
+        inst.ReplaceUsesWith(word(offset));
     }
 }
 
@@ -998,8 +1103,7 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
     case IR::Opcode::SMax32:
         return FoldSMax32(block, inst);
     case IR::Opcode::IMul32:
-        FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return a * b; });
-        return;
+        return FoldIMul32(inst);
     case IR::Opcode::ShiftRightArithmetic32:
         FoldWhenAllImmediates(inst, [](s32 a, s32 b) { return static_cast<u32>(a >> b); });
         return;
@@ -1085,7 +1189,13 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
                 throw LogicError("Undefined result in {}({}, {}, {})", IR::Opcode::BitFieldUExtract,
                                  base, shift, count);
             }
-            return (base >> shift) & ((1U << count) - 1);
+            // Shifting a 32-bit value by 32 is undefined: an empty field may start at bit 32,
+            // and a field of 32 bits needs the full mask.
+            if (count == 0) {
+                return 0U;
+            }
+            const u32 mask{count == 32 ? ~0U : (1U << count) - 1};
+            return (base >> shift) & mask;
         });
         return;
     case IR::Opcode::BitFieldSExtract:
@@ -1138,11 +1248,20 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
                                     IR::Opcode::CompositeInsertF16x4);
     case IR::Opcode::FSwizzleAdd:
         return FoldFSwizzleAdd(block, inst);
+    case IR::Opcode::GetCbufU8:
+    case IR::Opcode::GetCbufS8:
+    case IR::Opcode::GetCbufU16:
+    case IR::Opcode::GetCbufS16:
+    case IR::Opcode::GetCbufU32x2:
+        if (env.HasHLEMacroState()) FoldConstBuffer(env, block, inst);
+        break;
     case IR::Opcode::GetCbufF32:
     case IR::Opcode::GetCbufU32:
         if (env.HasHLEMacroState()) {
             FoldConstBuffer(env, block, inst);
         }
+        if (inst.GetOpcode() != IR::Opcode::GetCbufF32 &&
+            inst.GetOpcode() != IR::Opcode::GetCbufU32) break;
         if (env.IsProprietaryDriver()) {
             FoldDriverConstBuffer(env, block, inst, 1);
         }

@@ -442,6 +442,10 @@ void EmitResolutionDownFactor(EmitContext& ctx, IR::Inst& inst) {
     ctx.Add("MOV.F {}.x,scaling[0].z;", inst);
 }
 
+void EmitStorageBufferBase(EmitContext&, IR::Inst&, const IR::Value&, const IR::Value&) {
+    throw NotImplementedException("GLASM storage buffer host bases");
+}
+
 void EmitRenderArea(EmitContext& ctx, IR::Inst& inst) {
     ctx.Add("MOV.F {},render_area[0];", inst);
 }

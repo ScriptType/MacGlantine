@@ -6,6 +6,7 @@
 
 #include <bit>
 
+#include "common/nx2_frame_timeline.h"
 #include "common/assert.h"
 #include "common/bit_util.h"
 #include "common/fiber.h"
@@ -21,6 +22,7 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
+#include "video_core/nx2_perf_counters.h"
 
 namespace Kernel {
 
@@ -338,6 +340,9 @@ void KScheduler::SwitchThread(KernelCore& kernel, KThread* next_thread) {
 
     // If we're not actually switching thread, there's nothing to do.
     if (next_thread == cur_thread) {
+        if (VideoCommon::Nx2Perf::wake_stamps) [[unlikely]] {
+            next_thread->TakeWakeReadyStamp(); // EDEN_NX2_WAKE_STAMPS: no hand-off took it
+        }
         return;
     }
 
@@ -370,6 +375,26 @@ void KScheduler::SwitchThread(KernelCore& kernel, KThread* next_thread) {
     //     KProcess::Switch(cur_process, next_process);
     // }
 
+    if (Common::FrameTimeline::enabled) [[unlikely]] {
+        Common::FrameTimeline::Record(
+            Common::FrameTimeline::Ev::ThreadRun, static_cast<u64>(m_core_id),
+            next_thread == m_idle_thread ? 0 : next_thread->GetThreadId(),
+            cur_thread == nullptr || cur_thread == m_idle_thread ? 0 : cur_thread->GetThreadId());
+    }
+
+    // EDEN_NX2_WAKE_STAMPS: stamp (d) of this core's pending hand-off (ready stamps are taken at
+    // every switch to the thread, so none is left from a hand-off without an interrupt).
+    if (VideoCommon::Nx2Perf::wake_stamps) [[unlikely]] {
+        auto& wake = VideoCommon::Nx2Perf::CurrentWake();
+        const u64 ready = next_thread->TakeWakeReadyStamp();
+        if (next_thread == m_idle_thread) {
+            wake = {};
+        } else if (wake.interrupt != 0) {
+            wake.ready = ready;
+            wake.pick = VideoCommon::Nx2Perf::WakeStamp();
+        }
+    }
+
     // Set the new thread.
     SetCurrentThread(kernel, next_thread);
     m_current_thread = next_thread;
@@ -401,6 +426,9 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
     // thread.
     if (highest_priority_thread == cur_thread) {
         // If they're the same, then we can just issue a memory barrier and return.
+        if (VideoCommon::Nx2Perf::wake_stamps && cur_thread != nullptr) [[unlikely]] {
+            cur_thread->TakeWakeReadyStamp(); // EDEN_NX2_WAKE_STAMPS: no hand-off took it
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return;
     }
@@ -456,6 +484,11 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
                 // If we do, another core is interfering, and we must start again.
                 goto retry;
             }
+            // Another core is still switching away from this thread: an ISB between tries
+            // instead of hammering the flag's line that core needs to release it.
+#if defined(__aarch64__)
+            __asm__ volatile("isb" ::: "memory");
+#endif
         }
 
         // It's time to switch the thread.

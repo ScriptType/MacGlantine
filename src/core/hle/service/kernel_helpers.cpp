@@ -7,6 +7,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "common/nx2_frame_timeline.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
@@ -73,6 +74,10 @@ Kernel::KEvent* ServiceContext::CreateEvent(std::string&& name) {
     // Register the event.
     Kernel::KEvent::Register(kernel, event);
 
+    Common::FrameTimeline::NameObject(
+        reinterpret_cast<u64>(static_cast<Kernel::KSynchronizationObject*>(
+            std::addressof(event->GetReadableEvent()))),
+        name);
     {
         std::scoped_lock lk{event_names_mutex};
         event_names[event] = std::move(name);

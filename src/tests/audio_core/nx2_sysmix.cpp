@@ -1,0 +1,625 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <thread>
+#include <vector>
+#include <catch2/catch_test_macros.hpp>
+#include "audio_core/sink/null_sink.h"
+#include "common/atomic_ops.h"
+#include "common/scope_exit.h"
+#include "core/core_timing.h"
+#include "core/hle/kernel/k_readable_event.h"
+#include "core/hle/service/audio/errors.h"
+#include "core/hle/service/audio/nx2_sysmix_services.h"
+#include "core/hle/service/audio/nx2_sysmix.h"
+#include "tests/audio_core/sysmix_test_context.h"
+
+using Service::Audio::SysmixOutput;
+using SysmixTests::Context;
+using namespace Service::Audio::Nx2Mix;
+
+TEST_CASE("sysmix input accepts a ring without output timestamp storage", "[sysmix][input]") {
+    Context context;
+    SysmixOutput stream{context.system, *context.process, context.sink, 2,
+                        Context::Base, 0x2000, 2, true};
+    REQUIRE(stream.Open(2, 1, 48000, 2000, 0, 0).IsSuccess());
+}
+
+TEST_CASE("sysmix input captures silence: the host microphone is not opened", "[sysmix][input]") {
+    Context context;
+    std::array<s16, 2400> stale{};
+    stale.fill(0x1234);
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040, stale.data(), sizeof(stale)));
+    SysmixOutput stream{
+        context.system, *context.process, context.sink, 2, Context::Base, Context::Size, 2, true};
+    REQUIRE(stream.Open(2, 1, 48000, 4096, 0, 0).IsSuccess());
+    // No host capture stream was asked for.
+    REQUIRE(context.sink.last == nullptr);
+    REQUIRE(context.sink.streams.empty());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    REQUIRE(stream.GetState() == 2);
+    const auto advance = [&] {
+        context.system.CoreTiming().cpu_ticks += Common::WallClock::CPUTickFreq / 200;
+        context.system.CoreTiming().Advance();
+        stream.Pump();
+    };
+    for (int block = 0; block < 10; ++block) {
+        advance();
+    }
+    u32 write{};
+    REQUIRE(context.Memory().Read32Acquire(Context::Base + 0x1004, write));
+    REQUIRE(write >= 9 * 240);
+    REQUIRE(write <= 10 * 240);
+    std::vector<s16> captured(write);
+    REQUIRE(context.Memory().ReadBlock(Context::Base + 0x1040, captured.data(),
+                                       captured.size() * sizeof(s16)));
+    REQUIRE(std::ranges::all_of(captured, [](s16 sample) { return sample == 0; }));
+    REQUIRE(stream.GetCounters().nonzero_frames == 0);
+    REQUIRE(stream.SetEngaged(false).IsSuccess());
+    const u32 stopped = write;
+    advance();
+    REQUIRE(context.Memory().Read32Acquire(Context::Base + 0x1004, write));
+    REQUIRE(write == stopped);
+}
+
+namespace {
+void Cursor(Context& context, u32 read, u32 write) {
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x44, &read, sizeof(read)));
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1004, &write, sizeof(write)));
+}
+u32 ReadCursor(Context& context) {
+    u32 read{};
+    REQUIRE(context.Memory().Read32Acquire(Context::Base + 0x44, read));
+    return read;
+}
+void Sample(Context& context, u32 slot, f32 left, f32 right) {
+    const std::array<f32, 2> frame{left, right};
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040 + u64{slot} * 8,
+                                        frame.data(), sizeof(frame)));
+}
+}
+
+TEST_CASE("sysmix validates the exact F32 ring allocation and rejects unsupported formats", "[sysmix]") {
+    Context context;
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(3, 2, 48000, 2048, 0, 0).IsFailure());
+    REQUIRE(stream.Open(5, 1, 48000, 2048, 0, 0).IsFailure());
+    REQUIRE(stream.Open(5, 2, 44100, 2048, 0, 0).IsFailure());
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 1, 0).IsFailure());
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 1).IsFailure());
+    REQUIRE(stream.Open(5, 2, 48000, 0, 0, 0).IsFailure());
+    REQUIRE(stream.Open(5, 2, 48000, 0xffffffff, 0, 0).IsFailure());
+    REQUIRE(context.sink.last == nullptr);
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsFailure());
+    REQUIRE(context.process->GetReferenceCount() == 2);
+    REQUIRE(SysmixOutput::ValidateRegion(*context.process, Context::Base + 1,
+                                         Context::Size, 0x24).IsFailure());
+    REQUIRE(SysmixOutput::ValidateRegion(*context.process, Context::Base,
+                                         Context::Size, 4).IsFailure());
+    SysmixOutput short_stream{context.system, *context.process, context.sink, 2, Context::Base,
+                              0x5000, 0x24};
+    REQUIRE(short_stream.Open(5, 2, 48000, 2048, 0, 0).IsFailure());
+}
+
+TEST_CASE("sysmix copies the physical extra slot and wrap then publishes consumer", "[sysmix]") {
+    Context context;
+    Cursor(context, 2048, 1);
+    Sample(context, 2048, 0.5f, -0.5f);
+    Sample(context, 0, 1.0f, -1.0f);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 1);
+    REQUIRE(stream.GetCounters().accepted_frames == 2);
+    REQUIRE(stream.GetCounters().nonzero_frames == 2);
+    std::array<s16, 480> output{};
+    context.sink.last->ProcessAudioOutAndRender(output, 240);
+    REQUIRE(output[0] == 16384);
+    REQUIRE(output[1] == -16384);
+    REQUIRE(output[2] == 32767);
+    REQUIRE(output[3] == -32768);
+    REQUIRE(std::ranges::all_of(std::span{output}.subspan(4), [](s16 value) { return value == 0; }));
+    REQUIRE(context.backing[0x5048] == 0);
+    REQUIRE(context.backing[0x5fff] == 0);
+}
+
+TEST_CASE("sysmix plays the Sports Resort Q15 movie ring including wrap and gain", "[sysmix]") {
+    Context context;
+    Cursor(context, 960, 1);
+    const std::array<s16, 2> last{16384, -16384};
+    const std::array<s16, 2> first{32767, -32768};
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040 + 960 * 4,
+                                        last.data(), sizeof(last)));
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040, first.data(), sizeof(first)));
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        0x3000, 0x24};
+    REQUIRE(stream.Open(2, 2, 48000, 960, 0, 0).IsSuccess());
+    REQUIRE(stream.SetGain(0.5f, 0).IsSuccess());
+    // 958 of the 960 frames are free: the event waits for the pump to free the last two.
+    REQUIRE(stream.SetDataNotification(2, 960).IsSuccess());
+    REQUIRE_FALSE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 1);
+    REQUIRE(stream.GetCounters().accepted_frames == 2);
+    REQUIRE(stream.GetCounters().nonzero_frames == 2);
+    std::array<s16, 480> output{};
+    context.sink.last->ProcessAudioOutAndRender(output, 240);
+    REQUIRE(output[0] == 8192);
+    REQUIRE(output[1] == -8192);
+    REQUIRE(output[2] == 16383);
+    REQUIRE(output[3] == -16384);
+    REQUIRE(std::ranges::all_of(std::span{output}.subspan(4), [](s16 value) { return value == 0; }));
+    REQUIRE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+}
+
+TEST_CASE("sysmix advertises only implemented stereo and 5.1 PCM formats", "[sysmix]") {
+    for (const u32 channels : {2U, 6U}) {
+        REQUIRE(SysmixOutput::IsFormatSupported(2, channels, 48000));
+        REQUIRE(SysmixOutput::IsFormatSupported(5, channels, 48000));
+        for (const u32 format : {0U, 1U, 3U, 4U, 6U, 258U, 261U}) {
+            REQUIRE_FALSE(SysmixOutput::IsFormatSupported(format, channels, 48000));
+        }
+        REQUIRE_FALSE(SysmixOutput::IsFormatSupported(2, channels, 44100));
+    }
+    for (const u32 channels : {0U, 1U, 3U, 4U, 5U, 8U}) {
+        REQUIRE_FALSE(SysmixOutput::IsFormatSupported(2, channels, 48000));
+    }
+}
+
+TEST_CASE("sysmix plays the Orbitals 5.1 F32 ring on stereo and 5.1 hosts", "[sysmix]") {
+    for (const u32 host_channels : {2U, 6U}) {
+        Context context;
+        context.sink.host_channels = host_channels;
+        Cursor(context, 0, 2);
+        const std::array<f32, 12> frames{0.5f, -0.25f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                         0.0f, 0.0f,  0.5f, 0.0f, 0.0f, 0.0f};
+        REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040, frames.data(),
+                                            sizeof(frames)));
+        SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                            Context::Size, 0x24};
+        REQUIRE(stream.Open(5, 6, 48000, 480, 0, 0).IsSuccess());
+        REQUIRE(stream.SetEngaged(true).IsSuccess());
+        stream.Pump();
+        REQUIRE(ReadCursor(context) == 2);
+        REQUIRE(stream.GetCounters().accepted_frames == 2);
+        REQUIRE(stream.GetCounters().nonzero_frames == 2);
+        std::vector<s16> output(240 * host_channels);
+        context.sink.last->ProcessAudioOutAndRender(output, 240);
+        if (host_channels == 6) {
+            REQUIRE(output[0] == 16384);
+            REQUIRE(output[1] == -8192);
+            REQUIRE(output[6 + 2] == 16384);
+            REQUIRE(std::ranges::count(std::span{output}.first(12), s16{0}) == 9);
+        } else {
+            const auto center = static_cast<s16>(16384.0f * 0.596f);
+            REQUIRE(output[0] == 16384);
+            REQUIRE(output[1] == -8192);
+            REQUIRE(output[2] == center);
+            REQUIRE(output[3] == center);
+        }
+        REQUIRE(std::ranges::all_of(std::span{output}.subspan(2 * host_channels),
+                                    [](s16 value) { return value == 0; }));
+    }
+}
+
+TEST_CASE("sysmix mode2 event uses actual free frames even before engagement", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 600);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetDataNotification(1, 1536).IsFailure());
+    REQUIRE(stream.SetDataNotification(2, -1).IsFailure());
+    REQUIRE(stream.SetDataNotification(2, 2049).IsFailure());
+    REQUIRE(stream.SetDataNotification(2, 1536).IsSuccess());
+    REQUIRE_FALSE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 0);
+    REQUIRE_FALSE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 480);
+    REQUIRE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    REQUIRE(stream.SetEngaged(false).IsSuccess());
+    REQUIRE(stream.GetDataEvent()->Clear(context.system.Kernel()).IsSuccess());
+    stream.Pump();
+    REQUIRE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    REQUIRE(stream.SetDataNotification(0, 0).IsSuccess());
+    REQUIRE(stream.GetDataEvent()->Clear(context.system.Kernel()).IsSuccess());
+    stream.Pump();
+    REQUIRE_FALSE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+}
+
+TEST_CASE("sysmix backpressure leaves guest ownership unchanged and resumes in order", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 2048);
+    for (u32 i = 0; i < 2048; ++i) {
+        Sample(context, i, 0.25f, -0.25f);
+    }
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    // Before the host reveals its callback size, refill only the existing three-block cap.
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 720);
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 720);
+    REQUIRE(stream.GetCounters().accepted_frames == 720);
+    REQUIRE(stream.GetCounters().backpressure == 1);
+    REQUIRE(stream.GetCounters().copied_frames == 720);
+    REQUIRE(stream.GetCounters().retried_frames == 0);
+    std::array<s16, 480> output{};
+    context.sink.last->ProcessAudioOutAndRender(output, 240);
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 960);
+    REQUIRE(context.sink.last->GetQueueSize() == 3);
+}
+
+TEST_CASE("sysmix pads a short guest block with silence for the host", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 100);
+    for (u32 i = 0; i < 100; ++i) {
+        Sample(context, i, 0.25f, -0.25f);
+    }
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 100);
+    REQUIRE(stream.GetCounters().accepted_frames == 100);
+    REQUIRE(stream.GetCounters().padded_frames == 140);
+    REQUIRE(stream.GetCounters().admitted_blocks == 1);
+    std::array<s16, 480> output{};
+    context.sink.last->ProcessAudioOutAndRender(output, 240);
+    for (u32 i = 0; i < 200; ++i) {
+        REQUIRE(output[i] == (i % 2 == 0 ? 8192 : -8192));
+    }
+    REQUIRE(std::ranges::all_of(std::span{output}.subspan(200),
+                                [](s16 value) { return value == 0; }));
+}
+
+TEST_CASE("sysmix waits for a whole block while the host still has audio queued", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 340);
+    for (u32 i = 0; i < 340; ++i) {
+        Sample(context, i, 0.25f, -0.25f);
+    }
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 240);
+    REQUIRE(context.sink.last->GetQueueSize() == 1);
+
+    // The host starts that block and plays 100 of its frames: nothing is queued any more, but
+    // 140 frames are still to play.
+    std::array<s16, 960> output{};
+    context.sink.last->ProcessAudioOutAndRender(std::span{output}.first(200), 100);
+    REQUIRE(context.sink.last->GetQueueSize() == 0);
+    REQUIRE(context.sink.last->HasPendingAudio());
+
+    // 100 frames are left in the ring: no zero-padded block while the host has audio to play.
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 240);
+    REQUIRE(stream.GetCounters().deferred == 1);
+    REQUIRE(stream.GetCounters().admitted_blocks == 1);
+
+    // The guest tops the ring up: the next block plays straight on, with no silence between.
+    Cursor(context, 240, 480);
+    for (u32 i = 340; i < 480; ++i) {
+        Sample(context, i, 0.25f, -0.25f);
+    }
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 480);
+    REQUIRE(stream.GetCounters().accepted_frames == 480);
+    context.sink.last->ProcessAudioOutAndRender(std::span{output}.subspan(200), 380);
+    REQUIRE(std::ranges::all_of(output, [](s16 value) { return value == 8192 || value == -8192; }));
+    REQUIRE_FALSE(context.sink.last->HasPendingAudio());
+
+    // Once the host has drained, a short block is a real underrun and is sent padded, so a guest
+    // waiting on more free space than those frames leave (threshold 2040) is woken.
+    REQUIRE(context.sink.last->GetQueueSize() == 0);
+    Cursor(context, 480, 500);
+    REQUIRE(stream.SetDataNotification(2, 2040).IsSuccess());
+    REQUIRE_FALSE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    stream.Pump();
+    REQUIRE(ReadCursor(context) == 500);
+    REQUIRE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    REQUIRE(stream.GetCounters().accepted_frames == 500);
+    REQUIRE(stream.GetCounters().deferred == 1);
+}
+
+TEST_CASE("sysmix detects unmapped cursor publication even though exclusive store reports success", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 240);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    context.sink.last->on_admit = [&] { context.Unmap(Context::Base); };
+    stream.Pump();
+    REQUIRE(context.Memory().WriteExclusive32(Context::Base + 0x44, 240, 0));
+    u32 read{};
+    REQUIRE_FALSE(context.Memory().Read32Acquire(Context::Base + 0x44, read));
+    REQUIRE(stream.GetCounters().accepted_frames == 0);
+    REQUIRE(stream.GetCounters().faults == 1);
+    REQUIRE(stream.GetCounters().admitted_blocks == 1);
+    REQUIRE(stream.GetState() == 0);
+    std::array<s16, 480> output{};
+    output.fill(99);
+    context.sink.last->ProcessAudioOutAndRender(output, 240);
+    REQUIRE(std::ranges::all_of(output, [](s16 value) { return value == 0; }));
+    stream.Pump();
+    REQUIRE(stream.GetCounters().faults == 1);
+}
+
+TEST_CASE("sysmix rejects unmapped payload and tampered cursors without admission", "[sysmix]") {
+    Context context;
+    Cursor(context, 2048, 1);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    SECTION("missing payload page") {
+        context.Unmap(Context::Base + 0x5000);
+    }
+    SECTION("producer outside physical modulus") {
+        Cursor(context, 2048, 2049);
+    }
+    SECTION("consumer changed by guest") {
+        Cursor(context, 0, 1);
+    }
+    stream.Pump();
+    REQUIRE(stream.GetCounters().faults == 1);
+    REQUIRE(stream.GetCounters().accepted_frames == 0);
+    REQUIRE(context.sink.last->GetQueueSize() == 0);
+}
+
+TEST_CASE("sysmix close releases host stream and allows reopening without stale samples", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 1);
+    Sample(context, 0, 0.5f, 0.5f);
+    {
+        SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                            Context::Size, 0x24};
+        REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+        REQUIRE(stream.SetEngaged(true).IsSuccess());
+        stream.Pump();
+        REQUIRE(stream.SetEngaged(false).IsSuccess());
+        REQUIRE(context.sink.last->GetQueueSize() == 1);
+        stream.Close();
+        REQUIRE(context.sink.last == nullptr);
+        const auto ticks = stream.GetCounters().ticks;
+        stream.Pump();
+        REQUIRE(stream.GetCounters().ticks == ticks);
+        Cursor(context, 0, 0);
+        REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+        REQUIRE(context.sink.last->GetQueueSize() == 0);
+    }
+    REQUIRE(context.sink.closed == 2);
+    REQUIRE(context.process->GetReferenceCount() == 1);
+}
+
+TEST_CASE("sysmix requires initialized and successfully started host output", "[sysmix]") {
+    Context context;
+    context.sink.ready = false;
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsFailure());
+    REQUIRE(context.sink.last == nullptr);
+    context.sink.ready = true;
+    context.sink.fail_start = true;
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsFailure());
+    stream.Pump();
+    REQUIRE(stream.GetCounters().admitted_blocks == 0);
+}
+
+TEST_CASE("sysmix conversion handles gain clipping and nonfinite values", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 2);
+    Sample(context, 0, 2.0f, -2.0f);
+    Sample(context, 1, std::numeric_limits<f32>::quiet_NaN(),
+           std::numeric_limits<f32>::infinity());
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetGain(0.25f, 1).IsFailure());
+    REQUIRE(stream.SetGain(0.25f, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    stream.Pump();
+    std::array<s16, 480> output{};
+    context.sink.last->ProcessAudioOutAndRender(output, 240);
+    REQUIRE(output[0] == 16384);
+    REQUIRE(output[1] == -16384);
+    REQUIRE(output[2] == 0);
+    REQUIRE(output[3] == 0);
+}
+
+TEST_CASE("sysmix child lifetime retains registry after user session closes", "[sysmix]") {
+    Context context;
+    using namespace Service::Audio;
+    auto registry = std::make_shared<Nx2SysmixStreams>(context.system);
+    std::weak_ptr<Nx2SysmixStreams> weak = registry;
+    auto output = std::make_shared<SysmixOutput>(context.system, *context.process, context.sink,
+                                                1, Context::Base, Context::Size, 0x24);
+    registry->streams.emplace(1, output);
+    auto child = std::make_shared<INx2SysmixStreamSession>(context.system, registry, output, 1);
+    auto user = std::make_shared<INx2SysmixUserSession>(context.system, registry, &*context.process);
+    registry.reset();
+    user.reset();
+    REQUIRE_FALSE(weak.expired());
+    REQUIRE(output->Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(weak.lock()->SetEngaged(1, true, nullptr).IsFailure());
+    REQUIRE(weak.lock()->SetEngaged(1, true, &*context.process).IsSuccess());
+    context.system.CoreTiming().cpu_ticks += Common::WallClock::CPUTickFreq / 200;
+    context.system.CoreTiming().Advance();
+    REQUIRE(output->GetCounters().admitted_blocks == 1);
+    // Drain the silent block, so the empty ring underruns again instead of waiting on the host.
+    std::array<s16, 480> drained{};
+    context.sink.last->ProcessAudioOutAndRender(drained, 240);
+    context.system.CoreTiming().cpu_ticks += Common::WallClock::CPUTickFreq / 10;
+    context.system.CoreTiming().Advance();
+    REQUIRE(output->GetCounters().ticks == 2);
+    REQUIRE(output->GetCounters().admitted_blocks == 2);
+    child.reset();
+    REQUIRE(weak.expired());
+    REQUIRE(output->GetState() == 0);
+    REQUIRE(context.sink.last == nullptr);
+    context.system.CoreTiming().cpu_ticks += Common::WallClock::CPUTickFreq / 200;
+    context.system.CoreTiming().Advance();
+    REQUIRE(output->GetCounters().ticks == 2);
+}
+
+TEST_CASE("sysmix does not report successful disengage after backend stop failure", "[sysmix]") {
+    Context context;
+    SysmixOutput stream{context.system, *context.process, context.sink, 1, Context::Base,
+                        Context::Size, 0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    context.sink.last->fail_stop = true;
+    REQUIRE(stream.SetEngaged(false).IsFailure());
+    REQUIRE(stream.GetState() == 0);
+    REQUIRE(stream.GetCounters().faults == 1);
+    stream.Pump();
+    REQUIRE(stream.GetCounters().admitted_blocks == 0);
+}
+
+TEST_CASE("sysmix refills host headroom across callback phase and timer jitter", "[sysmix]") {
+    for (const u32 delay : {0U, 32U, 272U}) {
+        CAPTURE(delay);
+        Context context;
+        std::vector<float> pcm(2049 * 2);
+        for (u32 slot = 0; slot < 2049; ++slot) {
+            pcm[slot * 2] = static_cast<float>(slot + 1) / 32768.0f;
+            pcm[slot * 2 + 1] = -pcm[slot * 2];
+        }
+        REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040, pcm.data(),
+                                            pcm.size() * sizeof(float)));
+        u32 cursor = 2048;
+        REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1004, &cursor, 4));
+        SysmixOutput stream{context.system, *context.process, context.sink, 1,
+                            Context::Base,  Context::Size,    0x24};
+        REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+        REQUIRE(stream.SetEngaged(true).IsSuccess());
+        auto& host = *context.sink.last;
+        host.SetSystemVolume(1.0f / Settings::Volume());
+        std::array<s16, 2048> output{};
+        // Learn the real host callback size before measuring steady-state PCM delivery.
+        host.ProcessAudioOutAndRender(output, 1024);
+        struct Event {
+            u32 frame;
+            bool pump;
+        };
+        std::vector<Event> events;
+        // In the old one-block pump, delaying deadline 4080 by just 32 frames (0.667 ms)
+        // leaves 1008 frames for the host request at 4096: exactly 16 inserted zeros.
+        // Also exercise a delay exceeding a full 5 ms producer period; the timer skips the
+        // missed deadline instead of running a second pump concurrently with the late callback.
+        for (u32 frame = 0; frame <= 6000; frame += 240) {
+            if (delay >= 240 && frame == 4320) {
+                continue;
+            }
+            events.push_back({frame + (frame == 4080 ? delay : 0U), true});
+        }
+        for (u32 frame = 1024; frame <= 5120; frame += 1024) {
+            events.push_back({frame, false});
+        }
+        std::ranges::stable_sort(events, {}, &Event::frame);
+        u32 missing{}, rendered{};
+        for (const auto event : events) {
+            if (event.pump) {
+                stream.Pump();
+                REQUIRE(context.Memory().Read32Acquire(Context::Base + 0x44, cursor));
+                cursor = (cursor + 2048) % 2049;
+                REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1004, &cursor, 4));
+            } else {
+                host.ProcessAudioOutAndRender(output, 1024);
+                for (u32 i = 0; i < 1024; ++i) {
+                    const s16 expected = static_cast<s16>(rendered++ % 2049 + 1);
+                    REQUIRE(output[i * 2] == expected);
+                    REQUIRE(output[i * 2 + 1] == -expected);
+                    missing += output[i * 2] == 0;
+                }
+            }
+        }
+        INFO("pump delay in frames=" << delay << " missing=" << missing);
+        REQUIRE(missing == 0);
+        REQUIRE(stream.GetCounters().padded_frames == 0);
+    }
+}
+
+TEST_CASE("sysmix refill budget stays bounded while the host consumes concurrently", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 2048);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1,
+                        Context::Base,  Context::Size,    0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    std::array<s16, 480> output{};
+    context.sink.last->on_admit = [&] { context.sink.last->ProcessAudioOutAndRender(output, 240); };
+    stream.Pump();
+    REQUIRE(stream.GetCounters().admitted_blocks == 3);
+    REQUIRE(ReadCursor(context) == 720);
+    REQUIRE(context.sink.last->GetQueueSize() == 0);
+    REQUIRE(stream.GetCounters().padded_frames == 0);
+}
+
+TEST_CASE("sysmix null output preserves PCM cadence and notification timing", "[sysmix]") {
+    Context context;
+    AudioCore::Sink::NullSink sink{"auto"};
+    Cursor(context, 0, 1440);
+    std::vector<float> pcm(1440 * 2, 0.25f);
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040, pcm.data(),
+                                        pcm.size() * sizeof(float)));
+    SysmixOutput stream{context.system, *context.process, sink, 1,
+                        Context::Base,  Context::Size,    0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetDataNotification(2, 1100).IsSuccess());
+    REQUIRE_FALSE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()));
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    for (u32 tick = 1; tick <= 6; ++tick) {
+        CAPTURE(tick);
+        stream.Pump();
+        REQUIRE(ReadCursor(context) == tick * 240);
+        REQUIRE(stream.GetCounters().accepted_frames == tick * 240);
+        REQUIRE(stream.GetCounters().nonzero_frames == tick * 240);
+        REQUIRE(stream.GetCounters().admitted_blocks == tick);
+        REQUIRE(stream.GetCounters().padded_frames == 0);
+        // Initial free space is 608 frames. The 1100-frame threshold must first be reached
+        // after three 5 ms ticks, just as when the original pump admitted one block per tick.
+        REQUIRE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()) == (tick >= 3));
+        REQUIRE(stream.GetDataEvent()->Clear(context.system.Kernel()).IsSuccess());
+    }
+}
+
+TEST_CASE("sysmix null output drains a 5.1 ring one block per pump", "[sysmix]") {
+    Context context;
+    AudioCore::Sink::NullSink sink{"auto"};
+    Cursor(context, 0, 480);
+    std::vector<float> pcm(480 * 6, 0.25f);
+    REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1040, pcm.data(),
+                                        pcm.size() * sizeof(float)));
+    SysmixOutput stream{context.system, *context.process, sink, 1,
+                        Context::Base,  Context::Size,    0x24};
+    REQUIRE(stream.Open(5, 6, 48000, 480, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    for (u32 tick = 1; tick <= 2; ++tick) {
+        CAPTURE(tick);
+        stream.Pump();
+        REQUIRE(ReadCursor(context) == tick * 240);
+        REQUIRE(stream.GetCounters().admitted_blocks == tick);
+        REQUIRE(stream.GetCounters().nonzero_frames == tick * 240);
+    }
+}

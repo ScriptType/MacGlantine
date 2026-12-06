@@ -132,6 +132,8 @@ add_library(core STATIC
     file_sys/program_metadata.h
     file_sys/registered_cache.cpp
     file_sys/registered_cache.h
+    file_sys/nup_container.cpp
+    file_sys/nup_container.h
     file_sys/romfs.cpp
     file_sys/romfs.h
     file_sys/romfs_factory.cpp
@@ -277,6 +279,8 @@ add_library(core STATIC
     hle/kernel/k_memory_manager.h
     hle/kernel/k_memory_region.h
     hle/kernel/k_memory_region_type.h
+    hle/kernel/k_nx2_test.h
+    hle/kernel/k_nx2_wait_spin.h
     hle/kernel/k_object_name.cpp
     hle/kernel/k_object_name.h
     hle/kernel/k_page_bitmap.h
@@ -527,7 +531,14 @@ add_library(core STATIC
     hle/service/audio/audio_out.h
     hle/service/audio/audio_renderer_manager.cpp
     hle/service/audio/audio_renderer_manager.h
+    hle/service/audio/nx2_audio_device_manager.h
+    hle/service/audio/hardware_audio_codec.cpp
+    hle/service/audio/hardware_audio_codec.h
+    hle/service/audio/hardware_audio_codec_protocol.h
     hle/service/audio/nx2_audio_user_client.h
+    hle/service/audio/nx2_sysmix.cpp
+    hle/service/audio/nx2_sysmix.h
+    hle/service/audio/nx2_sysmix_services.h
     hle/service/audio/audio_renderer.cpp
     hle/service/audio/audio_renderer.h
     hle/service/audio/audio.cpp
@@ -564,8 +575,6 @@ add_library(core STATIC
     hle/service/bcat/news/msgpack.h
     hle/service/bcat/news/news_data_service.cpp
     hle/service/bcat/news/news_data_service.h
-    hle/service/bcat/news/builtin_news.cpp
-    hle/service/bcat/news/builtin_news.h
     hle/service/bcat/news/news_storage.cpp
     hle/service/bcat/news/news_storage.h
     hle/service/bcat/news/news_database_service.cpp
@@ -789,6 +798,7 @@ add_library(core STATIC
     hle/service/nfp/nfp_result.h
     hle/service/nfp/nfp_types.h
     hle/service/ngc/ngc.cpp
+    hle/service/ngc/guest_hid.h
     hle/service/ngc/ngc.h
     hle/service/nifm/nifm.cpp
     hle/service/nifm/nifm.h
@@ -824,6 +834,8 @@ add_library(core STATIC
     hle/service/ns/ns.h
     hle/service/ns/ns_results.h
     hle/service/ns/ns_types.h
+    hle/service/ns/font_merge.cpp
+    hle/service/ns/font_merge.h
     hle/service/ns/platform_service_manager.cpp
     hle/service/ns/platform_service_manager.h
     hle/service/ns/query_service.cpp
@@ -1039,6 +1051,11 @@ add_library(core STATIC
     hle/service/nx2_streamplay.h
     hle/service/nx2_stub_interface.h
     hle/service/nx2_gsv.h
+    hle/service/nx2_image_layout.h
+    hle/service/nx2_movie_clock.h
+    hle/service/nx2_video_input_queue.h
+    hle/service/nx2_video_ready.h
+    hle/service/nx2_present_queue.h
     hle/service/nx2_sparse_region.h
     hle/service/services.cpp
     hle/service/services.h
@@ -1156,6 +1173,8 @@ add_library(core STATIC
     loader/nso.h
     loader/nsp.cpp
     loader/nsp.h
+    loader/nup.cpp
+    loader/nup.h
     loader/xci.cpp
     loader/xci.h
     memory.cpp
@@ -1234,9 +1253,11 @@ target_link_libraries(core PRIVATE
 
 target_link_libraries(core PUBLIC httplib::httplib zstd::zstd)
 
-if (ENABLE_WEB_SERVICE)
-    target_compile_definitions(core PUBLIC ENABLE_WEB_SERVICE)
-    target_link_libraries(core PUBLIC web_service)
+if (HAS_NCE OR (APPLE AND ARCHITECTURE_arm64))
+    target_sources(core PRIVATE
+        arm/nce/interpreter_visitor.cpp
+        arm/nce/interpreter_visitor.h
+        arm/nce/visitor_base.h)
 endif()
 
 if (HAS_NCE)
@@ -1250,12 +1271,24 @@ if (HAS_NCE)
         arm/nce/arm_nce.s
         arm/nce/guest_context.h
         arm/nce/instructions.h
-        arm/nce/interpreter_visitor.cpp
-        arm/nce/interpreter_visitor.h
         arm/nce/patcher.cpp
-        arm/nce/patcher.h
-        arm/nce/visitor_base.h)
+        arm/nce/patcher.h)
     target_link_libraries(core PRIVATE merry::oaknut)
+endif()
+
+# Native execution of application code on Apple silicon (Hypervisor.framework; Dynarmic fallback).
+if (APPLE AND ARCHITECTURE_arm64)
+    target_sources(core PRIVATE
+        arm/hypervisor/arm_hypervisor.cpp
+        arm/hypervisor/arm_hypervisor.h
+        arm/hypervisor/hv_gprof.cpp
+        arm/hypervisor/hv_gprof.h
+        arm/hypervisor/hv_store_batch.cpp
+        arm/hypervisor/hv_store_batch.h
+        arm/hypervisor/hv_vm.cpp
+        arm/hypervisor/hv_vm.h)
+    target_compile_definitions(core PRIVATE HAS_HYPERVISOR)
+    target_link_libraries(core PRIVATE "-framework Hypervisor")
 endif()
 
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64)

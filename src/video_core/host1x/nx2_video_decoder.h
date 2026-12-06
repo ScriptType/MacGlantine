@@ -24,6 +24,10 @@ struct Nx2VideoConfiguration {
 
 std::optional<Nx2VideoConfiguration> ParseNx2VideoConfiguration(std::span<const u8> configuration);
 
+/// Whether a compressed frame starts like H.264: an Annex-B start code or a length prefix before
+/// a valid NAL header, or an avcC configuration record.
+bool IsH264Stream(std::span<const u8> data);
+
 /// A picture decoded by Nx2VideoDecoder, in display order.
 struct Nx2Picture {
     u32 width{};

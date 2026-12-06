@@ -108,9 +108,13 @@ public:
     /// over the global configuration directory (in other words, portable directories
     /// take priority over the global ones, always)
     /// On Android, the behaviour is to look for the current directory only.
+    /// macOS: always the app's standard folders under the home directory ($HOME), with no
+    /// portable directory: ~/Library/Application Support/Glantine (data, config in config/),
+    /// ~/Library/Caches/Glantine and ~/Library/Logs/Glantine.
     void Reinitialize(fs::path eden_path = {}) {
         fs::path eden_path_cache;
         fs::path eden_path_config;
+        fs::path eden_path_log;
 #ifdef _WIN32
         // User directory takes priority over global %AppData% directory
         eden_path = GetExeDirectory() / PORTABLE_DIR;
@@ -132,6 +136,13 @@ public:
         eden_path_cache = eden_path / CACHE_DIR;
         eden_path_config = eden_path / CONFIG_DIR;
 #else
+#ifdef __APPLE__
+        const fs::path library = GetHomeDirectory() / "Library";
+        eden_path = library / "Application Support" / EDEN_DIR;
+        eden_path_cache = library / "Caches" / EDEN_DIR;
+        eden_path_config = eden_path / CONFIG_DIR;
+        eden_path_log = library / "Logs" / EDEN_DIR;
+#else
         eden_path = GetCurrentDir() / PORTABLE_DIR;
         if (!Exists(eden_path) || !IsDir(eden_path)) {
             eden_path = GetDataDirectory("XDG_DATA_HOME") / EDEN_DIR;
@@ -141,6 +152,7 @@ public:
             eden_path_cache = eden_path / CACHE_DIR;
             eden_path_config = eden_path / CONFIG_DIR;
         }
+#endif
 #define LEGACY_PATH(titleName, upperName) GenerateLegacyPath(EmuPath::titleName##Dir, GetDataDirectory("XDG_DATA_HOME") / upperName##_DIR); \
         GenerateLegacyPath(EmuPath::titleName##ConfigDir, GetDataDirectory("XDG_CONFIG_HOME") / upperName##_DIR); \
         GenerateLegacyPath(EmuPath::titleName##CacheDir, GetDataDirectory("XDG_CACHE_HOME") / upperName##_DIR);
@@ -157,7 +169,8 @@ public:
         GenerateEdenPath(EdenPath::DumpDir, eden_path / DUMP_DIR);
         GenerateEdenPath(EdenPath::KeysDir, eden_path / KEYS_DIR);
         GenerateEdenPath(EdenPath::LoadDir, eden_path / LOAD_DIR);
-        GenerateEdenPath(EdenPath::LogDir, eden_path / LOG_DIR);
+        GenerateEdenPath(EdenPath::LogDir,
+                         eden_path_log.empty() ? eden_path / LOG_DIR : eden_path_log);
         GenerateEdenPath(EdenPath::LosslessDir, eden_path / LOSSLESS_DIR);
         GenerateEdenPath(EdenPath::NANDDir, eden_path / NAND_DIR);
         GenerateEdenPath(EdenPath::PlayTimeDir, eden_path / PLAY_TIME_DIR);

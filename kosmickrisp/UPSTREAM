@@ -1,0 +1,10 @@
+# The Mesa release this driver is built on, and the static LLVM 15 its AIR emitter links.
+# KEY=VALUE, read by build.sh, build-llvm15.sh, check-overlay.sh and bump.sh (not sourced).
+MESA_REPO=https://gitlab.freedesktop.org/mesa/mesa.git
+MESA_SHA=f47b7a31bf99b07d1cc64ec60afa62f8a939f951
+MESA_TARBALL_URL=https://gitlab.freedesktop.org/mesa/mesa/-/archive/@SHA@/mesa-@SHA@.tar.gz
+MESA_TARBALL_SHA256=f82a81754166be340484aceb2cd5ae4719ad3cd91d4d1cafcd2fa137bf756b11
+LLVM15_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/llvm-15.0.7.src.tar.xz
+LLVM15_SHA256=4ad8b2cc8003c86d0078d15d987d84e3a739f24aae9033865c027abae93ee7a4
+LLVM15_CMAKE_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/cmake-15.0.7.src.tar.xz
+LLVM15_CMAKE_SHA256=8986f29b634fdaa9862eedda78513969fe9788301c9f2d938f4c10a3e7a3e7ea

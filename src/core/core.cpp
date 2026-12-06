@@ -4,11 +4,19 @@
 #include <array>
 #include <cstdlib>
 #include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <iterator>
 #include <memory>
+#include <thread>
 #include <utility>
 
+#include <fmt/format.h>
+
 #include "game_settings.h"
+#include "common/cityhash.h"
 #include "common/cpu_features.h"
+#include "common/display_clock.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
 #include "common/logging.h"
@@ -24,12 +32,16 @@
 #include "core/cpu_manager.h"
 #include "core/debugger/debugger.h"
 #include "core/device_memory.h"
+#include "core/file_sys/card_image.h"
+#include "core/file_sys/content_archive.h"
 #include "core/file_sys/fs_filesystem.h"
+#include "core/file_sys/nup_container.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/savedata_factory.h"
+#include "core/file_sys/submission_package.h"
 #include "core/file_sys/vfs/vfs_concat.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/gpu_dirty_memory_manager.h"
@@ -45,6 +57,8 @@
 #include "core/hle/service/am/process_creation.h"
 #include "core/hle/service/apm/apm_controller.h"
 #include "core/hle/service/filesystem/filesystem.h"
+#include "core/hle/service/filesystem/romfs_controller.h"
+#include "core/hle/service/filesystem/save_data_controller.h"
 #include "core/hle/service/glue/glue_manager.h"
 #include "core/hle/service/glue/time/static.h"
 #include "core/hle/service/psc/time/static.h"
@@ -65,13 +79,35 @@
 #include "core/tools/renderdoc.h"
 #include "hid_core/hid_core.h"
 #include "network/network.h"
+#ifdef HAS_HYPERVISOR
+#include "core/arm/hypervisor/hv_vm.h"
+#endif
 #include "video_core/host1x/host1x.h"
+#include "video_core/draw_prep.h"
+#include "video_core/nx2.h"
+#include "video_core/nx2_direct.h"
+#include "video_core/nx2_env.h"
 #include "video_core/renderer_base.h"
+#include "video_core/shader_precache/shader_precache.h"
 #include "video_core/video_core.h"
 
 namespace Core {
 
 std::atomic<u64> g_nx2_present_count{};
+std::atomic<u64> g_nx2_skipped_draws{};
+std::atomic<bool> g_nx2_trace_draw{};
+std::atomic<bool> g_nx2_trace_active{};
+std::atomic<u64> g_nx2_current_cs_hash{};
+std::array<std::atomic<u64>, 8> g_nx2_watch_va{};
+std::array<std::atomic<u64>, 8> g_nx2_watch_va_size{};
+std::atomic<bool> g_nx2_cs_readback_on{};
+std::array<std::atomic<u64>, 8> g_nx2_cs_rb_va{};
+std::array<std::atomic<u64>, 8> g_nx2_cs_rb_size{};
+std::array<std::atomic<u64>, 8> g_nx2_cs_rb_written{};
+std::atomic<u32> g_nx2_cs_rb_count{};
+std::atomic<u64> g_nx2_cond_evals{};
+std::atomic<u64> g_nx2_cond_false{};
+std::atomic<u64> g_nx2_cond_dropped_draws{};
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
                                          const std::string& path) {
@@ -112,23 +148,78 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
     return vfs->OpenFile(path, FileSys::OpenMode::Read);
 }
 
-namespace {
-
-// Switch 2 titles boot as a loose ExeFS, with main.npdm next to main.
-bool IsSwitch2Program(const FileSys::VirtualFile& file) {
-    const auto dir = file != nullptr ? file->GetContainingDirectory() : nullptr;
-    const auto npdm = dir != nullptr ? dir->GetFile("main.npdm") : nullptr;
+// Detects the platform before the kernel memory layout and the guest clock are chosen.
+bool IsSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
+                      std::size_t program_index) {
     FileSys::ProgramMetadata metadata;
-    return npdm != nullptr && metadata.Load(npdm) == Loader::ResultStatus::Success &&
-           metadata.IsSwitch2();
+    if (FileSys::NupContainer::IsNupFile(file)) {
+        FileSys::NupContainer nup{file};
+        if (nup.GetStatus() != Loader::ResultStatus::Success) {
+            return false;
+        }
+        // The executable the NUP loader boots: the newest update's when it has one, else the
+        // base's (a base packed without an executable has no ExeFS).
+        std::optional<std::size_t> program;
+        if (const auto update = nup.FindBestUpdatePackage();
+            update && nup.GetExeFSDir(*update) != nullptr) {
+            program = update;
+        } else if (const auto base = nup.FindBasePackage();
+                   base && nup.GetExeFSDir(*base) != nullptr) {
+            program = base;
+        }
+        const auto exefs = program ? nup.GetExeFSDir(*program) : nullptr;
+        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
+        return npdm != nullptr && metadata.Load(npdm) == Loader::ResultStatus::Success &&
+               metadata.IsSwitch2();
+    }
+    const auto has_switch2_npdm = [&metadata](const FileSys::VirtualDir& exefs) {
+        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
+        return npdm != nullptr && metadata.Load(npdm) == Loader::ResultStatus::Success &&
+               metadata.IsSwitch2();
+    };
+    // By the name: identifying the file would read a whole NSP or XCI once more than the two
+    // times it is read here and by its loader.
+    const auto type = file != nullptr ? Loader::GuessFromFilename(file->GetName())
+                                      : Loader::FileType::Unknown;
+    if (type == Loader::FileType::XCI || type == Loader::FileType::XCZ) {
+        const FileSys::XCI xci{file, program_id, program_index};
+        if (xci.GetStatus() == Loader::ResultStatus::Success) {
+            const auto partition = xci.GetSecurePartitionNSP();
+            const auto program = partition != nullptr
+                                     ? partition->GetNCA(xci.GetProgramTitleID(),
+                                                         FileSys::ContentRecordType::Program)
+                                     : nullptr;
+            return has_switch2_npdm(program != nullptr ? program->GetExeFS() : nullptr);
+        }
+        if (type == Loader::FileType::XCI) {
+            return false;
+        }
+        // An .xcz can be PFS0-shaped: read it as an NSP below.
+    }
+    if (type == Loader::FileType::NSP || type == Loader::FileType::NSZ ||
+        type == Loader::FileType::XCZ) {
+        const FileSys::NSP nsp{file, program_id, program_index};
+        if (nsp.GetStatus() != Loader::ResultStatus::Success) {
+            return false;
+        }
+        auto exefs = nsp.GetExeFS();
+        if (!nsp.IsExtractedType()) {
+            const auto program =
+                nsp.GetNCA(nsp.GetProgramTitleID(), FileSys::ContentRecordType::Program);
+            exefs = program != nullptr ? program->GetExeFS() : nullptr;
+        }
+        return has_switch2_npdm(exefs);
+    }
+    // Switch 2 titles boot as a loose ExeFS, with main.npdm next to main.
+    return has_switch2_npdm(file != nullptr ? file->GetContainingDirectory() : nullptr);
 }
-
-} // namespace
 
 struct System::Impl {
     explicit Impl(System& system)
         : kernel{system}, fs_controller{system}, hid_core{kernel}, cpu_manager{system},
-          reporter{system}, applet_manager{system}, frontend_applets{system}, profile_manager{} {}
+          reporter{system},
+          applet_manager{std::make_unique<Service::AM::AppletManager>(system)},
+          frontend_applets{system}, profile_manager{} {}
 
     u64 program_id;
 
@@ -183,15 +274,28 @@ struct System::Impl {
         if (!system.IsPoweredOn()) {
             return;
         }
+        // One writer of the clock contexts: the UI's apply and glue's replay can meet at startup.
+        std::scoped_lock refresh_lock{time_refresh_mutex};
 
+        // The settings and time services start on the emulated cores, which only run once the
+        // game has finished loading (shaders included). Waiting for them here froze the calling
+        // (UI) thread for the whole loading screen when settings were applied during it. If they
+        // are not up yet, the refresh is replayed when time:a registers (ReplayTimeSettings):
+        // the time manager may already have read the settings from before this change.
+        time_refresh_pending = true;
+        auto& service_manager = system.ServiceManager();
         auto settings_service =
-            system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys",
-                                                                                    true);
+            service_manager.GetService<Service::Set::ISystemSettingsServer>("set:sys");
         auto static_service_a =
-            system.ServiceManager().GetService<Service::Glue::Time::StaticService>("time:a", true);
-
+            service_manager.GetService<Service::Glue::Time::StaticService>("time:a");
         auto static_service_s =
-            system.ServiceManager().GetService<Service::PSC::Time::StaticService>("time:s", true);
+            service_manager.GetService<Service::PSC::Time::StaticService>("time:s");
+        if (!settings_service || !static_service_a || !static_service_s) {
+            LOG_INFO(Core, "Time services not started yet, the time settings are applied when "
+                           "they are");
+            return;
+        }
+        time_refresh_pending = false;
 
         std::shared_ptr<Service::PSC::Time::SystemClock> user_clock;
         static_service_a->GetStandardUserSystemClock(&user_clock);
@@ -291,6 +395,37 @@ struct System::Impl {
         VideoCore::CreateGPU(gpu_core, emu_window, system);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
+        {
+            // The effective renderer mode, after the application chose its CPU backend
+            // (KProcess::InitializeInterfaces) and the GPU latched direct guest memory on it.
+            // Draw prep as it runs: PrepChannel::Wanted also needs the Vulkan renderer.
+            const bool verify = VideoCommon::GetPrepMode() == VideoCommon::PrepMode::Verify;
+            const char* const prep =
+                !VideoCommon::PrepChannel::Wanted() ? "off" : verify ? "verify" : "worker";
+            const auto backend = Common::Nx2Direct::g_cpu_backend.load();
+#ifdef HAS_HYPERVISOR
+            // The VM as it is, not just the request: attached to the application's page table?
+            const auto* application = kernel.ApplicationProcess();
+            const auto& hv = Core::Hv::Vm::Get();
+            const char* const vm_state =
+                application != nullptr && hv.IsReady() &&
+                        hv.IsAttached(application->GetPageTable().GetImpl())
+                    ? "VM attached"
+                    : "VM not attached";
+#else
+            const char* const vm_state = "not built";
+#endif
+            LOG_INFO(Core,
+                     "Renderer mode: draw prep {}, direct storage buffers {}, CPU backend {} "
+                     "(hypervisor {})",
+                     prep,
+                     VideoCommon::Nx2Direct::Enabled() ? "on" : "off",
+                     backend == Common::Nx2Direct::CpuBackend::Hypervisor ? "hypervisor"
+                     : backend == Common::Nx2Direct::CpuBackend::Unprotected
+                         ? "dynarmic/nce"
+                         : "unknown",
+                     vm_state);
+        }
 
         audio_core.emplace(system);
 
@@ -311,14 +446,21 @@ struct System::Impl {
     }
 
     SystemResultStatus Load(System& system, Frontend::EmuWindow& emu_window, const std::string& filepath, Service::AM::FrontendAppletParameters& params) {
+        if (restart_required) {
+            LOG_CRITICAL(Core, "Not loading {}: the emulator must be restarted first", filepath);
+            return SystemResultStatus::ErrorUnknown;
+        }
         if (params.launch_type == Service::AM::LaunchType::FrontendInitiated) {
             fs_controller.InitTempStorage();
         }
 
         const bool switch2_program =
             virtual_filesystem != nullptr &&
-            IsSwitch2Program(GetGameFileFromPath(virtual_filesystem, filepath));
+            IsSwitch2Program(GetGameFileFromPath(virtual_filesystem, filepath), params.program_id,
+                             params.program_index);
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
+        // The host present's cadence starts at 60 fps; a vi2 title's presents set its own.
+        Common::DisplayClock::SetGuestSwap(1, 60);
         Settings::SetAstcRecompressionOverride(std::nullopt);
 
         // Switch 2 titles size their heap from the total memory and need the 12 GiB layout. Set it
@@ -346,11 +488,17 @@ struct System::Impl {
 
         InitializeKernel(system);
 
+        // The user the frontend chose since the profiles were read is the open one.
+        profile_manager.OpenCurrentUser();
+
         if (params.applet_type == Service::AM::AppletType::Application) {
             current_application_filepath = filepath;
         }
 
         const auto file = GetGameFileFromPath(virtual_filesystem, filepath);
+
+        // The CPU backend of this session: InitializeInterfaces sets it for an application.
+        Common::Nx2Direct::g_cpu_backend.store(Common::Nx2Direct::CpuBackend::Unknown);
 
         // Create the application process
         Loader::ResultStatus load_result{};
@@ -358,13 +506,29 @@ struct System::Impl {
         auto process = Service::AM::CreateApplicationProcess(control, app_loader, load_result, system, file, params.program_id, params.program_index);
         if (load_result != Loader::ResultStatus::Success) {
             LOG_CRITICAL(Core, "Failed to load ROM (Error {})!", load_result);
+            // Its destructor finalizes the KProcess through the kernel: free it before the kernel
+            // shuts down, as a normal stop does.
+            process.reset();
             ShutdownMainProcess();
             return SystemResultStatus(u32(SystemResultStatus::ErrorLoader) + u32(load_result));
         }
 
         if (!app_loader) {
             LOG_CRITICAL(Core, "Failed to obtain loader for {}!", filepath);
+            // The kernel is already initialized. Left running, it is destroyed with the System
+            // after main() returns, when device memory is already gone, and exit crashes.
+            process.reset();
+            ShutdownMainProcess();
             return SystemResultStatus::ErrorGetLoader;
+        }
+
+        // A boot program that is not an application (QLaunch or another applet started from the
+        // firmware) chooses no application backend: an unprotected session, decided before the
+        // GPU exists. If it is the emulator process's first session, direct guest memory stays
+        // off (legacy buffers) until a restart (VideoCommon::Nx2Direct decides once).
+        if (Common::Nx2Direct::g_cpu_backend.load() == Common::Nx2Direct::CpuBackend::Unknown) {
+            Common::Nx2Direct::g_cpu_backend.store(Common::Nx2Direct::CpuBackend::Unprotected);
+            LOG_INFO(Core, "Boot program is not an application: no hypervisor CPU backend");
         }
 
         if (app_loader->ReadProgramId(params.program_id) != Loader::ResultStatus::Success) {
@@ -380,6 +544,15 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        // The GPU threads' hot waits, before the GPU is set up below. The frontend applied the
+        // per-game config before Load (MainWindow::BootGame).
+        VideoCommon::Nx2Perf::ResolveHotWaits(Settings::values.gpu_hot_waits.GetValue());
+#ifdef __APPLE__
+        // KosmicKrisp keeps its PSO archives per namespace: each game loads and budgets only its
+        // own. Set before the GPU (and the Vulkan device) is created below; overwritten when the
+        // frontend loads another game in the same process.
+        setenv("MESA_KK_PSO_NAMESPACE", fmt::format("{:016X}", params.program_id).c_str(), 1);
+#endif
 
         // Track launch time for frontend launches
         LaunchTimestampCache::SaveLaunchTimestamp(params.program_id);
@@ -387,10 +560,18 @@ struct System::Impl {
         // Make the process created be the application
         kernel.SetApplicationProcess(process->GetHandle());
 
+        // The title's game files for the shader precache (its RomFS as the game opens it,
+        // update and mods included), opened only if the precache is switched on.
+        VideoCommon::ShaderPrecache::SetGameFiles(
+            [this, process_id = process->GetProcessId()] {
+                return OpenPrecacheGameFiles(process_id);
+            });
+
         // Set up the rest of the system.
         SystemResultStatus init_result{SetupForApplicationProcess(system, emu_window)};
         if (init_result != SystemResultStatus::Success) {
             LOG_CRITICAL(Core, "Failed to initialize system (Error {})!", int(init_result));
+            process.reset();
             ShutdownMainProcess();
             return init_result;
         }
@@ -404,7 +585,7 @@ struct System::Impl {
 
         // Register with applet manager
         // All threads are started, begin main process execution, now that we're in the clear
-        applet_manager.CreateAndInsertByFrontendAppletParameters(std::move(process), params);
+        applet_manager->CreateAndInsertByFrontendAppletParameters(std::move(process), params);
 
         if (Settings::values.gamecard_inserted) {
             if (Settings::values.gamecard_current_game) {
@@ -439,12 +620,74 @@ struct System::Impl {
         return SystemResultStatus::Success;
     }
 
+    /// The precache's view of a process's game files. `mods` changes when a mod folder of the
+    /// title gains, loses or changes a file (path, size, write time) or an add-on is switched
+    /// off or on, so a mod swap of the same RomFS size builds again.
+    VideoCommon::ShaderPrecache::GameFiles OpenPrecacheGameFiles(u64 process_id) {
+        VideoCommon::ShaderPrecache::GameFiles files;
+        std::shared_ptr<Service::FileSystem::SaveDataController> save_data;
+        std::shared_ptr<Service::FileSystem::RomFsController> romfs;
+        if (fs_controller.OpenProcess(&files.program_id, &save_data, &romfs, process_id)
+                .IsError() ||
+            !romfs) {
+            return {};
+        }
+        files.romfs = romfs->OpenRomFSCurrentProcess();
+        std::string identity;
+        const auto add_dir = [&identity](auto&& self, const FileSys::VirtualDir& dir,
+                                         const std::string& prefix) -> void {
+            if (!dir) {
+                return;
+            }
+            for (const auto& file : dir->GetFiles()) {
+                std::error_code ec;
+                const auto written = std::filesystem::last_write_time(
+                    std::filesystem::path{file->GetFullPath()}, ec);
+                fmt::format_to(std::back_inserter(identity), "{}{}:{}:{};", prefix,
+                               file->GetName(), file->GetSize(),
+                               ec ? 0 : written.time_since_epoch().count());
+            }
+            for (const auto& sub : dir->GetSubdirectories()) {
+                self(self, sub, prefix + sub->GetName() + '/');
+            }
+        };
+        add_dir(add_dir, fs_controller.GetModificationLoadRoot(files.program_id), "load/");
+        add_dir(add_dir, fs_controller.GetSDMCModificationLoadRoot(files.program_id), "sdmc/");
+        if (const auto it = Settings::values.disabled_addons.find(files.program_id);
+            it != Settings::values.disabled_addons.end()) {
+            for (const auto& name : it->second) {
+                identity += "off:" + name + ';';
+            }
+        }
+        files.mods = Common::CityHash64(identity.data(), identity.size());
+        return files;
+    }
+
     void ShutdownMainProcess() {
+        // A stop just as the guest started (a stop during loading ends the load and releases the
+        // cores): AM's start runs on a guest core and holds the applet manager's lock while it
+        // sets up its window system. Ended there, the lock stays held and the window system
+        // dangles. Its start takes milliseconds; it gets up to 5 s.
+        if (cpu_manager.GuestReleased()) {
+            int waited = 0;
+            for (; waited < 500 && !applet_manager->Started(); ++waited) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            }
+            if (waited != 0) {
+                LOG_INFO(Core, "Shutdown waited {} ms for AM's start", waited * 10);
+            }
+        }
         SetShuttingDown(true);
+        VideoCommon::ShaderPrecache::SetGameFiles({});
         Common::ADPF::Shutdown();
 
         // Reset per-game flags
         Settings::values.use_squashed_iterated_blend = false;
+
+        // The cheat VM runs on the timer thread, which keeps running through the teardown, and
+        // reads keys through the service manager and memory through the process, both freed
+        // below.
+        cheat_engine.reset();
 
         is_powered_on = false;
         exit_locked = false;
@@ -458,18 +701,57 @@ struct System::Impl {
         kernel.SuspendEmulation(true);
         kernel.CloseServices();
         kernel.ShutdownCores();
+        // Join the guest core threads: ShutdownCores only makes each core's shutdown thread
+        // runnable, and service processes (psc, glue, sm, ... on RunOnGuestCoreProcess) are not
+        // in the process list it terminates, so a service startup could still run on a core.
+        // Each core thread returns once its shutdown thread ran; a thread still waiting at the
+        // GPU start barrier ends on the stop request. Joined while every subsystem still exists,
+        // so whatever a core waits for (the GPU, audio, fs) can still answer.
+        cpu_manager.Shutdown();
+        // And the host service startups (audio, FS, ldn, nvservices, bsdsocket, vi): each
+        // returns now that its loop stopped or its server is refused, or parks if it waits for a
+        // service that will never register.
+        kernel.WaitHostServiceStartups();
+        // And the exit worker: a finished thread's last Close (KThread::FinishTermination) may
+        // still run. A task that has not finished within 30 s ends the process (CRITICAL log).
+        kernel.DrainExitWorker();
         services.reset();
+        // Free the servers CloseServices stopped. Not earlier: until the guest core threads were
+        // joined and the host startups ended, a service startup (glue's time manager reaching
+        // psc's time:m) could still call into them. Not later: their handlers' destructors use sm (NFC's unmount
+        // flush reads time:u) and the subsystems reset below (audio, GPU, host1x, fs).
+        kernel.DestroyServices();
+        // An application AM never took is dropped while its kernel exists. A guest thread the
+        // shutdown ended inside AppletManager::SetWindowSystem anyway (AM's start took over 5 s)
+        // left the lock held and callbacks of its stack (ButtonPoller) registered: nothing of
+        // this system is used again. The manager is replaced (the frontend's calls into it must
+        // not block on the dead lock; the old one is leaked) and every further boot is refused.
+        if (!applet_manager->EndSession()) {
+            LOG_CRITICAL(Core, "AM was ended during its start: the emulator must be restarted "
+                               "before another game");
+            restart_required = true;
+            (void)applet_manager.release();
+            applet_manager = std::make_unique<Service::AM::AppletManager>(kernel.System());
+        }
         service_manager.reset();
+        // Service and applet teardown may have queued exit tasks of their own.
+        kernel.DrainExitWorker();
         fs_controller.Reset();
-        cheat_engine.reset();
         core_timing.ClearPendingEvents();
         app_loader.reset();
         audio_core.reset();
         gpu_core.reset();
         host1x_core.reset();
         perf_stats.reset();
-        cpu_manager.Shutdown();
         debugger.reset();
+        {
+            // The general channel's event is a kernel object made on first use. Left for ~Impl,
+            // it closed at exit on a kernel already shut down. Its queued data stays for the
+            // next kernel, which remakes the event.
+            std::scoped_lock lk{general_channel_mutex};
+            general_channel_event.reset();
+            general_channel_context.reset();
+        }
         kernel.Shutdown();
         stop_event = {};
         Network::RestartSocketOperations();
@@ -513,7 +795,8 @@ struct System::Impl {
     CpuManager cpu_manager;
     Reporter reporter;
     /// Applets
-    Service::AM::AppletManager applet_manager;
+    std::unique_ptr<Service::AM::AppletManager> applet_manager;
+    bool restart_required{}; ///< A session's end left AM unusable (ShutdownMainProcess)
     Service::AM::Frontend::FrontendAppletHolder frontend_applets;
     /// APM (Performance) services
     Service::APM::Controller apm_controller{core_timing};
@@ -525,6 +808,7 @@ struct System::Impl {
     Core::SpeedLimiter speed_limiter;
     ExecuteProgramCallback execute_program_callback;
     ExitCallback exit_callback;
+    GuestErrorCallback guest_error_callback;
     ApplicationChangedCallback application_changed_callback;
 
     std::optional<Service::Services> services;
@@ -560,6 +844,9 @@ struct System::Impl {
     mutable std::mutex suspend_guard;
     std::mutex general_channel_mutex;
     std::atomic_bool is_paused{};
+    /// ApplySettings came before the time services were up: RefreshTime runs again once they are.
+    std::atomic_bool time_refresh_pending{};
+    std::mutex time_refresh_mutex;
     std::atomic_bool is_shutting_down{};
     std::atomic_bool is_powered_on{};
     bool is_multicore : 1 = false;
@@ -572,6 +859,9 @@ struct System::Impl {
         if (!general_channel_event) {
             general_channel_context.emplace(system, "GeneralChannel");
             general_channel_event.emplace(*general_channel_context);
+            if (!general_channel.empty()) {
+                general_channel_event->Signal(kernel);
+            }
         }
     }
 };
@@ -848,8 +1138,12 @@ const Service::AM::Frontend::FrontendAppletHolder& System::GetFrontendAppletHold
     return impl->frontend_applets;
 }
 
+bool System::RestartRequired() const {
+    return impl->restart_required;
+}
+
 Service::AM::AppletManager& System::GetAppletManager() {
-    return impl->applet_manager;
+    return *impl->applet_manager;
 }
 
 void System::SetContentProvider(std::unique_ptr<FileSys::ContentProviderUnion> provider) {
@@ -1015,9 +1309,10 @@ void System::PushGeneralChannelData(std::vector<u8>&& data) {
 
 bool System::TryPopGeneralChannel(std::vector<u8>& out_data) {
     std::scoped_lock lk{impl->general_channel_mutex};
-    if (!impl->general_channel_event || impl->general_channel.empty()) {
+    if (impl->general_channel.empty()) {
         return false;
     }
+    impl->EnsureGeneralChannelInitialized(*this);
     out_data = std::move(impl->general_channel.back());
     impl->general_channel.pop_back();
     if (impl->general_channel.empty()) {
@@ -1044,6 +1339,16 @@ void System::Exit() {
     }
 }
 
+void System::RegisterGuestErrorCallback(GuestErrorCallback&& callback) {
+    impl->guest_error_callback = std::move(callback);
+}
+
+void System::NotifyGuestError(std::string message) {
+    if (impl->guest_error_callback) {
+        impl->guest_error_callback(std::move(message));
+    }
+}
+
 void System::RegisterApplicationChangedCallback(ApplicationChangedCallback&& callback) {
     impl->application_changed_callback = std::move(callback);
 }
@@ -1053,6 +1358,12 @@ void System::NotifyApplicationChanged(u64 program_id) {
 
     if (impl->application_changed_callback) {
         impl->application_changed_callback(program_id);
+    }
+}
+
+void System::ReplayTimeSettings() {
+    if (impl->time_refresh_pending.exchange(false)) {
+        impl->RefreshTime(*this);
     }
 }
 

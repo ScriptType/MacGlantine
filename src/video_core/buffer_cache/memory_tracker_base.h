@@ -56,6 +56,92 @@ public:
         });
     }
 
+    /// IsRegionCpuModified without creating tracker regions (inspection only): a region not
+    /// created yet counts as modified, as a new one starts.
+    [[nodiscard]] bool IsRegionCpuModifiedNoCreate(VAddr query_cpu_addr, u64 query_size) noexcept {
+        if (query_size == 0) {
+            return false;
+        }
+        const size_t last = (query_cpu_addr + query_size - 1) >> HIGHER_PAGE_BITS;
+        for (size_t page = query_cpu_addr >> HIGHER_PAGE_BITS; page <= last; ++page) {
+            if (top_tier[page] == nullptr) {
+                return true;
+            }
+        }
+        return IteratePages<false>(query_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
+            return manager->IsRegionModified(Type::CPU, offset, size);
+        });
+    }
+
+    /// CPU state of the pages of a region in one pass (stops once it is partially modified).
+    /// Nothing modified and nothing untracked means ForEachUploadRange would change nothing.
+    [[nodiscard]] CpuPageCoverage CpuCoverage(VAddr query_cpu_addr, u64 query_size) noexcept {
+        CpuPageCoverage result{.any_modified = false, .all_modified = true, .any_untracked = false};
+        IteratePages<true>(query_cpu_addr, query_size, [&result](Manager* manager, u64 offset, size_t size) {
+            return manager->AccumulateCpuCoverage(offset, size, result);
+        });
+        return result;
+    }
+
+    /// EDEN_NX2_SYNC_FAST bit 2: whether CpuCoverage would find a CPU-modified or untracked page
+    /// (as it, regions are created where missing); stops at the first one.
+    [[nodiscard]] bool IsRegionCpuModifiedOrUntracked(VAddr query_cpu_addr, u64 query_size) noexcept {
+        return IteratePages<true>(query_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
+            return manager->AnyCpuModifiedOrUntracked(offset, size);
+        });
+    }
+
+    /// EDEN_NX2_INVAL_SKIP: whether MarkRegionAsCpuModified would change nothing: every page CPU
+    /// modified, untracked and not cached-CPU. A region not created yet counts as such (a new
+    /// one starts so), and none is created here.
+    [[nodiscard]] bool IsRegionCpuModifiedUntrackedNoCreate(VAddr query_cpu_addr,
+                                                           u64 query_size) noexcept {
+        // Most ranges sit in one word of one region (64 pages): tested directly.
+        const u64 query_end = query_cpu_addr + query_size;
+        if (query_size != 0 && (query_cpu_addr >> HIGHER_PAGE_BITS) ==
+                                   ((query_end - 1) >> HIGHER_PAGE_BITS)) {
+            const u64 offset = query_cpu_addr & HIGHER_PAGE_MASK;
+            const u64 first = offset / BYTES_PER_PAGE;
+            const u64 last = (offset + query_size - 1) / BYTES_PER_PAGE;
+            if (first / PAGES_PER_WORD == last / PAGES_PER_WORD) {
+                const Manager* const manager = top_tier[query_cpu_addr >> HIGHER_PAGE_BITS];
+                if (manager == nullptr) {
+                    return true;
+                }
+                const u64 low = first % PAGES_PER_WORD;
+                const u64 high = last % PAGES_PER_WORD;
+                const u64 mask = (~u64{0} >> (63 - high)) & (~u64{0} << low);
+                return manager->AllCpuModifiedUntrackedWord(first / PAGES_PER_WORD, mask);
+            }
+        }
+        return !IteratePages<false>(query_cpu_addr, query_size,
+                                    [](Manager* manager, u64 offset, size_t size) {
+                                        return !manager->AllCpuModifiedUntracked(offset, size);
+                                    });
+    }
+
+    /// EDEN_NX2_INVAL_SKIP=verify: the CPU state bits of each page of a region
+    /// (WordManager::AppendCpuState; a region not created yet as a new one starts: 0b011).
+    void CpuStateSnapshot(VAddr query_cpu_addr, u64 query_size, std::vector<u8>& out) const {
+        out.clear();
+        if (query_size == 0) {
+            return;
+        }
+        const u64 end = query_cpu_addr + query_size;
+        for (u64 high = query_cpu_addr >> HIGHER_PAGE_BITS; high <= (end - 1) >> HIGHER_PAGE_BITS;
+             ++high) {
+            const u64 base = high << HIGHER_PAGE_BITS;
+            const u64 begin = (std::max)(query_cpu_addr, base);
+            const u64 stop = (std::min)(end, base + HIGHER_PAGE_SIZE);
+            if (const Manager* const manager = top_tier[high]) {
+                manager->AppendCpuState(begin - base, stop - begin, out);
+            } else {
+                const u64 pages = (stop - 1) / BYTES_PER_PAGE - begin / BYTES_PER_PAGE + 1;
+                out.insert(out.end(), pages, u8{3});
+            }
+        }
+    }
+
     /// Returns true if a region has been modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr query_cpu_addr, u64 query_size) noexcept {
         return IteratePages<false>(query_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
@@ -68,6 +154,24 @@ public:
         return IteratePages<false>(query_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             return manager->IsRegionModified(Type::Preflushable, offset, size);
         });
+    }
+
+    /// Whether every page of a region is Preflushable (a region not created yet is not)
+    [[nodiscard]] bool IsRegionAllPreflushable(VAddr query_cpu_addr, u64 query_size) noexcept {
+        if (query_size == 0) {
+            return false;
+        }
+        const size_t last = (query_cpu_addr + query_size - 1) >> HIGHER_PAGE_BITS;
+        for (size_t page = query_cpu_addr >> HIGHER_PAGE_BITS; page <= last; ++page) {
+            if (top_tier[page] == nullptr) {
+                return false;
+            }
+        }
+        return !IteratePages<false>(query_cpu_addr, query_size,
+                                    [](Manager* manager, u64 offset, size_t size) {
+                                        return !manager->IsRegionAll(Type::Preflushable, offset,
+                                                                     size);
+                                    });
     }
 
     /// Mark region as CPU modified, notifying the device_tracker about this change
@@ -149,6 +253,14 @@ public:
     void ForEachDownloadRange(VAddr query_cpu_range, u64 query_size, bool clear, Func&& func) {
         IteratePages<false>(query_cpu_range, query_size, [&func, clear](Manager* manager, u64 offset, size_t size) {
             manager->ForEachModifiedRange(Type::GPU, clear, manager->cpu_addr + offset, size, func);
+        });
+    }
+
+    /// Call 'func' for each Preflushable range (whole pages), clearing nothing
+    template <typename Func>
+    void ForEachPreflushableRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
+        IteratePages<false>(query_cpu_range, query_size, [&func](Manager* manager, u64 offset, size_t size) {
+            manager->ForEachModifiedRange(Type::Preflushable, false, manager->cpu_addr + offset, size, func);
         });
     }
 

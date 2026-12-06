@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <optional>
 #include <string>
 #include "common/common_types.h"
@@ -29,7 +30,11 @@ class AppLoader_DeconstructedRomDirectory final : public AppLoader {
 public:
     explicit AppLoader_DeconstructedRomDirectory(FileSys::VirtualFile main_file, bool override_update_ = false);
     // Overload to accept exefs directory. Must contain 'main' and 'main.npdm'
-    explicit AppLoader_DeconstructedRomDirectory(FileSys::VirtualDir directory, bool override_update_ = false);
+    // apply_installed_update_ = false: a container that carries its own program and RomFS (NUP)
+    // does not take an installed update's ExeFS, which would run against another version's data.
+    explicit AppLoader_DeconstructedRomDirectory(FileSys::VirtualDir directory,
+                                                 bool override_update_ = false,
+                                                 bool apply_installed_update_ = true);
 
     /**
      * Identifies whether or not the given file is a deconstructed ROM directory.
@@ -48,7 +53,6 @@ public:
     LoadResult Load(Kernel::KProcess& process, Core::System& system) override;
 
     ResultStatus ReadRomFS(FileSys::VirtualFile& out_dir) override;
-    ResultStatus ReadIcon(std::vector<u8>& out_buffer) override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadTitle(std::string& title) override;
     ResultStatus ReadControlData(FileSys::NACP& control) override;
@@ -58,16 +62,23 @@ public:
     ResultStatus ReadNSOModules(Modules& out_modules) override;
 
 private:
+    /// Finds the RomFS (FindLooseRomFS) on first use.
+    void ResolveRomFS();
+
     FileSys::ProgramMetadata metadata;
     FileSys::VirtualFile romfs;
     FileSys::VirtualDir dir;
+    FileSys::VirtualDir romfs_search_dir;  ///< ExeFS directory as constructed (before patching)
+    FileSys::VirtualDir version_probe_dir; ///< Loose ExeFS whose game folder holds romfs/
+    std::once_flag romfs_resolved;
+    std::once_flag version_probed;
 
-    std::vector<u8> icon_data;
     std::string name;
     std::optional<FileSys::NACP> control; ///< control.nacp next to the dump, if it has one
     std::string romfs_version;            ///< "1.8.0" from the RomFS's Product.180 tables, if any
     u64 title_id{};
     bool override_update;
+    bool apply_installed_update{true};
 
     Modules modules;
 };

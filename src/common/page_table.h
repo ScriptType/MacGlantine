@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/sparse_large_vector.h"
@@ -49,7 +50,7 @@ struct PageTable {
     static constexpr u64 SIGN_BIT = 45 + 12; // 44 bits of data + page offset
 
     /**
-     * Atomic tuple of host pointer, page type, and block id.
+     * Atomic pair of host pointer and page type.
      * This uses the lower bits of a given pointer to store the attributes.
      * Writing and reading the pointer attribute pair is guaranteed to be atomic for the same method
      * call. In other words, they are guaranteed to be synchronized at all times.
@@ -57,17 +58,17 @@ struct PageTable {
     class PageEntryData {
     public:
         struct Data {
-            Data(bool marked_, PageType type_, u16 block_, u64 page_)
+            Data(bool marked_, PageType type_, u64 page_)
                 : marked(static_cast<u64>(marked_)       & 0b1)
                 , type(static_cast<u64>(type_)           & ((1ULL << 2) - 1))
-                , block(static_cast<u64>(block_)         & ((1ULL << 9) - 1))
+                , reserved(0)
                 , page((page_ >> 12)                     & ((1ULL << 45) - 1))
-                , block2((static_cast<u64>(block_) >> 9) & ((1ULL << 7) - 1)) {}
-            u64 marked : 1;
-            u64 type   : 2;
-            u64 block  : 9;
-            u64 page   : 45; // 44 bits of actual data (64 - page offset (12) - reserved (8)) + a sign bit
-            u64 block2 : 7;
+                , reserved2(0) {}
+            u64 marked    : 1;
+            u64 type      : 2;
+            u64 reserved  : 9;
+            u64 page      : 45; // 44 bits of actual data (64 - page offset (12) - reserved (8)) + a sign bit
+            u64 reserved2 : 7;
         };
 
         [[nodiscard]] Data Raw() const noexcept {
@@ -84,28 +85,23 @@ struct PageTable {
             return static_cast<PageType>(std::bit_cast<Data>(data_raw.load(std::memory_order_relaxed)).type);
         }
 
-        /// Returns the block identifier.
-        [[nodiscard]] u16 Block() const noexcept {
-            return ExtractBlock(std::bit_cast<Data>(data_raw.load(std::memory_order_relaxed)));
-        }
-
         /// Returns the page pointer and attribute pair, extracted from the same atomic read
-        [[nodiscard]] std::tuple<uintptr_t, PageType, u16> PointerTypeBlock(bool ignore_marked = false) const noexcept {
+        [[nodiscard]] std::pair<uintptr_t, PageType> PointerType(bool ignore_marked = false) const noexcept {
             const auto non_atomic_raw = std::bit_cast<Data>(data_raw.load(std::memory_order_relaxed));
-            return {ExtractPointer(non_atomic_raw, ignore_marked), static_cast<PageType>(non_atomic_raw.type), ExtractBlock(non_atomic_raw)};
+            return {ExtractPointer(non_atomic_raw, ignore_marked), static_cast<PageType>(non_atomic_raw.type)};
         }
 
         /// Write page info atomically
-        inline void Store(bool marked, PageType type, u16 block, uintptr_t pointer) noexcept {
-            data_raw.store(std::bit_cast<u64>(Data{marked, type, block, pointer}));
+        inline void Store(bool marked, PageType type, uintptr_t pointer) noexcept {
+            data_raw.store(std::bit_cast<u64>(Data{marked, type, pointer}));
         }
 
         inline void MarkRasterizerCached() noexcept {
             data_raw.fetch_or(0b111);
         }
 
-        inline void MarkDebug(u64 ptr, u16 block) noexcept {
-            Store(true, PageType::DebugMemory, block, ptr);
+        inline void MarkDebug(u64 ptr) noexcept {
+            Store(true, PageType::DebugMemory, ptr);
         }
 
         /// Unpack a pointer from a page info raw representation
@@ -113,10 +109,6 @@ struct PageTable {
             return raw.marked && !ignore_marked ? 0
                 // shift raw.page's fake sign bit to the actual sign bit, then sign extend
                 : ((s64)(raw.page << (64 - 44))) >> (64 - 44 - 12);
-        }
-
-        [[nodiscard]] static u16 ExtractBlock(Data raw) noexcept {
-            return static_cast<u16>(raw.block | (raw.block2 << 9));
         }
 
     private:

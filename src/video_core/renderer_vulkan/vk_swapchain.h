@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <vector>
 
 #include "common/common_types.h"
@@ -36,21 +37,36 @@ public:
         u32 width,
         u32 height);
 
-    /// Acquires the next image in the swapchain, waits as needed.
+    /// Acquires the next image in the swapchain, waits as needed. Returns true when no image was
+    /// acquired (out of date) and the swapchain has to be recreated first.
     /// `may_flush`: false on the async present thread (see Scheduler::Wait).
     bool AcquireNextImage(bool may_flush = true);
 
-    /// Presents the rendered image to the swapchain.
-    void Present(VkSemaphore render_semaphore);
+    /// Presents the rendered image to the swapchain. `next`: VkPresentInfoKHR pNext chain
+    /// (present id, target time).
+    void Present(VkSemaphore render_semaphore, const void* next = nullptr);
+
+    /// Returns true when presents wait for vblanks (FIFO or FIFO relaxed).
+    bool IsVsynced() const {
+        return present_mode == VK_PRESENT_MODE_FIFO_KHR ||
+               present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    }
+
+    VkSwapchainKHR Handle() const {
+        return *swapchain;
+    }
 
     /// Returns true when the swapchain needs to be recreated.
-    bool NeedsRecreation() const {
-        return IsSubOptimal() || NeedsPresentModeUpdate();
-    }
+    bool NeedsRecreation();
 
     /// Returns true when the swapchain is outdated.
     bool IsOutDated() const {
         return is_outdated;
+    }
+
+    /// The next frame recreates the swapchain before it acquires.
+    void MarkOutDated() {
+        is_outdated = true;
     }
 
     /// Returns true when the swapchain is suboptimal.
@@ -148,6 +164,7 @@ private:
 
     bool is_outdated{};
     bool is_suboptimal{};
+    std::chrono::steady_clock::time_point created_at{}; ///< Last (re)creation
 };
 
 } // namespace Vulkan

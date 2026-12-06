@@ -26,6 +26,7 @@ class System;
 
 namespace Kernel {
 class KEvent;
+class KThread;
 }
 
 namespace Service::Nvidia {
@@ -117,5 +118,10 @@ private:
 };
 
 void LoopProcess(Core::System& system);
+
+/// Provenance recorder (video_core/nx2_prov.h): the guest thread whose ioctl this host thread
+/// handles (NVDRV::Ioctl1/2/3, only while a window is open), i.e. the submitter of its GPFIFO
+/// entries (not necessarily the thread that built their command lists).
+Kernel::KThread*& ProvIoctlThread();
 
 } // namespace Service::Nvidia

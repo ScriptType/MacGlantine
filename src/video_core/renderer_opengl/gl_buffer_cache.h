@@ -13,6 +13,7 @@
 #include "common/common_types.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
+#include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_opengl/gl_device.h"
 #include "video_core/renderer_opengl/gl_resource_manager.h"
 #include "video_core/renderer_opengl/gl_staging_buffer_pool.h"
@@ -33,7 +34,7 @@ public:
 
     void MakeResident(GLenum access) noexcept;
 
-    void MarkUsage(u64 offset, u64 size) {}
+    void MarkUsage(u64 offset, u64 size, bool may_write = true) {}
 
     [[nodiscard]] GLuint View(u32 offset, u32 size, VideoCore::Surface::PixelFormat format);
 
@@ -90,13 +91,31 @@ public:
     void CopyBuffer(Buffer& dst_buffer, Buffer& src_buffer,
                     std::span<const VideoCommon::BufferCopy> copies, bool);
 
+    // The shared buffer cache passes the Vulkan render pass break reason; OpenGL has none.
+    template <typename Dst, typename Src, typename... Rest>
+    void CopyBuffer(Dst&& dst_buffer, Src&& src_buffer,
+                    std::span<const VideoCommon::BufferCopy> copies, bool barrier,
+                    VideoCommon::Nx2Perf::BreakReason, Rest... rest) {
+        CopyBuffer(dst_buffer, src_buffer, copies, barrier, rest...);
+    }
+
     void PreCopyBarrier();
     void PostCopyBarrier();
+    void PreCopyBarrier(VideoCommon::Nx2Perf::BreakReason) {
+        PreCopyBarrier();
+    }
+    void PostCopyBarrier(VideoCommon::Nx2Perf::BreakReason) {
+        PostCopyBarrier();
+    }
     void Finish();
 
     void TickFrame(Common::SlotVector<Buffer>&) noexcept {}
 
     void ClearBuffer(Buffer& dest_buffer, u32 offset, size_t size, u32 value);
+    void ClearBuffer(Buffer& dest_buffer, u32 offset, size_t size, u32 value,
+                     VideoCommon::Nx2Perf::BreakReason) {
+        ClearBuffer(dest_buffer, offset, size, value);
+    }
 
     void BindIndexBuffer(Buffer& buffer, u32 offset, u32 size);
 

@@ -28,6 +28,7 @@
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/hle/service/sm/sm_controller.h"
+#include "video_core/nx2_bind_diag.h"
 
 namespace Service::SM {
 
@@ -230,6 +231,9 @@ Result SM::GetServiceImpl(Kernel::KClientSession** out_client_session, HLEReques
         // auto-stubbed, like their unknown commands on existing services.
         const auto* const caller = ctx.GetThread().GetOwnerProcess();
         if (caller != nullptr && caller->IsSwitch2()) {
+            VideoCommon::Nx2Diag::NoteKey(VideoCommon::Nx2Diag::Counter::ServicePlaceholderOpen,
+                                          std::hash<std::string>{}(name),
+                                          [&] { return name; });
             LOG_WARNING(Service_SM, "(STUBBED) Switch 2 service {} does not exist, returning a stub",
                         name);
             *out_client_session = CreateStubSession(system, ctx, name);

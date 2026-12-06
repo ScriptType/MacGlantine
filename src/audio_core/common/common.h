@@ -6,15 +6,31 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <numeric>
 #include <span>
 
 #include "common/assert.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/logging.h"
 
 namespace AudioCore {
 using CpuAddr = std::uintptr_t;
+
+/// EDEN_NX2_AUDIO_FIXES=0|1 (unset: on): the audio renderer fixes of upstream 0379f4b14b. The
+/// default-quality resampler takes the filter that matches its ratio, the light limiter reads
+/// its processing mode, and a circular buffer sink compares the sink's in_use. Logged once, at
+/// the first use.
+inline bool Nx2AudioFixes() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_AUDIO_FIXES");
+        const bool result = value == nullptr || value[0] != '0';
+        LOG_INFO(Audio, "Audio renderer fixes (EDEN_NX2_AUDIO_FIXES): {}", result ? "on" : "off");
+        return result;
+    }();
+    return on;
+}
 
 enum class PlayState : u8 {
     Started,

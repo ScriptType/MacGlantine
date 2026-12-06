@@ -7,7 +7,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -18,6 +24,77 @@
 #include "common/settings_enums.h"
 
 namespace Settings {
+
+namespace Detail {
+
+/// A number read without exceptions (this build has no RTTI, so catching std::invalid_argument
+/// from std::stoll does not work). Lenient gives what std::stoll/stoul/stof/stod/stold give
+/// (the same strto* call: leading blanks, a sign, trailing characters, inf/nan; "no conversion"
+/// and ERANGE are nullopt), for T long long, unsigned long, float, double or long double.
+/// Strict needs the whole text in plain decimal form (digits, a leading '-', for floats one '.')
+/// with a finite value that fits T: no blanks, '+', exponent, hex, inf or nan.
+template <typename T>
+[[nodiscard]] std::optional<T> ParseNumber(std::string_view text, bool strict) {
+    if (strict) {
+        if constexpr (std::is_floating_point_v<T>) {
+            size_t i = (!text.empty() && text[0] == '-') ? 1 : 0;
+            const size_t digits = i;
+            while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+                ++i;
+            }
+            if (i == digits) {
+                return std::nullopt;
+            }
+            if (i < text.size() && text[i] == '.') {
+                const size_t fraction = ++i;
+                while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+                    ++i;
+                }
+                if (i == fraction) {
+                    return std::nullopt;
+                }
+            }
+            if (i != text.size()) {
+                return std::nullopt;
+            }
+        } else {
+            T number{};
+            const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), number);
+            if (ec != std::errc{} || end != text.data() + text.size()) {
+                return std::nullopt;
+            }
+            return number;
+        }
+    }
+    const std::string copy{text};
+    const char* const begin = copy.c_str();
+    char* end = nullptr;
+    errno = 0;
+    T number{};
+    if constexpr (std::is_same_v<T, float>) {
+        number = std::strtof(begin, &end);
+    } else if constexpr (std::is_same_v<T, double>) {
+        number = std::strtod(begin, &end);
+    } else if constexpr (std::is_same_v<T, long double>) {
+        number = std::strtold(begin, &end);
+    } else if constexpr (std::is_signed_v<T>) {
+        number = T(std::strtoll(begin, &end, 10));
+    } else {
+        number = T(std::strtoul(begin, &end, 10));
+    }
+    if (end == begin || errno == ERANGE) {
+        return std::nullopt;
+    }
+    if constexpr (std::is_floating_point_v<T>) {
+        // Only strict mode gets here with a whole decimal text; it must also be finite.
+        if (strict && (*end != '\0' || !std::isfinite(number))) {
+            return std::nullopt;
+        }
+    }
+    return number;
+}
+
+} // namespace Detail
 
 /** The Setting class is a simple resource manager. It defines a label and default value
  * alongside the actual value of the setting for simpler and less-error prone use with frontend
@@ -184,6 +261,82 @@ public:
         return value;
     }
 
+    bool LoadGlobalString(const std::string& input) override final {
+        std::optional<Type> parsed = ParseCanonical(input);
+        if (!parsed) {
+            return false;
+        }
+        // `value` is the global storage of a SwitchableSetting too; its selector stays as is.
+        value = std::move(*parsed);
+        return true;
+    }
+
+    [[nodiscard]] bool AcceptsString(const std::string& input) const override final {
+        return ParseCanonical(input).has_value();
+    }
+
+private:
+    /// `input` as a value when it is the canonical ini form of a value in range.
+    [[nodiscard]] std::optional<Type> ParseCanonical(const std::string& input) const {
+        // LoadString reads "" as the default: accept it only where that is the empty value too.
+        if (input.empty()) {
+            return ToString(default_value).empty() ? std::optional<Type>{default_value}
+                                                   : std::nullopt;
+        }
+        Type parsed{};
+        if constexpr (std::is_same_v<Type, std::string>) {
+            parsed = input;
+        } else if constexpr (std::is_same_v<Type, bool>) {
+            if (input != "true" && input != "false") {
+                return std::nullopt;
+            }
+            parsed = input == "true";
+        } else {
+            if constexpr (std::is_same_v<Type, std::optional<u32>>) {
+                if (input != "none") {
+                    const auto number = Detail::ParseNumber<u32>(input, true);
+                    if (!number) {
+                        return std::nullopt;
+                    }
+                    parsed = *number;
+                }
+            } else if constexpr (std::is_floating_point_v<Type>) {
+                const auto number = Detail::ParseNumber<Type>(input, true);
+                if (!number) {
+                    return std::nullopt;
+                }
+                parsed = *number;
+            } else {
+                const auto number = Detail::ParseNumber<long long>(input, true);
+                if (!number) {
+                    return std::nullopt;
+                }
+                parsed = Type(*number);
+            }
+        }
+        Type clamped{parsed};
+        if constexpr (std::is_enum_v<Type>) {
+            auto const r_min = std::underlying_type_t<Type>(0);
+            auto const r_max = std::underlying_type_t<Type>(EnumMetadata<Type>::GetLast());
+            clamped = Type(std::clamp(std::underlying_type_t<Type>(parsed), r_min, r_max));
+        } else if constexpr (ranged) {
+            clamped = std::clamp(parsed, minimum, maximum);
+        }
+        if (!(clamped == parsed)) {
+            return std::nullopt;
+        }
+        // Floats print as {:f}: compare values; everything else must be in canonical form (this
+        // also rejects integers that do not fit the type).
+        if constexpr (!std::is_floating_point_v<Type>) {
+            if (ToString(clamped) != input) {
+                return std::nullopt;
+            }
+        }
+        return clamped;
+    }
+
+public:
+
     /**
      * Converts the given value to the Setting's type of value. Uses SetValue to enter the setting,
      * thus respecting its constraints.
@@ -195,22 +348,21 @@ public:
             this->SetValue(this->GetDefault());
             return;
         }
-        try {
-            if constexpr (std::is_same_v<Type, std::string>) {
-                this->SetValue(input);
-            } else if constexpr (std::is_same_v<Type, std::optional<u32>>) {
-                this->SetValue(u32(std::stoul(input)));
-            } else if constexpr (std::is_same_v<Type, bool>) {
-                this->SetValue(input == "true");
-            } else if constexpr (std::is_same_v<Type, float>) {
-                this->SetValue(std::stof(input));
-            } else {
-                this->SetValue(Type(std::stoll(input)));
-            }
-        } catch (std::invalid_argument&) {
-            this->SetValue(this->GetDefault());
-        } catch (std::out_of_range&) {
-            this->SetValue(this->GetDefault());
+        // Values it cannot read give the default (the exceptions this used to catch are not
+        // catchable in this no-RTTI build: a bad ini value terminated the app).
+        if constexpr (std::is_same_v<Type, std::string>) {
+            this->SetValue(input);
+        } else if constexpr (std::is_same_v<Type, std::optional<u32>>) {
+            const auto number = Detail::ParseNumber<unsigned long>(input, false);
+            this->SetValue(number ? Type{u32(*number)} : this->GetDefault());
+        } else if constexpr (std::is_same_v<Type, bool>) {
+            this->SetValue(input == "true");
+        } else if constexpr (std::is_floating_point_v<Type>) {
+            const auto number = Detail::ParseNumber<Type>(input, false);
+            this->SetValue(number ? *number : this->GetDefault());
+        } else {
+            const auto number = Detail::ParseNumber<long long>(input, false);
+            this->SetValue(number ? Type(*number) : this->GetDefault());
         }
     }
 

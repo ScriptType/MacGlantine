@@ -238,13 +238,36 @@ struct MacroEngine {
     }
     // Clear the code associated with a method.
     inline void ClearCode(u32 method) noexcept {
-        if (native_turing) { native_write_offset = method < 0x1000 ? method * 3 : static_cast<u32>(native_code.size()); return; }
+        if (native_turing) { native_write_offset = u64{method} * 3 < native_code.size() ? method * 3 : static_cast<u32>(native_code.size()); return; }
         macro_cache.erase(method);
         uploaded_macro_code.erase(method);
     }
     // Compiles the macro if its not in the cache, and executes the compiled macro
     void Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method, std::span<const u32> parameters);
     void ReadNativeMemory(Engines::Maxwell3D& maxwell3d, u32 method, u32 address, u32 value);
+    /// AArch64: runs a native compute macro call compiled (`parameters` is its FIFO), with
+    /// EDEN_NX2_MACRO_JIT_VERIFY as for 3D calls. False when the JIT is off or the code did not
+    /// compile: the caller interprets the call.
+    template <typename Read, typename Emit>
+    bool ExecuteComputeJit(u32 start, std::vector<u32>& parameters, const Read& read,
+                           const Emit& emit) {
+        return ExecuteComputeJit(
+            start, parameters,
+            {&read, &emit,
+             [](const void* f, u32 address) {
+                 return u32((*static_cast<const Read*>(f))(address));
+             },
+             [](const void* f, u32 address, u32 value) {
+                 return bool((*static_cast<const Emit*>(f))(address, value));
+             }});
+    }
+    struct JitCallbacks {
+        const void* read_user;
+        const void* emit_user;
+        u32 (*read)(const void*, u32);
+        bool (*emit)(const void*, u32, u32);
+    };
+    bool ExecuteComputeJit(u32 start, std::vector<u32>& parameters, const JitCallbacks& callbacks);
     AnyCachedMacro Compile(Core::System& system, Engines::Maxwell3D& maxwell3d, std::span<const u32> code);
     struct CacheInfo {
         AnyCachedMacro program;
@@ -256,17 +279,61 @@ struct MacroEngine {
     bool native_turing{};
     bool native_execution_failed{};
     u32 native_write_offset{};
-    std::array<u32, 0x3000> native_code{};
+    std::array<u32, 0x8000> native_code{};
+    /// The macro RAM size before it grew to 0x8000 words: hashes of known programs cover this.
+    static constexpr size_t NativeCodeLegacyWords = 0x3000;
     TuringMacroInterpreter native_interpreter;
     std::vector<u32> native_fifo;
+    /// A compiled 3D call's parameters while it runs: its FIFO until MME_DMA_READ_FIFOED copies
+    /// them into native_fifo to append (most calls never do: no second copy).
+    std::span<const u32> native_fifo_pending;
     // Calls replayed instead of interpreted (macro_memo.h), and what the current call wrote.
     u64 native_code_generation{};
     BasicMacroMemo<::Common::unordered_map<u64, u32, MacroMemoHash>> native_memo;
-    /// The macro code compiled to x86-64 (EDEN_NX2_MME_JIT=0 turns it off), created on first use.
+    /// The macro code compiled to x86-64 or AArch64, created on first use.
     std::shared_ptr<TuringMacroJit> native_jit;
+    /// native_code_generation native_jit was prepared for, and whether it has code to run (so a
+    /// call checks the generation, not TuringMacroJit::Prepare).
+    u64 jit_generation{~u64{0}};
+    bool jit_ready{};
+    bool PrepareJit();
     MacroMemoPairs native_writes;
     u64 native_calls{};
+    /// AArch64 JIT and memo counts not yet added to the perf counters (nx2_perf_counters.h),
+    /// and the totals of EDEN_NX2_MACRO_JIT_VERIFY.
+    struct JitCounters {
+        u64 calls{}, writes{}, skipped{}, verified{}, mismatches{};
+        u64 compiles{}, compile_us{}, memo_hits{}, memo_misses{}; ///< Totals already added
+        u64 verify_countdown{};
+        u64 total_verified{}, total_unverifiable{}, total_mismatches{};
+    } jit_counters;
 
+    /// Environment switches of the native path, read when the engine is made (after
+    /// nx2_switches.txt set them): Execute runs ~1,000,000 times a second.
+    struct Options {
+        Options();
+        bool frame_capture;     ///< EDEN_NATIVE_FRAME_CAPTURE
+        bool log_calls;         ///< EDEN_NX2_MME_LOG
+        bool record;            ///< EDEN_NX2_MME_RECORD
+        bool memo_stats;        ///< EDEN_NX2_MME_MEMO_STATS
+        bool render_enable_log; ///< EDEN_NX2_RENDER_ENABLE_LOG
+        bool skip_verify;       ///< EDEN_NX2_SKIP_VERIFY
+        bool diagnostics;       ///< EDEN_NATIVE_DRAW_DIAGNOSTICS
+        u32 jit_verify;         ///< EDEN_NX2_MACRO_JIT_VERIFY=<n>: check every n-th JIT call
+        bool debug_calls;       ///< frame_capture, log_calls or record
+        /// JIT state register writes without CallMethod: not while the GPU profile counts method
+        /// writes (EDEN_NX2_GPU_PROFILE) or render enable writes are logged.
+        bool state_writes;
+        bool perf_counters;     ///< Nx2Perf::enabled (EDEN_NX2_PERF_TRIGGER)
+    } options;
+    /// OoT's occlusion test macro (render_enable from an MME DMA read of a report slot) run as
+    /// the host conditional compare it amounts to. False: run the macro.
+    bool TryOcclusionTestHle(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 start,
+                             std::span<const u32> parameters);
+    /// Where the occlusion test macro's code is in native_code (~0: nowhere), as of generation
+    /// hle_occl_generation.
+    u32 hle_occl_start{~u32{0}};
+    u64 hle_occl_generation{~u64{0}};
 };
 
 struct NativeMacroContext {

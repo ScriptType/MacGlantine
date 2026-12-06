@@ -198,7 +198,7 @@ VkImageView FSR3::Draw(const Device& device, Scheduler& scheduler, size_t image_
     UploadImages(device, scheduler);
     UpdateDescriptorSets(device, source_image_view, image_index);
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         // ΓöÇΓöÇ Pass 1: EASU (edge-adaptive spatial upsampling) ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
         TransitionImageLayout(cmdbuf, source_image, VK_IMAGE_LAYOUT_GENERAL);

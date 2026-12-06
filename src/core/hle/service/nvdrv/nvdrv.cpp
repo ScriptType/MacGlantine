@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <fmt/ranges.h>
+#include "common/thread.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -32,6 +33,7 @@
 #include "frontend_common/firmware_manager.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_inval_skip.h"
 
 namespace Service::Nvidia {
 
@@ -104,6 +106,8 @@ public:
 };
 
 void LoopProcess(Core::System& system) {
+    // On the frame path: guest GPU submits wait on these requests.
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     auto server_manager = std::make_unique<ServerManager>(system);
     auto module = std::make_shared<Module>(system);
     server_manager->RegisterNamedService("nvdrv", std::make_shared<NVDRV>(system, module, "nvdrv"));
@@ -133,6 +137,8 @@ Module::Module(Core::System& system)
     Devices::Nx2GpuMemoryRegistry::Get().Reset();
     Tegra::Nx2ClearSemaphoreRegions();
     Tegra::Nx2ClearGpuWrittenPages();
+    Tegra::Nx2ClearGpuModifiedPages();
+    VideoCommon::InvalSkip::ResetSession();
     Tegra::Nx2ClearSparseRegions();
     Devices::g_nx2_driver = false;
     Tegra::g_nx2_ampere = false;
@@ -180,7 +186,11 @@ Module::Module(Core::System& system)
     };
 }
 
-Module::~Module() {}
+Module::~Module() {
+    // The devices first: their destructors free events through events_interface and
+    // service_context, members declared after open_files and so destroyed before it.
+    open_files.clear();
+}
 
 NvResult Module::VerifyFD(DeviceFD fd) const {
     if (fd < 0) {

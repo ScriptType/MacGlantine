@@ -9,14 +9,15 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 
+#include "common/common_types.h"
 #include "common/polyfill_thread.h"
 
 #include "audio_core/audio_event.h"
-
-union Result;
 
 namespace AudioCore {
 
@@ -35,8 +36,27 @@ namespace AudioCore {
  */
 class AudioManager {
     using BufferEventFunc = std::function<void()>;
+    struct Callbacks;
 
 public:
+    /**
+     * A manager's registered callback. Destroying it unregisters the callback and waits for a call
+     * to it in progress. It shares the callback table with the AudioManager, so a manager destroyed
+     * after the audio core (sessions close after shutdown) never touches the audio core.
+     */
+    class Registration {
+    public:
+        Registration(std::shared_ptr<Callbacks> callbacks, size_t index, u64 token);
+        ~Registration();
+        Registration(const Registration&) = delete;
+        Registration& operator=(const Registration&) = delete;
+
+    private:
+        std::shared_ptr<Callbacks> callbacks;
+        size_t index;
+        u64 token;
+    };
+
     explicit AudioManager();
 
     /**
@@ -45,20 +65,15 @@ public:
     void Shutdown();
 
     /**
-     * Register the out manager, keeping a function to be called when the out event is signalled.
+     * Register an in or out manager, keeping a function to be called when its event is signalled.
+     * Several managers of one type can be registered (Switch 2 hands out an audio out manager per
+     * request); each gets called. The callback stays registered until the returned object is gone.
      *
+     * @param type        - AudioInManager or AudioOutManager.
      * @param buffer_func - Function to be called on signal.
-     * @return Result code.
+     * @return The registration, or nullptr once the manager thread has stopped.
      */
-    Result SetOutManager(BufferEventFunc buffer_func);
-
-    /**
-     * Register the in manager, keeping a function to be called when the in event is signalled.
-     *
-     * @param buffer_func - Function to be called on signal.
-     * @return Result code.
-     */
-    Result SetInManager(BufferEventFunc buffer_func);
+    std::unique_ptr<Registration> SetManager(Event::Type type, BufferEventFunc buffer_func);
 
     /**
      * Set an event to signalled, and signal the thread.
@@ -73,10 +88,8 @@ private:
     bool needs_update{};
     /// Events to be set and signalled
     Event events{};
-    /// Callbacks for each manager
-    std::array<BufferEventFunc, 3> buffer_events{};
-    /// General lock
-    std::mutex lock{};
+    /// Callbacks for each manager type, shared with their registrations
+    std::shared_ptr<Callbacks> callbacks;
     /// Main thread for waiting and callbacks
     std::jthread thread;
 };

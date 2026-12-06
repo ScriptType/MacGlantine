@@ -126,30 +126,34 @@ Result KLightServerSession::ReplyAndReceive(KernelCore& kernel, u32* data) {
 
     // Reply, if we need to.
     if (data[0] & KLightSession::ReplyFlag) {
-        KScopedSchedulerLock sl(kernel);
+        // The replied request's reference is closed after the scheduler lock (its last reference
+        // destroys the thread, which takes KLightLocks: see KThread::FinishTermination).
+        KThread* replied = nullptr;
+        {
+            KScopedSchedulerLock sl(kernel);
 
-        // Check that we're open.
-        R_UNLESS(!m_parent->IsClientClosed(), ResultSessionClosed);
-        R_UNLESS(!m_parent->IsServerClosed(), ResultSessionClosed);
+            // Check that we're open.
+            R_UNLESS(!m_parent->IsClientClosed(), ResultSessionClosed);
+            R_UNLESS(!m_parent->IsServerClosed(), ResultSessionClosed);
 
-        // Check that we have a request to reply to.
-        R_UNLESS(m_current_request != nullptr, ResultInvalidState);
+            // Check that we have a request to reply to.
+            R_UNLESS(m_current_request != nullptr, ResultInvalidState);
 
-        // Check that the server thread id is correct.
-        R_UNLESS(m_server_thread_id == GetCurrentThread(kernel).GetId(), ResultInvalidState);
+            // Check that the server thread id is correct.
+            R_UNLESS(m_server_thread_id == GetCurrentThread(kernel).GetId(), ResultInvalidState);
 
-        // If we can reply, do so.
-        if (!m_current_request->IsTerminationRequested()) {
-            std::memcpy(m_current_request->GetLightSessionData(), GetCurrentThread(kernel).GetLightSessionData(), KLightSession::DataSize);
-            m_current_request->EndWait(kernel, ResultSuccess);
+            // If we can reply, do so.
+            if (!m_current_request->IsTerminationRequested()) {
+                std::memcpy(m_current_request->GetLightSessionData(), GetCurrentThread(kernel).GetLightSessionData(), KLightSession::DataSize);
+                m_current_request->EndWait(kernel, ResultSuccess);
+            }
+
+            // Clear our current request (closed below).
+            replied = m_current_request;
+            m_current_request = nullptr;
+            m_server_thread_id = InvalidThreadId;
         }
-
-        // Close our current request.
-        m_current_request->Close(kernel);
-
-        // Clear our current request.
-        m_current_request = nullptr;
-        m_server_thread_id = InvalidThreadId;
+        replied->Close(kernel);
     }
 
     // Create the wait queue for our receive.
@@ -212,7 +216,9 @@ Result KLightServerSession::ReplyAndReceive(KernelCore& kernel, u32* data) {
 }
 
 void KLightServerSession::CleanupRequests(KernelCore& kernel) {
-    // Cleanup all pending requests.
+    // Cleanup all pending requests. The current request's reference is closed after the
+    // scheduler lock (see ReplyAndReceive).
+    KThread* current = nullptr;
     {
         KScopedSchedulerLock sl(kernel);
 
@@ -223,8 +229,8 @@ void KLightServerSession::CleanupRequests(KernelCore& kernel) {
                 m_current_request->EndWait(kernel, ResultSessionClosed);
             }
 
-            // Clear our current request.
-            m_current_request->Close(kernel);
+            // Clear our current request (closed below).
+            current = m_current_request;
             m_current_request = nullptr;
             m_server_thread_id = InvalidThreadId;
         }
@@ -238,6 +244,9 @@ void KLightServerSession::CleanupRequests(KernelCore& kernel) {
         if (m_server_thread != nullptr) {
             m_server_thread->EndWait(kernel, ResultSessionClosed);
         }
+    }
+    if (current != nullptr) {
+        current->Close(kernel);
     }
 }
 

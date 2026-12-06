@@ -55,6 +55,7 @@ VK_DEFINE_HANDLE(VmaAllocator)
 #define FOR_EACH_VK_FEATURE_EXT(FEATURE)                                                           \
     FEATURE(EXT, BorderColorSwizzle, BORDER_COLOR_SWIZZLE, border_color_swizzle)                   \
     FEATURE(EXT, ColorWriteEnable, COLOR_WRITE_ENABLE, color_write_enable)                         \
+    FEATURE(EXT, ConditionalRendering, CONDITIONAL_RENDERING, conditional_rendering)               \
     FEATURE(EXT, CustomBorderColor, CUSTOM_BORDER_COLOR, custom_border_color)                      \
     FEATURE(EXT, DepthBiasControl, DEPTH_BIAS_CONTROL, depth_bias_control)                         \
     FEATURE(EXT, DepthClipControl, DEPTH_CLIP_CONTROL, depth_clip_control)                         \
@@ -65,16 +66,20 @@ VK_DEFINE_HANDLE(VmaAllocator)
     FEATURE(EXT, 4444Formats, 4444_FORMATS, format_a4b4g4r4)                                       \
     FEATURE(EXT, IndexTypeUint8, INDEX_TYPE_UINT8, index_type_uint8)                               \
     FEATURE(EXT, LineRasterization, LINE_RASTERIZATION, line_rasterization)                        \
+    FEATURE(EXT, MeshShader, MESH_SHADER, mesh_shader)                                             \
     FEATURE(EXT, PrimitiveTopologyListRestart, PRIMITIVE_TOPOLOGY_LIST_RESTART,                    \
             primitive_topology_list_restart)                                                       \
     FEATURE(EXT, ProvokingVertex, PROVOKING_VERTEX, provoking_vertex)                              \
     FEATURE(EXT, Robustness2, ROBUSTNESS_2, robustness2)                                           \
+    FEATURE(EXT, ShaderAtomicFloat, SHADER_ATOMIC_FLOAT, shader_atomic_float)                      \
     FEATURE(EXT, TransformFeedback, TRANSFORM_FEEDBACK, transform_feedback)                        \
     FEATURE(EXT, VertexInputDynamicState, VERTEX_INPUT_DYNAMIC_STATE, vertex_input_dynamic_state)  \
     FEATURE(KHR, Maintenance5, MAINTENANCE_5, maintenance5)                                        \
     FEATURE(KHR, Maintenance6, MAINTENANCE_6, maintenance6)                                        \
     FEATURE(KHR, PipelineExecutableProperties, PIPELINE_EXECUTABLE_PROPERTIES,                     \
             pipeline_executable_properties)                                                        \
+    FEATURE(KHR, PresentId, PRESENT_ID, present_id)                                                \
+    FEATURE(KHR, PresentWait, PRESENT_WAIT, present_wait)                                          \
     FEATURE(KHR, ShaderQuadControl, SHADER_QUAD_CONTROL, shader_quad_control)                      \
     FEATURE(KHR, WorkgroupMemoryExplicitLayout, WORKGROUP_MEMORY_EXPLICIT_LAYOUT,                  \
             workgroup_memory_explicit_layout)
@@ -83,9 +88,10 @@ VK_DEFINE_HANDLE(VmaAllocator)
 // Define miscellaneous extensions which may be used by the implementation here.
 #define FOR_EACH_VK_EXTENSION(EXTENSION)                                                           \
     EXTENSION(EXT, ASTC_DECODE_MODE, astc_decode_mode)                                             \
-    EXTENSION(EXT, CONDITIONAL_RENDERING, conditional_rendering)                                   \
     EXTENSION(EXT, CONSERVATIVE_RASTERIZATION, conservative_rasterization)                         \
     EXTENSION(EXT, DEPTH_RANGE_UNRESTRICTED, depth_range_unrestricted)                             \
+    EXTENSION(EXT, EXTERNAL_MEMORY_HOST, external_memory_host)                                     \
+    EXTENSION(GOOGLE, DISPLAY_TIMING, display_timing)                                              \
     EXTENSION(EXT, MEMORY_BUDGET, memory_budget)                                                   \
     EXTENSION(EXT, ROBUSTNESS_2, robustness_2)                                                     \
     EXTENSION(EXT, SAMPLER_FILTER_MINMAX, sampler_filter_minmax)                                   \
@@ -133,7 +139,6 @@ VK_DEFINE_HANDLE(VmaAllocator)
     EXTENSION_NAME(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)                                   \
     EXTENSION_NAME(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)                                 \
     EXTENSION_NAME(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)                                 \
-    EXTENSION_NAME(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)                                     \
     EXTENSION_NAME(VK_EXT_4444_FORMATS_EXTENSION_NAME)                                             \
     EXTENSION_NAME(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)                                       \
     EXTENSION_NAME(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)                                             \
@@ -307,6 +312,12 @@ public:
         return properties.properties.driverVersion;
     }
 
+    /// The driver's pipeline cache UUID: changes when caches of another driver build or
+    /// device are no longer its own.
+    std::span<const u8, VK_UUID_SIZE> GetPipelineCacheUUID() const {
+        return std::span<const u8, VK_UUID_SIZE>{properties.properties.pipelineCacheUUID};
+    }
+
     /// Returns the device name.
     std::string_view GetModelName() const {
         return properties.properties.deviceName;
@@ -321,9 +332,11 @@ public:
         return features.features.sparseBinding && graphics_family_sparse_binding;
     }
 
-    /// Images whose memory can be bound in parts, on the graphics queue.
+    /// Images whose memory can be bound in parts, on the graphics queue, and whose parts without
+    /// memory read zero (unwritten sparse blocks are kept that way instead of cleared).
     bool IsSparseResidencyImageSupported(VkImageType type) const {
-        if (!IsSparseBindingSupported()) {
+        if (!IsSparseBindingSupported() ||
+            !properties.properties.sparseProperties.residencyNonResidentStrict) {
             return false;
         }
         switch (type) {
@@ -350,6 +363,11 @@ public:
     }
 
     bool ShouldBoostClocks() const;
+
+    /// Maximum draw count supported by the enabled indirect-draw features.
+    u32 GetMaxIndirectDrawCount() const noexcept {
+        return features2.features.multiDrawIndirect ? properties.properties.limits.maxDrawIndirectCount : 1;
+    }
 
     /// Returns uniform buffer alignment requirement.
     VkDeviceSize GetUniformBufferAlignment() const {
@@ -381,6 +399,7 @@ public:
     FN_MAX_LIMIT_ELEM(PerStageDescriptorSampledImages) \
     FN_MAX_LIMIT_ELEM(PerStageDescriptorStorageBuffers) \
     FN_MAX_LIMIT_ELEM(PerStageResources) \
+    FN_MAX_LIMIT_ELEM(PerStageDescriptorSamplers) \
     FN_MAX_LIMIT_ELEM(DescriptorSetSamplers) \
     FN_MAX_LIMIT_ELEM(DescriptorSetUniformBuffers) \
     FN_MAX_LIMIT_ELEM(DescriptorSetUniformBuffersDynamic) \
@@ -388,7 +407,11 @@ public:
     FN_MAX_LIMIT_ELEM(DescriptorSetStorageBuffersDynamic) \
     FN_MAX_LIMIT_ELEM(DescriptorSetSampledImages) \
     FN_MAX_LIMIT_ELEM(DescriptorSetStorageImages) \
-    FN_MAX_LIMIT_ELEM(DescriptorSetInputAttachments)
+    FN_MAX_LIMIT_ELEM(DescriptorSetInputAttachments) \
+    FN_MAX_LIMIT_ELEM(ImageDimension2D) \
+    FN_MAX_LIMIT_ELEM(FramebufferWidth) \
+    FN_MAX_LIMIT_ELEM(FramebufferHeight) \
+    FN_MAX_LIMIT_ELEM(FramebufferLayers)
 #define FN_MAX_LIMIT_ELEM(name) \
     u32 GetMax##name() const { return properties.properties.limits.max##name; }
 FN_MAX_LIMIT_LIST
@@ -438,6 +461,13 @@ FN_MAX_LIMIT_LIST
     /// Returns true if the device supports float64 natively.
     bool IsFloat64Supported() const {
         return features.features.shaderFloat64;
+    }
+
+    /// Returns true if shaders may index arrays of storage buffers with computed indices that
+    /// differ between invocations (Shader::Profile::route_loop).
+    bool IsShaderStorageBufferArrayNonUniformIndexingSupported() const {
+        return features.features.shaderStorageBufferArrayDynamicIndexing &&
+               features.descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing;
     }
 
     /// Returns true if the device supports float16 natively.
@@ -616,9 +646,27 @@ FN_MAX_LIMIT_LIST
                features.features.shaderInt16;
     }
 
+    /// Returns true if the device supports VK_GOOGLE_display_timing (present at a target time,
+    /// actual present times).
+    bool IsGoogleDisplayTimingSupported() const {
+        return extensions.display_timing;
+    }
+
+    /// Returns true if the device supports VK_KHR_present_id and VK_KHR_present_wait.
+    bool IsKhrPresentWaitSupported() const {
+        return extensions.present_wait && features.present_wait.presentWait &&
+               features.present_id.presentId;
+    }
+
     /// Returns true if the device supports VK_KHR_shader_quad_control.
     bool IsKhrShaderQuadControlSupported() const {
         return extensions.shader_quad_control && features.shader_quad_control.shaderQuadControl;
+    }
+
+    /// Returns true if the device supports task and mesh shaders (VK_EXT_mesh_shader).
+    bool IsExtMeshShaderSupported() const {
+        return extensions.mesh_shader && features.mesh_shader.taskShader &&
+               features.mesh_shader.meshShader;
     }
 
     /// Returns true if the device supports VK_KHR_image_format_list.
@@ -637,8 +685,14 @@ FN_MAX_LIMIT_LIST
     }
 
     /// Returns true if the device supports VK_EXT_index_type_uint8.
+    /// Never on Apple: KosmicKrisp unrolls 8-bit draws through compute, so 8-bit indices are
+    /// widened on the CPU or by Uint8Pass instead.
     bool IsExtIndexTypeUint8Supported() const {
+#ifdef __APPLE__
+        return false;
+#else
         return extensions.index_type_uint8;
+#endif
     }
 
     /// Returns true if the device supports VK_EXT_sampler_filter_minmax.
@@ -908,8 +962,19 @@ FN_MAX_LIMIT_LIST
                features.shader_atomic_int64.shaderSharedInt64Atomics;
     }
 
+    /// Returns true if storage buffers support native 32-bit float atomic add.
+    bool IsShaderBufferFloat32AtomicAddSupported() const {
+        return extensions.shader_atomic_float &&
+               features.shader_atomic_float.shaderBufferFloat32AtomicAdd;
+    }
+
     bool IsExtConditionalRendering() const {
         return extensions.conditional_rendering;
+    }
+
+    /// Returns true if the device supports VK_EXT_external_memory_host.
+    bool IsExtExternalMemoryHostSupported() const {
+        return extensions.external_memory_host;
     }
 
     bool IsExtAstcDecodeModeSupported() const {
@@ -1113,8 +1178,17 @@ FN_MAX_LIMIT_LIST
         return properties.driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
     }
 
-    bool IsMoltenVK() const noexcept {
-        return properties.driver.driverID == VK_DRIVER_ID_MOLTENVK;
+    bool SupportsFillModeNonSolid() const noexcept {
+        return features.features.fillModeNonSolid != VK_FALSE;
+    }
+
+    bool IsKosmicKrisp() const noexcept {
+        return properties.driver.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;
+    }
+
+    /// Returns true when a memory type is device-local, host-visible and host-coherent (UMA).
+    bool HasUnifiedCoherentMemory() const noexcept {
+        return has_unified_coherent_memory;
     }
 
     NvidiaArchitecture GetNvidiaArch() const noexcept {
@@ -1243,6 +1317,7 @@ private:
     bool is_virtual{};                         ///< Is GPU a virtual GPU.
     bool is_non_gpu{};                         ///< Is SoftwareRasterizer, FPGA, non-GPU device.
     bool has_broken_compute{};                 ///< Compute shaders can cause crashes
+    bool has_unified_coherent_memory{};        ///< Has a device-local host-coherent memory type
     bool has_broken_cube_compatibility{};      ///< Has broken cube compatibility bit
     bool has_broken_descriptor_aliasing{};     ///< Miscompiles descriptors aliased on one binding
     bool has_broken_parallel_compiling{};      ///< Has broken parallel shader compiling.

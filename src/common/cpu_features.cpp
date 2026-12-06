@@ -21,6 +21,8 @@
 #include <machine/cpufunc.h>
 #elif defined(__ANDROID__)
 #include <sys/system_properties.h>
+#elif defined(__APPLE__)
+#include <mach/mach_time.h>
 #endif
 
 #include "common/steady_clock.h"
@@ -309,7 +311,9 @@ bool WallClock::IsNative() const {
 u64 WallClock::NsToTicks(std::chrono::nanoseconds ns) const {
     return ns.count() * rdtsc_ns_integer + MultiplyHigh(ns.count(), rdtsc_ns_factor);
 }
-#elif defined(HAS_NCE)
+#elif defined(HAS_NCE) || (defined(__APPLE__) && defined(__aarch64__))
+// Apple Silicon: mach_absolute_time (24 MHz), a commpage read that, unlike raw CNTVCT_EL0, stops
+// while the system sleeps.
 namespace {
 [[nodiscard]] Common::WallClock::FactorType GetFixedPointFactor(u64 num, u64 den) noexcept {
     return (Common::WallClock::FactorType(num) << 64) / den;
@@ -318,8 +322,13 @@ namespace {
     return static_cast<u64>((m * factor) >> 64);
 }
 [[nodiscard]] s64 GetHostCNTFRQ() noexcept {
+#ifdef __APPLE__
+    // Ticks per second of mach_absolute_time: 1e9 * denom / numer (125/3 on Apple Silicon).
+    mach_timebase_info_data_t timebase{};
+    mach_timebase_info(&timebase);
+    return static_cast<s64>(u64{std::nano::den} * timebase.denom / timebase.numer);
+#elif defined(__ANDROID__)
     u64 cntfrq_el0 = 0;
-#ifdef __ANDROID__
     std::string_view board{""};
     char buffer[PROP_VALUE_MAX];
     int len{__system_property_get("ro.product.board", buffer)};
@@ -337,6 +346,7 @@ namespace {
     }
     return cntfrq_el0;
 #else
+    u64 cntfrq_el0 = 0;
     asm volatile("mrs %[cntfrq_el0], cntfrq_el0" : [cntfrq_el0] "=r"(cntfrq_el0));
     return cntfrq_el0;
 #endif
@@ -379,6 +389,10 @@ s64 WallClock::GetGPUTick() const {
 }
 
 s64 WallClock::GetUptime() const {
+#ifdef __APPLE__
+    // The profiler reads this ~30 million times a second; mach_absolute_time stays a commpage read.
+    return static_cast<s64>(mach_absolute_time());
+#else
     s64 cntvct_el0 = 0;
     asm volatile(
         "dsb ish\n\t"
@@ -387,6 +401,7 @@ s64 WallClock::GetUptime() const {
         : [cntvct_el0] "=r"(cntvct_el0)
     );
     return cntvct_el0;
+#endif
 }
 
 bool WallClock::IsNative() const {
@@ -446,7 +461,7 @@ WallClock g_wall_clock = [] {
 #if defined(ARCHITECTURE_x86_64)
     auto const& caps = Common::g_cpu_caps;
     return WallClock(caps.invariant_tsc && caps.tsc_frequency > std::nano::den, caps.tsc_frequency);
-#elif defined(HAS_NCE)
+#elif defined(HAS_NCE) || (defined(__APPLE__) && defined(__aarch64__))
     return WallClock(false, 1);
 #else
     return WallClock(true, 1);

@@ -14,7 +14,8 @@ RendererNull::RendererNull(Core::Frontend::EmuWindow& emu_window, Tegra::GPU& gp
 
 RendererNull::~RendererNull() = default;
 
-void RendererNull::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+void RendererNull::Composite(std::span<const Tegra::FramebufferConfig> framebuffers,
+                             [[maybe_unused]] const VideoCore::FrameCapture* capture) {
     if (framebuffers.empty()) {
         return;
     }

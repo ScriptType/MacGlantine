@@ -128,6 +128,27 @@ KProcess& GetCurrentProcess(KernelCore& kernel);
 s32 GetCurrentCoreId(KernelCore& kernel);
 Core::Memory::Memory& GetCurrentMemory(KernelCore& kernel);
 
+/// KThread::m_context_guard. The scheduler only try_locks and unlocks it, often in a loop while
+/// another core still unloads the thread: a plain atomic flag (test, then exchange with acquire;
+/// release on unlock) instead of a std::mutex. On its own 128-byte line (Apple's cache line), so
+/// the cores polling it don't bounce the thread's hot fields beside it (m_stack_parameters). The
+/// slab heaps place KThread at alignof(KThread) (init_slab_setup.cpp).
+class alignas(128) KThreadContextGuard {
+public:
+    bool try_lock() {
+        return !m_flag.load(std::memory_order_relaxed) &&
+               !m_flag.exchange(true, std::memory_order_acquire);
+    }
+
+    void unlock() {
+        m_flag.store(false, std::memory_order_release);
+    }
+
+private:
+    std::atomic<bool> m_flag{false};
+};
+static_assert(sizeof(KThreadContextGuard) == 128);
+
 class KThread final : public KAutoObjectWithSlabHeapAndContainer<KThread, KWorkerTask>,
                       public Common::IntrusiveListBaseNode<KThread>,
                       public KTimerTask {
@@ -274,6 +295,21 @@ public:
     }
 
     void SetState(KernelCore& kernel, ThreadState state);
+    void RecordTimelineState(KernelCore& kernel, ThreadState old_state, ThreadState new_state);
+
+    /// EDEN_NX2_WAKE_STAMPS: when a wait last made it runnable (SetState), taken once (0 none).
+    u64 TakeWakeReadyStamp() {
+        return m_wake_ready_stamp.exchange(0, std::memory_order_relaxed);
+    }
+
+    /// Perf mode, svcSleepThread: arms the steady clock ns stamp SetState takes when the sleep's
+    /// wait ends, taken once after it (0: none, 1: armed, never made runnable).
+    void ArmSleepRunnableStamp() {
+        m_sleep_runnable_ns.store(1, std::memory_order_relaxed);
+    }
+    u64 TakeSleepRunnableStamp() {
+        return m_sleep_runnable_ns.exchange(0, std::memory_order_relaxed);
+    }
 
     StepState GetStepState() const {
         return m_step_state;
@@ -909,6 +945,8 @@ private:
     s32 m_original_physical_ideal_core_id{};
     s32 m_num_core_migration_disables{};
     std::atomic<ThreadState> m_thread_state{};
+    std::atomic<u64> m_wake_ready_stamp{};
+    std::atomic<u64> m_sleep_runnable_ns{};
     std::atomic<bool> m_termination_requested{};
     bool m_wait_cancelled{};
     bool m_cancellable{};
@@ -919,7 +957,7 @@ private:
     bool m_resource_limit_release_hint{};
     bool m_is_kernel_address_key{};
     StackParameters m_stack_parameters{};
-    std::mutex m_context_guard{};
+    KThreadContextGuard m_context_guard{};
 
     // For emulation
     std::shared_ptr<Common::Fiber> m_host_context{};
@@ -975,6 +1013,15 @@ public:
     ConditionVariableThreadTree* GetConditionVariableTree() const {
         return m_condvar_tree;
     }
+
+    /// Nx2WaitSpin::Spin: how well this thread's pre-wait spins paid off lately (0-16), and a
+    /// count that lets every 16th wait probe again while that is 0. Touched only by the thread
+    /// itself.
+    struct Nx2SpinCredit {
+        u8 credit{8};
+        u8 probe{};
+    };
+    Nx2SpinCredit m_nx2_lock_spin{}; ///< the mutex pre-wait spin (WaitForAddress)
 };
 
 class KScopedDisableDispatch {

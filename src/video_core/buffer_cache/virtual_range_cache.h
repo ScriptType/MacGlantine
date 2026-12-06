@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -14,6 +16,7 @@
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_perf_counters.h"
 
 namespace VideoCommon {
 
@@ -30,19 +33,55 @@ public:
     static constexpr size_t MAX_ENTRIES = 8192;
     static constexpr size_t MAX_DEFERRED = 4096;
 
-    const VirtualSegments* Query(Tegra::MemoryManager& memory, GPUVAddr gpu_addr, u32 size) {
+    /// Drops the entries the unmaps since the last call overlap (Query does it first; callers
+    /// that skip Query call it, else the queue overflows and every entry goes).
+    void ApplyPendingUnmaps() {
         if (has_deferred.load(std::memory_order_acquire)) {
             ApplyDeferred();
         }
+    }
+
+    /// `compute`: the binding's pipeline kind (perf counters only). The answer is valid until
+    /// the next Query (a prefix answer lives in one buffer).
+    const VirtualSegments* Query(Tegra::MemoryManager& memory, GPUVAddr gpu_addr, u32 size,
+                                 bool compute = false) {
+        ApplyPendingUnmaps();
         if (entries.size() > MAX_ENTRIES) {
+            Nx2Perf::Add(Nx2Perf::Counter::VrcInvalidated, entries.size());
             entries.clear();
         }
         const size_t as_id = memory.GetID();
         const u64 key = MakeKey(as_id, gpu_addr);
         const auto it = entries.find(key);
-        if (it != entries.end() && it->second.as_id == as_id &&
-            it->second.gpu_addr == gpu_addr && it->second.size == size) {
+        const bool known =
+            it != entries.end() && it->second.as_id == as_id && it->second.gpu_addr == gpu_addr;
+        if (known && it->second.size == size) {
+            Nx2Perf::Add(Nx2Perf::Counter::VrcHit);
             return &it->second.segments;
+        }
+        // Bindings at one address change size (a window into a pool): the walk of a prefix of a
+        // range walked and fully mapped splits where that walk did, so its segments, the last
+        // cut, are the prefix's (the unmaps that drop the entry cover the prefix too).
+        if (known && it->second.size > size && !it->second.segments.empty()) {
+            const GPUVAddr end = gpu_addr + size;
+            prefix.clear();
+            for (const VirtualSegment& segment : it->second.segments) {
+                if (segment.gpu_addr >= end) {
+                    break;
+                }
+                prefix.push_back(segment);
+                prefix.back().size =
+                    static_cast<u32>((std::min<u64>)(segment.size, end - segment.gpu_addr));
+            }
+            Nx2Perf::Add(Nx2Perf::Counter::VrcHitPrefix);
+            return &prefix;
+        }
+        if (Nx2Perf::enabled) {
+            Nx2Perf::Add(known ? Nx2Perf::Counter::VrcMissSize : Nx2Perf::Counter::VrcMissNew);
+            Nx2Perf::Add(compute ? Nx2Perf::Counter::VrcWalksCompute
+                                 : Nx2Perf::Counter::VrcWalksGfx);
+            Nx2Perf::Add(Nx2Perf::Counter::VrcPagesWalked,
+                         ((gpu_addr + size - 1) >> 12) - (gpu_addr >> 12) + 1);
         }
         Entry entry{};
         entry.as_id = as_id;
@@ -136,6 +175,7 @@ private:
             deferred_overflow = false;
         }
         if (overflow) {
+            Nx2Perf::Add(Nx2Perf::Counter::VrcInvalidated, entries.size());
             entries.clear();
             return;
         }
@@ -156,6 +196,7 @@ private:
                 }
             }
             if (overlaps) {
+                Nx2Perf::Add(Nx2Perf::Counter::VrcInvalidated);
                 it = entries.erase(it);
             } else {
                 ++it;
@@ -164,6 +205,7 @@ private:
     }
 
     ::Common::unordered_map<u64, Entry> entries;
+    VirtualSegments prefix; ///< Query's answer for a prefix of an entry
     std::vector<DeferredUnmap> deferred;
     std::mutex deferred_mutex;
     std::atomic<bool> has_deferred{false};

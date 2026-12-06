@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
@@ -421,6 +423,15 @@ u64 AllocatedUsage(VkDeviceSize driver_usage, const VmaBudget& vma_budget) {
     return driver_usage - (std::min)(driver_usage, unused);
 }
 
+// The extended dynamic state level. KosmicKrisp ignores the setting: always EDS1 + EDS2 + the EDS3
+// parts the driver reports.
+Settings::ExtendedDynamicState GetDynaState(VkDriverId driver_id) {
+    if (driver_id != VK_DRIVER_ID_MESA_KOSMICKRISP) {
+        return Settings::values.dyna_state.GetValue();
+    }
+    return Settings::ExtendedDynamicState::EDS3;
+}
+
 } // Anonymous namespace
 
 void Device::RemoveExtension(bool& extension, const std::string& extension_name) {
@@ -478,9 +489,21 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     const bool is_intel_anv = driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
 
     const bool is_nvidia = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
-    const bool is_mvk = driver_id == VK_DRIVER_ID_MOLTENVK;
     const bool is_qualcomm = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
     const bool is_turnip = driver_id == VK_DRIVER_ID_MESA_TURNIP;
+
+    {
+        constexpr VkMemoryPropertyFlags unified_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const auto memory_properties = physical.GetMemoryProperties().memoryProperties;
+        for (u32 type = 0; type < memory_properties.memoryTypeCount; ++type) {
+            if ((memory_properties.memoryTypes[type].propertyFlags & unified_flags) ==
+                unified_flags) {
+                has_unified_coherent_memory = true;
+            }
+        }
+    }
 
     if (!is_suitable)
         LOG_WARNING(Render_Vulkan, "Unsuitable driver - continuing anyways");
@@ -659,21 +682,13 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         CheckBrokenCompute(properties.driver.driverID, properties.properties.driverVersion) &&
         !Settings::values.enable_compute_pipelines.GetValue();
 
-    if (is_mvk) {
-        LOG_WARNING(Render_Vulkan,
-                    "MVK driver breaks when using more than 16 vertex attributes/bindings");
-        properties.properties.limits.maxVertexInputAttributes =
-            (std::min)(properties.properties.limits.maxVertexInputAttributes, 16U);
-        properties.properties.limits.maxVertexInputBindings =
-            (std::min)(properties.properties.limits.maxVertexInputBindings, 16U);
-    }
-
     if (is_turnip || is_qualcomm) {
         LOG_WARNING(Render_Vulkan, "Driver requires higher-than-reported binding limits");
         properties.properties.limits.maxVertexInputBindings = 32;
     }
 
-    const auto dyna_state = Settings::values.dyna_state.GetValue();
+    const auto dyna_state = GetDynaState(driver_id);
+    LOG_INFO(Render_Vulkan, "Extended dynamic state level: {}", static_cast<u32>(dyna_state));
     switch (dyna_state) {
     case Settings::ExtendedDynamicState::Disabled:
         // Level 0: Disable all extended dynamic state extensions
@@ -720,7 +735,8 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         descriptor_indexing.shaderUniformTexelBufferArrayDynamicIndexing = false;
         descriptor_indexing.shaderStorageTexelBufferArrayDynamicIndexing = false;
         descriptor_indexing.shaderUniformBufferArrayNonUniformIndexing = false;
-        descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing = false;
+        // shaderStorageBufferArrayNonUniformIndexing stays (Shader::Profile::route_loop: routed
+        // accesses index a storage buffer array with a per-invocation index).
         descriptor_indexing.shaderInputAttachmentArrayNonUniformIndexing = false;
         descriptor_indexing.descriptorBindingUniformBufferUpdateAfterBind = false;
         descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind = false;
@@ -850,7 +866,13 @@ void Device::LoadStaticPipelineCache() {
         create(0, nullptr);
         return;
     }
-    create(data.size(), data.empty() ? nullptr : data.data());
+    try {
+        create(data.size(), data.empty() ? nullptr : data.data());
+    } catch (const vk::Exception& e) {
+        LOG_ERROR(Render_Vulkan, "Driver rejected the static pipeline cache ({}), starting empty",
+                  e.what());
+        create(0, nullptr);
+    }
 }
 
 void Device::SaveStaticPipelineCache() const {
@@ -869,8 +891,11 @@ void Device::SaveStaticPipelineCache() const {
     }
     data.resize(size);
     static_pipeline_cache.Read(&size, data.data());
+    // Written beside the cache and renamed over it, so an exit mid-write keeps the old one.
+    auto temporary = filename;
+    temporary += ".tmp";
     try {
-        std::ofstream file(filename, std::ios::binary | std::ios::trunc);
+        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         file.exceptions(std::ofstream::failbit);
         if (!file.is_open()) {
             return;
@@ -879,8 +904,16 @@ void Device::SaveStaticPipelineCache() const {
             .write(reinterpret_cast<const char*>(&STATIC_CACHE_VERSION),
                    sizeof(STATIC_CACHE_VERSION))
             .write(data.data(), static_cast<std::streamsize>(size));
+        file.close();
     } catch (const std::ios_base::failure& e) {
-        Common::FS::RemoveFile(filename);
+        Common::FS::RemoveFile(temporary);
+        return;
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, filename, error);
+    if (error) {
+        LOG_ERROR(Render_Vulkan, "Couldn't replace the static pipeline cache: {}", error.message());
+        Common::FS::RemoveFile(temporary);
     }
 }
 
@@ -1098,7 +1131,9 @@ bool Device::GetSuitability(bool requires_swapchain) {
     }
 
 #define LOG_EXTENSION(extension_name)                                                              \
-    if (!loaded_extensions.contains(extension_name)) {                                             \
+    if (!supported_extensions.contains(extension_name) &&                                          \
+        !(strcmp(extension_name, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0 &&                       \
+          loaded_extensions.contains(VK_KHR_ROBUSTNESS_2_EXTENSION_NAME))) {                       \
             LOG_INFO(Render_Vulkan, "Device doesn't support extension {}", extension_name);            \
     }
 
@@ -1168,14 +1203,26 @@ bool Device::GetSuitability(bool requires_swapchain) {
     // Base Vulkan 1.0 features are always valid regardless of instance version.
     features.features = features2.features;
 
+    // Driver properties are only fetched further below, so query the driver ID on its own here:
+    // KosmicKrisp (Vulkan on Metal) lacks some "mandatory" features we can live without, and that
+    // has to be known before the mandatory-feature check.
+    VkPhysicalDeviceDriverProperties early_driver{};
+    early_driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 early_properties{};
+    early_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    early_properties.pNext = &early_driver;
+    physical.GetProperties2(early_properties);
+    const bool metal_layered = early_driver.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;
+
 // Some features are mandatory. Check those.
 #define CHECK_FEATURE(feature, name)                                                               \
     if (!features.feature.name) {                                                                  \
-        if (IsMoltenVK() && (strcmp(#name, "geometryShader") == 0 ||                               \
+        if (metal_layered && (strcmp(#name, "geometryShader") == 0 ||                           \
+                            strcmp(#name, "fillModeNonSolid") == 0 ||                              \
                             strcmp(#name, "logicOp") == 0 ||                                       \
                             strcmp(#name, "shaderCullDistance") == 0 ||                            \
                             strcmp(#name, "wideLines") == 0)) {                                    \
-            LOG_INFO(Render_Vulkan, "MoltenVK missing feature {} - using fallback", #name);       \
+            LOG_INFO(Render_Vulkan, "Driver lacks feature {} - feature disabled", #name);          \
         } else {                                                                                    \
             LOG_ERROR(Render_Vulkan, "Missing required feature {}", #name);                        \
             suitable = false;                                                                       \
@@ -1316,7 +1363,7 @@ bool Device::GetSuitability(bool requires_swapchain) {
         }
     }
 
-    if (u32(Settings::values.dyna_state.GetValue()) == 0) {
+    if (GetDynaState(driver_id) == Settings::ExtendedDynamicState::Disabled) {
         LOG_INFO(Render_Vulkan, "Extended Dynamic State disabled by user setting, clearing all EDS features");
         features.extended_dynamic_state.extendedDynamicState = false;
         features.extended_dynamic_state2.extendedDynamicState2 = false;
@@ -1336,6 +1383,12 @@ void Device::RemoveUnsuitableExtensions() {
     extensions.color_write_enable = features.color_write_enable.colorWriteEnable;
     RemoveExtensionFeatureIfUnsuitable(extensions.color_write_enable, features.color_write_enable,
                                        VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
+
+    // VK_EXT_conditional_rendering
+    extensions.conditional_rendering = features.conditional_rendering.conditionalRendering;
+    RemoveExtensionFeatureIfUnsuitable(extensions.conditional_rendering,
+                                       features.conditional_rendering,
+                                       VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
 
     // VK_EXT_custom_border_color
     if (extensions.custom_border_color) {
@@ -1511,10 +1564,34 @@ void Device::RemoveUnsuitableExtensions() {
                                VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     }
 
+    // VK_EXT_mesh_shader: Switch 2 titles draw some geometry with task and mesh programs. Only
+    // the two stages are used; the multiview, shading rate and query features need more.
+    features.mesh_shader.multiviewMeshShader = VK_FALSE;
+    features.mesh_shader.primitiveFragmentShadingRateMeshShader = VK_FALSE;
+    features.mesh_shader.meshShaderQueries = VK_FALSE;
+    extensions.mesh_shader = features.mesh_shader.taskShader && features.mesh_shader.meshShader;
+    RemoveExtensionFeatureIfUnsuitable(extensions.mesh_shader, features.mesh_shader,
+                                       VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    LOG_INFO(Render_Vulkan, "VK_EXT_mesh_shader (task + mesh): {}",
+             extensions.mesh_shader ? "enabled" : "unavailable, task/mesh draws are skipped");
+
+    // VK_KHR_present_id + VK_KHR_present_wait (present-time instrumentation)
+    extensions.present_wait = extensions.present_id && features.present_id.presentId &&
+                              features.present_wait.presentWait;
+    RemoveExtensionFeatureIfUnsuitable(extensions.present_wait, features.present_wait,
+                                       VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+    RemoveExtensionFeatureIfUnsuitable(extensions.present_id && features.present_id.presentId,
+                                       features.present_id, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+
     // VK_KHR_shader_quad_control
     extensions.shader_quad_control = features.shader_quad_control.shaderQuadControl;
     RemoveExtensionFeatureIfUnsuitable(extensions.shader_quad_control, features.shader_quad_control,
                                        VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
+
+    // VK_EXT_shader_atomic_float: only storage buffer float add is used (Profile::native_f32_add)
+    extensions.shader_atomic_float = features.shader_atomic_float.shaderBufferFloat32AtomicAdd;
+    RemoveExtensionFeatureIfUnsuitable(extensions.shader_atomic_float, features.shader_atomic_float,
+                                       VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
 
     // VK_KHR_workgroup_memory_explicit_layout
     extensions.workgroup_memory_explicit_layout =
@@ -1677,16 +1754,22 @@ void Device::CollectPhysicalMemoryInfo() {
     device_access_memory = 0;
     u64 device_initial_usage = 0;
     u64 local_memory = 0;
-    // EDEN_NX2_VRAM_LIMIT_MIB=<n>: treat every device-local heap as n MiB (small card tests).
+    // EDEN_NX2_VRAM_LIMIT_MIB=<n>: treat every device-local heap as n MiB (small card tests;
+    // also a manual cap); 0 or unset: what the driver reports.
     if (const char* value = std::getenv("EDEN_NX2_VRAM_LIMIT_MIB")) {
-        heap_size_limit = std::strtoull(value, nullptr, 10) << 20;
-        if (heap_size_limit != 0) {
-            LOG_INFO(Render_Vulkan, "EDEN_NX2_VRAM_LIMIT_MIB: device-local heaps limited to {} MiB",
-                     heap_size_limit >> 20);
+        const std::string_view text{value};
+        u64 mib{};
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+        if (error == std::errc{} && end == text.data() + text.size() && mib <= (~u64{} >> 20)) {
+            heap_size_limit = mib << 20;
         } else {
             LOG_WARNING(Render_Vulkan, "EDEN_NX2_VRAM_LIMIT_MIB={} is not a size in MiB, ignored",
                         value);
         }
+    }
+    if (heap_size_limit != 0) {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_VRAM_LIMIT_MIB: device-local heaps limited to {} MiB",
+                 heap_size_limit >> 20);
     }
     const auto limit = [this](u64 size) {
         return heap_size_limit != 0 ? (std::min)(size, heap_size_limit) : size;

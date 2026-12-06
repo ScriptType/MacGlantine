@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include <boost/container/static_vector.hpp>
 
@@ -284,6 +285,10 @@ public:
     std::size_t WriteBufferC(const void* buffer, std::size_t size,
                              std::size_t buffer_index = 0) const;
 
+    /// Helper function to copy the guest's current contents of buffer B or C into out
+    void ReadWriteBufferContents(std::span<u8> out, bool buffer_b,
+                                 std::size_t buffer_index = 0) const;
+
     /* Helper function to write a buffer using the appropriate buffer descriptor
      *
      * @tparam T an arbitrary container that satisfies the
@@ -391,6 +396,18 @@ public:
         is_deferred = is_deferred_;
     }
 
+    /// fn(arg) runs once the reply has been sent, on the server thread, while the session is open.
+    void SetAfterReply(void (*fn)(void*), void* arg) {
+        after_reply = fn;
+        after_reply_arg = arg;
+    }
+
+    void RunAfterReply() {
+        if (after_reply) {
+            std::exchange(after_reply, nullptr)(after_reply_arg);
+        }
+    }
+
 private:
     friend struct IPC::ResponseBuilder;
 
@@ -430,6 +447,8 @@ private:
     u32 handles_offset{};
     u32 domain_offset{};
     bool is_deferred = false;
+    void (*after_reply)(void*) = nullptr;
+    void* after_reply_arg = nullptr;
 };
 
 } // namespace Service

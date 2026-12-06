@@ -23,8 +23,13 @@ void TranslatorVisitor::MEMBAR(u64 inst) {
     union {
         u64 raw;
         BitField<8, 2, LocalScope> scope;
+        BitField<10, 1, u64> subgroup_shared; ///< Native lowering only, see lower_to_maxwell.h
     } const membar{inst};
 
+    if (membar.subgroup_shared != 0 && env.HasNativeInstructions()) {
+        ir.SubgroupSharedMemoryBarrier();
+        return;
+    }
     if (membar.scope == LocalScope::CTA) {
         ir.WorkgroupMemoryBarrier();
     } else {

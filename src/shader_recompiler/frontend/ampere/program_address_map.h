@@ -11,9 +11,15 @@ constexpr u64 NativeAddressMapMagic = 0x50414d4e4544454eULL;
 inline bool HasNativeAddressMap(std::span<const u64> code) {
     return code.size() >= 2 && code.back() == NativeAddressMapMagic;
 }
-inline void AppendNativeAddressMap(std::vector<u64>& code, std::span<const u32> offsets) {
+inline void AppendNativeAddressMap(std::vector<u64>& code, std::span<const u32> offsets,
+                                   std::span<const u32> barred = {}) {
     if (offsets.empty()) return;
+    const size_t start = code.size();
     for (u32 index : offsets) code.push_back(0x50U + index * 8 + ((index + 1) / 3) * 8);
+    // Native instructions no indirect branch may enter (LoweredProgram::indirect_barred): 0 is
+    // no lowered address, so NativeProgramAddress refuses them.
+    for (u32 native : barred)
+        if (native < offsets.size()) code[start + native] = 0;
     code.push_back(offsets.size());
     code.push_back(NativeAddressMapMagic);
 }

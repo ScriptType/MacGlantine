@@ -151,7 +151,7 @@ u128 InterpreterVisitor::GetVec(Vec v) {
 }
 
 u64 InterpreterVisitor::GetReg(Reg r) {
-    return m_regs[static_cast<u32>(r)];
+    return r == Reg::ZR ? 0 : m_regs[static_cast<u32>(r)];
 }
 
 u64 InterpreterVisitor::GetSp() {
@@ -167,7 +167,9 @@ void InterpreterVisitor::SetVec(Vec v, u128 value) {
 }
 
 void InterpreterVisitor::SetReg(Reg r, u64 value) {
-    m_regs[static_cast<u32>(r)] = value;
+    if (r != Reg::ZR) {
+        m_regs[static_cast<u32>(r)] = value;
+    }
 }
 
 void InterpreterVisitor::SetSp(u64 value) {
@@ -761,14 +763,72 @@ bool InterpreterVisitor::LDR_reg_fpsimd(Imm<2> size, Imm<1> opc_1, Reg Rm, Imm<3
     return this->SIMDOffset(scale, shift, opc_0, Rm, option, Rn, Vt);
 }
 
-std::optional<u64> MatchAndExecuteOneInstruction(Core::Memory::Memory& memory, mcontext_t* context, fpsimd_context* fpsimd_context) {
-    std::span<u64, 31> regs(reinterpret_cast<u64*>(context->regs), 31);
-    std::span<u128, 32> vregs(reinterpret_cast<u128*>(fpsimd_context->vregs), 32);
-    u64& sp = *reinterpret_cast<u64*>(&context->sp);
-    const u64& pc = *reinterpret_cast<u64*>(&context->pc);
+std::optional<SimdStoreLane> DecodeSimdStoreLane(bool Q, u32 opcode, bool S, u32 size) {
+    size_t scale = opcode;
+    size_t index{};
+    switch (scale) {
+    case 0:
+        index = (Q << 3) | (S << 2) | size;
+        break;
+    case 1:
+        if (size & 1) {
+            return std::nullopt;
+        }
+        index = (Q << 2) | (S << 1) | (size >> 1);
+        break;
+    case 2:
+        if ((size & 2) || ((size & 1) && S)) {
+            return std::nullopt;
+        }
+        if (size & 1) {
+            scale = 3;
+            index = Q;
+        } else {
+            index = (Q << 1) | S;
+        }
+        break;
+    default:
+        return std::nullopt;
+    }
+    const size_t bytes = size_t{1} << scale;
+    return SimdStoreLane{index * bytes, bytes};
+}
 
-    InterpreterVisitor visitor(memory, regs, vregs, sp, pc);
-    u32 instruction = memory.Read32(pc);
+bool InterpreterVisitor::StoreSingleLane(bool Q, Imm<2> opcode, bool S, Imm<2> size,
+                                        Reg Rn, Vec Vt, std::optional<Reg> postindex) {
+    const auto lane = DecodeSimdStoreLane(Q, opcode.ZeroExtend(), S, size.ZeroExtend());
+    if (!lane) {
+        return false;
+    }
+    const u64 address = Rn == Reg::SP ? GetSp() : GetReg(Rn);
+    const u128 value = GetVec(Vt);
+    const auto* bytes = reinterpret_cast<const u8*>(value.data());
+    m_memory.WriteBlock(address, bytes + lane->offset, lane->size);
+    if (postindex) {
+        const u64 offset = *postindex == Reg::ZR ? lane->size : GetReg(*postindex);
+        if (Rn == Reg::SP) {
+            SetSp(address + offset);
+        } else {
+            SetReg(Rn, address + offset);
+        }
+    }
+    return true;
+}
+
+bool InterpreterVisitor::ST1_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size,
+                                   Reg Rn, Vec Vt) {
+    return StoreSingleLane(Q, upper_opcode, S, size, Rn, Vt, std::nullopt);
+}
+
+bool InterpreterVisitor::ST1_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size,
+                                   Reg Rn, Vec Vt) {
+    return StoreSingleLane(Q, upper_opcode, S, size, Rn, Vt, Rm);
+}
+
+std::optional<u64> ExecuteMemoryInstruction(Core::Memory::Memory& memory, u32 instruction,
+                                          std::span<u64, 31> regs,
+                                          std::span<u128, 32> fpsimd_regs, u64& sp, u64 pc) {
+    InterpreterVisitor visitor(memory, regs, fpsimd_regs, sp, pc);
     bool was_executed = false;
 
     auto decoder = Dynarmic::A64::Decode<VisitorBase, bool>(visitor, instruction);
@@ -779,5 +839,16 @@ std::optional<u64> MatchAndExecuteOneInstruction(Core::Memory::Memory& memory, m
     }
     return was_executed ? std::optional<u64>(pc + 4) : std::nullopt;
 }
+
+#ifdef HAS_NCE
+std::optional<u64> MatchAndExecuteOneInstruction(Core::Memory::Memory& memory, mcontext_t* context,
+                                                fpsimd_context* fpsimd_context) {
+    std::span<u64, 31> regs(reinterpret_cast<u64*>(context->regs), 31);
+    std::span<u128, 32> vregs(reinterpret_cast<u128*>(fpsimd_context->vregs), 32);
+    u64& sp = *reinterpret_cast<u64*>(&context->sp);
+    const u64 pc = context->pc;
+    return ExecuteMemoryInstruction(memory, memory.Read32(pc), regs, vregs, sp, pc);
+}
+#endif
 
 } // namespace Core

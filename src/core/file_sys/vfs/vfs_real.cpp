@@ -355,11 +355,26 @@ bool RealVfsFile::IsReadable() const {
 }
 
 std::size_t RealVfsFile::Read(u8* data, std::size_t length, std::size_t offset) const {
-    auto lk = base.RefreshReference(path, perms, *reference);
-    if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
-        return 0;
+    std::shared_ptr<FS::IOFile> file;
+    {
+        auto lk = base.RefreshReference(path, perms, *reference);
+        if (!reference->file) {
+            return 0;
+        }
+        // A writable stream may hold unflushed writes that pread would miss: read it through the
+        // stream under the lock. A read-only one is pinned (eviction cannot close it under us) and
+        // read with pread after the filesystem-wide lock is released. An evicted descriptor stays
+        // open until its pin drops but no longer counts in num_open_files: the overhang is at most
+        // one per in-flight read, inside MaxOpenFiles()'s 512 spare descriptors.
+        if (reference->file->GetAccessMode() != FS::FileAccessMode::Read) {
+            if (!reference->file->Seek(static_cast<s64>(offset))) {
+                return 0;
+            }
+            return reference->file->ReadSpan(std::span{data, length});
+        }
+        file = reference->file;
     }
-    return reference->file->ReadSpan(std::span{data, length});
+    return file->ReadAt(std::span{data, length}, offset);
 }
 
 std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t offset) {

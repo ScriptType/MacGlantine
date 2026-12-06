@@ -12,6 +12,7 @@
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/ipc_helpers.h"
+#include "core/hle/service/ngc/guest_hid.h"
 #include "core/hle/service/ngc/ngc.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
@@ -182,6 +183,7 @@ public:
     explicit IUserShimScopedObject(Core::System& system_) : ServiceFramework(system_, "IUserShimScopedObject") {
         // clang-format off
         static const FunctionInfo functions[] = {
+            {300, &IUserShimScopedObject::GetGuestHidSharedMemory, "GetGuestHidSharedMemory"},
             {450, nullptr, "InitializeForSaveData"},
             {451, nullptr, "FinalizeForSaveData"},
             {452, D<&IUserShimScopedObject::OpenSaveData>, "OpenSaveData"},
@@ -193,6 +195,17 @@ public:
         };
         // clang-format on
         RegisterHandlers(functions);
+    }
+
+    ~IUserShimScopedObject() override {
+        if (guest_hid_memory) {
+            guest_hid_memory->Close(kernel);
+        }
+    }
+
+    // 300: the shared memory GameShare guests' HID state would be in (none are ever connected).
+    void GetGuestHidSharedMemory(HLERequestContext& ctx) {
+        ReplyGuestHidSharedMemory(ctx, system, guest_hid_memory);
     }
 
     Result OpenSaveData(Account::Uid unk0, Out<SaveDataHandle> unk1) {
@@ -210,6 +223,9 @@ public:
         // to implement
         R_SUCCEED();
     }
+
+private:
+    Kernel::KSharedMemory* guest_hid_memory{};
 };
 
 class IUserService final : public ServiceFramework<IUserService> {

@@ -184,13 +184,12 @@ Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
     std::string src_path(Common::FS::SanitizePath(src_path_));
     std::string dest_path(Common::FS::SanitizePath(dest_path_));
     auto src = backing->GetFileRelative(src_path);
+    if (src == nullptr) {
+        return FileSys::ResultPathNotFound;
+    }
     auto dst = backing->GetFileRelative(dest_path);
     if (Common::FS::GetParentPath(src_path) == Common::FS::GetParentPath(dest_path)) {
         // Use more-optimized vfs implementation rename.
-        if (src == nullptr) {
-            return FileSys::ResultPathNotFound;
-        }
-
         if (dst && Common::FS::Exists(dst->GetFullPath())) {
             LOG_ERROR(Service_FS, "File at new_path={} already exists", dst->GetFullPath());
             return FileSys::ResultPathAlreadyExists;
@@ -211,8 +210,13 @@ Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
     auto dest = backing->GetFileRelative(dest_path);
     ASSERT_MSG(dest != nullptr, "Newly created file with success cannot be found.");
 
-    ASSERT_MSG(dest->WriteBytes(src->ReadAllBytes()) == src->GetSize(),
-               "Could not write all of the bytes but everything else has succeeded.");
+    // The source is deleted only once its copy is complete.
+    if (dest->WriteBytes(src->ReadAllBytes()) != src->GetSize()) {
+        LOG_ERROR(Service_FS, "Could not copy {} to {}: keeping the source", src_path, dest_path);
+        dest.reset();
+        DeleteFile(dest_path);
+        return ResultUnknown;
+    }
 
     if (!src->GetContainingDirectory()->DeleteFile(Common::FS::GetFilename(src_path))) {
         // TODO(DarkLordZach): Find a better error code for this

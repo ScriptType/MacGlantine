@@ -71,7 +71,22 @@ public:
 
     bool CanReportMemoryUsage() const;
 
-    void LogMemoryStatistics() const;
+    /// The largest width and height a scaled image may take: the device's 2D image and
+    /// framebuffer limits (16384 on KosmicKrisp).
+    u32 GetMaxScaledExtent() const noexcept;
+
+    /// VMA's statistics and the sparse binds since the last call (every 600 frames).
+    void LogMemoryStatistics();
+
+    /// What Image::BindLayers did: per 600 frames (binds, fence waits) and per run (cap hits).
+    struct SparseBindStats {
+        u64 bind_calls{};      ///< vkQueueBindSparse calls
+        u64 fence_wait_ns{};   ///< Waiting for their fences
+        u64 max_fence_wait_ns{};
+        u64 cap_hits{};        ///< Per run: BindLayers calls that left layers out over the cap
+        u64 cap_layers{};      ///< Per run: layers those left without memory
+    };
+    SparseBindStats sparse_bind_stats;
 
     /// True when ASTC is re-compressed to BC3 and opaque images may use BC1 instead.
     bool UseOpaqueAstcFormat() const;
@@ -118,6 +133,22 @@ public:
 
     void TransitionImageLayout(Image& image);
 
+    /// Clears every level and layer of a color image to zero instead of uploading guest memory
+    /// that reads zero (block-compressed formats: copied from a zero buffer). False (nothing
+    /// recorded) for images whose host bytes aren't the guest's or formats it can't write.
+    bool ClearImageToZero(Image& image);
+
+    /// Whether the load op of `framebuffer`'s render pass can zero all of the single-level,
+    /// single-layer `image`, its colour target `index` (NUM_RT: the depth/stencil target): the
+    /// render area covers it. Records nothing.
+    [[nodiscard]] bool CanZeroOnLoad(const Framebuffer& framebuffer, const Image& image,
+                                     size_t index) const;
+
+    /// Zeroes the images (CanZeroOnLoad; images[i] is target i, null: none) through the load ops
+    /// of `framebuffer`'s next render pass: deferred clears, realized before anything else is
+    /// recorded. Returns the mask of the targets taken.
+    u32 ZeroOnLoad(const Framebuffer& framebuffer, const std::array<Image*, NUM_RT + 1>& images);
+
     bool HasBrokenTextureViewFormats() const noexcept {
         // No known Vulkan driver has broken image views
         return false;
@@ -145,6 +176,9 @@ public:
                                                        VkImageAspectFlags aspect_mask);
 
     [[nodiscard]] const ResolveShadow* GetValidResolveShadow(VkImage msaa_image) const;
+
+    /// The resolve shadow image of `msaa_image` right now (VK_NULL_HANDLE: none)
+    [[nodiscard]] VkImage ResolveShadowImage(VkImage msaa_image) const;
 
     void InvalidateResolveShadow(VkImage msaa_image);
 
@@ -191,6 +225,7 @@ public:
 
     static constexpr size_t indexing_slots = 8 * sizeof(size_t);
     std::array<vk::Buffer, indexing_slots> buffers{};
+    vk::Buffer zero_buffer; ///< Zeros ClearImageToZero copies into block-compressed images
     struct MsaaScratchKey {
         VkFormat format;
         VkImageType type;
@@ -257,6 +292,11 @@ public:
         return render_area;
     }
 
+    /// The VkFramebuffer's layer count.
+    [[nodiscard]] u32 Layers() const noexcept {
+        return layers;
+    }
+
     [[nodiscard]] VkSampleCountFlagBits Samples() const noexcept {
         return samples;
     }
@@ -305,12 +345,18 @@ public:
     /// once it ends.
     void MarkResolveShadowsUpToDate() const;
 
+    /// The resolve shadow images the pass writes (EDEN_NX2_DEP_EDGES: they are not in Images())
+    [[nodiscard]] std::span<const VkImage> ResolveShadowWrites() const noexcept {
+        return {resolve_shadow_written.data(), num_resolve_shadows};
+    }
+
 private:
     static constexpr size_t NUM_MEMOIZED_RENDER_PASS_VARIANTS = 8;
 
     vk::Framebuffer framebuffer;
     VkRenderPass renderpass{};
     VkExtent2D render_area{};
+    u32 layers = 1;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     u32 num_color_buffers = 0;
     u32 num_images = 0;
@@ -321,6 +367,8 @@ private:
     bool has_stencil{};
     bool is_rescaled{};
     std::array<VkImage, 9> resolve_shadow_images{};
+    /// The shadow images themselves, as created for this framebuffer
+    std::array<VkImage, 9> resolve_shadow_written{};
     u32 num_resolve_shadows = 0;
     TextureCacheRuntime* runtime_ptr{nullptr};
     RenderPassKey render_pass_key{};
@@ -394,6 +442,18 @@ public:
         return sparse_layers.bound_bytes;
     }
 
+    /// True when BindLayers has given `layer` memory.
+    bool SparseLayerBound(u32 layer) const noexcept {
+        return layer < sparse_layers.layer_memory.size() &&
+               sparse_layers.layer_memory[layer] != VK_NULL_HANDLE;
+    }
+
+    /// Layers BindLayers has given memory.
+    u64 SparseBoundLayers() const noexcept {
+        return sparse_layers.layer_bytes != 0 ? sparse_layers.bound_bytes / sparse_layers.layer_bytes
+                                              : 0;
+    }
+
     bool IsRescaled() const noexcept;
 
     bool ScaleUp(bool ignore = false);
@@ -436,7 +496,6 @@ private:
             other.layer_memory.clear();
             tail_memory = std::exchange(other.tail_memory, VK_NULL_HANDLE);
             bound_bytes = other.bound_bytes;
-            warned = other.warned;
             return *this;
         }
         ~SparseLayerMemory() {
@@ -466,7 +525,6 @@ private:
         std::vector<VmaAllocation> layer_memory; ///< Per layer, null until bound
         VmaAllocation tail_memory{};             ///< The mip tail all layers share, if one
         VkDeviceSize bound_bytes{};
-        bool warned{};
     };
     SparseLayerMemory sparse_layers;
 
@@ -514,6 +572,11 @@ public:
     ImageView(ImageView&&) = default;
     ImageView& operator=(ImageView&&) = default;
 
+    /// EDEN_NX2_DEP_*: the view's mip levels on the host image (a trimmed image keeps only the
+    /// guest's levels from host_level_offset on; copies and the driver count host levels)
+    u32 dep_level = 0;
+    u32 dep_levels = ~0U;
+
     [[nodiscard]] VkImageView DepthView();
 
     [[nodiscard]] VkImageView StencilView();
@@ -543,6 +606,21 @@ public:
 
     [[nodiscard]] bool SupportsDepthComparison() const noexcept {
         return supports_depth_comparison;
+    }
+
+    /// Whether the view samples a depth aspect (a D24S8 view can select its stencil instead,
+    /// whose packed format still reports depth comparison).
+    [[nodiscard]] bool HasDepthAspect() const noexcept {
+        return has_depth_aspect;
+    }
+
+    /// Whether a handle table element of this view binds it (else the null image): the view has
+    /// the type the shader samples and, for a depth-compare sample, a depth aspect of a format
+    /// that can compare. The descriptor writer and FillImageViews' early reject share it.
+    [[nodiscard]] bool TableBindable(Shader::TextureType texture_type,
+                                     bool is_depth) const noexcept {
+        return Handle(texture_type) != VK_NULL_HANDLE &&
+               (!is_depth || (supports_depth_comparison && has_depth_aspect));
     }
 
     [[nodiscard]] bool RequiresBorderColorFormat() const noexcept {
@@ -596,6 +674,7 @@ private:
     VkComponentMapping swizzle_mapping{};
 
     bool supports_depth_comparison = false;
+    bool has_depth_aspect = false;
     bool requires_border_color_format = false;
     bool supports_minmax_filter = false;
     bool has_identity_swizzle = true;
@@ -631,7 +710,10 @@ public:
         return *variants.front().sampler;
     }
 
-    [[nodiscard]] VkSampler HandleFor(const ImageView& image_view, bool is_depth);
+    /// Sampler for `image_view`, with the raw TIC min_lod_clamp and mip_lod_bias of the texture
+    /// binding applied on top of the TSC's minimum LOD and bias.
+    [[nodiscard]] VkSampler HandleFor(const ImageView& image_view, bool is_depth,
+                                      u16 tic_min_lod_clamp, u16 tic_mip_lod_bias);
 
 private:
     struct VariantKey {
@@ -641,6 +723,8 @@ private:
         bool drop_custom_border;
         bool srgb_border;
         std::array<VkComponentSwizzle, 4> swizzle;
+        u16 tic_min_lod_clamp; ///< Raw TIC fields, zero when not applied
+        u16 tic_mip_lod_bias;
 
         bool operator==(const VariantKey&) const noexcept = default;
 
@@ -656,7 +740,8 @@ private:
 
     static constexpr size_t MAX_VARIANTS = 32;
 
-    [[nodiscard]] VariantKey MakeKey(const ImageView& image_view, bool is_depth) const noexcept;
+    [[nodiscard]] VariantKey MakeKey(const ImageView& image_view, bool is_depth,
+                                     u16 tic_min_lod_clamp, u16 tic_mip_lod_bias) const noexcept;
     [[nodiscard]] VkSampler Find(const VariantKey& key) const noexcept;
     VkSampler Emplace(VariantKey key);
 
@@ -677,6 +762,7 @@ private:
     bool has_custom_border_colors{};
     bool has_srgb_border_color{};
     bool needs_swizzle_mapping{};
+    bool applies_tic_lod{}; ///< Mipmapped (TIC LOD fields mean something) and not FORCE_LOD0
 };
 
 struct TextureCacheParams {

@@ -8,8 +8,10 @@
 
 #include <array>
 #include <condition_variable>
+#include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <queue>
@@ -22,6 +24,14 @@
 
 namespace Core {
 class System;
+}
+
+namespace VideoCommon {
+class PrepChannel;
+}
+
+namespace VideoCore {
+struct NativeIndirectBuffer;
 }
 
 namespace Tegra {
@@ -117,10 +127,36 @@ struct CommandList final {
     boost::container::small_vector<CommandHeader, 512> prefetch_command_list;
     /// EDEN_NX2_PB_CHECK: hash of each entry's words when it was submitted.
     std::vector<u64> submit_hashes;
+    /// EDEN_NX2_PB_CHECK=2: the entries' words as submitted (guest rewrites are logged in detail).
+    std::vector<std::vector<u32>> submit_words;
+    u64 pb_submit_ns{}; ///< EDEN_NX2_PB_CHECK: when the list was submitted (steady clock)
+    /// EDEN_NX2_PB_CHECK: each entry's GPU write marks at its submit (PbGpuWriteCount).
+    std::vector<u32> submit_write_counts;
+    /// EDEN_NX2_PB_CHECK: entries whose pages had GPU data on its way to guest memory at the
+    /// submit (PbGpuWritePending): a change after it is the GPU's, with no new mark.
+    std::vector<bool> submit_pending;
     u64 capture_submit_id{};
     u64 capture_enqueue_id{};
+    u64 prov_sub{};        ///< seq of the provenance sub record of the submission (nx2_prov.h)
+    u64 prov_sub_window{}; ///< the provenance window that record is in
     const char* capture_origin{"untracked"};
+    u64 lookahead_submit_ns{}; ///< EDEN_NX2_COMPUTE_LOOKAHEAD: when the guest submitted the list
 };
+
+/// EDEN_NX2_PB_CHECK: steady clock ns, 0 with the check off.
+[[nodiscard]] u64 PbCheckNowNs() noexcept;
+/// EDEN_NX2_PB_CHECK: the GPU write marks (Nx2GpuWriteCount) of the device pages under a command
+/// list entry of `words` words at `address`.
+[[nodiscard]] u32 PbGpuWriteCount(const MemoryManager& memory, GPUVAddr address, u64 words);
+/// EDEN_NX2_PB_CHECK: whether GPU data for the pages under a command list entry may not be in
+/// guest memory yet: a buffer cache range waiting for its download, or a recorded direct write the
+/// host GPU has not run. Any thread.
+[[nodiscard]] bool PbGpuWritePending(const MemoryManager& memory, GPUVAddr address, u64 words);
+/// EDEN_NX2_COMPUTE_LOOKAHEAD (measurement): CLOCK_MONOTONIC_RAW ns, 0 with the census off.
+[[nodiscard]] u64 ComputeLookaheadNowNs() noexcept;
+/// EDEN_NX2_COMPUTE_LOOKAHEAD: lookahead_submit_ns of the command list the GPU thread took last
+/// (the one it is processing, or a later one while an earlier list is parked). GPU thread.
+inline u64 lookahead_taken_submit_ns = 0;
 
 namespace GpfifoCapture {
 bool Enabled() noexcept;
@@ -150,6 +186,7 @@ public:
     ~DmaPusher();
 
     void Push(CommandList&& entries) {
+        lookahead_taken_submit_ns = entries.lookahead_submit_ns;
         dma_pushbuffer.push(std::move(entries));
     }
 
@@ -159,8 +196,22 @@ public:
     [[nodiscard]] bool HasPendingAcquire() const {
         return puller.HasPendingAcquire();
     }
+    /// Draw prep: a parked acquire whose command list end left its submit owed (gated on a
+    /// fence-path reduction, EndCommandEpoch) gets it once its gate opened and it still waits.
+    /// ResumeSource: what met the acquire CanResumeAcquire said yes to (Puller::ResumeSource).
     [[nodiscard]] bool CanResumeAcquire() {
-        return puller.CanResumeAcquire(*this);
+        const bool can = puller.CanResumeAcquire(*this);
+        if (!can && park_flush_owed && puller.PendingGateOpened()) {
+            PayParkFlush();
+        }
+        return can;
+    }
+    [[nodiscard]] u8 ResumeSource() const {
+        return puller.ResumeSource();
+    }
+    /// Acquire forwarding: whether a forwarded resume committed since the last call (cleared).
+    [[nodiscard]] bool TakeForwardedResume() {
+        return puller.TakeForwardedResume();
     }
 
     void BindSubchannel(Engines::EngineInterface* engine, u32 subchannel_id, Engines::EngineTypes engine_type) {
@@ -176,14 +227,15 @@ private:
     bool Step();
     /// Returns how many words were processed: fewer than given when a semaphore acquire
     /// suspended the channel.
-    size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0);
+    size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0,
+                           bool synchronize_parameters = false);
     size_t command_resume_offset{}; ///< Words of the current entry done before a suspension
+    const char* prov_flush{}; ///< Provenance: the last command readback of the current entry
 
     void SetState(const CommandHeader& command_header);
 
     void CallMethod(u32 argument);
     void CallMultiMethod(const u32* base_start, u32 num_methods);
-    [[nodiscard]] bool WantsSegment() const;
     void ReportUnboundSubchannel();
     void WatchArgument(u32 method, u32 argument) const;
     void RecordCapture(const char* phase, std::span<const CommandHeader> commands = {},
@@ -193,10 +245,15 @@ public:
     /// Logs the GPFIFO entry being processed (and the one before it), read through the GPU MMU
     /// and straight from guest memory, to find pushbuffer desyncs. Debug aid for Switch 2.
     void DumpCurrentEntry(const char* reason);
-    void CheckSubmitHash(const CommandListHeader& header, u64 submit_hash);
+    void CheckSubmitHash(const CommandListHeader& header, const CommandList& list, size_t index);
+    /// EDEN_NX2_UPCENSUS: counts an entry that starts while a method still expects words.
+    void CensusSplitEntry(const CommandList& list) const noexcept;
+    u64 pb_check_wait_ns{}; ///< EDEN_NX2_PB_CHECK: when this channel last stopped at an acquire
     void RecordParsedEntry(const CommandListHeader& header, std::span<const CommandHeader> commands);
     /// Brings command list words the GPU wrote (still only in host buffers) to guest memory.
     void FlushGpuWrittenCommands(GPUVAddr address, size_t size);
+    void FlushCommandReadback(const char* kind, GPUVAddr address, size_t size);
+    bool TryNativeGpuCommandParameters(GPUVAddr address, size_t words);
 
 private:
 
@@ -223,19 +280,6 @@ public:
 
     DmaState dma_state{};
 
-    // Switch 2: methods whose data continues in a later GPFIFO entry, set aside while other
-    // command buffers run (NVN interleaves several, so more than one can be pending).
-    struct ParkedMethod {
-        u32 method;
-        u32 subchannel;
-        u32 method_count;
-        bool non_incrementing;
-        bool increment_once;
-        GPUVAddr resume_address; ///< Where the entry that continues the method starts
-    };
-    void ResolveSplitMethod(GPUVAddr entry_address);
-    static constexpr size_t MaxParkedMethods = 16;
-
     // Debug aid: hashes of the words of the last entries as they were parsed.
     struct ParsedEntry {
         GPUVAddr address;
@@ -244,7 +288,6 @@ public:
     };
     std::array<ParsedEntry, 64> parsed_entries{};
     size_t parsed_entry_count{};
-    std::vector<ParkedMethod> parked_methods;
     GPUVAddr split_method_end{}; ///< End of the last entry that ended inside a method
 
     std::array<Engines::EngineInterface*, max_subchannels> subchannels{};
@@ -255,10 +298,15 @@ public:
     std::condition_variable sync_cv;
 
     VideoCore::RasterizerInterface* rasterizer = nullptr;
+    /// Draw prep (draw_prep.h): the channel's front, which checks the command reads.
+    VideoCommon::PrepChannel* prep{};
 
     const bool ib_enable : 1 = true; ///< IB mode enabled
     bool dma_increment_once : 1 = false;
     bool signal_sync : 1 = false;
+    /// DispatchCalls left the command list end's submit owed at a gated park (PayParkFlush).
+    bool park_flush_owed = false;
+    void PayParkFlush();
     bool synced = false;
 };
 

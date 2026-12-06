@@ -1,0 +1,4 @@
+module GlantineBridge {
+    header "eg_bridge.h"
+    export *
+}

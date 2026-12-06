@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <deque>
@@ -118,6 +119,26 @@ namespace Core {
 
 /// Frames the guest has presented (Switch 2 vi2 present calls); input replay is locked to it.
 extern std::atomic<u64> g_nx2_present_count;
+/// Draws the renderer skipped (no pipeline etc.), for diagnostics.
+extern std::atomic<u64> g_nx2_skipped_draws;
+/// Conditional rendering diagnostics: query-based predicate evaluations, false results, draws dropped.
+/// Set while the renderer configures a draw selected by EDEN_NX2_TRACE_VSHASH (diagnostics).
+extern std::atomic<bool> g_nx2_trace_draw;
+/// Draw trace window active (EDEN_NX2_DRAW_TRACE) and the compute shader being configured.
+extern std::atomic<bool> g_nx2_trace_active;
+extern std::atomic<u64> g_nx2_current_cs_hash;
+/// Extra GPU VA ranges to watch (e.g. indirect args of traced draws), filled by the renderer.
+extern std::array<std::atomic<u64>, 8> g_nx2_watch_va;
+extern std::array<std::atomic<u64>, 8> g_nx2_watch_va_size;
+/// Storage buffers bound by the compute dispatch being read back (EDEN_NX2_READBACK_CSHASH).
+extern std::atomic<bool> g_nx2_cs_readback_on;
+extern std::array<std::atomic<u64>, 8> g_nx2_cs_rb_va;
+extern std::array<std::atomic<u64>, 8> g_nx2_cs_rb_size;
+extern std::array<std::atomic<u64>, 8> g_nx2_cs_rb_written;
+extern std::atomic<u32> g_nx2_cs_rb_count;
+extern std::atomic<u64> g_nx2_cond_evals;
+extern std::atomic<u64> g_nx2_cond_false;
+extern std::atomic<u64> g_nx2_cond_dropped_draws;
 
 class CpuManager;
 class Debugger;
@@ -132,6 +153,11 @@ struct PerfStatsResults;
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
                                          const std::string& path);
+
+/// Whether the program a game file boots is a Switch 2 one (its NPDM has the Switch 2 ACID
+/// layout): a NUP container, an XCI or NSP (also compressed), or a loose ExeFS's main.
+bool IsSwitch2Program(const FileSys::VirtualFile& file, u64 program_id = 0,
+                      std::size_t program_index = 0);
 
 /// Enumeration representing the return values of the System Initialize and Load process.
 enum class SystemResultStatus : u32 {
@@ -444,12 +470,27 @@ public:
     /// Instructs the frontend to exit the application.
     void Exit();
 
+    /// Called on an emulation thread when the guest hits a fatal error the core has no screen
+    /// for (fatal svcBreak, fatal:u); the rest of the program may keep running. The frontend
+    /// registers it before the emulation thread starts and must hand the text to its own thread.
+    using GuestErrorCallback = std::function<void(std::string message)>;
+    void RegisterGuestErrorCallback(GuestErrorCallback&& callback);
+    void NotifyGuestError(std::string message);
+
     using ApplicationChangedCallback = std::function<void(u64 program_id)>;
     void RegisterApplicationChangedCallback(ApplicationChangedCallback&& callback);
     void NotifyApplicationChanged(u64 program_id);
 
     /// Applies any changes to settings to this core instance.
     void ApplySettings();
+
+    /// A session's end left the system unusable (an applet thread ended during AM's start):
+    /// no further game loads until the emulator is restarted.
+    [[nodiscard]] bool RestartRequired() const;
+
+    /// Called once time:a is registered: applies the time settings of an ApplySettings that came
+    /// while the time services were still starting.
+    void ReplayTimeSettings();
 
     struct Impl;
     std::unique_ptr<Impl> impl;

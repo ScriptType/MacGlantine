@@ -22,7 +22,6 @@ public:
 private:
     FileSys::VirtualFile backend;
 
-    static constexpr s64 ReadBytesPerSecond = 40'000'000;
     static constexpr s64 MaxChargedReadSize = 64 * 1024;
     std::chrono::steady_clock::time_point next_read_tick{};
 
@@ -31,5 +30,9 @@ private:
         s64 offset, s64 length);
     Result GetSize(Out<u64> out_size);
 };
+
+/// One log line with IStorage::Read's reads, bytes and throttle sleeps since the last call (the
+/// present thread's stats block calls it every `presents` presents).
+[[gnu::noinline]] void LogStorageReadStats(u32 presents) noexcept;
 
 } // namespace Service::FileSystem

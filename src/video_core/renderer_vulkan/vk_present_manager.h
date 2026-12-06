@@ -9,6 +9,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <utility>
+#include <vector>
 #include <boost/container/deque.hpp>
 
 #include "common/common_types.h"
@@ -77,13 +79,31 @@ private:
 
     void CopyToSwapchain(Frame* frame);
 
-    void CopyToSwapchainImpl(Frame* frame);
+    void CopyToSwapchainImpl(Frame* frame, bool& submitted);
 
     void RecreateSwapchain(Frame* frame);
 
     void DiscardFrame(Frame* frame);
 
     void SetImageCount();
+
+    /// Display pacing: picks the vblank this frame is shown at (the previous frame's plus the
+    /// frame cadence, or the first one still reachable) and sleeps until shortly before it.
+    /// `behind`: another frame is already queued behind this one. Returns the target vblank
+    /// (Common::DisplayClock ns), 0 to present at once.
+    u64 PaceToDisplay(u64 now, bool behind);
+
+    /// Perf window instrumentation (EDEN_NX2_PERF_TRIGGER): per present, when the present
+    /// thread took the frame, its target vblank, the vkQueuePresentKHR call and the time it was
+    /// shown (VK_GOOGLE_display_timing, else when VK_KHR_present_wait returned); printed as
+    /// `nx2perf vsync_host` lines and a `nx2perf vsync_summary` after the window.
+    /// Returns true if the present was recorded (inside the window).
+    bool RecordPresent(u64 seq, u64 ready_ns, u64 present_ns, u64 target_ns, u32 queued);
+    void PollPresentTimes();
+    /// False if no record has the id.
+    bool SetShownTime(u64 seq, u64 shown_ns);
+    void ReportPresents();
+    void PresentWaitThread(std::stop_token token);
 
 private:
     const vk::Instance& instance;
@@ -102,7 +122,46 @@ private:
     std::mutex swapchain_mutex;
     std::mutex queue_mutex;
     std::mutex free_mutex;
+
+    // Display pacing (present thread).
+    u64 last_target_ns{};
+    u64 present_seq{};
+    u64 slips{};    ///< Frames that missed their cadence vblank.
+    u64 catchups{}; ///< Frames shown early because another one was already queued behind them.
+    u64 target_period_ns{}; ///< Refresh period of the grid the last target was picked on.
+    bool display_timing{}; ///< VK_GOOGLE_display_timing: present at the target, actual times
+    bool present_wait{};   ///< VK_KHR_present_wait instrumentation (no display timing)
+    bool instrument{};
+
+    struct PresentRecord {
+        u64 seq;
+        u64 ready_ns;
+        u64 present_ns;
+        u64 target_ns;
+        u64 shown_ns;
+        u32 queued;
+    };
+    std::mutex records_mutex;
+    std::vector<PresentRecord> records;
+    bool records_reported{};
+    /// VK_GOOGLE_display_timing feed in the window, printed with the summary: no shown times
+    /// came back from it so far (shown=0), and these say at which step they get lost.
+    struct GoogleFeed {
+        u64 polls;     ///< vkGetPastPresentationTimingGOOGLE calls
+        u64 errors;    ///< of those, failed (not VK_SUCCESS or VK_INCOMPLETE)
+        s32 last_error;
+        u64 timings;   ///< timings returned
+        u64 zero;      ///< of those, with actualPresentTime 0
+        u64 unmatched; ///< of those, with an id no record has
+    } google_feed{};
+
+    std::mutex wait_mutex; ///< Held while waiting on the swapchain and while recreating it.
+    std::mutex wait_queue_mutex;
+    std::condition_variable_any wait_cv;
+    boost::container::deque<std::pair<VkSwapchainKHR, u64>> wait_queue;
+
     std::jthread present_thread;
+    std::jthread present_wait_thread;
     bool blit_supported;
     bool storage_supported;
     bool use_present_thread;

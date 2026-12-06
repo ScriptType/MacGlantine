@@ -57,7 +57,7 @@ public:
     }
 
 private:
-    alignas(64) std::atomic<bool> is_set{false};
+    alignas(128) std::atomic<bool> is_set{false};
     std::condition_variable condvar;
     std::mutex mutex;
 };

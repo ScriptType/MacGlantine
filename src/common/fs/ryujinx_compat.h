@@ -3,6 +3,9 @@
 
 #pragma once
 
+// The Ryujinx save index reader. Kept for the native Move-in; nothing calls
+// it since the Qt app went. Not dead code.
+
 #include "common/common_types.h"
 #include <filesystem>
 #include <vector>

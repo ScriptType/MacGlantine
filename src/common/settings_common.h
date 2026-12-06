@@ -264,6 +264,17 @@ public:
      */
     [[nodiscard]] virtual bool UsingGlobal() const;
 
+    /**
+     * Stores `input` (the ini form ToString gives) as the global value without touching the
+     * per-game selector, so a running game that overrides the setting keeps reading its own
+     * value throughout. Stores nothing and returns false unless `input` parses, is in range and
+     * is in canonical form.
+     */
+    virtual bool LoadGlobalString(const std::string& input);
+
+    /// Whether LoadGlobalString would accept `input`.
+    [[nodiscard]] virtual bool AcceptsString(const std::string& input) const;
+
 private:
     const std::string label; ///< The setting's label
     const Category category; ///< The setting's category AKA INI group

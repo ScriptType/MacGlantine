@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -188,6 +189,17 @@ MemoryAllocator::MemoryAllocator(const Device &device_)
             buffer_image_granularity{
                     device_.GetPhysical().GetProperties().limits.bufferImageGranularity} {
 
+    const VkPhysicalDeviceSparseProperties sparse =
+        device.GetPhysical().GetProperties().sparseProperties;
+    LOG_INFO(Render_Vulkan,
+             "Sparse images: {} (binding on the graphics queue {}, residency 2D {}, non-resident "
+             "strict {}, standard 2D block shape {})",
+             device.IsSparseResidencyImageSupported(VK_IMAGE_TYPE_2D) ? "used" : "not used",
+             device.IsSparseBindingSupported(),
+             static_cast<bool>(device.GetPhysical().GetFeatures().sparseResidencyImage2D),
+             static_cast<bool>(sparse.residencyNonResidentStrict),
+             static_cast<bool>(sparse.residencyStandard2DBlockShape));
+
     // Preserve the previous "RenderDoc small heap" trimming behavior that we had in original vma minus the heap bug
     if (device.HasDebuggingToolAttached())
     {
@@ -224,15 +236,36 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
     VkImage handle{};
     VmaAllocation allocation{};
     VmaAllocationInfo alloc_info{};
-    // On sparse-capable devices, images this large (title 1's arrays reach 4.5G texels, ~23 GB)
-    // are never backed: VMA would quietly place them in system memory once VRAM is full.
-    // They take the unbacked sparse fallback below.
+    // On devices that make this image sparse (its format, usage and flags too), images this large
+    // (title 1's arrays reach 4.5G texels, ~23 GB) are never backed: VMA would quietly place them
+    // in system memory once VRAM is full. Elsewhere they are allocated as any other image.
+    // EDEN_NX2_SPARSE_IMAGES (isolating sparse images, vk_texture_cache.cpp) backs them all.
+    static const bool sparse_images_chosen = std::getenv("EDEN_NX2_SPARSE_IMAGES") != nullptr;
     const u64 texels = u64{ci.extent.width} * ci.extent.height * ci.extent.depth * ci.arrayLayers;
-    const bool huge = texels > (u64{1} << 28) && ci.samples == VK_SAMPLE_COUNT_1_BIT &&
-                      device.IsSparseResidencyImageSupported(ci.imageType);
-    VkResult result = huge ? VK_ERROR_OUT_OF_DEVICE_MEMORY
-                           : vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !huge) {
+    u64 bytes = 0;
+    if (texels > (u64{1} << 28) && !sparse_images_chosen) {
+        // Its memory size decides (IsTooLargeToBack): an image the driver won't create is too
+        // large to back.
+        const auto& dld = device.GetDispatchLoader();
+        VkImage probe{};
+        bytes = ~u64{0};
+        if (dld.vkCreateImage(*device.GetLogical(), &ci, nullptr, &probe) == VK_SUCCESS) {
+            bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
+            dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
+        }
+    }
+    if (IsTooLargeToBack(texels, bytes) && !sparse_images_chosen && SupportsUnbackedImage(ci)) {
+        if (vk::Image sparse = CreateUnbackedImage(ci)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image {}x{}x{} ({} levels, {} layers, format {}) is too big to back; "
+                        "using an unbacked sparse image",
+                        ci.extent.width, ci.extent.height, ci.extent.depth, ci.mipLevels,
+                        ci.arrayLayers, static_cast<u32>(ci.format));
+            return sparse;
+        }
+    }
+    VkResult result = vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         // Over the device memory budget (Switch 2 titles fill 8 GB cards): let the driver page
         // it out rather than failing the draw and aborting.
         static u32 logged{};
@@ -259,6 +292,19 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
                         ci.arrayLayers, static_cast<u32>(ci.format));
             return sparse;
         }
+        // No sparse image for it: past VMA's heap size limit (EDEN_NX2_VRAM_LIMIT_MIB), memory
+        // of its own, as a smaller card's driver would still page it.
+        if (vk::Image dense = CreateImageOutsideBudget(ci)) {
+            static u32 logged{};
+            if (logged++ < 32) {
+                LOG_WARNING(Render_Vulkan,
+                            "Image {}x{}x{} ({} levels, {} layers, format {}) does not fit and "
+                            "can't be sparse; allocated outside the budget",
+                            ci.extent.width, ci.extent.height, ci.extent.depth, ci.mipLevels,
+                            ci.arrayLayers, static_cast<u32>(ci.format));
+            }
+            return dense;
+        }
     }
     if (result != VK_SUCCESS) {
         LOG_CRITICAL(Render_Vulkan, "Image {}x{}x{} ({} levels, {} layers, format {}) failed: {}",
@@ -281,9 +327,124 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
                         device.GetDispatchLoader());
 }
 
-vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci) const {
+bool MemoryAllocator::SupportsUnbackedImage(const VkImageCreateInfo &ci) const {
     if (ci.samples != VK_SAMPLE_COUNT_1_BIT ||
         !device.IsSparseResidencyImageSupported(ci.imageType)) {
+        return false;
+    }
+    const VkImageCreateFlags flags =
+        ci.flags | VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    // The view format list MakeImage chains (the formats a mutable image is viewed as).
+    const auto* format_list = static_cast<const VkImageFormatListCreateInfo*>(ci.pNext);
+    const bool has_list = format_list != nullptr &&
+                          format_list->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO &&
+                          device.IsKhrImageFormatListSupported();
+    SparseSupportKey key{ci.format, ci.imageType, ci.tiling, ci.usage, flags, ci.samples, {}};
+    if (has_list) {
+        std::get<6>(key).assign(format_list->pViewFormats,
+                                format_list->pViewFormats + format_list->viewFormatCount);
+    }
+    SparseSupport support;
+    {
+        std::scoped_lock lock{sparse_support_mutex};
+        if (const auto it = sparse_support.find(key); it != sparse_support.end()) {
+            support = it->second;
+        } else {
+            VkImageFormatListCreateInfo list{};
+            if (has_list) {
+                list = *format_list;
+                list.pNext = nullptr;
+            }
+            const VkPhysicalDeviceImageFormatInfo2 format_info{
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                .pNext = has_list ? &list : nullptr,
+                .format = ci.format,
+                .type = ci.imageType,
+                .tiling = ci.tiling,
+                .usage = ci.usage,
+                .flags = flags,
+            };
+            VkImageFormatProperties2 properties{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+                .pNext = nullptr,
+                .imageFormatProperties = {},
+            };
+            const VkResult result =
+                device.GetPhysical().GetImageFormatProperties2(format_info, properties);
+            const auto sparse_properties = device.GetPhysical().GetSparseImageFormatProperties2(
+                VkPhysicalDeviceSparseImageFormatInfo2{
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2,
+                    .pNext = nullptr,
+                    .format = ci.format,
+                    .type = ci.imageType,
+                    .samples = ci.samples,
+                    .usage = ci.usage,
+                    .tiling = ci.tiling,
+                });
+            support.supported = result == VK_SUCCESS && !sparse_properties.empty();
+            support.limits = properties.imageFormatProperties;
+            sparse_support.emplace(key, support);
+            LOG_INFO(Render_Vulkan,
+                     "Sparse residency for format {} type {} usage {:#x} flags {:#x}: {} ({}, {} "
+                     "sparse formats, max {}x{}x{} {} layers)",
+                     static_cast<u32>(ci.format), static_cast<u32>(ci.imageType), ci.usage, flags,
+                     support.supported ? "yes" : "no", static_cast<int>(result),
+                     sparse_properties.size(), support.limits.maxExtent.width,
+                     support.limits.maxExtent.height, support.limits.maxExtent.depth,
+                     support.limits.maxArrayLayers);
+        }
+    }
+    const VkImageFormatProperties& limits = support.limits;
+    return support.supported && ci.extent.width <= limits.maxExtent.width &&
+           ci.extent.height <= limits.maxExtent.height &&
+           ci.extent.depth <= limits.maxExtent.depth && ci.mipLevels <= limits.maxMipLevels &&
+           ci.arrayLayers <= limits.maxArrayLayers;
+}
+
+vk::Image MemoryAllocator::CreateImageOutsideBudget(const VkImageCreateInfo &ci) const {
+    const auto& dld = device.GetDispatchLoader();
+    const VkDevice logical = *device.GetLogical();
+    VkImage image{};
+    if (dld.vkCreateImage(logical, &ci, nullptr, &image) != VK_SUCCESS) {
+        return vk::Image{};
+    }
+    VkMemoryRequirements requirements{};
+    dld.vkGetImageMemoryRequirements(logical, image, &requirements);
+    // Device-local first (all of it on Apple's unified memory), then any type the image takes.
+    std::optional<u32> type;
+    for (const VkMemoryPropertyFlags wanted :
+         {VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT}, VkMemoryPropertyFlags{0}}) {
+        for (u32 t = 0; t < properties.memoryTypeCount && !type; ++t) {
+            if (((requirements.memoryTypeBits & valid_memory_types) >> t & 1) != 0 &&
+                (properties.memoryTypes[t].propertyFlags & wanted) == wanted) {
+                type = t;
+            }
+        }
+    }
+    VkDeviceMemory memory{};
+    if (type) {
+        const VkMemoryAllocateInfo allocate_info{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = nullptr,
+            .allocationSize = requirements.size,
+            .memoryTypeIndex = *type,
+        };
+        if (dld.vkAllocateMemory(logical, &allocate_info, nullptr, &memory) != VK_SUCCESS) {
+            memory = VK_NULL_HANDLE;
+        } else if (dld.vkBindImageMemory(logical, image, memory, 0) != VK_SUCCESS) {
+            dld.vkFreeMemory(logical, memory, nullptr);
+            memory = VK_NULL_HANDLE;
+        }
+    }
+    if (memory == VK_NULL_HANDLE) {
+        dld.vkDestroyImage(logical, image, nullptr);
+        return vk::Image{};
+    }
+    return vk::Image(image, ci.usage, logical, allocator, memory, dld);
+}
+
+vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci) const {
+    if (!SupportsUnbackedImage(ci)) {
         return vk::Image{};
     }
     VkImageCreateInfo sparse_ci = ci;
@@ -293,7 +454,7 @@ vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci) cons
                                                  &sparse) != VK_SUCCESS) {
         return vk::Image{};
     }
-    return vk::Image(sparse, ci.usage, *device.GetLogical(), allocator, VK_NULL_HANDLE,
+    return vk::Image(sparse, ci.usage, *device.GetLogical(), allocator, VmaAllocation{},
                      device.GetDispatchLoader());
 }
 

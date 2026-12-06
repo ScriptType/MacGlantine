@@ -4,13 +4,21 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include <random>
+#include <thread>
+#include "common/nx2_direct_hook.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
 #include "core/core.h"
+#include "core/hle/kernel/k_nx2_test.h"
 #include "core/hle/kernel/k_process.h"
+#ifdef HAS_HYPERVISOR
+#include "core/arm/hypervisor/arm_hypervisor.h"
+#include "core/arm/hypervisor/hv_vm.h"
+#endif
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_shared_memory.h"
 #include "core/hle/kernel/k_shared_memory_info.h"
@@ -132,6 +140,11 @@ void KProcess::Finalize(KernelCore& kernel) {
 
     // Get the used memory size.
     const size_t used_memory_size = this->GetUsedNonSystemUserPhysicalMemorySize(kernel);
+
+#ifdef HAS_HYPERVISOR
+    // The VM no longer runs this process: a later page table at the same address must attach.
+    Core::Hv::Vm::Get().Detach(this->GetPageTable().GetImpl());
+#endif
 
     // Finalize the page table.
     m_page_table.Finalize();
@@ -848,6 +861,10 @@ void KProcess::RegisterThread(KernelCore& kernel, KThread* thread) {
 
 void KProcess::UnregisterThread(KernelCore& kernel, KThread* thread) {
     KScopedLightLock lk(m_list_lock);
+    if (g_ktest.unregsleep_us != 0) [[unlikely]] {
+        // EDEN_NX2_KTEST=unregsleep: the list lock held longer (test only).
+        std::this_thread::sleep_for(std::chrono::microseconds{g_ktest.unregsleep_us});
+    }
 
     m_thread_list.erase(m_thread_list.iterator_to(*thread));
 }
@@ -1262,6 +1279,22 @@ Result KProcess::LoadFromMetadata(KernelCore& kernel, const FileSys::ProgramMeta
     // Assign remaining properties.
     m_ideal_core_id = metadata.GetMainThreadCore();
 
+    // Direct guest memory, once latched on for the emulator process (VideoCommon::Nx2Direct, the
+    // first session decides), protects guest memory only through the hypervisor's leases: an
+    // application on another CPU backend (the VM attach in Initialize failed, single core, 32-bit)
+    // would race the GPU on the pages it binds directly. It needs a restart; refused before any
+    // CPU interface exists (the loader reports ErrorDirectMemoryNeedsRestart).
+    if (this->IsApplication() && Common::Nx2Direct::g_direct_latched.load() &&
+        !this->CanRunOnHypervisor(kernel)) {
+        LOG_CRITICAL(Kernel, "Direct storage buffers are on for this emulator process, but this "
+                             "application can't run on the hypervisor: restart the emulator to "
+                             "run it");
+#ifdef HAS_HYPERVISOR
+        Core::Hv::Vm::Get().Detach(this->GetPageTable().GetImpl());
+#endif
+        R_THROW(ResultDirectMemoryNeedsRestart);
+    }
+
     // Set up emulation context.
     this->InitializeInterfaces(kernel);
 
@@ -1303,9 +1336,35 @@ void KProcess::LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress 
 #endif
 }
 
+bool KProcess::CanRunOnHypervisor(KernelCore& kernel) const {
+#ifdef HAS_HYPERVISOR
+    // The application runs natively when its VM is ready
+    // (Core::Memory attached it to this page table at initialization); else Dynarmic or NCE.
+    return this->IsApplication() && this->Is64Bit() && kernel.IsMulticore() &&
+           Core::Hv::Vm::Get().IsAttached(this->GetPageTable().GetImpl()) &&
+           Core::Hv::Vm::Get().IsReady();
+#else
+    return false;
+#endif
+}
+
 void KProcess::InitializeInterfaces(KernelCore& kernel) {
     m_exclusive_monitor =
         Core::MakeExclusiveMonitor(this->GetMemory(), Core::Hardware::NUM_CPU_CORES);
+
+#ifdef HAS_HYPERVISOR
+    if (this->CanRunOnHypervisor(kernel)) {
+        for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; i++) {
+            m_arm_interfaces[i] = std::make_unique<Core::ArmHypervisor>(kernel.System(), this, i);
+        }
+        Common::Nx2Direct::g_cpu_backend.store(Common::Nx2Direct::CpuBackend::Hypervisor);
+        LOG_INFO(Kernel, "Running the application natively through Hypervisor.framework");
+        return;
+    }
+#endif
+    if (this->IsApplication()) {
+        Common::Nx2Direct::g_cpu_backend.store(Common::Nx2Direct::CpuBackend::Unprotected);
+    }
 
 #ifdef HAS_NCE
     if (this->IsApplication() && Settings::IsNceEnabled()) {

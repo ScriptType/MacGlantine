@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <string>
+
 #include <cstdlib>
 #include <tuple>
 #include <utility>
@@ -35,6 +38,9 @@ inline SDL_WindowFlags Nx2HiddenWindowFlags() {
 
 class EmuWindow_SDL3 : public Core::Frontend::EmuWindow {
 public:
+    void ApplyPendingTitle();
+    /// Main thread: names the renderer and driver at the end of every title, e.g. "Vulkan: KosmicKrisp"
+    void SetRendererName(std::string name);
     explicit EmuWindow_SDL3(InputCommon::InputSubsystem* input_subsystem_, Core::System& system_);
     ~EmuWindow_SDL3();
 
@@ -92,6 +98,9 @@ protected:
 
     /// Periodic changer of titlebar (independent of event loop)
     SDL_TimerID titlebar_timer;
+    std::atomic<std::string*> pending_title{};
+    /// Main thread only (SetRendererName, ApplyPendingTitle)
+    std::string renderer_name;
 
     // Mouse resetter once it
     SDL_TimerID mouse_timer;

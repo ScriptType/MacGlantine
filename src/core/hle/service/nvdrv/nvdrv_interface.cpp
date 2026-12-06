@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: 2021 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "common/fiber_tls.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/string_util.h"
@@ -13,11 +14,39 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/service/ipc_helpers.h"
+#include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
+#include "video_core/nx2_prov.h"
 
 namespace Service::Nvidia {
+
+namespace {
+thread_local Kernel::KThread* prov_ioctl_thread{};
+
+/// Names the requesting guest thread for the ioctl's provenance records while it runs.
+class ProvIoctlScope {
+public:
+    explicit ProvIoctlScope(HLERequestContext& ctx) : active{VideoCommon::Prov::On()} {
+        if (active) {
+            ProvIoctlThread() = &ctx.GetThread();
+        }
+    }
+    ~ProvIoctlScope() {
+        if (active) {
+            ProvIoctlThread() = nullptr;
+        }
+    }
+
+private:
+    bool active;
+};
+} // Anonymous namespace
+
+Kernel::KThread*& ProvIoctlThread() {
+    return *Common::FiberSafeTls([] { return &prov_ioctl_thread; });
+}
 
 void NVDRV::Open(HLERequestContext& ctx) {
     LOG_DEBUG(Service_NVDRV, "called");
@@ -36,7 +65,9 @@ void NVDRV::Open(HLERequestContext& ctx) {
     const std::string device_name(Common::StringFromBuffer(buffer));
     LOG_DEBUG(Service_NVDRV, "device_name={}", device_name);
 
-    if (device_name == "/dev/nvhost-prof-gpu") {
+    // Switch 2 lists nvhost-prof-gpu with the other GPU nodes and a CUDA driver opens it, so it
+    // is refused only to Switch 1 callers. Switch 2 opens get the logged stub device.
+    if (device_name == "/dev/nvhost-prof-gpu" && !Devices::g_nx2_driver) {
         rb.Push<DeviceFD>(0);
         rb.PushEnum(NvResult::NotSupported);
 
@@ -72,6 +103,7 @@ void NVDRV::Ioctl1(HLERequestContext& ctx) {
     output_buffer.resize_destructive(ctx.GetWriteBufferSize(0));
     const auto input_buffer = ctx.ReadBuffer(0);
 
+    const ProvIoctlScope prov_scope{ctx};
     const auto nv_result = nvdrv->Ioctl1(fd, command, input_buffer, output_buffer);
     if (command.is_out != 0) {
         ctx.WriteBuffer(output_buffer);
@@ -98,6 +130,7 @@ void NVDRV::Ioctl2(HLERequestContext& ctx) {
     const auto input_inlined_buffer = ctx.ReadBuffer(1);
     output_buffer.resize_destructive(ctx.GetWriteBufferSize(0));
 
+    const ProvIoctlScope prov_scope{ctx};
     const auto nv_result =
         nvdrv->Ioctl2(fd, command, input_buffer, input_inlined_buffer, output_buffer);
     if (command.is_out != 0) {
@@ -125,6 +158,7 @@ void NVDRV::Ioctl3(HLERequestContext& ctx) {
     output_buffer.resize_destructive(ctx.GetWriteBufferSize(0));
     inline_output_buffer.resize_destructive(ctx.GetWriteBufferSize(1));
 
+    const ProvIoctlScope prov_scope{ctx};
     const auto nv_result =
         nvdrv->Ioctl3(fd, command, input_buffer, output_buffer, inline_output_buffer);
     if (command.is_out != 0) {

@@ -60,6 +60,15 @@ enum class RelaxedOptions : u32 {
 };
 DECLARE_ENUM_FLAG_OPERATORS(RelaxedOptions)
 
+/// What a lookup that may create an image is for. A render target is about to be written: the
+/// image made for it replaces older ones in its memory (JoinImages).
+enum class ImageRequest : u8 {
+    Other,       ///< Blits, DMA copies, presentation
+    Texture,     ///< A descriptor (sampled or bound as a storage image)
+    ColorTarget, ///< A colour render target
+    DepthTarget, ///< A depth/stencil render target
+};
+
 struct Offset2D {
     constexpr auto operator<=>(const Offset2D&) const noexcept = default;
 

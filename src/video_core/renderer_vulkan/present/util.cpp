@@ -102,7 +102,7 @@ void UploadImage(const Device& device, MemoryAllocator& allocator, Scheduler& sc
         .imageExtent{.width = dimensions.width, .height = dimensions.height, .depth = 1},
     }}};
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
         TransitionImageLayout(cmdbuf, *image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                               VK_IMAGE_LAYOUT_UNDEFINED);
@@ -436,7 +436,7 @@ static vk::Pipeline CreateWrappedPipelineImpl(
         .pNext = nullptr,
         .flags = 0,
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-        .primitiveRestartEnable = device.IsMoltenVK() ? VK_TRUE : VK_FALSE,
+        .primitiveRestartEnable = VK_FALSE,
     };
 
     constexpr VkPipelineViewportStateCreateInfo viewport_state_ci{

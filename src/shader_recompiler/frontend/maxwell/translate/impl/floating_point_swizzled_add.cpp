@@ -20,6 +20,7 @@ void TranslatorVisitor::FSWZADD(u64 insn) {
 
     if (fswzadd.ndv != 0) {
         LOG_WARNING(Shader, "(STUBBED) FSWZADD - NDV mode");
+        NoteDegraded(Degraded::StubbedInstruction);
     }
 
     const IR::F32 src_a{GetFloatReg8(insn)};

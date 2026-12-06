@@ -39,6 +39,9 @@ add_library(video_core STATIC
     dirty_flags.h
     dma_pusher.cpp
     dma_pusher.h
+    draw_prep.cpp
+    draw_prep.h
+    draw_prep_touched.h
     engines/sw_blitter/blitter.cpp
     engines/sw_blitter/blitter.h
     engines/sw_blitter/converter.cpp
@@ -84,6 +87,7 @@ add_library(video_core STATIC
     host1x/nvdec.cpp
     host1x/nvdec.h
     host1x/nvdec_common.h
+    host1x/h264_packet.h
     host1x/nx2_video_decoder.cpp
     host1x/nx2_video_decoder.h
     host1x/syncpoint_manager.cpp
@@ -94,21 +98,45 @@ add_library(video_core STATIC
     macro.h
     macro_memo.h
     macro_turing.h
+    macro_turing_jit_arm64.h
     fence_manager.h
     gpu.cpp
     gpu.h
     gpu_split.cpp
     gpu_split.h
     gpu_thread.cpp
+    gpu_timestamp.h
     gpu_thread.h
     guest_memory.h
     invalidation_accumulator.h
     memory_manager.cpp
     memory_manager.h
     native_qmd.h
+    native_indirect_dimensions.h
+    native_indirect_draw.h
     native_query_trace.h
     nx2.h
+    nx2_bind_diag.h
+    nx2_direct.h
+    nx2_lc_census.h
+    nx2_inval_skip.h
+    nx2_env.h
+    nx2_inline_stats.h
+    nx2_perf_counters.h
+    nx2_upcensus.cpp
+    nx2_upcensus.h
+    nx2_ubo_tags.h
+    nx2_pipeline_log.h
     nx2_profile.h
+    nx2_dep_census.cpp
+    nx2_dep_census.h
+    nx2_gpu_census.cpp
+    nx2_gpu_census.h
+    nx2_page_census.cpp
+    nx2_page_census.h
+    nx2_prov.cpp
+    nx2_prov.h
+    nx2_sgate_log.h
     present.h
     pte_kind.h
     query_cache/bank_base.h
@@ -116,6 +144,7 @@ add_library(video_core STATIC
     query_cache/query_cache_base.h
     query_cache/query_cache.h
     query_cache/query_stream.h
+    query_cache/stable_slots.h
     query_cache/types.h
     query_cache.h
     rasterizer_interface.h
@@ -155,6 +184,10 @@ add_library(video_core STATIC
     renderer_vulkan/fixed_pipeline_state.h
     renderer_vulkan/maxwell_to_vk.cpp
     renderer_vulkan/maxwell_to_vk.h
+    renderer_vulkan/nx2_prov_mesh.cpp
+    renderer_vulkan/nx2_prov_mesh.h
+    renderer_vulkan/nx2_write_bound_check.cpp
+    renderer_vulkan/nx2_write_bound_check.h
     renderer_vulkan/pipeline_helper.h
     renderer_vulkan/pipeline_statistics.cpp
     renderer_vulkan/pipeline_statistics.h
@@ -165,6 +198,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_buffer_cache_base.cpp
     renderer_vulkan/vk_buffer_cache.cpp
     renderer_vulkan/vk_buffer_cache.h
+    renderer_vulkan/vk_direct_memory.cpp
+    renderer_vulkan/vk_direct_memory.h
     renderer_vulkan/vk_command_pool.cpp
     renderer_vulkan/vk_command_pool.h
     renderer_vulkan/vk_compute_pass.cpp
@@ -236,7 +271,12 @@ add_library(video_core STATIC
     shader_cache.cpp
     shader_cache.h
     shader_environment.cpp
+    shader_precache/shader_archives.cpp
+    shader_precache/shader_archives.h
+    shader_precache/shader_precache.cpp
+    shader_precache/shader_precache.h
     shader_environment.h
+    shader_handle_program.h
     shader_notify.cpp
     shader_notify.h
     smaa_area_tex.h
@@ -257,6 +297,7 @@ add_library(video_core STATIC
     texture_cache/image_info.cpp
     texture_cache/image_info.h
     texture_cache/image_view_base.cpp
+    texture_cache/conversion.h
     texture_cache/image_view_base.h
     texture_cache/image_view_info.cpp
     texture_cache/image_view_info.h
@@ -268,6 +309,7 @@ add_library(video_core STATIC
     texture_cache/types.h
     texture_cache/util.cpp
     texture_cache/util.h
+    texture_cache/write_back_space.h
     textures/astc.h
     textures/astc.cpp
     textures/bcn.cpp
@@ -440,6 +482,8 @@ add_dependencies(video_core host_shaders)
 target_include_directories(video_core PRIVATE ${HOST_SHADERS_INCLUDE})
 
 target_link_libraries(video_core PRIVATE sirit::sirit)
+# The shader precache reads the game's shader containers (zstd, zlib inside DCX).
+target_link_libraries(video_core PRIVATE zstd::zstd ZLIB::ZLIB)
 
 # Header-only stuff needed by all dependent targets
 target_link_libraries(video_core PUBLIC Vulkan::Headers Vulkan::UtilityHeaders GPUOpen::VulkanMemoryAllocator)
@@ -494,8 +538,9 @@ if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64)
     target_link_libraries(video_core PRIVATE dynarmic::dynarmic)
 endif()
 
-if (ANDROID AND ARCHITECTURE_arm64)
-    target_link_libraries(video_core PRIVATE adrenotools)
+if (ARCHITECTURE_arm64)
+    # The macro JIT (macro_turing_jit_arm64.h)
+    target_link_libraries(video_core PRIVATE merry::oaknut)
 endif()
 
 create_target_directory_groups(video_core)

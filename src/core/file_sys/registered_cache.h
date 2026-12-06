@@ -8,7 +8,9 @@
 
 #include <array>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -269,6 +271,19 @@ public:
     bool AddEntriesFromContainer(VirtualFile file, bool only_content = false,
                                  std::optional<u64> base_program_id = std::nullopt);
     void ClearAllEntries();
+    /// Takes over other's entries in one step (a game list scan fills a staging provider).
+    /// Refused (false) when entries were added since expected_generation was read, and while
+    /// the boot fence is up unless the caller is the boot raising it (fence_owner).
+    bool ReplaceEntries(ManualContentProvider& other, u64 expected_generation,
+                        bool fence_owner = false);
+    /// Bumped by every change; a scan reads it before it starts.
+    u64 Generation() const;
+    /// Raised from the start of a game boot until emulation has stopped: the entries the game
+    /// booted with stay as they are.
+    void SetBootFence(bool raised);
+    bool IsBootFenced() const;
+    /// Runs fn under the provider lock unless the boot fence is up.
+    bool RunIfNotFenced(const std::function<void()>& fn);
 
     void Refresh() override;
     bool HasEntry(u64 title_id, ContentRecordType type) const override;
@@ -284,6 +299,9 @@ public:
     VirtualFile GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const;
 
 private:
+    mutable std::mutex mutex;
+    u64 generation{};
+    bool boot_fence{};
     std::map<std::tuple<TitleType, ContentRecordType, u64>, VirtualFile> entries;
     std::vector<ExternalUpdateEntry> multi_version_entries;
 };

@@ -53,6 +53,9 @@ private:
     Result AcquireAudioOutputDeviceNotification(OutCopyHandle<Kernel::KReadableEvent> out_event,
                                                 u64 notification_id);
     Result ReleaseAudioOutputDeviceNotification(u64 notification_id);
+    Result AcquireAudioInputDeviceNotification(OutCopyHandle<Kernel::KReadableEvent> out_event,
+                                               u64 notification_id);
+    Result ReleaseAudioInputDeviceNotification(u64 notification_id);
     Result GetActiveChannelCount(Out<u32> out_active_channel_count);
     Result ListAudioOutputDeviceName(
         OutArray<AudioDevice::AudioDeviceName, BufferAttr_HipcMapAlias> out_names,
@@ -64,6 +67,7 @@ private:
     std::unique_ptr<AudioCore::Renderer::AudioDevice> impl;
     Kernel::KEvent* event;
     std::unordered_map<u64, Kernel::KEvent*> output_notifications;
+    std::unordered_map<u64, Kernel::KEvent*> input_notifications;
 };
 
 } // namespace Service::Audio

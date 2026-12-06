@@ -461,6 +461,10 @@ void EmitResolutionDownFactor(EmitContext& ctx, IR::Inst& inst) {
     ctx.AddF32("{}=scaling.z;", inst);
 }
 
+void EmitStorageBufferBase(EmitContext&, IR::Inst&, const IR::Value&, const IR::Value&) {
+    throw NotImplementedException("GLSL storage buffer host bases");
+}
+
 void EmitRenderArea(EmitContext& ctx, IR::Inst& inst) {
     ctx.AddF32x4("{}=render_area;", inst);
 }

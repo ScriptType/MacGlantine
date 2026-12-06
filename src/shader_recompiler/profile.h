@@ -105,6 +105,16 @@ struct Profile {
     bool has_broken_spirv_subgroup_mask_vector_extract_dynamic{};
     bool has_broken_spirv_subgroup_shuffle{};
     u32 max_subgroup_size{};
+    /// Subgroup vote, ballot and shuffle in compute, without the subgroup shuffle quirk: at a
+    /// compute f32 storage atomic add whose result is unused, outside any If or Loop, not after a
+    /// divergent Return or Unreachable, and whose word index is uniform by construction, when
+    /// every active lane targets the same word, one elected lane folds all their values in lane
+    /// order in its CAS loop (EmitContext::subgroup_cas).
+    bool atomic_subgroup{};
+    /// VK_EXT_shader_atomic_float shaderBufferFloat32AtomicAdd and descriptor aliasing: the
+    /// storage f32 atomic adds atomic_subgroup leaves on the CAS loop are OpAtomicFAddEXT on a
+    /// float view of the buffer instead; its own sites keep its wrapper.
+    bool native_f32_add{};
 
     u32 gl_max_compute_smem_size{};
 
@@ -112,6 +122,14 @@ struct Profile {
     bool has_broken_robust{};
 
     u64 min_ssbo_alignment{};
+    /// Push constant words for storage buffer host bases (STORAGE_BASES_OFFSET on), shared by the
+    /// stages of a pipeline; 0: none, StorageBufferBase uses the shader's own pointer.
+    u32 storage_base_slots{};
+    /// Route loop: runtime-routed global accesses (Info::native_global_bounds) pick their
+    /// storage buffer in loops over the candidates' live pointers and reach it through one
+    /// storage buffer array indexed per invocation (Info::storage_buffers_arrayed), instead of
+    /// code per candidate. Needs shaderStorageBufferArrayNonUniformIndexing.
+    bool route_loop{};
     u32 max_user_clip_distances{};
 
     bool SupportsSubgroupStage(Stage stage) const {

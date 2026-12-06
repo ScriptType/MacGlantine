@@ -17,7 +17,8 @@ public:
                           std::unique_ptr<Core::Frontend::GraphicsContext> context);
     ~RendererNull() override;
 
-    void Composite(std::span<const Tegra::FramebufferConfig> framebuffer) override;
+    void Composite(std::span<const Tegra::FramebufferConfig> framebuffer,
+                   const VideoCore::FrameCapture* capture) override;
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 

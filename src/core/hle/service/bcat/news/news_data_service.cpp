@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "core/hle/service/bcat/news/news_data_service.h"
-#include "core/hle/service/bcat/news/builtin_news.h"
 #include "core/hle/service/bcat/news/news_storage.h"
 #include "core/hle/service/cmif_serialization.h"
 
@@ -65,8 +64,6 @@ bool INewsDataService::TryOpen(std::string_view key, std::string_view user) {
 }
 
 Result INewsDataService::Open(InBuffer<BufferAttr_HipcMapAlias> name) {
-    EnsureBuiltinNewsLoaded();
-
     const auto key = ToStringView({reinterpret_cast<const char*>(name.data()), name.size()});
 
     if (TryOpen(key, {})) {
@@ -77,8 +74,6 @@ Result INewsDataService::Open(InBuffer<BufferAttr_HipcMapAlias> name) {
 }
 
 Result INewsDataService::OpenWithNewsRecordV1(NewsRecordV1 record) {
-    EnsureBuiltinNewsLoaded();
-
     const auto key = ToStringView(record.news_id);
     const auto user = ToStringView(record.user_id);
 
@@ -90,8 +85,6 @@ Result INewsDataService::OpenWithNewsRecordV1(NewsRecordV1 record) {
 }
 
 Result INewsDataService::OpenWithNewsRecord(NewsRecord record) {
-    EnsureBuiltinNewsLoaded();
-
     const auto key = ToStringView(record.news_id);
     const auto user = ToStringView(record.user_id);
 

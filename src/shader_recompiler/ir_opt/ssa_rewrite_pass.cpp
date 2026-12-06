@@ -16,12 +16,16 @@
 //      https://link.springer.com/chapter/10.1007/978-3-642-37051-9_6
 //
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <span>
 #include "common/container/unordered_map.h"
+#include "common/hash.h"
 #include <variant>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "shader_recompiler/frontend/ir/basic_block.h"
 #include "shader_recompiler/frontend/ir/opcodes.h"
@@ -35,10 +39,19 @@ namespace {
 struct FlagTag {
     auto operator<=>(const FlagTag&) const noexcept = default;
 };
-struct ZeroFlagTag : FlagTag {};
-struct SignFlagTag : FlagTag {};
-struct CarryFlagTag : FlagTag {};
-struct OverflowFlagTag : FlagTag {};
+// Flags and the indirect branch variable name the block slot that stores their definitions.
+struct ZeroFlagTag : FlagTag {
+    static constexpr auto slot{IR::Block::SsaVariable::ZeroFlag};
+};
+struct SignFlagTag : FlagTag {
+    static constexpr auto slot{IR::Block::SsaVariable::SignFlag};
+};
+struct CarryFlagTag : FlagTag {
+    static constexpr auto slot{IR::Block::SsaVariable::CarryFlag};
+};
+struct OverflowFlagTag : FlagTag {
+    static constexpr auto slot{IR::Block::SsaVariable::OverflowFlag};
+};
 
 struct GotoVariable : FlagTag {
     GotoVariable() = default;
@@ -51,33 +64,16 @@ struct GotoVariable : FlagTag {
 
 struct IndirectBranchVariable {
     auto operator<=>(const IndirectBranchVariable&) const noexcept = default;
+
+    static constexpr auto slot{IR::Block::SsaVariable::IndirectBranch};
 };
 
 using Variant = std::variant<IR::Reg, IR::Pred, ZeroFlagTag, SignFlagTag, CarryFlagTag, OverflowFlagTag, GotoVariable, IndirectBranchVariable>;
-// Definitions are copied out as soon as they are read, so the tables need no stable references.
-// Fixed-count variables live in the blocks, like registers: every read walks back through
-// blocks and looks up or writes a definition in each, and node-based maps per variable made
-// those lookups and their allocations a large part of the pass.
-constexpr size_t SSA_ZERO_FLAG = IR::NUM_USER_PREDS;
-constexpr size_t SSA_SIGN_FLAG = IR::NUM_USER_PREDS + 1;
-constexpr size_t SSA_CARRY_FLAG = IR::NUM_USER_PREDS + 2;
-constexpr size_t SSA_OVERFLOW_FLAG = IR::NUM_USER_PREDS + 3;
-constexpr size_t SSA_INDIRECT_BRANCH = IR::NUM_USER_PREDS + 4;
-static_assert(SSA_INDIRECT_BRANCH < IR::Block::NUM_SSA_VALUES);
 
-struct GotoKey {
-    bool operator==(const GotoKey&) const noexcept = default;
-
-    IR::Block* block;
-    u32 index;
-};
-
-struct GotoKeyHash {
-    size_t operator()(const GotoKey& key) const noexcept {
-        return std::hash<IR::Block*>{}(key.block) ^ (static_cast<size_t>(key.index) << 32);
-    }
-};
-
+// Every read walks back through blocks and looks up or writes a definition in each. Fixed-count
+// variables keep their definitions in the blocks: node-based maps per variable made those lookups
+// and their allocations a large part of the pass. Definitions are copied out as soon as they are
+// read, so the goto table needs no stable references.
 struct DefTable {
     const IR::Value& Def(IR::Block* block, IR::Reg variable) {
         return block->SsaRegValue(variable);
@@ -87,56 +83,32 @@ struct DefTable {
     }
 
     const IR::Value& Def(IR::Block* block, IR::Pred variable) {
-        return block->SsaValue(IR::PredIndex(variable));
+        return block->SsaPredValue(variable);
     }
     void SetDef(IR::Block* block, IR::Pred variable, const IR::Value& value) {
-        block->SetSsaValue(IR::PredIndex(variable), value);
+        block->SetSsaPredValue(variable, value);
     }
 
     const IR::Value& Def(IR::Block* block, GotoVariable variable) {
-        const auto it{goto_vars.find(GotoKey{block, variable.index})};
+        const auto it{goto_vars.find({block, variable.index})};
         return it != goto_vars.end() ? it->second : empty;
     }
     void SetDef(IR::Block* block, GotoVariable variable, const IR::Value& value) {
-        goto_vars.insert_or_assign(GotoKey{block, variable.index}, value);
+        goto_vars.insert_or_assign({block, variable.index}, value);
     }
 
-    const IR::Value& Def(IR::Block* block, IndirectBranchVariable) {
-        return block->SsaValue(SSA_INDIRECT_BRANCH);
+    template <typename Tag>
+        requires requires { Tag::slot; }
+    const IR::Value& Def(IR::Block* block, Tag) {
+        return block->SsaValue(Tag::slot);
     }
-    void SetDef(IR::Block* block, IndirectBranchVariable, const IR::Value& value) {
-        block->SetSsaValue(SSA_INDIRECT_BRANCH, value);
-    }
-
-    const IR::Value& Def(IR::Block* block, ZeroFlagTag) {
-        return block->SsaValue(SSA_ZERO_FLAG);
-    }
-    void SetDef(IR::Block* block, ZeroFlagTag, const IR::Value& value) {
-        block->SetSsaValue(SSA_ZERO_FLAG, value);
+    template <typename Tag>
+        requires requires { Tag::slot; }
+    void SetDef(IR::Block* block, Tag, const IR::Value& value) {
+        block->SetSsaValue(Tag::slot, value);
     }
 
-    const IR::Value& Def(IR::Block* block, SignFlagTag) {
-        return block->SsaValue(SSA_SIGN_FLAG);
-    }
-    void SetDef(IR::Block* block, SignFlagTag, const IR::Value& value) {
-        block->SetSsaValue(SSA_SIGN_FLAG, value);
-    }
-
-    const IR::Value& Def(IR::Block* block, CarryFlagTag) {
-        return block->SsaValue(SSA_CARRY_FLAG);
-    }
-    void SetDef(IR::Block* block, CarryFlagTag, const IR::Value& value) {
-        block->SetSsaValue(SSA_CARRY_FLAG, value);
-    }
-
-    const IR::Value& Def(IR::Block* block, OverflowFlagTag) {
-        return block->SsaValue(SSA_OVERFLOW_FLAG);
-    }
-    void SetDef(IR::Block* block, OverflowFlagTag, const IR::Value& value) {
-        block->SetSsaValue(SSA_OVERFLOW_FLAG, value);
-    }
-
-    Common::unordered_map<GotoKey, IR::Value, GotoKeyHash> goto_vars;
+    Common::unordered_map<std::pair<IR::Block*, u32>, IR::Value, Common::PairHash> goto_vars;
     const IR::Value empty{};
 };
 
@@ -464,19 +436,26 @@ void VisitBlock(Pass& pass, IR::Block* block) {
 }
 
 IR::Type GetConcreteType(IR::Inst* inst) {
+    boost::container::small_vector<IR::Inst*, 16> visited;
     std::deque<IR::Inst*> queue;
+    visited.push_back(inst);
     queue.push_back(inst);
     while (!queue.empty()) {
         IR::Inst* current = queue.front();
         queue.pop_front();
         const size_t num_args{current->NumArgs()};
         for (size_t i = 0; i < num_args; ++i) {
-            const auto set_type = current->Arg(i).Type();
+            const IR::Value resolved{current->Arg(i).Resolve()};
+            const auto set_type = resolved.Type();
             if (set_type != IR::Type::Opaque) {
                 return set_type;
             }
-            if (!current->Arg(i).IsImmediate()) {
-                queue.push_back(current->Arg(i).Inst());
+            if (!resolved.IsImmediate()) {
+                IR::Inst* const next_inst{resolved.Inst()};
+                if (std::ranges::find(visited, next_inst) == visited.end()) {
+                    visited.push_back(next_inst);
+                    queue.push_back(next_inst);
+                }
             }
         }
     }
@@ -504,11 +483,16 @@ void SsaRewritePass(IR::Program& program) {
     // of them than real instructions. Those without uses cannot gain any now that the definition
     // tables are gone: drop them here, as dead code elimination would later (same order), instead
     // of letting every pass until then walk them.
+    // An Identity of an immediate stays: operands that resolve to an immediate are not
+    // use-counted (Inst::SetArg, AddPhiOperand, ReplaceUsesWith), so one can still be read
+    // through a raw pointer by a later pass (constant propagation resolves it when it folds);
+    // dead code elimination drops it as before.
     for (IR::Block* const block : program.post_order_blocks) {
         auto it{block->end()};
         while (it != block->begin()) {
             --it;
-            if (it->GetOpcode() == IR::Opcode::Identity && !it->HasUses()) {
+            if (it->GetOpcode() == IR::Opcode::Identity && !it->HasUses() &&
+                !it->Arg(0).IsImmediate()) {
                 it->Invalidate();
                 it = block->Instructions().erase(it);
             }

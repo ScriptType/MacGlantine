@@ -21,8 +21,12 @@ class System;
 } // namespace Core
 
 namespace VideoCore {
+struct FrameCapture;
 class RendererBase;
 class ShaderNotify;
+enum class EpochPay : u8;
+enum class IdleDebt : u8;
+enum class QueryReadEarly : u8;
 } // namespace VideoCore
 
 namespace Tegra {
@@ -146,6 +150,12 @@ public:
 
     /// Flush all current written commands into the host GPU for execution.
     void FlushCommands();
+    /// Draw prep worker: ends the command epoch without a submit (RasterizerInterface).
+    bool EndCommandEpoch();
+    /// Makes the submit EndCommandEpoch left owed, unless one came since.
+    VideoCore::EpochPay PayCommandEpoch();
+    /// Draw prep worker: the owed submit at the back's idle (RasterizerInterface::IdleDebtState).
+    VideoCore::IdleDebt IdleDebtState();
     /// Synchronizes CPU writes with Host GPU memory.
     void InvalidateGPUCache();
     /// Signal the ending of command list.
@@ -221,8 +231,10 @@ public:
 
     void RendererFrameEndNotify();
 
+    /// `capture` (optional): a screenshot of exactly this composite (EDEN_NX2_FRAME_CAPTURE).
     void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
-                          std::vector<Service::Nvidia::NvFence>&& fences);
+                          std::vector<Service::Nvidia::NvFence>&& fences,
+                          std::shared_ptr<VideoCore::FrameCapture> capture = {});
 
     void WaitForComposite();
 
@@ -248,6 +260,15 @@ public:
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     [[nodiscard]] VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size);
 
+    /// A read fault of a page the GPU caches protect (reactive flushing): flushes as OnCPURead does
+    /// and invalidates [addr, addr + size) in the same ordered GPU-thread command.
+    VideoCore::RasterizerDownloadArea ReadAndInvalidate(DAddr addr, u64 size);
+
+    /// The caches give up a read-faulted range without a GPU-thread round trip if the readback
+    /// generation is still `generation` and nothing there is GPU-modified, both checked under
+    /// their locks (RasterizerInterface::TryReadInvalidation).
+    bool TryReadInvalidation(DAddr addr, u64 size, u64 generation);
+
     u64 ReadbackGeneration() const;
     void InvalidateReadbackCache();
     void BeginAsyncGuestWrite();
@@ -258,6 +279,12 @@ public:
 
     /// Runs func on the GPU thread after the command lists submitted so far.
     void RunInOrder(std::function<void()>&& func);
+    /// RunInOrder that never blocks: false when it could not be queued now (try again later).
+    bool TryRunInOrder(std::function<void()>&& func);
+    /// RunInOrder for func's change to `memory`'s page tables over [addr, addr + size) (draw
+    /// prep's worker makes it on the GPU thread, which reads them, not after the queued work).
+    void RunPageTableChange(MemoryManager& memory, GPUVAddr addr, u64 size,
+                            std::function<void()>&& func);
 
     /// Notify rasterizer that any caches of the specified region should be invalidated
     void InvalidateRegion(DAddr addr, u64 size, bool preserve_gpu_writes = false);
@@ -265,6 +292,22 @@ public:
     /// Notify rasterizer that CPU is trying to write this area. It returns true if the area is
     /// sensible, false otherwise, addr and size must be a valid combination
     bool OnCPUWrite(DAddr addr, u64 size);
+
+    /// RasterizerInterface::TryTransferGpuOwnership.
+    bool TryTransferGpuOwnership(DAddr addr, u64 size, const std::function<bool(u64&)>& cpu_chunks, u8* predicted, bool cpu_read = false);
+    /// RasterizerInterface::EarlyQueryRead.
+    VideoCore::QueryReadEarly EarlyQueryRead(DAddr addr, u64 size);
+    /// RasterizerInterface::WaitReadTick.
+    bool WaitReadTick(u64 tick);
+
+    /// ORs into `mask` the 64-byte chunks of the 4 KiB device page `page` holding guest CPU
+    /// writes collected but not known applied, over all cores (GPUDirtyMemoryManager::
+    /// CollectedChunks). Always answers. `page_locked`: the caller holds the page's
+    /// CachedWriteLock, so managers with nothing collected may be skipped (AnyCollected).
+    void CollectedCpuChunks(DAddr page, u64& mask, bool page_locked);
+
+    /// Runs `action` on the GPU thread between its commands and waits for it (debug checks).
+    void RunSynchronized(std::function<void()>&& action);
 
     /// Notify rasterizer that any caches of the specified region should be flushed and invalidated
     void FlushAndInvalidateRegion(DAddr addr, u64 size);

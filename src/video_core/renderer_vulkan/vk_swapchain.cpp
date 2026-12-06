@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -137,8 +138,8 @@ void Swapchain::Create(
     u32 width_,
     u32 height_)
 {
-    is_outdated = false;
-    is_suboptimal = false;
+    const bool was_outdated = std::exchange(is_outdated, false);
+    const bool was_suboptimal = std::exchange(is_suboptimal, false);
     width = width_;
     height = height_;
     surface = surface_;
@@ -149,13 +150,46 @@ void Swapchain::Create(
         return;
     }
 
+    // Submitted work may still wait on or signal the old swapchain's semaphores and use its
+    // images; Vulkan forbids destroying them before that work is done (a Metal-layered driver lost
+    // the device on a window resize). Recreation is rare, so wait for the whole device.
+    if (swapchain) {
+        LOG_INFO(Render_Vulkan, "Recreating the swapchain ({}x{} -> {}x{}, suboptimal={} outdated={})",
+                 extent.width, extent.height, width_, height_, was_suboptimal, was_outdated);
+        std::scoped_lock lock{scheduler.submit_mutex};
+        const VkResult result = device.GetLogical().WaitIdle();
+        if (result == VK_ERROR_DEVICE_LOST) {
+            device.ReportLoss();
+        }
+        vk::Check(result);
+    }
     Destroy();
 
     CreateSwapchain(capabilities);
     CreateSemaphores();
+    created_at = std::chrono::steady_clock::now();
 
     resource_ticks.clear();
     resource_ticks.resize(image_count);
+}
+
+bool Swapchain::NeedsRecreation() {
+    if (NeedsPresentModeUpdate()) {
+        return true;
+    }
+    if (!is_suboptimal) {
+        return false;
+    }
+    // A suboptimal swapchain still presents. Recreate at once when the surface size changed;
+    // otherwise at most once a second, so a driver that keeps reporting SUBOPTIMAL does not get a
+    // device wait and a new swapchain every frame.
+    const auto capabilities{
+        device.GetPhysical().GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface))};
+    const VkExtent2D wanted = ChooseSwapExtent(capabilities, width, height);
+    if (wanted.width != extent.width || wanted.height != extent.height) {
+        return true;
+    }
+    return std::chrono::steady_clock::now() - created_at >= std::chrono::seconds{1};
 }
 
 bool Swapchain::AcquireNextImage(bool may_flush) {
@@ -177,6 +211,11 @@ bool Swapchain::AcquireNextImage(bool may_flush) {
     default:
         LOG_ERROR(Render_Vulkan, "vkAcquireNextImageKHR returned {}", string_VkResult(result));
         break;
+    }
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        // No image was acquired, so image_index is stale: no frame-pacing wait on it and no new
+        // tick for it. The caller recreates and tries again.
+        return true;
     }
 
     const auto wait_with_frame_pacing = [this, may_flush] {
@@ -211,14 +250,16 @@ bool Swapchain::AcquireNextImage(bool may_flush) {
 
     resource_ticks[image_index] = scheduler.CurrentTick();
 
-    return is_suboptimal || is_outdated;
+    // A suboptimal acquire still acquired an image and signals its semaphore: present it, and let
+    // NeedsRecreation() recreate at the next frame.
+    return false;
 }
 
-void Swapchain::Present(VkSemaphore render_semaphore) {
+void Swapchain::Present(VkSemaphore render_semaphore, const void* next) {
     const auto present_queue{device.GetPresentQueue()};
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = nullptr,
+        .pNext = next,
         .waitSemaphoreCount = render_semaphore ? 1U : 0U,
         .pWaitSemaphores = &render_semaphore,
         .swapchainCount = 1,

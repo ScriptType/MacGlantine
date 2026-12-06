@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -15,10 +17,13 @@ constexpr char ENV_VAR_ENABLED_TEXT[] = "ON";
 
 void CheckVulkan();
 bool CheckEnvVars(bool* is_child);
-bool StartupChecks(const char* arg0, bool* has_broken_vulkan, bool perform_vulkan_check);
+/// vulkan_report: what the driver check's child process printed (driver and loader paths, the
+/// driver it accepted or why it refused), for the log and, when it failed, the error dialog.
+bool StartupChecks(const char* arg0, bool* has_broken_vulkan, std::string* vulkan_report,
+                   bool perform_vulkan_check);
 
 #ifdef _WIN32
 bool SpawnChild(const char* arg0, PROCESS_INFORMATION* pi, int flags);
 #else
-pid_t SpawnChild(const char* arg0);
+pid_t SpawnChild(const char* arg0, int stderr_fd);
 #endif

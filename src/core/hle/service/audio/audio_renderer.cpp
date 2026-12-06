@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/hle/service/audio/audio_renderer.h"
+#include "core/hle/service/audio/nx2_sysmix.h"
 #include "core/hle/service/cmif_serialization.h"
 
 namespace Service::Audio {
@@ -38,6 +39,13 @@ IAudioRenderer::IAudioRenderer(Core::System& system_, std::shared_ptr<Manager> m
     };
     // clang-format on
     RegisterHandlers(functions);
+    if (Nx2SysmixEnabled()) {
+        // With the rest of the Switch 2 audio stack (EDEN_NX2_SYSMIX); off, 14 is unhandled as before.
+        static const FunctionInfo sysmix_functions[] = {
+            {14, D<&IAudioRenderer::SetAsyncMemoryPoolControlEnabled>, "SetAsyncMemoryPoolControlEnabled"}, //23.0.0+
+        };
+        RegisterHandlers(sysmix_functions);
+    }
 
     process_handle->Open(system_.Kernel());
     impl->Initialize(params, transfer_memory, transfer_memory_size, process_handle,
@@ -124,6 +132,11 @@ Result IAudioRenderer::SetRenderingTimeLimit(u32 rendering_time_limit) {
 Result IAudioRenderer::GetRenderingTimeLimit(Out<u32> out_rendering_time_limit) {
     LOG_DEBUG(Service_Audio, "called");
     *out_rendering_time_limit = impl->GetSystem().GetRenderingTimeLimit();
+    R_SUCCEED();
+}
+
+Result IAudioRenderer::SetAsyncMemoryPoolControlEnabled(bool enabled) {
+    LOG_INFO(Service_Audio, "SetAsyncMemoryPoolControlEnabled enabled={}", enabled);
     R_SUCCEED();
 }
 

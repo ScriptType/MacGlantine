@@ -36,7 +36,9 @@ public:
     Result Wait(KProcessAddress addr, u64 key, u32 value, s64 timeout);
 
 private:
-    void SignalImpl(KernelCore& kernel, KThread* thread);
+    /// Returns the previous owner thread it opened, if any: the caller closes it after its
+    /// scheduler lock scope ends (the last reference must not drop under the lock).
+    KThread* SignalImpl(KernelCore& kernel, KThread* thread);
 
 private:
     Core::System& m_system;

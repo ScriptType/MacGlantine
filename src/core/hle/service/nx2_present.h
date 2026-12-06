@@ -10,8 +10,15 @@
 
 namespace Service {
 
+/// `handheld`: titles keep their docked present images (up to 3840x2160) and draw the frame
+/// into the top-left 1920x1080, the handheld panel's resolution; the console's display scans out
+/// only that region. Showing more put the frame in a corner inside black margins.
 inline Common::Rectangle<int> Nx2PresentCrop(u32 origin, u32 end, u32 flags, u32 width,
-                                            u32 height) {
+                                            u32 height, bool handheld = false) {
+    if (handheld) {
+        width = (std::min)(width, 1920U);
+        height = (std::min)(height, 1080U);
+    }
     const Common::Rectangle<int> full{0, 0, static_cast<int>(width), static_cast<int>(height)};
     if ((flags & 2) == 0) {
         return full;

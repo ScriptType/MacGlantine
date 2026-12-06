@@ -157,8 +157,27 @@ public:
             return;
         }
 
+        // A sysmix stream reports a failed start to its owner and stays paused; the renderer's
+        // and audout's streams go on as before.
+        if (type == StreamType::Sysmix) {
+            if (failed) {
+                return;
+            }
+            if (!SDL_ResumeAudioStreamDevice(stream)) {
+                failed = true;
+                LOG_CRITICAL(Audio_Sink, "Error starting SDL audio stream: {}", SDL_GetError());
+                return;
+            }
+            paused = false;
+            return;
+        }
+
         paused = false;
         static_cast<void>(SDL_ResumeAudioStreamDevice(stream));
+    }
+
+    bool IsReady() const override {
+        return stream != nullptr && !failed;
     }
 
     /**
@@ -169,7 +188,10 @@ public:
             return;
         }
         SignalPause();
-        static_cast<void>(SDL_PauseAudioStreamDevice(stream));
+        if (!SDL_PauseAudioStreamDevice(stream) && type == StreamType::Sysmix) {
+            failed = true;
+            LOG_CRITICAL(Audio_Sink, "Error stopping SDL audio stream: {}", SDL_GetError());
+        }
     }
 
 private:
@@ -243,9 +265,12 @@ SDLSink::~SDLSink() = default;
 
 SinkStream* SDLSink::AcquireSinkStream(Core::System& system, u32 system_channels_,
                                        const std::string&, StreamType type) {
-    system_channels = system_channels_;
+    // A sysmix stream's channel count is its own: what the device reports stays the renderer's.
+    if (type != StreamType::Sysmix) {
+        system_channels = system_channels_;
+    }
     SinkStreamPtr& stream = sink_streams.emplace_back(std::make_unique<SDLSinkStream>(
-        device_channels, system_channels, output_device, input_device, type, system));
+        device_channels, system_channels_, output_device, input_device, type, system));
     stream->SetDeviceVolume(device_volume);
     return stream.get();
 }

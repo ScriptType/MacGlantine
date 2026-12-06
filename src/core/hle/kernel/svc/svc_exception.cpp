@@ -5,9 +5,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cctype>
+#include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/debugger.h"
+#include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/kernel/svc_types.h"
@@ -108,13 +111,53 @@ void Break(Core::System& system, BreakReason reason, u64 info1, u64 info2) {
         handle_debug_buffer(info1, info2);
 
         system.CurrentPhysicalCore().LogBacktrace(system.Kernel());
+        system.NotifyGuestError(fmt::format("The game stopped one of its threads after an error "
+                                            "(svcBreak, reason {:#x}).",
+                                            static_cast<u32>(break_reason)));
     }
 
-    const bool should_break = !notification_only;
-    if (system.DebuggerEnabled() && should_break) {
-        auto* thread = system.Kernel().GetCurrentEmuThread();
+    if (notification_only) {
+        return;
+    }
+
+    auto& kernel = system.Kernel();
+    auto* thread = kernel.GetCurrentEmuThread();
+    if (system.DebuggerEnabled()) {
         system.GetDebugger().NotifyThreadStopped(thread);
-        thread->RequestSuspend(system.Kernel(), Kernel::SuspendType::Debug);
+        thread->RequestSuspend(kernel, Kernel::SuspendType::Debug);
+        return;
+    }
+
+    // After a fatal break the SDK spins in `b .`, burning a host core forever. Park the thread
+    // instead (it never runs again) and let the rest of the program keep going. A suspend does not
+    // take effect while the thread owns a contended kernel mutex (TrySuspend waits for its kernel
+    // waiters), so such a thread sleeps here until it is terminated instead.
+    bool suspended{};
+    {
+        Kernel::KScopedSchedulerLock sl{kernel};
+        suspended = thread->GetNumKernelWaiters() == 0;
+        if (suspended) {
+            thread->RequestSuspend(kernel, Kernel::SuspendType::Debug);
+        }
+    }
+
+    Kernel::Svc::ThreadContext context{};
+    GetCurrentProcess(kernel)
+        .GetArmInterface(kernel.CurrentPhysicalCoreIndex())
+        ->GetContext(context);
+    LOG_CRITICAL(Debug_Emulated,
+                 "Parked thread '{}' (id {}, {}) after fatal svcBreak: reason={:#x}, pc={:#x}, "
+                 "lr={:#x}",
+                 Core::GetThreadName(thread).value_or("?"), thread->GetThreadId(),
+                 suspended ? "suspended" : "sleeping, owns a contended mutex", break_reason,
+                 context.pc, context.lr);
+
+    if (!suspended) {
+        constexpr s64 one_second_ns = 1'000'000'000;
+        while (!thread->IsTerminationRequested()) {
+            static_cast<void>(
+                thread->Sleep(kernel, kernel.HardwareTimer().GetTick() + one_second_ns));
+        }
     }
 }
 
