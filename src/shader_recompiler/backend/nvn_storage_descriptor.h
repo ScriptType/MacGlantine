@@ -26,7 +26,10 @@ namespace Shader::Backend {
 [[nodiscard]] inline size_t RoutableStorageBuffers(const Info& info) {
     size_t count = 0;
     for (const StorageBufferDescriptor& descriptor : info.storage_buffers_descriptors) {
-        count += info.native_global_bounds || UsesNvnStorageDescriptor(info, descriptor) ? 1 : 0;
+        count += info.native_global_bounds || descriptor.paired_range ||
+                         UsesNvnStorageDescriptor(info, descriptor)
+                     ? 1
+                     : 0;
     }
     return count;
 }

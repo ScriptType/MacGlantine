@@ -255,6 +255,10 @@ struct StorageBufferDescriptor {
     /// access is at a computed offset, so the shader may touch the whole binding. The buffer cache
     /// binds and keeps in sync only this much: a native binding runs to the end of its mapping.
     u32 access_size{};
+    /// One side of a constant buffer pointer and a pointer loaded from it (upstream 9b48ab45ae):
+    /// global accesses try this binding's real range before any other buffer, and the program is
+    /// not routed by nearest base for it.
+    bool paired_range{};
 
     auto operator<=>(const StorageBufferDescriptor&) const = default;
 };

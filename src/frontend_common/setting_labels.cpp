@@ -131,6 +131,17 @@ const EnumLabelMap& Enumerations() {
                               PAIR(FrameGenType, Lsfg, "Lossless Scaling (LSFG)"),
                               PAIR(FrameGenType, Fsr3, "AMD FidelityFX Super Resolution 3 (FSR 3)"),
                           }});
+    table.insert({Settings::EnumMetadata<Settings::HdrMode>::Index(),
+                          {
+                              PAIR(HdrMode, Off, "Off"),
+                              PAIR(HdrMode, On, "On"),
+                              PAIR(HdrMode, Auto, "Auto"),
+                          }});
+    table.insert({Settings::EnumMetadata<Settings::HdrSwapchain>::Index(),
+                          {
+                              PAIR(HdrSwapchain, Scrgb, "scRGB (16-bit float)"),
+                              PAIR(HdrSwapchain, Hdr10, "HDR10 (10-bit PQ)"),
+                          }});
     table.insert({Settings::EnumMetadata<Settings::ScalingFilter>::Index(),
                           {
                               PAIR(ScalingFilter, NearestNeighbor, "Nearest Neighbor"),

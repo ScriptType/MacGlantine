@@ -681,6 +681,33 @@ void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::
     }
 }
 
+// Sirit cannot emit OpArrayLength. Each stand-in is OpIAdd(u32, ssbo, 0); the storage buffer
+// stays the structure operand and the zero id becomes the member literal (upstream 9b48ab45ae).
+void PatchArrayLengths(std::vector<u32>& code, std::span<const u32> result_ids) {
+    if (result_ids.empty()) {
+        return;
+    }
+    size_t found{};
+    size_t offset = 5;
+    while (offset + 4 < code.size()) {
+        const u32 word_count{code[offset] >> 16};
+        if (word_count == 0) {
+            break;
+        }
+        const auto opcode{static_cast<spv::Op>(code[offset] & 0xFFFFu)};
+        if (opcode == spv::Op::OpIAdd && word_count == 5 &&
+            std::ranges::find(result_ids, code[offset + 2]) != result_ids.end()) {
+            code[offset] = (5U << 16) | static_cast<u32>(spv::Op::OpArrayLength);
+            code[offset + 4] = 0;
+            ++found;
+        }
+        offset += word_count;
+    }
+    if (found != result_ids.size()) {
+        throw LogicError("Storage buffer length markers not found");
+    }
+}
+
 // Replaces the OpStore markers of the mesh instructions Sirit cannot emit: OpStore(vertices,
 // primitives) becomes OpSetMeshOutputsEXT, and OpStore(x, y), OpStore(z, payload), OpReturn
 // becomes the OpEmitMeshTasksEXT terminator.
@@ -746,6 +773,7 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     PatchPhiNodes(program, ctx);
     std::vector<u32> code{ctx.Assemble()};
     RewriteOpcodes(code, ctx.opcode_rewrites);
+    PatchArrayLengths(code, ctx.array_length_ids);
     program.info.atomic_subgroup_converted = ctx.atomic_subgroup_converted;
     program.info.atomic_native_f32_add = ctx.atomic_native_f32_add;
     program.info.atomic_subgroup_rejected = ctx.atomic_subgroup_rejected;

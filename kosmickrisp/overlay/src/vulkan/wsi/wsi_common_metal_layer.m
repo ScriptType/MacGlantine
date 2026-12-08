@@ -175,7 +175,16 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
       metal_layer.pixelFormat = metal_format;
 
       metal_layer.colorspace = cg_color_space;
-      metal_layer.wantsExtendedDynamicRangeContent = wants_edr && vk_format_is_float(format);
+      /* EDR for every HDR colour space, 10-bit PQ/HLG included: without it Core Animation tone
+       * maps a PQ drawable to SDR. macOS 26 deprecates wantsExtendedDynamicRangeContent for
+       * preferredDynamicRange; set both. Metadata from an earlier HDR10 swapchain on this layer is
+       * dropped; the application sends its own after creating the swapchain. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      metal_layer.wantsExtendedDynamicRangeContent = wants_edr;
+#pragma clang diagnostic pop
+      metal_layer.preferredDynamicRange = wants_edr ? CADynamicRangeHigh : CADynamicRangeStandard;
+      metal_layer.EDRMetadata = nil;
       /* Needs release: https://github.com/KhronosGroup/MoltenVK/issues/940 */
       CGColorSpaceRelease(cg_color_space);
    }
@@ -237,7 +246,7 @@ nits_to_light_level(float nits)
 
 void
 wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
-                                 const VkHdrMetadataEXT *metadata)
+                                 const VkHdrMetadataEXT *metadata, bool float_format)
 {
    /* Convert to HDR10 metadata. Apple does not provide structures for this,
     * so we roll our own based on the spec. */
@@ -254,6 +263,10 @@ wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
        .max_pic_average_light_level = nits_to_light_level(metadata->maxFrameAverageLightLevel),
    };
 
+   /* Nits of a float buffer's 1.0 (HDR10's 100-nit reference white). Core Animation assumes
+    * 10,000 for normalized (PQ) buffers whatever this says. */
+   const float optical_output_scale = float_format ? 100.0f : 10000.0f;
+
    @autoreleasepool {
       NSData* display_info = [NSData dataWithBytesNoCopy:&color_volume
                                                   length:sizeof(color_volume)
@@ -263,7 +276,7 @@ wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
                                             freeWhenDone:false];
       CAEDRMetadata* edr_metadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:display_info
                                                                     contentInfo:content_info
-                                                             opticalOutputScale:1];
+                                                             opticalOutputScale:optical_output_scale];
       metal_layer.EDRMetadata = edr_metadata;
    }
 }

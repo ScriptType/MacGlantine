@@ -5,6 +5,7 @@
  */
 
 #include "vk_instance.h"
+#include "vk_format.h"
 #include "vk_physical_device.h"
 #include "vk_util.h"
 
@@ -811,7 +812,8 @@ wsi_metal_swapchain_set_hdr_metadata(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
-   wsi_metal_layer_set_hdr_metadata(chain->surface->pLayer, pMetadata);
+   wsi_metal_layer_set_hdr_metadata(chain->surface->pLayer, pMetadata,
+                                    vk_format_is_float(chain->vk_format));
 }
 
 static void

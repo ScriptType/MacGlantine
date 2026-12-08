@@ -91,6 +91,11 @@ public:
                                          VirtualFile packed_update_raw = nullptr,
                                          bool apply_layeredfs = true) const;
 
+    // LayeredFS mods (load/<title>/<mod>/romfs) over a RomFS that is not an NCA's (a NUP container's own
+    // RomFS): no update lookup. Returns `romfs` unchanged when no mod applies.
+    [[nodiscard]] VirtualFile PatchLayeredFSOnly(VirtualFile romfs,
+                                                 ContentRecordType type = ContentRecordType::Program) const;
+
     // Returns a vector of patches
     [[nodiscard]] std::vector<Patch> GetPatches(VirtualFile update_raw = nullptr) const;
 

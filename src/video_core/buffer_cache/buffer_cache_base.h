@@ -176,7 +176,7 @@ struct StorageBindingSite {
     /// Bytes the shader reaches at constant offsets (StorageBufferDescriptor::static_size).
     u32 static_size{};
     /// The pipeline's bits of bindings already reported too small (bit = index), or null.
-    std::atomic<u32>* small_reported{};
+    std::atomic<u64>* small_reported{};
     /// Bytes past the pointer the shader writes (StorageBufferDescriptor::written_size).
     u32 written_size{};
     /// Bytes past the pointer the shader reads or writes at most
@@ -582,7 +582,7 @@ public:
 
     bool BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
                                    bool is_written, u64 shader_hash = 0, u32 static_size = 0,
-                                   std::atomic<u32>* small_reported = nullptr,
+                                   std::atomic<u64>* small_reported = nullptr,
                                    u32 written_size = 0, u32 indirect_offset = ~0U,
                                    u32 access_size = 0, bool host_base = false,
                                    u8 read_class = 7,
@@ -597,7 +597,7 @@ public:
 
     void BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
                                   bool is_written, u64 shader_hash = 0, u32 static_size = 0,
-                                  std::atomic<u32>* small_reported = nullptr,
+                                  std::atomic<u64>* small_reported = nullptr,
                                   u32 indirect_offset = ~0U, u32 written_size = 0,
                                   const std::vector<u32>* written_bound = nullptr,
                                   u32 access_size = 0, bool host_base = false,
@@ -1050,7 +1050,7 @@ private:
     std::array<std::array<DirectAdmission, NUM_COMPUTE_STORAGE_BUFFERS>, NUM_STAGES + 1>
         direct_admissions{};
     /// Compute slots whose admission was refused: routed legacy until the next fresh update.
-    u32 compute_reroute_slots{};
+    u64 compute_reroute_slots{};
     /// Resolves and leases a direct storage binding (G over DirectWrittenBytes(written), R over
     /// the rest) and fills its slot's admission; false: refused (the missed pages demoted), or
     /// no window. A refusal a device remap raced is resolved and leased once more.
@@ -1763,7 +1763,7 @@ private:
     bool ssbo_resolve_timed{};
     bool ssbo_resolve_demoted{};
     u64 ssbo_resolve_excluded_ns{};
-    std::array<u32, NUM_STAGES + 1> ssbo_resolve_demoted_binds{};
+    std::array<u64, NUM_STAGES + 1> ssbo_resolve_demoted_binds{};
 };
 
 } // namespace VideoCommon

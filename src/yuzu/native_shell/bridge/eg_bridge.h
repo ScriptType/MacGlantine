@@ -58,7 +58,7 @@ char* eg_app_crash_reports_json(int32_t limit);
 ///  "report": newest crash report path or ""}.
 char* eg_app_previous_run_json(void);
 /// About window data, JSON object:
-/// {"name": "MacGlantine", "variant": "Pgo10" | "", "version": str, "build": short hash,
+/// {"name": "MacGlantine", "variant": "<Tag>" of a "MacGlantine <Tag>.app" | "", "version": str, "build": short hash,
 ///  "build_full": full hash, "branch": str, "description": str, "build_date": str,
 ///  "compiler": str, "driver": "KosmicKrisp <patched head>" | "", "driver_detail": str,
 ///  "renderer": GPU/driver of the running game | "", "os": "macOS 26.1 (25B78)",

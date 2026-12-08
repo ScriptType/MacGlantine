@@ -473,6 +473,12 @@ enum PreviewScenes {
             shell.game.state.padItem = .vsync
             return GameBarView(shell: shell, game: shell.game, bar: shell.game.bar, session: shell.session)
         }
+        chrome("game-bar-pad-hdr", glass: 25) { shell in
+            MockWorld.values["hdr_mode"] = "1"
+            shell.game.bar.load()
+            shell.game.state.padItem = .hdr
+            return GameBarView(shell: shell, game: shell.game, bar: shell.game.bar, session: shell.session)
+        }
         chrome("game-bar-pad-volume", glass: 25) { shell in
             shell.game.bar.load()
             shell.game.state.padItem = .volume

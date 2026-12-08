@@ -97,10 +97,11 @@ void MarkRoutableStoresWritten(Info& info) {
         return;
     }
     // A store or atomic left global goes to whichever buffer the backend's fallback picks:
-    // with native_global_bounds the nearest base among all of them, else the NVN slots. It may
-    // write anywhere in that buffer.
+    // with native_global_bounds the nearest base among all of them, else the NVN slots; the
+    // paired-range bindings first. It may write anywhere in that buffer.
     for (StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
-        if (!info.native_global_bounds && !Backend::UsesNvnStorageDescriptor(info, desc)) {
+        if (!info.native_global_bounds && !desc.paired_range &&
+            !Backend::UsesNvnStorageDescriptor(info, desc)) {
             continue;
         }
         desc.is_written = true;

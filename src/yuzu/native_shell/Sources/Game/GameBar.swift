@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The game bar (Astris delta row 4): back to the Library, the title, and the live controls as
-// icon toggles/cyclers (frame rate, V-Sync, docked, filter, anti-aliasing, volume, screenshot),
+// icon toggles/cyclers (frame rate, V-Sync, docked, filter, anti-aliasing, HDR, volume, screenshot),
 // "More…" for Quick Settings, full screen and Stop. A click cycles to the next value, the context
 // menu lists every value and "Reset to Default". Every control writes the value for all games
 // (Quick Settings apply to all games); the frame rate stays session-only.
@@ -21,7 +21,7 @@ import SwiftUI
 /// Values of the registry rows the bar controls.
 @MainActor @Observable
 final class GameBarModel {
-    static let cycled = ["vsync_mode", "scaling_filter", "anti_aliasing"]
+    static let cycled = ["vsync_mode", "scaling_filter", "anti_aliasing", "hdr_mode"]
     static let ids = cycled + ["use_docked_mode", "volume", "audio_muted"]
 
     private(set) var rows: [String: RegistryRow] = [:]
@@ -140,6 +140,8 @@ struct GameBarView: View {
             docked
             cycler("scaling_filter", symbol: "camera.filters", name: "Filter")
             cycler("anti_aliasing", symbol: "square.on.square.dashed", name: "Anti-aliasing")
+            // The app's own symbol (dist/symbols.xcassets): the word HDR.
+            cycler("hdr_mode", symbol: "gamebar.hdr", custom: true, name: "HDR")
             separator
             volume
             separator
@@ -177,6 +179,7 @@ struct GameBarView: View {
         case .docked: return "Console mode: \(state.docked ? "Docked" : "Handheld")"
         case .filter: return "Filter: \(bar.label("scaling_filter"))"
         case .antiAliasing: return "Anti-aliasing: \(bar.label("anti_aliasing"))"
+        case .hdr: return "HDR: \(bar.label("hdr_mode"))"
         case .mute: return state.muted ? "Sound: muted" : "Sound: on"
         case .volume: return "Volume: \(game.state.padVolume ?? state.volume) %"
         case .screenshot: return state.phase == .running ? "Save a screenshot" : "Screenshot: not while paused"
@@ -286,13 +289,14 @@ struct GameBarView: View {
         }
     }
 
-    private func cycler(_ id: String, symbol: String, name: String) -> some View {
+    private func cycler(_ id: String, symbol: String, custom: Bool = false, name: String) -> some View {
         let override = bar.gameOverride(id)
         // "FIFO (V-Sync)" -> "FIFO": the caption is short, the help has the whole name.
         let full = bar.label(id)
         let caption = Self.short(full)
-        let item: PadItem = id == "vsync_mode" ? .vsync : id == "scaling_filter" ? .filter : .antiAliasing
-        return BarValue(symbol: symbol, caption: caption, focused: pad == item,
+        let item: PadItem = id == "vsync_mode" ? .vsync : id == "scaling_filter" ? .filter
+            : id == "hdr_mode" ? .hdr : .antiAliasing
+        return BarValue(symbol: symbol, custom: custom, caption: caption, focused: pad == item,
                         help: "\(name): \(full). Click for the next one, right-click for all." +
                             (override.map { " This game uses its own value: \($0)." } ?? "")) {
             bar.cycle(id)
@@ -364,6 +368,8 @@ struct BarIcon: View {
 /// A bar control that shows a value: icon over the value's short name.
 struct BarValue: View {
     let symbol: String
+    /// `symbol` is a symbol of the app's asset catalog, not an SF Symbol.
+    var custom = false
     let caption: String
     var highlighted = false
     /// The controller is on it.
@@ -376,7 +382,7 @@ struct BarValue: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 2) {
-                Image(systemName: symbol)
+                (custom ? Image(symbol) : Image(systemName: symbol))
                     .font(.system(size: 13.5, weight: .medium))
                     .frame(height: 16)
                 Text(caption)

@@ -13,6 +13,7 @@
 
 #include "common/common_types.h"
 #include "common/thread_worker.h"
+#include "shader_recompiler/environment.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/nx2_pipeline_log.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -101,10 +102,11 @@ public:
         return is_built.load(std::memory_order::acquire);
     }
 
-    /// Native programs (upstream 6645721f2c): constant buffer slots that were null pointers at
-    /// translation (Shader::Environment::NullStoragePointerSlots), the slots bound as storage
-    /// buffer pointers (MappedStoragePointerKeys) and how often this key was translated again.
-    std::vector<std::pair<u32, u32>> null_pointer_slots;
+    /// Native programs (upstream 6645721f2c, 0e4bed82a9): pointer slots left unbound at
+    /// translation, null or unmapped plain slots and pointer-table entries
+    /// (Shader::Environment::UnboundStoragePointerSlots), the slots bound as storage buffer
+    /// pointers (MappedStoragePointerKeys) and how often this key was translated again.
+    std::vector<Shader::StoragePointerSlot> unbound_pointer_slots;
     std::vector<u64> mapped_pointers;
     u32 pointer_rebuilds{};
     /// Its rebuild while the driver compiles it: this pipeline keeps running until then
@@ -122,7 +124,7 @@ private:
     bool storage_pointer_handles{};
     u64 shader_hash{};
     /// Nx2Diag: storage bindings already reported smaller than the shader reaches (bit = index).
-    std::atomic<u32> small_ssbo_reported{};
+    std::atomic<u64> small_ssbo_reported{};
     /// Nx2Diag: the shader stores through untracked pointers with no buffer to route them to.
     bool untracked_stores_dropped{};
     bool split_first_wg{};

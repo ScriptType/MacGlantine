@@ -2266,8 +2266,8 @@ ComputePipeline* PipelineCache::CurrentComputePipeline() {
     auto& pipeline{pair->second};
     if (!is_new) {
         ComputePipeline* const current = pipeline.get();
-        if (current != nullptr && !current->null_pointer_slots.empty()) [[unlikely]] {
-            return RebuildIfNullSlotFilled(key, shader, pipeline);
+        if (current != nullptr && !current->unbound_pointer_slots.empty()) [[unlikely]] {
+            return RebuildIfUnboundSlotFilled(key, shader, pipeline);
         }
         return current;
     }
@@ -2281,14 +2281,24 @@ ComputePipeline* PipelineCache::CurrentComputePipeline() {
 namespace {
 constexpr u32 MaxComputeRebuilds = 4;
 
-// A cache load builds a key's first record; one with null slots is rebuilt at its first dispatch
-// that fills one (once a session), the later records stay for a first that fails. (Upstream
-// orders a key's records before building them; our load streams the first one into a worker.)
+// A cache load builds a key's first record; one with unbound slots is rebuilt at its first
+// dispatch that fills one (once a session), the later records stay for a first that fails.
+// (Upstream orders a key's records before building them; our load streams the first one into a
+// worker.)
+
+/// "c4[0xd0]", with "[0x18]" after it for a pointer-table entry.
+std::string FormatPointerSlot(const Shader::StoragePointerSlot& slot) {
+    std::string text = fmt::format("c{}[{:#x}]", slot.index, slot.offset);
+    if (slot.indirect) {
+        text += fmt::format("[{:#x}]", *slot.indirect);
+    }
+    return text;
+}
 } // Anonymous namespace
 
-ComputePipeline* PipelineCache::RebuildIfNullSlotFilled(const ComputePipelineCacheKey& key,
-                                                        const ShaderInfo* shader,
-                                                        std::unique_ptr<ComputePipeline>& slot) {
+ComputePipeline* PipelineCache::RebuildIfUnboundSlotFilled(const ComputePipelineCacheKey& key,
+                                                           const ShaderInfo* shader,
+                                                           std::unique_ptr<ComputePipeline>& slot) {
     while (!retired_compute_pipelines.empty() &&
            scheduler.IsFree(retired_compute_pipelines.front().first) &&
            retired_compute_pipelines.front().second->BuildOver()) {
@@ -2319,37 +2329,71 @@ ComputePipeline* PipelineCache::RebuildIfNullSlotFilled(const ComputePipelineCac
         return current;
     }
     const auto& qmd{kepler_compute->launch_description};
-    bool stale = false;
-    for (const auto& [index, offset] : current->null_pointer_slots) {
-        if (index >= qmd.const_buffer_config.size() ||
-            ((qmd.const_buffer_enable_mask >> index) & 1) == 0) {
+    const auto mapped = [this](GPUVAddr address) {
+        return address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+               gpu_memory->IsFullyMappedRange(address, 1);
+    };
+    // The slots are sorted with a table's entries after their slot: each slot is read once.
+    const Shader::StoragePointerSlot* filled = nullptr;
+    GPUVAddr filled_address{};
+    u64 read_key = ~u64{0};
+    GPUVAddr read_value{};
+    bool read_ok{};
+    for (const Shader::StoragePointerSlot& unbound : current->unbound_pointer_slots) {
+        const u64 slot_key = (u64{unbound.index} << 32) | unbound.offset;
+        if (slot_key != read_key) {
+            read_key = slot_key;
+            read_ok = false;
+            const u32 index = unbound.index;
+            const u32 offset = unbound.offset;
+            if (index >= qmd.const_buffer_config.size() ||
+                ((qmd.const_buffer_enable_mask >> index) & 1) == 0) {
+                continue;
+            }
+            const auto& cbuf{qmd.const_buffer_config[index]};
+            if (offset + sizeof(u64) > cbuf.size) {
+                continue; // the translator reads past the bound size as zero, too
+            }
+            const GPUVAddr word{cbuf.Address() + offset};
+            if (!gpu_memory->IsFullyMappedRange(word, sizeof(u64))) {
+                continue;
+            }
+            read_value = gpu_memory->Read<u64>(word);
+            read_ok = true;
+        }
+        if (!read_ok) {
             continue;
         }
-        const auto& cbuf{qmd.const_buffer_config[index]};
-        if (offset + sizeof(u64) > cbuf.size) {
-            continue; // the translator reads past the bound size as zero, too
+        GPUVAddr address = read_value;
+        if (unbound.indirect) {
+            // A pointer-table entry: read through the table as the translation read it
+            // (IsCbufIndirectStorageBufferPointer).
+            const u32 indirect = *unbound.indirect;
+            if (!mapped(address) ||
+                !gpu_memory->IsFullyMappedRange(address + indirect, sizeof(u64))) {
+                continue;
+            }
+            address = gpu_memory->Read<u64>(address + indirect);
         }
-        const GPUVAddr word{cbuf.Address() + offset};
-        if (!gpu_memory->IsFullyMappedRange(word, sizeof(u64))) {
-            continue;
-        }
-        const GPUVAddr address{gpu_memory->Read<u64>(word)};
-        if (address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
-            gpu_memory->IsFullyMappedRange(address, 1)) {
-            LOG_INFO(Render_Vulkan,
-                     "Rebuilding compute program {:016x}: c{}[{:#x}] was null at translation and "
-                     "now points to {:#x}",
-                     key.unique_hash, index, offset, address);
-            stale = true;
+        if (mapped(address)) {
+            filled = &unbound;
+            filled_address = address;
             break;
         }
     }
-    if (!stale) {
+    if (!filled) {
         return current;
     }
-    // The translation dropped accesses through a pointer that was null back then. Which slots the
-    // game fills depends on the area, so the new one keeps binding every pointer this one binds,
-    // null now or not (a null pointer binds nothing).
+    ++compute_slot_rebuilds;
+    LOG_INFO(Render_Vulkan,
+             "Compute rebuilt: slot filled after capture: {:016x} {} was unbound at translation "
+             "and now points to {:#x}; rebuild {} of {}, {} this session",
+             key.unique_hash, FormatPointerSlot(*filled), filled_address,
+             current->pointer_rebuilds + 1, MaxComputeRebuilds, compute_slot_rebuilds);
+    // The translation dropped accesses through a pointer that was unbound back then (null,
+    // unmapped, or a pointer-table entry). Which slots the game fills depends on the area and the
+    // moment, so the new one keeps binding every pointer this one binds, null now or not (a null
+    // pointer binds nothing).
     const auto build_log{RequestComputeBuild(key, "rebuild")};
     auto rebuilt{CreateComputePipeline(key, shader, build_log, current->mapped_pointers)};
     FinishBuildRequest(build_log, rebuilt != nullptr, true);
@@ -4696,8 +4740,24 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         descriptor_buffer_ring, thread_worker, statistics, &shader_notify, program.info,
         std::move(spv_module), key.unique_hash, std::move(build_log))};
     if (env.IsNativeProgram()) {
-        pipeline->null_pointer_slots = env.NullStoragePointerSlots();
+        pipeline->unbound_pointer_slots = env.UnboundStoragePointerSlots();
         pipeline->mapped_pointers = env.MappedStoragePointerKeys();
+        // Once per translation (capped): the slots a native compute program left unbound, which
+        // RebuildIfUnboundSlotFilled watches (a culling program missing a list slot shows here).
+        constexpr u32 MaxUnboundLines = 256;
+        const u32 line = pipeline->unbound_pointer_slots.empty()
+                             ? 0
+                             : compute_unbound_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (line != 0 && line <= MaxUnboundLines) {
+            std::string slots;
+            for (const Shader::StoragePointerSlot& slot : pipeline->unbound_pointer_slots) {
+                slots += ' ';
+                slots += FormatPointerSlot(slot);
+            }
+            LOG_INFO(Render_Vulkan, "Compute {:016x}: {} pointers bound, watched unbound:{}{}",
+                     key.unique_hash, pipeline->mapped_pointers.size(), slots,
+                     line == MaxUnboundLines ? " (last such line this session)" : "");
+        }
     }
     return pipeline;
 

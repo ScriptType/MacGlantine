@@ -39,7 +39,13 @@ void RomFSFactory::SetPackedUpdate(VirtualFile update_raw_file) {
 
 VirtualFile RomFSFactory::OpenCurrentProcess(u64 current_process_title_id) const {
     if (!updatable) {
-        return file;
+        // A NUP container's own RomFS (updates already merged): LayeredFS mods still apply.
+        if (file == nullptr) {
+            return file;
+        }
+        const PatchManager patch_manager{current_process_title_id, filesystem_controller,
+                                         content_provider};
+        return patch_manager.PatchLayeredFSOnly(file);
     }
 
     const auto type = ContentRecordType::Program;
@@ -71,7 +77,7 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
     const bool own_program =
         file != nullptr && !updatable && program_index == 0 && type == ContentRecordType::Program;
     if (own_program) {
-        return file;
+        return OpenCurrentProcess(res_title_id);
     }
     auto romfs = OpenPatchedRomFS(res_title_id, type);
     if (romfs == nullptr && file != nullptr && !updatable && program_index == 0) {

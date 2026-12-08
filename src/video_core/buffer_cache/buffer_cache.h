@@ -1497,7 +1497,7 @@ void BufferCache<P>::UnbindGraphicsStorageBuffers(size_t stage) {
 template <class P>
 bool BufferCache<P>::BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index,
                                                u32 cbuf_offset, bool is_written, u64 shader_hash,
-                                               u32 static_size, std::atomic<u32>* small_reported,
+                                               u32 static_size, std::atomic<u64>* small_reported,
                                                u32 written_size, u32 indirect_offset,
                                                u32 access_size, bool host_base, u8 read_class,
                                                const std::vector<u32>* read_bound) {
@@ -1620,7 +1620,7 @@ void BufferCache<P>::UnbindComputeStorageBuffers() {
 template <class P>
 void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
                                               bool is_written, u64 shader_hash, u32 static_size,
-                                              std::atomic<u32>* small_reported,
+                                              std::atomic<u64>* small_reported,
                                               u32 indirect_offset, u32 written_size,
                                               const std::vector<u32>* written_bound,
                                               u32 access_size, bool host_base, u8 read_class,
@@ -3052,7 +3052,7 @@ void BufferCache<P>::BindHostGraphicsStorageBuffers(size_t stage) {
         const u64 bind_start = timed_bind ? Nx2Perf::CsNowNs() : 0;
         SCOPE_EXIT {
             if (timed_bind) [[unlikely]] {
-                ssbo_resolve_demoted_binds[stage] &= ~(1U << index);
+                ssbo_resolve_demoted_binds[stage] &= ~(u64{1} << index);
                 Nx2Perf::Add(Nx2Perf::Counter::SsboResolveGfxDemotedBindN);
                 Nx2Perf::Add(Nx2Perf::Counter::SsboResolveGfxDemotedBindNs,
                              Nx2Perf::CsNowNs() - bind_start);
@@ -3373,7 +3373,7 @@ void BufferCache<P>::BindHostComputeStorageBuffers() {
         const u64 bind_start = timed_bind ? Nx2Perf::CsNowNs() : 0;
         SCOPE_EXIT {
             if (timed_bind) [[unlikely]] {
-                ssbo_resolve_demoted_binds[StorageBindingSite::Compute] &= ~(1U << index);
+                ssbo_resolve_demoted_binds[StorageBindingSite::Compute] &= ~(u64{1} << index);
                 Nx2Perf::Add(Nx2Perf::Counter::SsboResolveCsDemotedBindN);
                 Nx2Perf::Add(Nx2Perf::Counter::SsboResolveCsDemotedBindNs,
                              Nx2Perf::CsNowNs() - bind_start);
@@ -3667,7 +3667,7 @@ void BufferCache<P>::UpdateStorageBuffers(size_t stage) {
         const u32 memo_touches =
             timed ? ssbo_bind_memo_counts[SsboMemoCount(Nx2Perf::Counter::SsboBindMemoTouch)] : 0;
         if (stats) [[unlikely]] {
-            ssbo_resolve_demoted_binds[stage] &= ~(1U << index); // set below for this one
+            ssbo_resolve_demoted_binds[stage] &= ~(u64{1} << index); // set below for this one
         }
         ssbo_resolve_timed = timed;
         ssbo_resolve_demoted = false;
@@ -3708,7 +3708,7 @@ void BufferCache<P>::UpdateStorageBuffers(size_t stage) {
                 Nx2Perf::SsboResolveTime(false, timed_demoted ? 0 : 3,
                                          resolve_ns + (Nx2Perf::CsNowNs() - legacy_start));
                 if (timed_demoted) {
-                    ssbo_resolve_demoted_binds[stage] |= 1U << index;
+                    ssbo_resolve_demoted_binds[stage] |= u64{1} << index;
                 }
             }
         };
@@ -3834,7 +3834,7 @@ void BufferCache<P>::UpdateComputeStorageBuffers() {
             timed ? ssbo_bind_memo_counts[SsboMemoCount(Nx2Perf::Counter::SsboBindMemoTouch)] : 0;
         if (stats) [[unlikely]] {
             // Set below for this one.
-            ssbo_resolve_demoted_binds[StorageBindingSite::Compute] &= ~(1U << index);
+            ssbo_resolve_demoted_binds[StorageBindingSite::Compute] &= ~(u64{1} << index);
         }
         ssbo_resolve_timed = timed;
         ssbo_resolve_demoted = false;
@@ -3873,7 +3873,7 @@ void BufferCache<P>::UpdateComputeStorageBuffers() {
                 Nx2Perf::SsboResolveTime(true, timed_demoted ? 0 : 3,
                                          resolve_ns + (Nx2Perf::CsNowNs() - legacy_start));
                 if (timed_demoted) {
-                    ssbo_resolve_demoted_binds[StorageBindingSite::Compute] |= 1U << index;
+                    ssbo_resolve_demoted_binds[StorageBindingSite::Compute] |= u64{1} << index;
                 }
             }
         };
@@ -4007,7 +4007,7 @@ bool BufferCache<P>::TryDirectStorage(Binding& binding, bool is_written, u32 sta
         return false;
     } else {
         binding.direct = false;
-        if (stage == StorageBindingSite::Compute && index < 32 &&
+        if (stage == StorageBindingSite::Compute &&
             ((compute_reroute_slots >> index) & 1) != 0) [[unlikely]] {
             return false; // its admission was refused in this dispatch: legacy
         }
@@ -4299,7 +4299,7 @@ bool BufferCache<P>::TryDirectStorageMemo(Binding& binding, bool is_written, u32
         return TryDirectStorage(binding, is_written, stage, index);
     } else {
         if (binding.device_addr == 0 || binding.size == 0 ||
-            (stage == StorageBindingSite::Compute && index < 32 &&
+            (stage == StorageBindingSite::Compute &&
              ((compute_reroute_slots >> index) & 1) != 0)) {
             return TryDirectStorage(binding, is_written, stage, index);
         }
@@ -5406,7 +5406,7 @@ bool BufferCache<P>::AdmitComputeStorage() {
             if (Nx2Direct::Pages::DemotedIn(binding.device_addr, binding.size)) [[unlikely]] {
                 // A uniform buffer's read-only sync demoted pages it overlaps since routing:
                 // class S is legacy, re-routed (as a refusal, counted apart: no lease refused).
-                compute_reroute_slots |= 1U << index;
+                compute_reroute_slots |= u64{1} << index;
                 Nx2Perf::Add(Nx2Perf::Counter::DirectRerouteDemoted);
                 all = false;
                 return;
@@ -5418,7 +5418,7 @@ bool BufferCache<P>::AdmitComputeStorage() {
             if (!AdmitDirectStorage(binding, is_written, stage, index, written, shader_bound,
                                     DirectT::AccessRefusable | DirectT::AccessBind)) {
                 // Every refusal of this pass collected; the update re-routes them legacy.
-                compute_reroute_slots |= 1U << index;
+                compute_reroute_slots |= u64{1} << index;
                 Nx2Perf::Add(Nx2Perf::Counter::DirectBindRerouted);
                 all = false;
             }
@@ -7607,7 +7607,7 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
         if (site.static_size <= logical) [[likely]] {
             return;
         }
-        const u32 bit = 1U << site.index;
+        const u64 bit = u64{1} << site.index;
         if (site.small_reported &&
             (site.small_reported->load(std::memory_order_relaxed) & bit) == 0 &&
             (site.small_reported->fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {

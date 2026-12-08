@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="3300" height="2200" viewBox="0 0 3300 2200">
+  <g id="Notes">
+    <rect id="artboard" width="3300" height="2200" fill="white"/>
+    <text id="template-version" x="3036" y="1933" text-anchor="end">Template v.2.0</text>
+  </g>
+  <g id="Guides" fill="none" stroke="#27AAE1" stroke-width="0.5">
+    <line id="Capline-S" x1="263" x2="3036" y1="625.541" y2="625.541"/>
+    <line id="Baseline-S" x1="263" x2="3036" y1="696" y2="696"/>
+    <line id="Capline-M" x1="263" x2="3036" y1="1055.54" y2="1055.54"/>
+    <line id="Baseline-M" x1="263" x2="3036" y1="1126" y2="1126"/>
+    <line id="Capline-L" x1="263" x2="3036" y1="1485.54" y2="1485.54"/>
+    <line id="Baseline-L" x1="263" x2="3036" y1="1556" y2="1556"/>
+    <line id="left-margin" x1="1358" x2="1358" y1="1030" y2="1151"/>
+    <line id="right-margin" x1="1541" x2="1541" y1="1030" y2="1151"/>
+  </g>
+  <g id="Symbols">
+    <g id="Regular-M" transform="matrix(1 0 0 1 1362 1056.77)">
+      <path d="M0 0h8v29h31V0h8v68h-8V37H8v31H0Z M58 0h22c20 0 32 12 32 34S100 68 80 68H58Z M66 8v52h14c15 0 24-9 24-26S95 8 80 8Z M123 0h24c16 0 25 8 25 21 0 10-5 17-15 20l18 27h-10l-17-26h-17v26h-8Z M131 8v26h16c11 0 17-4 17-13s-6-13-17-13Z"/>
+    </g>
+    <g id="Medium-S" transform="matrix(.81 0 0 .81 1675.6 633.23)">
+      <path d="M0 0h10v28h27V0h10v68H37V37H10v31H0Z M58 0h22c20 0 32 12 32 34S100 68 80 68H58Z M68 9v50h12c14 0 22-9 22-25S94 9 80 9Z M123 0h24c16 0 25 8 25 21 0 10-5 17-14 20l17 27h-12l-15-25h-15v25h-10Z M133 9v25h14c9 0 15-4 15-13s-6-12-15-12Z"/>
+    </g>
+    <g id="Medium-M" transform="matrix(1 0 0 1 1659 1056.77)">
+      <path d="M0 0h10v28h27V0h10v68H37V37H10v31H0Z M58 0h22c20 0 32 12 32 34S100 68 80 68H58Z M68 9v50h12c14 0 22-9 22-25S94 9 80 9Z M123 0h24c16 0 25 8 25 21 0 10-5 17-14 20l17 27h-12l-15-25h-15v25h-10Z M133 9v25h14c9 0 15-4 15-13s-6-12-15-12Z"/>
+    </g>
+    <g id="Medium-L" transform="matrix(1.18 0 0 1.18 1643.25 1480.65)">
+      <path d="M0 0h10v28h27V0h10v68H37V37H10v31H0Z M58 0h22c20 0 32 12 32 34S100 68 80 68H58Z M68 9v50h12c14 0 22-9 22-25S94 9 80 9Z M123 0h24c16 0 25 8 25 21 0 10-5 17-14 20l17 27h-12l-15-25h-15v25h-10Z M133 9v25h14c9 0 15-4 15-13s-6-12-15-12Z"/>
+    </g>
+  </g>
+</svg>

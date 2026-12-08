@@ -75,7 +75,7 @@ enum PauseItem: Int {
 
 /// The bar's controls in the order the controller walks them.
 enum PadItem: Int, CaseIterable {
-    case pause, frameRate, vsync, docked, filter, antiAliasing, mute, volume, screenshot, quick,
+    case pause, frameRate, vsync, docked, filter, antiAliasing, hdr, mute, volume, screenshot, quick,
          fullScreen, stop
 }
 
@@ -908,6 +908,7 @@ final class GameController {
             case .docked: SessionBridge.setDocked(!session.docked)
             case .filter: bar.cycle("scaling_filter")
             case .antiAliasing: bar.cycle("anti_aliasing")
+            case .hdr: bar.cycle("hdr_mode")
             case .mute: SessionBridge.setMuted(!session.muted)
             case .volume: state.padVolume = session.volume
             case .screenshot:

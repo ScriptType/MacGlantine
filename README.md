@@ -152,7 +152,7 @@ and upscalers were off. Frame limit: speed limit 100% with V-Sync on, or speed l
 V-Sync off.
 
 Beyond that, each app ran at its fastest settings. MacGlantine: its release defaults, except
-that the measured build still had reactive flushing on (v0.1.0 turns it off). Lichii: GPU
+that the measured build still had reactive flushing on (the releases turn it off). Lichii: GPU
 accuracy Low, asynchronous shaders and asynchronous presentation on, anti-aliasing off,
 nearest-neighbour scaling, shader precache "Always" with all cached shaders built, render thread
 on, native async draws "Skip", unbuilt mesh draws skipped, GPU threads pinned, and the two
@@ -185,6 +185,15 @@ You need an Apple Silicon Mac (M1 or later) with macOS 27 or newer.
 
 **On an external drive?** If MacGlantine or your games are on an external or removable drive,
 macOS asks once for permission to access that volume. Allow it.
+
+**HDR.** On an HDR screen (a MacBook Pro with an XDR display, a Pro Display XDR, or an HDR TV
+or monitor), games that support HDR, like Mario Kart World, can show their HDR picture. Turn it
+on in **Settings > Graphics > Display > HDR**, in Quick Settings (⌘J) or with the **HDR** button
+in the game bar. **Auto** uses HDR while the screen showing the game has HDR turned on. For an
+external screen, turn on **High Dynamic Range** for it in **System Settings > Displays** first.
+
+**Mods.** Right-click a game and choose **Open Mod Folder**; each mod goes into a folder of its
+own there. Mods also work for games you added as `.nup` files.
 
 **Playing with the keyboard.** A controller is recommended, but the buttons games use all have keys. These
 are the defaults; change them in **Settings > Input**. Keys go by the letter printed on them.

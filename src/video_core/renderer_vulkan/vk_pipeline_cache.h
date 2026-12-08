@@ -358,11 +358,12 @@ private:
         const std::shared_ptr<VideoCommon::PipelineLog::Build>& build_log,
         std::span<const u64> keep_pointers = {});
 
-    /// A native compute pipeline translated while some of its pointer slots were null: rebuilds
-    /// it once such a slot points at mapped memory (upstream 6645721f2c). The dispatch's pipeline.
-    [[nodiscard]] ComputePipeline* RebuildIfNullSlotFilled(const ComputePipelineCacheKey& key,
-                                                           const ShaderInfo* shader,
-                                                           std::unique_ptr<ComputePipeline>& slot);
+    /// A native compute pipeline translated while some of its pointer slots were unbound (null or
+    /// unmapped plain slots, pointer-table entries): rebuilds it once such a slot points at mapped
+    /// memory (upstream 6645721f2c, 0e4bed82a9). The dispatch's pipeline.
+    [[nodiscard]] ComputePipeline* RebuildIfUnboundSlotFilled(const ComputePipelineCacheKey& key,
+                                                              const ShaderInfo* shader,
+                                                              std::unique_ptr<ComputePipeline>& slot);
 
     std::unique_ptr<ComputePipeline> CreateComputePipeline(ShaderPools& pools,
                                                            const ComputePipelineCacheKey& key,
@@ -412,6 +413,9 @@ private:
     /// Compute pipelines a rebuild replaced, destroyed once the GPU passed their tick and their
     /// build ran (tick, pipeline)
     std::deque<std::pair<u64, std::unique_ptr<ComputePipeline>>> retired_compute_pipelines;
+    u64 compute_slot_rebuilds{};  ///< Rebuilds because an unbound pointer slot filled (session)
+    /// "watched unbound" lines this session (capped; boot cache workers translate too)
+    std::atomic<u32> compute_unbound_logged{};
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
 
     /// GPU thread only. Consecutive failed builds of keys that are not in graphics_cache; at

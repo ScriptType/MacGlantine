@@ -100,6 +100,9 @@ struct StorageInfo {
     bool bind_competing_loaded{true};
     /// A paired access bound the loaded pointers that compete with its pair.
     bool competing_loaded_bound{};
+    /// The paired pointers and the pointers loaded from them: range-checked on their own
+    /// (StorageBufferDescriptor::paired_range).
+    StorageBufferSet paired_range_bindings;
     /// Per storage buffer: the end of the furthest access at a constant offset from its pointer.
     std::map<StorageBufferAddr, u32> static_ends;
     /// Buffers with an access at a computed offset, or read through by the backend (pointer
@@ -2004,10 +2007,63 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         const auto& candidates{it->second};
         const bool has_loaded_pointer{std::ranges::any_of(
             candidates, [](const StorageBufferAddr& c) { return c.indirect != ~0U; })};
+        bool paired_bound{};
         if (paired_found &&
             (!has_loaded_pointer || !info.bind_competing_loaded || !IsRuntimeRoutable(inst))) {
             // No pointer loaded from memory competes with the paired one, or the access cannot
             // stay global: keep the pair.
+        } else if (paired_found) {
+            // Upstream 9b48ab45ae: the paired pointer keeps every address its binding covers; a
+            // loaded pointer is a second binding, used only where its own binding covers the
+            // whole access (the backend range-checks them, StorageBufferDescriptor::paired_range).
+            // Other candidates stay out of this route and the program is not routed by nearest
+            // base for it: a nearer short binding read the paired buffer's records as zeros.
+            const auto bind_paired = [&](const StorageBufferAddr& addr) {
+                info.set.insert(addr);
+                info.paired_range_bindings.insert(addr);
+                // The backend picks the buffer and offset at run time: unbounded.
+                info.dynamic_accesses.insert(addr);
+                info.unbounded_accesses.insert(addr);
+                info.access_rejects.emplace(addr, WRITE_BOUND_REJECT_CANDIDATES);
+                if (IsGlobalMemoryWrite(inst)) {
+                    info.writes.insert(addr);
+                    info.dynamic_writes.insert(addr);
+                    info.unbounded_writes.insert(addr);
+                    info.write_rejects.emplace(addr, WRITE_BOUND_REJECT_CANDIDATES);
+                }
+            };
+            for (const StorageBufferAddr& candidate : candidates) {
+                if (candidate.indirect == ~0U) {
+                    continue;
+                }
+                const StorageBufferAddr holder{.index = candidate.index,
+                                               .offset = candidate.offset};
+                if (std::ranges::find(info.table_candidates, candidate) !=
+                    info.table_candidates.end()) {
+                    const auto takes_binding = [&info](const StorageBufferAddr& buffer) {
+                        return info.set.find(buffer) == info.set.end() &&
+                               !info.counted.contains(buffer);
+                    };
+                    const size_t added{(takes_binding(candidate) ? 1U : 0U) +
+                                       (takes_binding(holder) ? 1U : 0U)};
+                    if (info.table_used + added > info.table_budget) {
+                        continue;
+                    }
+                    info.table_used += added;
+                }
+                if (!paired_bound) {
+                    bind_paired(*storage_buffer);
+                    paired_bound = true;
+                }
+                bind_paired(candidate);
+                // The backend reads the pointer through the buffer that holds it.
+                bind_paired(holder);
+            }
+            if (paired_bound) {
+                info.competing_loaded_bound = true;
+                return;
+            }
+            // Only table entries, and no free binding for them: keep the pair.
         } else if (const auto loaded{info.native_loaded.find(start)};
                    !paired_found && loaded != info.native_loaded.end()) {
             // Based on one loaded pointer: the access goes to that pointer's buffer, at its offset
@@ -2036,26 +2092,12 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                 .base_load = loaded->second,
             });
             return;
-        } else if (candidates.size() > 1 || paired_found ||
-                   (!candidates.empty() && info.native_dynamic.contains(start))) {
+        } else if (!paired_found &&
+                   (candidates.size() > 1 ||
+                    (!candidates.empty() && info.native_dynamic.contains(start)))) {
             // Bind every candidate and keep the access global; the backend picks the buffer at
             // run time. Rebasing on one of them drops the other path's accesses.
             bool accepted{};
-            if (paired_found) {
-                // The paired pointer is the other input of the select or phi; bind it too. Like
-                // the candidates, the backend picks it and the offset at run time: unbounded.
-                info.competing_loaded_bound = true;
-                info.set.insert(*storage_buffer);
-                info.dynamic_accesses.insert(*storage_buffer);
-                info.unbounded_accesses.insert(*storage_buffer);
-                info.access_rejects.emplace(*storage_buffer, WRITE_BOUND_REJECT_CANDIDATES);
-                if (IsGlobalMemoryWrite(inst)) {
-                    info.writes.insert(*storage_buffer);
-                    info.dynamic_writes.insert(*storage_buffer);
-                    info.unbounded_writes.insert(*storage_buffer);
-                    info.write_rejects.emplace(*storage_buffer, WRITE_BOUND_REJECT_CANDIDATES);
-                }
-            }
             for (const StorageBufferAddr& candidate : candidates) {
                 if (std::ranges::find(info.table_candidates, candidate) !=
                     info.table_candidates.end()) {
@@ -2514,6 +2556,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                                    info.static_ends.contains(storage_buffer)
                                ? info.static_ends.at(storage_buffer)
                                : 0,
+            .paired_range = info.paired_range_bindings.contains(storage_buffer),
         });
     }
     for (const StorageInst& storage_inst : info.to_replace) {
@@ -2586,6 +2629,7 @@ void JoinStorageInfo(Info& base, Info& source, size_t limit) {
                 }
             }
             it->is_written |= desc.is_written;
+            it->paired_range |= desc.paired_range;
             it->static_size = std::max(it->static_size, desc.static_size);
             // Both stages' accesses at constant offsets: the further end; else unknown (0).
             it->access_size = it->access_size != 0 && desc.access_size != 0

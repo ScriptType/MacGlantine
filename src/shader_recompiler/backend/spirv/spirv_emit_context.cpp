@@ -807,7 +807,7 @@ std::vector<RouteRun> PlanRoute(const Profile& profile, const Info& info) {
     // through the u32x2 view (descriptor aliasing); a pointer read through a holder needs one.
     const auto loopable{[&](u32 index) {
         const auto& desc{descs[index]};
-        return desc.cbuf_offset % 8 == 0 && has_u32x2_view(desc.cbuf_index) &&
+        return !desc.paired_range && desc.cbuf_offset % 8 == 0 && has_u32x2_view(desc.cbuf_index) &&
                (desc.indirect_offset == ~0U || holder_of(index) != ~0U);
     }};
     const auto same_kind{[&](u32 a, u32 b) {
@@ -1549,6 +1549,50 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             callback(ssbo_pointer, ssbo_id, ssbo_index);
             AddLabel(else_label);
         }};
+        // Upstream 9b48ab45ae: a constant buffer pointer and the pointers loaded from it
+        // (StorageBufferDescriptor::paired_range) take an address only when their bound range
+        // covers every byte of the access, the constant buffer pointer first, so an address it
+        // still covers is not taken by a loaded pointer or by any other buffer. They are left out
+        // of the nearest-base choice below: a nearer short binding read the paired buffer's
+        // records as zeros (Ocarina of Time's near foliage thinned out).
+        if (std::ranges::any_of(info.storage_buffers_descriptors,
+                                [](const auto& desc) { return desc.paired_range; })) {
+            const bool host_bases{storage_bases_first != ~0U};
+            const Id width{Constant(U64, u64{1} << shift)};
+            const auto try_paired{[&](bool loaded) {
+                for (size_t index = 0; index < num_buffers; ++index) {
+                    const auto& ssbo{info.storage_buffers_descriptors[index]};
+                    if (!ssbo.paired_range || (ssbo.indirect_offset != ~0U) != loaded) {
+                        continue;
+                    }
+                    const Id base{base_address(index)};
+                    // The bound byte length: OpArrayLength's element count of the U32 view, times 4
+                    // (an OpIAdd stand-in, rewritten after assembly: PatchArrayLengths).
+                    const Id elements{
+                        OpIAdd(U32[1], StorageBuffer(index, &StorageDefinitions::U32), zero)};
+                    array_length_ids.push_back(elements.value);
+                    const Id bytes{OpIMul(U64, OpUConvert(U64, elements),
+                                          Constant(U64, u64{sizeof(u32)}))};
+                    // addr below base wraps the subtract past the u32 range: no match.
+                    const Id distance{OpISub(U64, addr, base)};
+                    const Id fits{
+                        OpULessThanEqual(U1, distance, Constant(U64, u64{0xFFFF'FFFFU}))};
+                    // Where access() indexes the binding from.
+                    const Id offset{
+                        host_bases ? OpUConvert(U64, OpISub(U32[1], OpUConvert(U32[1], addr),
+                                                            StorageBufferHostBase(index)))
+                                   : distance};
+                    const Id wide_enough{OpUGreaterThanEqual(U1, bytes, width)};
+                    const Id limit{OpSelect(U64, wide_enough, OpISub(U64, bytes, width),
+                                            Constant(U64, u64{0}))};
+                    const Id in_binding{OpULessThanEqual(U1, offset, limit)};
+                    access(index, base,
+                           OpLogicalAnd(U1, wide_enough, OpLogicalAnd(U1, fits, in_binding)));
+                }
+            }};
+            try_paired(false);
+            try_paired(true);
+        }
         if (info.native_global_bounds && storage_arrays) {
             // Profile::route_loop: the choice below as data. Function variables hold the best
             // candidate so far (the first wins ties: strictly closer replaces it); pointer table
@@ -1591,7 +1635,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             }};
             for (const RouteRun& run : route) {
                 if (run.iterations == 1) {
-                    consider(Const(run.first), base_address(run.first));
+                    if (!info.storage_buffers_descriptors[run.first].paired_range) {
+                        consider(Const(run.first), base_address(run.first));
+                    }
                     continue;
                 }
                 // min(): a wrong word can only shorten the walk, never index past the run.
@@ -1678,6 +1724,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             Id best_index{Const(~0U)};
             Id best_distance{Constant(U64, ~u64{0})};
             for (size_t index = 0; index < num_buffers; ++index) {
+                if (info.storage_buffers_descriptors[index].paired_range) {
+                    continue;
+                }
                 bases[index] = base_address(index);
                 const Id distance{OpISub(U64, addr, bases[index])};
                 const Id better{OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, bases[index]),
@@ -1686,13 +1735,17 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                 best_index = OpSelect(U32[1], better, Const(static_cast<u32>(index)), best_index);
             }
             for (size_t index = 0; index < num_buffers; ++index) {
+                if (info.storage_buffers_descriptors[index].paired_range) {
+                    continue;
+                }
                 access(index, bases[index],
                        OpIEqual(U1, best_index, Const(static_cast<u32>(index))));
             }
             return;
         }
         for (size_t index = 0; index < num_buffers; ++index) {
-            if (!UsesNvnStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
+            if (info.storage_buffers_descriptors[index].paired_range ||
+                !UsesNvnStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
                 continue;
             }
             const auto& ssbo{info.storage_buffers_descriptors[index]};
@@ -1769,7 +1822,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
 
     if (!std::ranges::any_of(info.storage_buffers_descriptors, [&](const auto& descriptor) {
-            return info.native_global_bounds || UsesNvnStorageDescriptor(info, descriptor);
+            return info.native_global_bounds || descriptor.paired_range ||
+                   UsesNvnStorageDescriptor(info, descriptor);
         })) {
         return;
     }

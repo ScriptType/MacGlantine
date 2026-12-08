@@ -11,8 +11,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <vector>
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_input.h"
@@ -46,6 +48,7 @@ struct GameWindow::Impl {
     void PointerActivity();
     void SetCaptured(bool capture);
     NSSize TargetSize(bool docked) const;
+    void PushScreenHdr();
 
     GameWindow& owner;
     Core::System& system;
@@ -57,6 +60,7 @@ struct GameWindow::Impl {
     EGRenderView* render = nil;
     EGGameWindowDelegate* delegate = nil;
     NSTimer* hide_timer = nil;
+    id screen_observer = nil;
 
     std::atomic_bool first_frame{false};
     /// Counts render targets: a first frame posted for an earlier one is dropped.
@@ -485,6 +489,12 @@ InputCommon::MouseButton ButtonOf(NSEvent* event) {
     }
 }
 
+- (void)windowDidChangeScreen:(NSNotification*)notification {
+    if (_owner != nullptr) {
+        _owner->PushScreenHdr();
+    }
+}
+
 - (void)windowDidBecomeKey:(NSNotification*)notification {
     if (_owner != nullptr) {
         _owner->UpdatePointer();
@@ -544,12 +554,50 @@ GameWindow::Impl::Impl(GameWindow& owner_, Core::System& system_,
     delegate = [[EGGameWindowDelegate alloc] init];
     delegate.owner = this;
     window.delegate = delegate;
+
+    // Turning HDR on or off for a display changes its EDR headroom and posts this.
+    screen_observer = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification*) {
+                  PushScreenHdr();
+                }];
+    PushScreenHdr();
+}
+
+// The HDR state of the screen showing the window, for the display service and the presenter. An
+// HDR frame is relative to the screen's SDR white (EDR 1.0); the game is told its paper white is
+// at BT.2408's 203 nits and its peak at the screen's potential headroom above that: macOS raises
+// the current headroom while HDR content shows (smoke v2 on an external HDR TV: 8x brighter than
+// 4x with a current headroom of 4.48 logged before). Capped at 16x (Pro Display XDR).
+void GameWindow::Impl::PushScreenHdr() {
+    constexpr float PaperWhite = 203.0f;
+    constexpr float MaxHeadroom = 16.0f;
+    NSScreen* const screen = window.screen != nil ? window.screen : NSScreen.mainScreen;
+    std::optional<Common::DisplayHdrInfo> info;
+    if (screen != nil) {
+        const float headroom =
+            static_cast<float>(screen.maximumPotentialExtendedDynamicRangeColorComponentValue);
+        info = Common::DisplayHdrInfo{
+            .hdr_enabled = headroom > 1.0f,
+            .max_luminance = PaperWhite * std::clamp(headroom, 1.0f, MaxHeadroom),
+            .sdr_white_level = PaperWhite,
+        };
+    }
+    if (Common::DisplayHdrMonitor::Instance().Update(info)) {
+        LOG_INFO(Frontend, "Screen HDR: {} (potential EDR headroom {:.2f}, current {:.2f})",
+                 info && info->hdr_enabled ? "on" : "off",
+                 screen != nil ? screen.maximumPotentialExtendedDynamicRangeColorComponentValue : 0.0,
+                 screen != nil ? screen.maximumExtendedDynamicRangeColorComponentValue : 0.0);
+    }
 }
 
 GameWindow::Impl::~Impl() {
     *alive = false;
     SetCaptured(false);
     [hide_timer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:screen_observer];
     content.owner = nullptr;
     delegate.owner = nullptr;
     render.owner = nullptr;
@@ -693,6 +741,7 @@ bool GameWindow::InitRenderTarget() {
     window_info.type = Core::Frontend::WindowSystemType::Cocoa;
     window_info.render_surface = (__bridge void*)impl->render.metalLayer;
     window_info.render_surface_scale = static_cast<float>(impl->window.backingScaleFactor);
+    impl->PushScreenHdr();
 
     const auto minimum = GetActiveConfig().min_client_area_size;
     impl->window.contentMinSize =

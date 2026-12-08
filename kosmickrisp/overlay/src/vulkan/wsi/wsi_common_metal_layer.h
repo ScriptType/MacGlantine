@@ -31,7 +31,7 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
 
 void
 wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
-                                 const VkHdrMetadataEXT *metadata);
+                                 const VkHdrMetadataEXT *metadata, bool float_format);
 
 CAMetalDrawable *
 wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer);

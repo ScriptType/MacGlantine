@@ -81,7 +81,7 @@ The rule: the basics are the same for both apps, and everything else is set to w
 
 **MacGlantine:**
 - release defaults (including its shipped `nx2_switches.txt`); the measured build still had reactive flushing
-  (`use_reactive_flushing`) on, which v0.1.0 turns off;
+  (`use_reactive_flushing`) on, which the releases turn off;
 - GPU: bundled KosmicKrisp (Vulkan on Metal). CPU: Hypervisor.framework.
 
 **Lichii:**

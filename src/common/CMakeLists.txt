@@ -42,6 +42,8 @@ add_library(
     demangle.h
     device_power_state.cpp
     device_power_state.h
+    display_hdr.cpp
+    display_hdr.h
     div_ceil.h
     dynamic_library.cpp
     dynamic_library.h

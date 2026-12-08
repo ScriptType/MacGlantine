@@ -39,6 +39,7 @@
 #include "common/nx2_frame_timeline.h"
 #include "common/alignment.h"
 #include "common/display_clock.h"
+#include "common/display_hdr.h"
 #include "common/div_ceil.h"
 #include "common/settings.h"
 #include "common/swap.h"
@@ -49,6 +50,7 @@
 #include "core/arm/hypervisor/hv_gprof.h"
 #endif
 #include "core/hle/service/filesystem/fsp/fs_i_storage.h"
+#include "core/hle/service/nx2_hdr_notifications.h"
 #include "core/hle/service/nx2_image_layout.h"
 #include "core/hle/service/nx2_movie_clock.h"
 #include "core/hle/service/nx2_present.h"
@@ -59,6 +61,7 @@
 #include "core/device_memory.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
+#include "core/frontend/emu_window.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/perf_stats.h"
 #include "video_core/gpu.h"
@@ -1742,6 +1745,9 @@ struct Nx2NativeObjects {
         u64 offset{}; // into its memory (images of a decoder pool share one)
         bool window_pool{};
         bool decoder{}; // a video decoder output image (gsv 911)
+        /// The game had been told the display is HDR when it made the image: an RGB10A2 image
+        /// holds PQ. Its frames still in flight after an HDR -> SDR switch keep that.
+        bool told_hdr{};
         /// Decoder images: held by the decode thread while it writes a frame into the image and
         /// by the destroy that unlists it, so no frame lands in memory the game got back.
         std::shared_ptr<std::mutex> decoder_mutex;
@@ -1776,6 +1782,7 @@ struct Nx2NativeObjects {
     std::map<u32, Image> images;
     u32 next_memory{1};
     u32 next_image{1};
+    bool told_hdr{}; // the last HDR status nx2:vi2 replied (QueryDisplayHdrStatus)
 
     std::shared_ptr<std::mutex> DecoderMutex(u32 id) {
         std::scoped_lock lk{mutex};
@@ -2858,12 +2865,15 @@ private:
 
     // Shows a presented native image: word 5 is the image id, ~word 22 / word 24 the GPU fence
     // (syncpoint, value) to wait for (layout from changes.patch). The image is a block-linear
-    // RGBA8 or RGB10A2 surface in the console's native GOB layout at GPU address == CPU address.
+    // RGBA8, RGB10A2 or RGBA16F surface in the console's native GOB layout at GPU address == CPU address.
     void Composite(u32 image_id, u32 fence_id, u32 fence_value, u32 crop_origin, u32 crop_end,
                    u32 flags) {
+        NotifyHdrChange();
         u64 address{};
         Nx2ImageLayout layout{};
-        u32 image_format{};
+        Nx2NativeImageFormat image_format{};
+        u32 image_word7{};
+        bool told_hdr{};
         {
             std::scoped_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(image_id);
@@ -2876,7 +2886,9 @@ private:
             }
             address = memory->second.address;
             layout = Nx2CalculateImageLayout(image->second.preference.data());
-            image_format = image->second.preference[6];
+            image_format = static_cast<Nx2NativeImageFormat>(image->second.preference[6]);
+            image_word7 = image->second.preference[7];
+            told_hdr = image->second.told_hdr;
         }
         const auto device = Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address);
         if (!device) {
@@ -2910,15 +2922,19 @@ private:
             .offset = 0,
             .width = layout.width,
             .height = layout.height,
-            .stride = static_cast<u32>(layout.pitch / 4),
+            .stride = static_cast<u32>(
+                layout.pitch / (image_format == Nx2NativeImageFormat::Rgba16Float ? 8 : 4)),
             .allocation_size = layout.size,
             .block_height_log2 = layout.block_height_log2 >= 3
                                      ? std::make_optional(layout.block_height_log2 - 3)
                                      : std::nullopt,
-            // Image preference word 6: 1 = RGBA8, 4 = RGB10A2 (upstream: Fire Emblem: Fortune's
-            // Weave presents RGB10A2, shown as RGBA8 it decoded wrongly).
-            .pixel_format = image_format == 4 ? android::PixelFormat::Rgba1010102
-                                              : android::PixelFormat::Rgba8888,
+            // Image preference word 6: 1 = RGBA8, 4 = RGB10A2, 5 = RGBA16F (upstream: Fire Emblem:
+            // Fortune's Weave presents RGB10A2, shown as RGBA8 it decoded wrongly).
+            .pixel_format = image_format == Nx2NativeImageFormat::Rgba16Float
+                                ? android::PixelFormat::RgbaFp16
+                            : image_format == Nx2NativeImageFormat::Rgb10A2
+                                ? android::PixelFormat::Rgba1010102
+                                : android::PixelFormat::Rgba8888,
             // Present flag bit 18 (the lower-left origin SetNativeWindowNextOrigin sets) requests
             // a vertical flip (upstream 0b2fdacaa2: Kirby's Switch 2 Edition program).
             .transform_flags = (flags & (1U << 18)) != 0 ? android::BufferTransformFlags::FlipV
@@ -2926,6 +2942,10 @@ private:
             .crop_rect = crop,
             .blending = Tegra::BlendMode::Opaque,
             .native_tiling = true,
+            .color_space = Nx2NativeImageColorSpace(image_format, told_hdr),
+            .linear_unit_luminance = image_format == Nx2NativeImageFormat::Rgba16Float
+                                         ? static_cast<u16>((image_word7 >> 8) & 0xFFFF)
+                                         : u16{},
         }};
         std::vector<Nvidia::NvFence> fences;
         if (fence_id < 192) {
@@ -2934,7 +2954,12 @@ private:
         // The capture rides on this present's composite job, so the file named for this present
         // holds this present's frame (a screenshot requested after the job went to whichever
         // composite came next, and one request at a time dropped about every other present).
-        system.GPU().RequestComposite(std::move(layers), std::move(fences), CaptureFrame(image_id));
+        auto capture = CaptureFrame(image_id);
+        const bool captured = capture != nullptr;
+        system.GPU().RequestComposite(std::move(layers), std::move(fences), std::move(capture));
+        if (captured) {
+            DumpImage(address, layout, image_format, crop, told_hdr);
+        }
         DumpRanges();
         system.SpeedLimiter().DoSpeedLimiting(system.CoreTiming().GetGlobalTimeUs());
         system.GetPerfStats().EndSystemFrame();
@@ -3020,25 +3045,54 @@ private:
             const u64 address = std::strtoull(spec.c_str() + position + 1, &end, 16);
             const u64 size = *end == ':' ? std::strtoull(end + 1, &end, 16) : 0;
             position = spec.find(',', position + 1); // the next "address:size"
-            const std::string path = fmt::format("{}/nx2-dump-{:x}.bin", directory ? directory : ".", address);
-            // On the GPU thread: waiting for it here can deadlock with a GPU wait on this present.
-            static_cast<void>(system.GPU().RunOnGpuThread([&system = system, address, size, path] {
-                std::vector<u8> bytes(size);
-                for (u64 current = address; current < address + size;) {
-                    const u64 chunk = std::min((current | 0xfff) + 1, address + size) - current;
-                    if (const auto device = Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(current)) {
-                        system.GPU().Renderer().ReadRasterizer()->FlushRegion(*device, chunk);
-                        system.Host1x().MemoryManager().ReadBlock(*device, bytes.data() + (current - address), chunk);
-                    }
-                    current += chunk;
-                }
-                if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
-                    std::fwrite(bytes.data(), 1, bytes.size(), file);
-                    std::fclose(file);
-                }
-                LOG_INFO(Service, "nx2: dumped {:#x} bytes at {:#x} to {}", size, address, path);
-            }));
+            DumpBytes(address, size,
+                      fmt::format("{}/nx2-dump-{:x}.bin", directory ? directory : ".", address));
         }
+    }
+
+    // EDEN_NX2_FRAME_CAPTURE_RAW=1: with each capture also save the presented image's own bytes
+    // (block-linear, the game's format, before any conversion) as nx2-image-<n>.bin and its layout
+    // as nx2-image-<n>.txt in the capture directory, e.g. to measure the PQ levels a title writes.
+    void DumpImage(u64 address, const Nx2ImageLayout& layout, Nx2NativeImageFormat format,
+                   const Common::Rectangle<int>& crop, bool told_hdr) {
+        static const bool raw = std::getenv("EDEN_NX2_FRAME_CAPTURE_RAW") != nullptr;
+        if (!raw) {
+            return;
+        }
+        const std::string base =
+            fmt::format("{}/nx2-image-{:05}", std::getenv("EDEN_NX2_FRAME_CAPTURE"), m_presents);
+        if (std::FILE* file = std::fopen((base + ".txt").c_str(), "w")) {
+            fmt::print(file,
+                       "width {} height {} pitch {} block_height_log2 {} format {} told_hdr {} "
+                       "crop {} {} {} {}\n",
+                       layout.width, layout.height, layout.pitch, layout.block_height_log2,
+                       static_cast<u32>(format), told_hdr ? 1 : 0, crop.left, crop.top,
+                       crop.right, crop.bottom);
+            std::fclose(file);
+        }
+        DumpBytes(address, layout.size, base + ".bin");
+    }
+
+    /// Flushes [address, address + size) back from the host GPU and saves its bytes to path.
+    void DumpBytes(u64 address, u64 size, std::string path) {
+        // On the GPU thread: waiting for it here can deadlock with a GPU wait on this present.
+        static_cast<void>(system.GPU().RunOnGpuThread([&system = system, address, size,
+                                                       path = std::move(path)] {
+            std::vector<u8> bytes(size);
+            for (u64 current = address; current < address + size;) {
+                const u64 chunk = std::min((current | 0xfff) + 1, address + size) - current;
+                if (const auto device = Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(current)) {
+                    system.GPU().Renderer().ReadRasterizer()->FlushRegion(*device, chunk);
+                    system.Host1x().MemoryManager().ReadBlock(*device, bytes.data() + (current - address), chunk);
+                }
+                current += chunk;
+            }
+            if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+                std::fwrite(bytes.data(), 1, bytes.size(), file);
+                std::fclose(file);
+            }
+            LOG_INFO(Service, "nx2: dumped {:#x} bytes at {:#x} to {}", size, address, path);
+        }));
     }
 
     // 212(u64 client token): u64 mask of the buffer slots the client may acquire. The auto stub's
@@ -3053,6 +3107,79 @@ private:
         constexpr u64 AvailableSlots = 0x7fff;
         TipcReplyWords(ctx, {static_cast<u32>(AvailableSlots),
                              static_cast<u32>(AvailableSlots >> 32), 0, 0, 0, 0});
+    }
+
+    // What an SDR answer carries: the values the Switch 2 HDR calibration starts from (300 nits,
+    // two thirds of it). Every SDR answer is exactly this, whatever the screen reports, so SDR
+    // play sees the replies it always got.
+    static constexpr u16 SdrPeakLuminance = 300;
+    static constexpr u16 SdrReferenceWhite = 200;
+
+    // The HDR output the guest is told about: the HDR setting combined with the screen showing
+    // the game (macOS: its EDR headroom), and HDR only while the host swapchain really presents
+    // HDR, so an SDR screen or surface gets an SDR frame and an HDR one the game's own HDR.
+    Common::HdrOutput ResolveHostHdrOutput(std::optional<Common::DisplayHdrInfo>& display) {
+        const auto& monitor = Common::DisplayHdrMonitor::Instance();
+        display = monitor.Current();
+        auto output = Common::ResolveGuestHdrOutput(
+            display, Settings::values.hdr_mode.GetValue(),
+            Settings::values.hdr_peak_luminance.GetValue(),
+            Settings::values.hdr_reference_white.GetValue(), monitor.PresentingHdr());
+        if (!output.enabled) {
+            output.peak_luminance = SdrPeakLuminance;
+            output.reference_white = SdrReferenceWhite;
+        }
+        return output;
+    }
+
+    static u64 HdrOutputKey(const Common::HdrOutput& output) {
+        return (u64{output.enabled} << 32) | (u64{output.peak_luminance} << 16) |
+               output.reference_white;
+    }
+
+    Common::HdrOutput QueryHostHdrOutput() {
+        std::optional<Common::DisplayHdrInfo> display;
+        const auto output = ResolveHostHdrOutput(display);
+        const u64 logged = HdrOutputKey(output);
+        if (logged != m_logged_hdr_output) {
+            m_logged_hdr_output = logged;
+            LOG_INFO(Service,
+                     "nx2:vi2 HDR status: {} peak {} nits, reference white {} nits (display: {}, "
+                     "swapchain: {})",
+                     output.enabled ? "HDR" : "SDR", output.peak_luminance, output.reference_white,
+                     display ? fmt::format("hdr={} max {} nits, SDR white {} nits",
+                                           display->hdr_enabled, display->max_luminance,
+                                           display->sdr_white_level)
+                             : std::string{"no host query"},
+                     Common::DisplayHdrMonitor::Instance().PresentingHdr() ? "HDR" : "SDR");
+        }
+        return output;
+    }
+
+    // A screen or swapchain change wakes the slots bound to the HDR status and paper white events
+    // (265/267) whose last reply is now stale, so the game queries again and switches between SDR
+    // and HDR images. Runs at every present; costs an atomic load while nothing changes.
+    void NotifyHdrChange() {
+        const u64 generation = Common::DisplayHdrMonitor::Instance().Generation();
+        if (generation == m_hdr_generation) {
+            return;
+        }
+        m_hdr_generation = generation;
+        if ((m_hdr_status_slots | m_hdr_paper_white_slots) == 0) {
+            return;
+        }
+        std::optional<Common::DisplayHdrInfo> display;
+        const u32 slots = m_hdr_notifications.ChangedSlots(
+            ResolveHostHdrOutput(display), m_hdr_status_slots, m_hdr_paper_white_slots);
+        if (slots == 0) {
+            return;
+        }
+        LOG_INFO(Service, "nx2:vi2 display HDR state changed, signalling the game");
+        for (u32 index = 0; index < m_native_events.size(); ++index) {
+            if ((slots >> index) & 1 && m_native_events[index]) {
+                m_native_events[index]->Signal(system.Kernel());
+            }
+        }
     }
 
     void Handshake(HLERequestContext& ctx) {
@@ -3071,23 +3198,23 @@ private:
         TipcReplyWords(ctx, {60, 0});
     }
 
-    // The host presents SDR: no HDR output here. Peak and reference white are the values the
-    // Switch 2 HDR calibration starts from (300 nits, two thirds of it).
-    static constexpr u16 SdrPeakLuminance = 300;
-    static constexpr u16 SdrReferenceWhite = 200;
-
     // nn::vi2::QueryDisplayHdrStatus(display name): u64 output format (1 = SDR, 2 = HDR), u16
     // peak luminance in nits. The SDK converts the format to its public 0/1 before
     // DefaultDisplay tests for HDR. The empty reply this had left the request's words as the
     // format: a title that re-queries on its HDR status event could read HDR one call and SDR
     // the next and rebuild its window images.
     void QueryDisplayHdrStatus(HLERequestContext& ctx) {
-        TipcReplyWords(ctx, {1, 0, SdrPeakLuminance});
+        const auto status = m_hdr_notifications.RecordStatus(QueryHostHdrOutput());
+        {
+            std::scoped_lock lk{m_objects->mutex};
+            m_objects->told_hdr = status.enabled;
+        }
+        TipcReplyWords(ctx, {status.enabled ? 2U : 1U, 0, status.peak_luminance});
     }
 
     // nn::vi2::QueryDisplayHdrPaperWhite(display name): u16 reference white in nits.
     void QueryDisplayHdrPaperWhite(HLERequestContext& ctx) {
-        TipcReplyWords(ctx, {SdrReferenceWhite});
+        TipcReplyWords(ctx, {m_hdr_notifications.RecordPaperWhite(QueryHostHdrOutput())});
     }
 
     // The highest buffer resolution mode of the "default" display. A title picks its output from
@@ -3288,20 +3415,27 @@ private:
         LOG_INFO(Service, "nx2:vi2 261 native event {} -> vsync", index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, true);
+            m_hdr_status_slots &= ~(1U << index);
+            m_hdr_paper_white_slots &= ~(1U << index);
         }
         TipcReplyWords(ctx, {});
     }
 
     // 263/265/267/269/271(u64 display name, u32 index): fire the slot when the display's refresh
     // rate, HDR status, HDR paper white, buffer max resolution or mode capability changes, so the
-    // game re-queries it. None of them change here: fire once so the game reads the current
-    // state, then leave the slot quiet. Kirby Air Riders re-queried its HDR status on every
-    // present while this slot fired with vsync.
+    // game re-queries it. Fire once so the game reads the current state, then leave the slot
+    // quiet; HDR status and paper white fire again when the host screen changes
+    // (NotifyHdrChange). Kirby Air Riders re-queried its HDR status on every present while this
+    // slot fired with vsync.
     void BindChange(HLERequestContext& ctx) {
         const u32 index = ctx.CommandBuffer()[4];
         LOG_INFO(Service, "nx2:vi2 {} native event {} -> change notification", ctx.GetCommand(), index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, false);
+            const u32 command = ctx.GetCommand();
+            const u32 bit = 1U << index;
+            m_hdr_status_slots = (m_hdr_status_slots & ~bit) | (command == 265 ? bit : 0);
+            m_hdr_paper_white_slots = (m_hdr_paper_white_slots & ~bit) | (command == 267 ? bit : 0);
             m_native_events[index]->Signal(system.Kernel());
         }
         TipcReplyWords(ctx, {});
@@ -3313,6 +3447,8 @@ private:
         LOG_INFO(Service, "nx2:vi2 {} native event {} unbound", ctx.GetCommand(), index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, false);
+            m_hdr_status_slots &= ~(1U << index);
+            m_hdr_paper_white_slots &= ~(1U << index);
         }
         TipcReplyWords(ctx, {});
     }
@@ -3389,6 +3525,11 @@ private:
     u64 m_skip_window_total = 0;
     u64 m_skip_window_frames = 0;
     u64 m_shown_layout{}; // image and crop size last logged
+    u64 m_logged_hdr_output{~u64{}}; // HDR status last logged
+    u64 m_hdr_generation{}; // DisplayHdrMonitor generation NotifyHdrChange last saw
+    u32 m_hdr_status_slots{};      // native event slots bound to the HDR status event (265)
+    u32 m_hdr_paper_white_slots{}; // native event slots bound to the paper white event (267)
+    Nx2HdrNotifications m_hdr_notifications;
 };
 
 // True the first time a Switch 2 video command is seen, so each one is logged once in full and new
@@ -4685,10 +4826,14 @@ private:
         // nn::gs::sdk::CalculateNativeImageHandle(pool, i) is pool + i, so keep those free.
         m_objects->next_image += image.count;
         image.memory = w[19];
+        image.told_hdr = m_objects->told_hdr;
         std::copy_n(w + 2, image.preference.size(), image.preference.begin());
         image.size = Nx2CalculateImageLayout(w + 2).size;
-        LOG_INFO(Service, "nx2:gsv {} CreateNativeImage memory={} count={} size={:#x} -> id {}",
-                 ctx.GetCommand(), w[19], w[18], image.size, id);
+        LOG_INFO(Service,
+                 "nx2:gsv {} CreateNativeImage memory={} count={} size={:#x} format={} "
+                 "word7={:#x} -> id {}",
+                 ctx.GetCommand(), w[19], w[18], image.size, image.preference[6],
+                 image.preference[7], id);
         TipcReplyWords(ctx, {id});
     }
 

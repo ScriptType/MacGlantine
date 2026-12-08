@@ -371,7 +371,7 @@ private:
     /// The pipeline's hash when the host draws another topology than the guest's (Nx2Diag).
     u64 topology_substituted_hash{};
     /// Nx2Diag: storage bindings already reported smaller than the shader reaches (bit = index).
-    std::array<std::atomic<u32>, NUM_STAGES> small_ssbo_reported{};
+    std::array<std::atomic<u64>, NUM_STAGES> small_ssbo_reported{};
     u32 num_descriptor_entries{};
     /// EDEN_NX2_DEP_EDGES: what each entry of a draw's descriptor payload is
     /// (DepCensus::PAYLOAD_*, for the worker), and whether that table holds (else the

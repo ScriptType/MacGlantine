@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -58,24 +59,33 @@ static u64 MakeIndirectCbufKey(u32 index, u32 offset, u32 indirect) {
            MakeCbufKey(index, offset);
 }
 
-// Constant buffer slots that held a null pointer when the program was translated and were
-// therefore not bound as storage buffers: a later non-null value makes the translation stale
-// (upstream 6645721f2c, OoT's foliage culling compute).
-static std::vector<std::pair<u32, u32>> NullStoragePointerSlotsOf(
+// Pointer slots that held null or an unmapped address when the program was translated and were
+// therefore not bound as storage buffers: plain constant buffer slots whose two words translation
+// read, and pointer-table entries (keys of MakeIndirectCbufKey). A later mapped address makes the
+// translation stale (upstream 6645721f2c; 0e4bed82a9 / bf69ee351b added unmapped plain slots and
+// table entries: OoT's foliage culling reads its lists through c4 table entries that were unbound
+// at capture, and culled into nothing until the cache was cleared). Sorted by slot, a table's
+// entries after their slot, so a check reads each table pointer once.
+static std::vector<Shader::StoragePointerSlot> UnboundStoragePointerSlotsOf(
     const ::Common::unordered_map<u64, u32>& cbuf_values,
     const ::Common::unordered_map<u64, u8>& storage_pointer_types) {
-    std::vector<std::pair<u32, u32>> slots;
+    std::vector<Shader::StoragePointerSlot> slots;
     for (const auto& [key, type] : storage_pointer_types) {
-        if (type != 0 || (key >> 63) != 0) {
+        if (type != 0) {
             continue;
         }
-        const auto low = cbuf_values.find(key);
-        const auto high = cbuf_values.find(key + 4);
-        if (low != cbuf_values.end() && high != cbuf_values.end() && low->second == 0 &&
-            high->second == 0) {
-            slots.emplace_back(static_cast<u32>(key >> 32), static_cast<u32>(key));
+        const u32 index = static_cast<u32>(key >> 32) & 0xff;
+        const u32 offset = static_cast<u32>(key);
+        if ((key >> 63) != 0) {
+            slots.push_back({index, offset, static_cast<u32>(key >> 40) & 0x3fffff});
+        } else if (cbuf_values.contains(key) && cbuf_values.contains(key + 4)) {
+            slots.push_back({index, offset, std::nullopt});
         }
     }
+    std::ranges::sort(slots, [](const auto& lhs, const auto& rhs) {
+        return std::tie(lhs.index, lhs.offset, lhs.indirect) <
+               std::tie(rhs.index, rhs.offset, rhs.indirect);
+    });
     return slots;
 }
 
@@ -265,8 +275,8 @@ bool GenericEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offse
     return mapped;
 }
 
-std::vector<std::pair<u32, u32>> GenericEnvironment::NullStoragePointerSlots() const {
-    return NullStoragePointerSlotsOf(cbuf_values, storage_pointer_types);
+std::vector<Shader::StoragePointerSlot> GenericEnvironment::UnboundStoragePointerSlots() const {
+    return UnboundStoragePointerSlotsOf(cbuf_values, storage_pointer_types);
 }
 
 std::vector<u64> GenericEnvironment::MappedStoragePointerKeys() const {
@@ -1363,8 +1373,8 @@ bool FileEnvironment::IsNativeProgram() const {
     return Shader::Ampere::HasNativeAddressMap(code);
 }
 
-std::vector<std::pair<u32, u32>> FileEnvironment::NullStoragePointerSlots() const {
-    return NullStoragePointerSlotsOf(cbuf_values, storage_pointer_types);
+std::vector<Shader::StoragePointerSlot> FileEnvironment::UnboundStoragePointerSlots() const {
+    return UnboundStoragePointerSlotsOf(cbuf_values, storage_pointer_types);
 }
 
 std::vector<u64> FileEnvironment::MappedStoragePointerKeys() const {

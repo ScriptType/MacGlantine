@@ -737,6 +737,12 @@ VirtualFile PatchManager::PatchRomFS(const NCA* base_nca, VirtualFile base_romfs
     return romfs;
 }
 
+VirtualFile PatchManager::PatchLayeredFSOnly(VirtualFile romfs, ContentRecordType type) const {
+    LOG_INFO(Loader, "Patching RomFS (LayeredFS only) for title_id={:016X}", title_id);
+    ApplyLayeredFS(romfs, type);
+    return romfs;
+}
+
 std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
     if (title_id == 0) {
         return {};

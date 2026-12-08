@@ -164,6 +164,7 @@ enum MockWorld {
         "resolution_setup": Enum(def: "3", options: ["0.25X (180p/270p) [EXPERIMENTAL]", "0.5X (360p/540p) [EXPERIMENTAL]", "0.75X (540p/810p) [EXPERIMENTAL]", "1X (720p/1080p)", "1.25X (900p/1350p) [EXPERIMENTAL]", "1.5X (1080p/1620p) [EXPERIMENTAL]", "2X (1440p/2160p)", "3X (2160p/3240p)", "4X (2880p/4320p)"]),
         "scaling_filter": Enum(def: "0", options: ["Nearest Neighbor", "Bilinear", "Bicubic", "Gaussian", "Lanczos", "ScaleForce", "AMD FidelityFX Super Resolution", "Area", "Zero-Tangent", "B-Spline", "Mitchell", "Spline-1", "MMPX", "Snapdragon Game Super Resolution", "Snapdragon Game Super Resolution EdgeDir", "AMD FidelityFX Super Resolution 3"]),
         "anti_aliasing": Enum(def: "0", options: ["None", "FXAA", "SMAA"]),
+        "hdr_mode": Enum(def: "0", options: ["Off", "On", "Auto"]),
         "gpu_accuracy": Enum(def: "0", options: ["Fast", "Accurate"]),
         "vsync_mode": Enum(def: "2", options: ["Fastest, may tear (Immediate)", "Newest frame, no tearing (Mailbox)", "Smooth, no tearing (FIFO)", "Relaxed, tears when late (FIFO Relaxed)"]),
         "aspect_ratio": Enum(def: "0", options: ["Default (16:9)", "Force 4:3", "Force 21:9", "Force 16:10", "Stretch to Window"]),

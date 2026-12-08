@@ -428,7 +428,13 @@ TEST_CASE("Native accesses through a cbuf pointer or a pointer loaded from it bi
     static_cast<void>(program.record->LoadGlobal128(address));
 
     CHECK(program.fixture.TrackedOffsets() == std::vector<u32>{0x30, 0x30});
-    CHECK(program.fixture.program.info.native_global_bounds);
+    // Not program-wide nearest base (upstream 9b48ab45ae): SPIR-V keeps an address the paired
+    // binding covers on that binding, and uses the loaded pointer only when its binding covers
+    // the whole access. A nearer short binding read the paired buffer's records as zeros.
+    CHECK_FALSE(program.fixture.program.info.native_global_bounds);
+    const auto& descriptors{program.fixture.program.info.storage_buffers_descriptors};
+    CHECK(std::ranges::count_if(descriptors, [](const auto& desc) { return desc.paired_range; }) ==
+          2);
     CHECK(program.LoadedDescriptors() == 1);
     CHECK(program.Count(IR::Opcode::LoadStorage64) == 1);
     CHECK(program.Count(IR::Opcode::LoadGlobal128) == 1);
@@ -580,9 +586,11 @@ TEST_CASE("Dual vertex halves that bind more storage buffers than the stage are 
 TEST_CASE("Pointer table entries that would overflow the storage buffers are left out",
           "[shader][storage_buffer]") {
     // Records at c0[0x30] or in the table *c0[0x38], at an offset c0[0x40] the environment cannot
-    // tell from a pointer. The table entry competes with the pair, so with it the access binds
-    // every candidate, c0[0x40] too: 33 storage buffers with 29 more pointers. The program keeps
-    // the 30 of the pass without table entries.
+    // tell from a pointer. The table entry competes with the pair; since upstream 9b48ab45ae the
+    // access binds only the pair, the entry and its holder (range-checked, paired_range), not the
+    // other candidates such as c0[0x40]: with 61 more pointers that is exactly the stage's 64, so
+    // the entry fits. Before, every candidate was bound and the program fell back to the 62 of
+    // the pass without table entries.
     KernelProgram fixture;
     fixture.env.native = true;
     IR::IREmitter ir{fixture.entry};
@@ -597,10 +605,17 @@ TEST_CASE("Pointer table entries that would overflow the storage buffers are lef
         static_cast<void>(ir.LoadGlobal32(Address(ir, Word(ir, offset), Word(ir, offset + 4))));
     }
 
-    CHECK(fixture.TrackedOffsets().size() == Shader::Info::MAX_SSBOS - 2);
+    CHECK(fixture.TrackedOffsets().size() == Shader::Info::MAX_SSBOS);
     CHECK_FALSE(fixture.program.info.native_global_bounds);
-    CHECK(std::ranges::none_of(fixture.program.info.storage_buffers_descriptors,
-                               [](const auto& desc) { return desc.indirect_offset != ~0U; }));
+    const auto& descriptors{fixture.program.info.storage_buffers_descriptors};
+    CHECK(std::ranges::count_if(descriptors, [](const auto& desc) {
+              return desc.indirect_offset != ~0U;
+          }) == 1);
+    CHECK(std::ranges::none_of(descriptors, [](const auto& desc) {
+        return desc.cbuf_index == 0 && desc.cbuf_offset == 0x40;
+    }));
+    CHECK(std::ranges::count_if(descriptors, [](const auto& desc) { return desc.paired_range; }) ==
+          3);
 }
 
 TEST_CASE("NVN fallback descriptors use guest slots rather than compact binding indices",
