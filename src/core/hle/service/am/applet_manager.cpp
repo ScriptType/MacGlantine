@@ -239,6 +239,12 @@ bool AppletManager::Started() {
 bool AppletManager::EndSession() {
     std::unique_lock lk{m_lock, std::try_to_lock};
     if (!lk.owns_lock() || m_window_system != nullptr) {
+        // Which condition failed tells a real occurrence apart (STATE: native stop orphan).
+        LOG_ERROR(Service_AM, "Session not ended: {}{}{}",
+                  lk.owns_lock() ? "" : "applet manager lock held",
+                  !lk.owns_lock() && m_window_system != nullptr ? ", " : "",
+                  m_window_system != nullptr ? "window system still set (AM loop not unwound)"
+                                             : "");
         return false;
     }
     m_pending_process.reset();

@@ -145,6 +145,21 @@ public:
         return storage;
     }
 
+    /// Memory census: f(index) for every set bit of the bottom level (a free block).
+    template <typename F>
+    void ForEachSetBit(F&& f) const {
+        const s32 depth = this->GetHighestDepthIndex();
+        if (depth < 0) {
+            return;
+        }
+        const u64* const first = m_bit_storages[depth];
+        for (const u64* word = first; word < m_end_storages[depth]; ++word) {
+            for (u64 v = *word; v != 0; v &= v - 1) {
+                f(static_cast<size_t>(word - first) * 64 + static_cast<size_t>(std::countr_zero(v)));
+            }
+        }
+    }
+
     s64 FindFreeBlock(bool random) {
         uintptr_t offset = 0;
         s32 depth = 0;

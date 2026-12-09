@@ -33,7 +33,8 @@ enum MockWorld {
     static var firmware = true
     static var session = EgSessionState(phase: 0, program_id: 0, docked: true, uncapped: false,
                                         muted: false, volume: 100, perf_overlay: false,
-                                        game_window: false, first_boot: false, orphaned: false)
+                                        game_window: false, first_boot: false, orphaned: false,
+                                        pause_reason: 0)
     static var sessionTitle = ""
     static var sessionPath = ""
     static var values: [String: String] = [:]
@@ -139,11 +140,15 @@ enum MockWorld {
                     "display_version": game.update.isEmpty ? "1.0.0" : game.update,
                     "platform": game.platform, "format": game.format,
                     "size": UInt64(2_400_000_000) + UInt64(i) * 913_000_000, "icon": art.isEmpty ? "" : "icon\(i)",
-                    "icon_path": art, "status": game.status, "status_reason": game.reason,
+                    "icon_path": art, "icon_source": art.isEmpty ? "" : "game",
+                    "cover_auto_allowed": art.isEmpty,
+                    "status": game.status, "status_reason": game.reason,
                     "addons": addons, "play_time": Int(game.hours * 3600),
                     "last_played": game.daysAgo < 0 ? 0 : now - game.daysAgo * 86400 - 3600,
                     "launch_count": Int(game.hours * 2), "group": "/Games", "favorite": game.favorite,
-                    "removable": i % 3 == 0]
+                    "removable": i % 3 == 0,
+                    "last_session": game.daysAgo < 0 ? 0 : now - game.daysAgo * 86400 - 3600,
+                    "last_session_played": 42 * 60, "last_picture": ""]
         }
         return json(list)
     }
@@ -306,6 +311,7 @@ private func world<T: Sendable>(_ body: @MainActor () -> T) -> T { MainActor.ass
 @_cdecl("eg_session_game_window_frame") func mock_session_game_window_frame(_ frame: UnsafeMutablePointer<Double>?) -> Bool { false }
 @_cdecl("eg_session_confirmed") func mock_session_confirmed(_ action: Int32) {}
 @_cdecl("eg_session_force_stop") func mock_session_force_stop() {}
+@_cdecl("eg_session_auto_pause") func mock_session_auto_pause(_ reason: Int32) -> Bool { false }
 @_cdecl("eg_session_set_docked") func mock_session_set_docked(_ docked: Bool) { world { MockWorld.session.docked = docked } }
 @_cdecl("eg_session_set_uncapped") func mock_session_set_uncapped(_ on: Bool) { world { MockWorld.session.uncapped = on } }
 @_cdecl("eg_session_set_muted") func mock_session_set_muted(_ on: Bool) { world { MockWorld.session.muted = on } }
@@ -333,6 +339,14 @@ private func world<T: Sendable>(_ body: @MainActor () -> T) -> T { MainActor.ass
 @_cdecl("eg_library_open_save_data") func mock_library_open_save_data(_ id: UnsafePointer<CChar>?, _ path: UnsafePointer<CChar>?) {}
 @_cdecl("eg_library_open_mod_folder") func mock_library_open_mod_folder(_ id: UnsafePointer<CChar>?, _ path: UnsafePointer<CChar>?) {}
 @_cdecl("eg_library_shader_cache_path") func mock_library_shader_cache_path(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { out("") }
+
+@_cdecl("eg_history_json") func mock_history_json(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    out(#"{"sessions":[],"undo":"","bytes":0,"pending":false}"#)
+}
+@_cdecl("eg_history_restore") func mock_history_restore(_ id: UnsafePointer<CChar>?, _ copy: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { out("") }
+@_cdecl("eg_history_undo") func mock_history_undo(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { out("") }
+@_cdecl("eg_history_clear") func mock_history_clear(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { out("") }
+@_cdecl("eg_history_keep_as_is") func mock_history_keep_as_is() -> UnsafeMutablePointer<CChar>? { out("") }
 
 @_cdecl("eg_settings_registry_json") func mock_settings_registry_json() -> UnsafeMutablePointer<CChar>? {
     out(world { MockWorld.json(MockWorld.registryRows) })
@@ -482,17 +496,17 @@ enum MockInput {
                 "types": [["value": "pro", "label": "Pro Controller"], ["value": "joycon_dual", "label": "Dual Joy-Cons"],
                           ["value": "joycon_left", "label": "Left Joy-Con"], ["value": "joycon_right", "label": "Right Joy-Con"],
                           ["value": "handheld", "label": "Handheld"]],
-                "device": connected ? (pad ? 3 : 1) : 0, "vibration": true, "vibration_strength": 100,
+                "device": connected ? (pad ? "sdl/dualsense/0/" : "keyboard/0/0/") : "", "vibration": true, "vibration_strength": 100,
                 "buttons": buttons, "sticks": [stick(0), stick(1)],
                 "motions": [["id": 0, "name": "Motion (left)", "binding": connected && pad ? "Motion 0" : ""],
                             ["id": 1, "name": "Motion (right)", "binding": ""]],
             ]
         }
         let devices: [[String: Any]] = [
-            ["index": 0, "name": "Any device", "kind": "any"],
-            ["index": 1, "name": "Keyboard Only", "kind": "keyboard"],
-            ["index": 2, "name": "Keyboard/Mouse", "kind": "keyboard"],
-            ["index": 3, "name": "DualSense Wireless Controller", "kind": "controller"],
+            ["index": 0, "token": "", "name": "Any device", "kind": "any"],
+            ["index": 1, "token": "keyboard/0/0/", "name": "Keyboard Only", "kind": "keyboard"],
+            ["index": 2, "token": "mouse/0/0/", "name": "Keyboard/Mouse", "kind": "keyboard"],
+            ["index": 3, "token": "sdl/dualsense/0/", "name": "DualSense Wireless Controller", "kind": "controller"],
         ]
         let players = (0..<8).map { player($0, connected: $0 < 2, pad: $0 == 0) }
         return MockWorld.json(["editing": true, "devices": devices, "players": players])
@@ -505,7 +519,9 @@ enum MockInput {
 @_cdecl("eg_input_state_json") func mock_input_state_json() -> UnsafeMutablePointer<CChar>? { out(world { MockInput.state() }) }
 @_cdecl("eg_input_set_connected") func mock_input_set_connected(_ player: Int32, _ on: Bool) {}
 @_cdecl("eg_input_set_type") func mock_input_set_type(_ player: Int32, _ value: UnsafePointer<CChar>?) {}
-@_cdecl("eg_input_use_device") func mock_input_use_device(_ player: Int32, _ device: Int32) {}
+@_cdecl("eg_input_use_device") func mock_input_use_device(_ player: Int32, _ token: UnsafePointer<CChar>?) {}
+@_cdecl("eg_input_use_pressed") func mock_input_use_pressed(_ player: Int32, _ ago: Int32) -> Bool { false }
+@_cdecl("eg_input_claim_player_one") func mock_input_claim_player_one() -> UnsafeMutablePointer<CChar>? { out("") }
 @_cdecl("eg_input_clear") func mock_input_clear(_ player: Int32, _ target: UnsafePointer<CChar>?) {}
 @_cdecl("eg_input_set_stick_value") func mock_input_set_stick_value(_ player: Int32, _ stick: Int32, _ name: UnsafePointer<CChar>?, _ percent: Int32) {}
 @_cdecl("eg_input_invert_stick") func mock_input_invert_stick(_ player: Int32, _ stick: Int32, _ vertical: Bool) {}
@@ -515,6 +531,7 @@ enum MockInput {
 @_cdecl("eg_input_capture_key") func mock_input_capture_key(_ key: UInt16, _ character: UInt16) {}
 @_cdecl("eg_input_capture_cancel") func mock_input_capture_cancel() {}
 @_cdecl("eg_input_held_chord") func mock_input_held_chord() -> UnsafeMutablePointer<CChar>? { out("") }
+@_cdecl("eg_input_hotkeys_suspend") func mock_input_hotkeys_suspend(_ suspended: Bool) {}
 
 // MARK: users
 

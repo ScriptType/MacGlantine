@@ -52,6 +52,9 @@ struct kk_device_info {
    bool sparse_image;
    /* Non-resident reads give 0 and writes are dropped (probed) */
    bool sparse_strict;
+   /* One heap tile may back several tiles of sparse images
+    * (sparseResidencyAliased, VK_IMAGE_CREATE_SPARSE_ALIASED_BIT). */
+   bool sparse_aliased;
 };
 
 struct kk_env_settings {

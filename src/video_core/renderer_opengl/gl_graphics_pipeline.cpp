@@ -334,6 +334,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                 views[views_index++] = {
                     .index = handle.first,
                     .blacklist = blacklist,
+                    .written = blacklist,
                     .id = {},
                 };
             }

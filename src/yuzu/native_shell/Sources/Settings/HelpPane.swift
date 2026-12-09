@@ -104,11 +104,27 @@ struct Symptom: Identifiable {
                     .action(title: "Log", detail: "The last lines of the log say what the game was doing.",
                             button: "Show Log") { _, _ in Diagnostics.showLog() },
                 ]),
+        Symptom(id: "memory", symbol: "memorychip", title: "A game runs out of graphics memory, or stops on a 16 GB Mac",
+                what: "Big games need more graphics memory than a 16 GB Mac can spare. When it runs out, MacGlantine stops the game and tells you, instead of crashing. Low memory mode keeps such games running at lower picture quality.",
+                steps: [
+                    .action(title: "Low memory mode", detail: "Blurrier textures, and details can appear late. Applies to all games from the next game start.",
+                            button: "Use Low Memory") { _, model in model.requestApply(.lowMemory) },
+                    .row("resolution_setup", "Anything above 1X needs more memory; go back to 1X first."),
+                    .note("Quit apps you are not using before you play: they share the Mac's memory with the game."),
+                ]),
         Symptom(id: "language", symbol: "globe", title: "A game is in the wrong language",
                 what: "Games ask the console for its language and region. Some only offer the languages of one region.",
                 steps: [
                     .row("language_index", "The language games use for text and voices."),
                     .row("region_index", "Try the region the game was sold in."),
+                ]),
+        Symptom(id: "cover", symbol: "photo.on.rectangle", title: "A game has no cover or the wrong name",
+                what: "Name and picture come from the game's control data. NSP, XCI and NUP files carry it; folder dumps (exefs and romfs) usually do not, so they get a generated cover and the folder's name.",
+                steps: [
+                    .note("After the first session, a game without a picture gets a picture of where you stopped as its cover. Right-click the game for Choose Cover…, Use Last Picture as Cover or Remove Custom Cover, or drop an image on its tile."),
+                    .note("Edit Display Name… in the same menu names a game that has no name of its own."),
+                    .note("For folder dumps: put the game's control.nacp and icon_AmericanEnglish.dat (from its control package) next to the exefs folder or in the game folder."),
+                    .row("ui.save_history_pictures", "Off: no session pictures, so no automatic covers."),
                 ]),
         Symptom(id: "overlay", symbol: "rectangle.on.rectangle.slash", title: "Something on screen is in my way",
                 what: "Everything MacGlantine draws over a game can be made smaller, moved or turned off.",
@@ -127,7 +143,7 @@ struct HelpPane: View {
     let session: SessionModel
 
     var body: some View {
-        SettingsPage {
+        SettingsPage(target: model.scrollTarget) {
             PaneHeader(model: model, session: session, title: "Fix a Problem",
                        subtitle: SettingsPane.help.subtitle, scope: false)
             if let last = model.changes.last {
@@ -137,15 +153,16 @@ struct HelpPane: View {
                     Spacer()
                     Button("Undo") { model.undoLast() }
                         .help("Puts back what was set before")
+                        .padAction(model, "help.undo", order: 5, title: "Undo: \(last.name)") { model.undoLast() }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
                 .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.accent.opacity(0.09)))
             }
             VStack(spacing: 8) {
-                ForEach(Symptom.all) { symptom in
+                ForEach(Array(Symptom.all.enumerated()), id: \.element.id) { index, symptom in
                     SymptomCard(shell: shell, model: model, session: session, symptom: symptom,
-                                open: model.openSymptom == symptom.id)
+                                open: model.openSymptom == symptom.id, order: 100 + index * 20)
                 }
             }
             SettingsSection("Still stuck?") {
@@ -159,7 +176,11 @@ struct HelpPane: View {
                     }
                     Spacer(minLength: 12)
                     Button("Export…") { shell.exportDiagnostics() }
+                        .padAction(model, "help.export", order: 900, title: "Export diagnostics") {
+                            shell.exportDiagnostics()
+                        }
                     Button("Show Log") { Diagnostics.showLog() }
+                        .padAction(model, "help.log", order: 901, title: "Show the log") { Diagnostics.showLog() }
                 }
             }
         }
@@ -172,6 +193,8 @@ private struct SymptomCard: View {
     let session: SessionModel
     let symptom: Symptom
     let open: Bool
+    /// Its place on the page for the controller (its steps follow it).
+    let order: Int
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -195,6 +218,10 @@ private struct SymptomCard: View {
             }
             .buttonStyle(.plain)
             .accessibilityValue(open ? "expanded" : "collapsed")
+            .padAction(model, "symptom.\(symptom.id)", order: order, title: symptom.title) {
+                // (Asked now: the registered press outlives this view's `open`.)
+                model.openSymptom = model.openSymptom == symptom.id ? nil : symptom.id
+            }
             if open {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(symptom.what)
@@ -203,9 +230,9 @@ private struct SymptomCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 16)
                         .padding(.bottom, 12)
-                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                    ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
                         Rectangle().fill(Theme.hairline).frame(height: 1).padding(.leading, 16)
-                        stepView(step)
+                        stepView(step, order: order + 1 + index)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                     }
@@ -234,7 +261,7 @@ private struct SymptomCard: View {
     }
 
     @ViewBuilder
-    private func stepView(_ step: Symptom.Step) -> some View {
+    private func stepView(_ step: Symptom.Step, order: Int) -> some View {
         switch step {
         case let .row(id, advice):
             if let item = model.item(id) {
@@ -245,6 +272,7 @@ private struct SymptomCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                     SettingRow(model: model, item: item, gameRunning: session.state.active)
                 }
+                .padSetting(model, id, order: order, title: item.info.label)
             }
         case let .combined(id, advice):
             if let combined = SettingsGuide.combined.first(where: { $0.id == id }) {
@@ -266,6 +294,7 @@ private struct SymptomCard: View {
                 Spacer(minLength: 12)
                 Button(button) { run(shell, model) }
             }
+            .padAction(model, "step.\(symptom.id).\(order)", order: order, title: title) { run(shell, model) }
         case let .note(text):
             Label(text, systemImage: "info.circle")
                 .font(.system(size: 12))

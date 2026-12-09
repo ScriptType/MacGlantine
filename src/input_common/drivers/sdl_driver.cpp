@@ -692,6 +692,21 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
     case SDL_EVENT_JOYSTICK_BUTTON_DOWN: {
         if (const auto joystick = GetSDLJoystickBySDLID(event.jbutton.which)) {
             const PadIdentifier identifier = joystick->GetPadIdentifier();
+            {
+                // Whether this joystick button is the gamepad's south button.
+                bool south = false;
+                for (const auto& binding : GetBindings(joystick->GetSDLGameController())) {
+                    south = south || (binding.input_type == SDL_GAMEPAD_BINDTYPE_BUTTON &&
+                                      binding.input.button == event.jbutton.button &&
+                                      binding.output_type == SDL_GAMEPAD_BINDTYPE_BUTTON &&
+                                      binding.output.button == SDL_GAMEPAD_BUTTON_SOUTH);
+                }
+                std::scoped_lock lock{last_pressed_mutex};
+                presses.push_back({DevicePackage(*joystick), std::chrono::steady_clock::now(), south});
+                if (presses.size() > 16) {
+                    presses.pop_front();
+                }
+            }
             SetButton(identifier, event.jbutton.button, true);
         }
         break;
@@ -732,13 +747,29 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
         }
         break;
     }
-    case SDL_EVENT_JOYSTICK_REMOVED:
+    case SDL_EVENT_JOYSTICK_REMOVED: {
         LOG_DEBUG(Input, "Controller removed with Instance_ID {}", event.jdevice.which);
+        // A pad that goes away never reports its buttons let go: they would stay held.
+        const auto joystick = GetSDLJoystickBySDLID(event.jdevice.which);
+        const Common::ParamPackage device = joystick ? DevicePackage(*joystick)
+                                                     : Common::ParamPackage{};
         CloseJoystick(SDL_GetJoystickFromID(event.jdevice.which));
+        if (joystick) {
+            ResetPadState(joystick->GetPadIdentifier());
+            if (device_changed) {
+                device_changed(device, false);
+            }
+        }
         break;
+    }
     case SDL_EVENT_JOYSTICK_ADDED:
         LOG_DEBUG(Input, "Controller connected with device index {}", event.jdevice.which);
         InitJoystick(event.jdevice.which);
+        if (device_changed) {
+            if (const auto joystick = GetSDLJoystickBySDLID(event.jdevice.which)) {
+                device_changed(DevicePackage(*joystick), true);
+            }
+        }
         break;
     }
 }
@@ -830,6 +861,50 @@ SDLDriver::~SDLDriver() {
     }
 }
 
+void SDLDriver::SetDeviceChangedCallback(
+    std::function<void(const Common::ParamPackage& device, bool connected)> callback) {
+    device_changed = std::move(callback);
+}
+
+Common::ParamPackage SDLDriver::LastPressedDevice(std::chrono::milliseconds age) const {
+    std::scoped_lock lock{last_pressed_mutex};
+    if (presses.empty() || std::chrono::steady_clock::now() - presses.back().time > age) {
+        return {};
+    }
+    return presses.back().device;
+}
+
+Common::ParamPackage SDLDriver::SouthPressedDevice(std::chrono::steady_clock::time_point when,
+                                                   std::chrono::milliseconds slack) const {
+    std::scoped_lock lock{last_pressed_mutex};
+    const Press* best = nullptr;
+    auto best_gap = slack;
+    for (const Press& press : presses) {
+        const auto gap = std::chrono::abs(std::chrono::duration_cast<std::chrono::milliseconds>(press.time - when));
+        if (press.south && gap <= best_gap) {
+            best = &press;
+            best_gap = gap;
+        }
+    }
+    return best ? best->device : Common::ParamPackage{};
+}
+
+Common::ParamPackage SDLDriver::DevicePackage(const SDLJoystick& joystick) const {
+    return Common::ParamPackage{
+        {"engine", GetEngineName()},
+        {"display", fmt::format("{} {}", joystick.GetControllerName(), joystick.GetPort())},
+        {"name", joystick.GetControllerName()},
+        {"guid", joystick.GetGUID().RawString()},
+        {"port", std::to_string(joystick.GetPort())},
+        {"serial", Serial(joystick)},
+    };
+}
+
+std::string SDLDriver::Serial(const SDLJoystick& joystick) {
+    const char* serial = joystick.GetSDLJoystick() ? SDL_GetJoystickSerial(joystick.GetSDLJoystick()) : nullptr;
+    return serial != nullptr ? std::string{serial} : std::string{};
+}
+
 std::vector<Common::ParamPackage> SDLDriver::GetInputDevices() const {
     std::vector<Common::ParamPackage> devices;
     ::Common::unordered_map<int, std::shared_ptr<SDLJoystick>> joycon_pairs;
@@ -845,6 +920,7 @@ std::vector<Common::ParamPackage> SDLDriver::GetInputDevices() const {
                 {"display", std::move(name)},
                 {"guid", joystick->GetGUID().RawString()},
                 {"port", std::to_string(joystick->GetPort())},
+                {"serial", Serial(*joystick)},
             });
             if (joystick->IsJoyconLeft()) {
                 joycon_pairs.insert_or_assign(joystick->GetPort(), joystick);

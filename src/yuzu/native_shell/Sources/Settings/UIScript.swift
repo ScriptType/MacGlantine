@@ -17,6 +17,10 @@
 //   boot <path>         start a game; stop / restart take the normal paths (they may ask)
 //   play <title>        the Library's Play on the first game whose title contains <title>
 //   games               log the Library's games (title, state, path)
+//   rescan              rescan the game folders; coverinfo logs each game's picture source,
+//                       file and generated-cover file; cover <title id> <image>|- sets/removes
+//                       the cover, dropcover <title id> <file> drops a file on its tile,
+//                       capturecover is the game bar's Use as Cover
 //   library             show the Library window
 //   welcome skip|<step> the welcome flow: skip it, or go to hello|keys|firmware|games|controller|
 //                       picture|ready
@@ -27,12 +31,18 @@
 //   installfirmware <path>  Install Firmware with this folder or .zip; task logs the task sheet's
 //                       state, endtask closes it (its Done)
 //   uncapped on|off     the Frame rate row
-//   session             log the session phase
+//   session             log the session phase (and why it is paused: reason=user|background|sleep|
+//                       controller|away)
 //   pointer             a pointer move over the game (summons the game bar)
 //   bar show|hide       the game bar; quick: More… (Quick Settings) on/off
 //   cycle <id>          click a bar cycler (vsync_mode, scaling_filter, anti_aliasing)
 //   barstate            log the bar's values and which chrome pieces are shown
 //   pause on|off        Pause / Resume; screenshot: Game > Screenshot
+//   autopause sleep|away  what the Mac's sleep / away (lock, screen saver) notifications do;
+//                       autopause controller: pauseForLostSeat(player 1, "Test pad") (logs the result)
+//   notify sleep|screens|switch  post the workspace's sleep / display sleep / user switch
+//                       notification in this process (the real observers answer it);
+//                       notify resign|become: the app's own deactivation / activation
 //   setting <id> <v>    eg_settings_change without the Settings window
 //   alert               log the open confirmation; answer <button>|suppress|dismiss answers it
 //                       (dismiss: OK on the load failure sheet)
@@ -57,7 +67,27 @@
 //   watch               log whether the controller watch is armed and how many controllers it lists
 //   hud                 log the HUD's settings, its last values and which pieces are shown
 //   closesettings       close the Settings window (as its close button does)
+//   history <title>     log the save history of the first game whose title contains <title>
+//                       (index, id, kind, ended, played, bytes, unclean, restorable; undo id)
+//   restore <title> <i> restore copy i of that list; undorestore <title> undoes the last
+//                       restore; clearhistory <title> deletes the game's copies
+//                       (EDEN_NX2_HISTORY_FAULT=<step> ends the process inside a restore);
+//                       historykeep: keep the save as it is after a restore that could not be undone
+//   historysheet <title>  open the game's Save History sheet; historypad left|right|a|b|y presses
+//                       as a controller does; historystate logs the sheet; endhistory closes it
 //   cmdq                Cmd+Q without ending the script; quit: the normal quit path (last step)
+//   movein scan         log what Move-in finds (eg_movein_scan_json; EDEN_NX2_MOVEIN_ROOT: a fake home)
+//   movein run <source> [<choice json>]  copy from a source (queued task "movein"; "task" logs it);
+//                       the JSON as eg_movein_run's, its "source" set to <source>
+//   movein undo         undo the newest move-in; movein state logs its manifest
+//   movein card         log the Move-in card's model (sources, switches, outcome); movein sheet
+//                       opens Settings > Overview's Move In sheet, movein copy presses its Copy,
+//                       movein endsheet closes it; movein off <part> switches a part off
+//                       (keys|firmware|saves|playtime|folders); movein pad up|down|left|right|a|b
+//                       steps the card as the controller does (AppPad .moveIn)
+//   dockmenu [n]        log the Dock menu's entries (title, enabled, subtitle); with n: choose entry n
+//   spotlight           log what Spotlight would hold (ui.spotlight, items, their hash; scripted
+//                       runs never write the system index); spotlightopen <title id> is a chosen result
 // Every step is logged with a "ui-script:" prefix.
 // Stop trigger: once the file <script>.stop exists the script quits the app through the normal
 // quit path at the next step (waits are checked every second; also after the last step), so a
@@ -136,6 +166,13 @@ enum UIScript {
         }
     }
 
+    /// The first Library game whose title contains `query` (logged when there is none).
+    private static func scriptGame(_ shell: Shell, _ query: String) -> LibraryGame? {
+        let game = shell.library.games.first { $0.displayTitle.localizedCaseInsensitiveContains(query) }
+        if game == nil { Log.write("ui-script: no game matches \(query)") }
+        return game
+    }
+
     private static func run(_ steps: ArraySlice<String>, shell: Shell) {
         guard let step = steps.first else {
             Log.write("ui-script: done")
@@ -202,6 +239,80 @@ enum UIScript {
             } else {
                 Log.write("ui-script: no game matches \(query)")
             }
+        case "history" where words.count > 1:
+            if let game = scriptGame(shell, words.dropFirst().joined(separator: " ")) {
+                let list = HistoryBridge.list(game)
+                Log.write("ui-script: history \(game.displayTitle) count=\(list.sessions.count) bytes=\(list.bytes) undo=\(list.undo.isEmpty ? "-" : list.undo) pending=\(list.pending) last=\(game.lastSession) picture=\(game.lastPicture.isEmpty ? "-" : game.lastPicture)")
+                for (index, item) in list.sessions.enumerated() {
+                    Log.write("ui-script: history \(index) \(item.id) \(item.kind) ended=\(item.ended) played=\(item.playedSeconds) bytes=\(item.bytes) unclean=\(item.unclean) restorable=\(item.restorable) user=\(item.userName)")
+                }
+            }
+        case "restore" where words.count == 3:
+            // "restore <title> <index>": the title may not contain spaces here.
+            if let game = scriptGame(shell, words[1]), let index = Int(words[2]) {
+                let list = HistoryBridge.list(game)
+                if list.sessions.indices.contains(index) {
+                    let reason = HistoryBridge.restore(game, list.sessions[index].id)
+                    Log.write("ui-script: restore \(list.sessions[index].id) -> \(reason.isEmpty ? "ok" : reason)")
+                } else {
+                    Log.write("ui-script: restore: no copy \(index)")
+                }
+            }
+        case "undorestore" where words.count > 1:
+            if let game = scriptGame(shell, words.dropFirst().joined(separator: " ")) {
+                let reason = HistoryBridge.undo(game)
+                Log.write("ui-script: undorestore -> \(reason.isEmpty ? "ok" : reason)")
+            }
+        case "historysheet" where words.count > 1:
+            if let game = scriptGame(shell, words.dropFirst().joined(separator: " ")) {
+                shell.showHistory(game)
+            }
+        case "historypad" where words.count == 2:
+            if let model = shell.historyModel {
+                let input: HistoryPadInput? = ["left": .left, "right": .right, "a": .accept, "b": .back, "y": .undo][words[1]]
+                if let input, !model.pad(input) { shell.endHistory() }
+                Log.write("ui-script: historypad \(words[1]) place=\(shell.padPlace.map { "\($0)" } ?? "-")")
+            }
+        case "historystate":
+            if let model = shell.historyModel {
+                Log.write("ui-script: historystate cards=\(model.list.sessions.count) selected=\(model.selected) confirming=\(model.confirming) clearing=\(model.clearing) restored=\(model.restored ?? "-") error=\(model.error.isEmpty ? "-" : model.error) pending=\(model.list.pending) bytes=\(model.list.bytes)")
+            } else {
+                Log.write("ui-script: historystate closed")
+            }
+        case "endhistory":
+            shell.endHistory()
+        case "historykeep":
+            let reason = HistoryBridge.keepAsIs()
+            Log.write("ui-script: historykeep -> \(reason.isEmpty ? "ok" : reason)")
+        case "clearhistory" where words.count > 1:
+            if let game = scriptGame(shell, words.dropFirst().joined(separator: " ")) {
+                let reason = HistoryBridge.clear(game)
+                Log.write("ui-script: clearhistory -> \(reason.isEmpty ? "ok" : reason)")
+            }
+        case "rescan":
+            LibraryBridge.refresh()
+        case "cover" where words.count > 2, "dropcover" where words.count > 2:
+            // By title ID: cover <id> <image>|- (Choose Cover… / Remove Custom Cover), dropcover
+            // <id> <file> (a file dropped on the tile).
+            let file = words.dropFirst(2).joined(separator: " ")
+            if let game = shell.library.games.first(where: { $0.programId.caseInsensitiveCompare(words[1]) == .orderedSame }) {
+                if words[0] == "dropcover" {
+                    GameActions.attach(shell, [URL(fileURLWithPath: file)], to: game)
+                } else if file == "-" {
+                    Covers.remove(game)
+                } else {
+                    GameActions.setCover(shell, game, from: URL(fileURLWithPath: file))
+                }
+            } else {
+                Log.write("ui-script: \(words[0]): no game \(words[1])")
+            }
+        case "capturecover":
+            SessionBridge.captureCover()
+        case "coverinfo":
+            for game in shell.library.games {
+                let generated = GeneratedCoverFile.path(game)
+                Log.write("ui-script: cover \(game.programId) \(game.displayTitle) | source=\(game.iconSource.isEmpty ? "generated" : game.iconSource) | auto_allowed=\(game.coverAutoAllowed) | icon=\(game.iconPath) | generated=\(generated) exists=\(FileManager.default.fileExists(atPath: generated)) | message=\(shell.state.message)")
+            }
         case "games":
             for game in shell.library.games {
                 Log.write("ui-script: game \(game.displayTitle) | \(game.state) | \(game.path)")
@@ -239,7 +350,7 @@ enum UIScript {
             shell.showLibrary()
         case "welcome" where words.count > 1:
             let steps: [String: LibraryModel.WelcomeStep] = [
-                "hello": .hello, "keys": .keys, "firmware": .firmware, "games": .games,
+                "hello": .hello, "movein": .moveIn, "keys": .keys, "firmware": .firmware, "games": .games,
                 "controller": .controller, "picture": .picture, "ready": .ready,
             ]
             if words[1] == "skip" {
@@ -255,7 +366,7 @@ enum UIScript {
             SessionBridge.setUncapped(words.count > 1 && words[1] == "on")
         case "session":
             let state = SessionBridge.state()
-            Log.write("ui-script: session phase=\(state.phase) uncapped=\(state.uncapped) docked=\(state.docked) volume=\(state.volume)")
+            Log.write("ui-script: session phase=\(state.phase) reason=\(state.pauseReason) uncapped=\(state.uncapped) docked=\(state.docked) volume=\(state.volume)")
         case "mark":
             let number = NSApp.windows.first(where: { $0.title == "Settings" && $0.isVisible })?.windowNumber ?? 0
             let game = shell.game.window.flatMap { $0.isVisible ? $0.windowNumber : nil } ?? 0
@@ -306,6 +417,36 @@ enum UIScript {
             }
             append(codes)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { append(codes.map { -$0 }) }
+        case "autopause" where words.count > 1:
+            // What the Mac's notifications (sleep, away) do, without the Mac doing it.
+            switch words[1] {
+            case "sleep": SessionBridge.autoPause(.sleep)
+            case "away": SessionBridge.autoPause(.away)
+            case "controller":
+                // What lane-pad's seat lost event does when the toggle is on (player 1).
+                let paused = shell.game.pauseForLostSeat(player: 0, name: "Test pad")
+                Log.write("ui-script: autopause controller -> \(paused ? "pause card" : "toast")")
+            default: Log.write("ui-script: autopause sleep|away|controller")
+            }
+        case "notify" where words.count > 1:
+            // The workspace's own notification, posted in this process only (the observers
+            // App::WatchSystemAway registered): sleep, screens (display sleep), switch (user).
+            let names: [String: Notification.Name] = [
+                "sleep": NSWorkspace.willSleepNotification, "screens": NSWorkspace.screensDidSleepNotification,
+                "switch": NSWorkspace.sessionDidResignActiveNotification,
+            ]
+            // resign / become: the app's own activation notifications (the delegate's
+            // ActiveChanged), as if the app went to the background and came back.
+            let app: [String: Notification.Name] = [
+                "resign": NSApplication.didResignActiveNotification, "become": NSApplication.didBecomeActiveNotification,
+            ]
+            if let name = names[words[1]] {
+                NSWorkspace.shared.notificationCenter.post(name: name, object: NSWorkspace.shared)
+            } else if let name = app[words[1]] {
+                NotificationCenter.default.post(name: name, object: NSApp)
+            } else {
+                Log.write("ui-script: notify sleep|screens|switch|resign|become")
+            }
         case "pausepad":
             Log.write("ui-script: pausepad \(shell.game.state.pausePad.map { "\($0)" } ?? "-") phase=\(SessionBridge.state().phase)")
         case "precache":
@@ -338,6 +479,50 @@ enum UIScript {
             SessionBridge.setPaused(words.count > 1 && words[1] == "on")
         case "screenshot":
             SessionBridge.screenshot()
+        case "preset" where words.count == 2:
+            // The card's own action (Overview by mouse, Welcome): SettingsModel.requestApply.
+            let target = model ?? shell.presetModel
+            let id = words[1] == "lowmemory" ? PicturePreset.lowMemory.id : words[1]
+            if let preset = PicturePreset.all.first(where: { $0.id == id }) {
+                if model == nil, shell.library.welcomeStep == .picture {
+                    shell.library.clickWelcomePreset(preset, in: target) // the Welcome card's click
+                } else {
+                    target.requestApply(preset)
+                }
+                Log.write("ui-script: preset \(preset.id) requested")
+            } else {
+                Log.write("ui-script: preset \(words[1]) unknown")
+            }
+        case "welcomepad" where words.count == 2:
+            // The controller in Welcome's picture step: left and right move the card it stands
+            // on (AppPad's .welcome moves), accept is A. Then where it stands.
+            let library = shell.library
+            switch words[1] {
+            case "left", "right":
+                let moved = library.padWelcomePreset(dx: words[1] == "left" ? -1 : 1)
+                Log.write("ui-script: welcomepad \(words[1]) moved=\(moved)")
+            case "accept":
+                library.padWelcome(forward: true)
+            default:
+                Log.write("ui-script: welcomepad \(words[1]) unknown")
+            }
+            shell.presetModel.reload()
+            let cards = PicturePreset.all
+            let focus = library.welcomePresetFocus.flatMap { cards.indices.contains($0) ? cards[$0].id : nil }
+            Log.write("ui-script: welcomepad \(words[1]) step=\(library.welcomeStep.map { "\($0)" } ?? "-") focus=\(focus ?? "-") selected=\(shell.presetModel.currentPreset?.id ?? "custom")")
+        case "presetstate":
+            let target = model ?? shell.presetModel
+            target.reload()
+            let current = target.currentPreset
+            for preset in PicturePreset.all {
+                Log.write("ui-script: card \(preset.id) name=\(preset.name) badge=\(preset.badge ?? "-") points=\(preset.points) available=\(target.available(preset)) selected=\(current?.id == preset.id)")
+            }
+            let note = LowMemory.recommended && !target.lowMemoryActive
+            Log.write("ui-script: presets current=\(current?.id ?? "custom") lowMemoryActive=\(target.lowMemoryActive) hostGiB=\(LowMemory.hostGiB) recommended=\(LowMemory.recommended) note=\(note)")
+        case "graphicsfault":
+            // As the host's notice when it stops a game after a graphics fault ("lost": the
+            // device was lost without a sign of memory running out).
+            shell.graphicsFault(outOfMemory: !(words.count > 1 && words[1] == "lost"))
         case "setting" where words.count == 3:
             Log.write("ui-script: setting \(words[1]) -> \(SettingsBridge.change(words[1], words[2]))")
         case "alert":
@@ -397,6 +582,24 @@ enum UIScript {
                 let buttons = player.buttons.prefix(4).map { "\($0.name)=\($0.binding)" }.joined(separator: " ")
                 let stick = player.sticks.first.map { "up=\($0.up) down=\($0.down) left=\($0.left) right=\($0.right) mod=\($0.modifier) axis=\($0.axis)" } ?? ""
                 Log.write("ui-script: bindings \(player.name) connected=\(player.connected) type=\(player.type) device=\(player.device) \(buttons) | \(stick) | changed=\(shell.controllerSheets.model?.changed ?? false) capturing=\(shell.controllerSheets.model?.capturing ?? "-")")
+            }
+        case "usedevice" where words.count == 3:
+            // Customize Buttons: player n (1-8) takes the first device whose name contains the text.
+            if let model = shell.controllerSheets.model, let player = Int(words[1]),
+               let device = model.state.devices.first(where: { $0.index > 0 && $0.name.contains(words[2]) }) {
+                model.edit { InputBridge.useDevice(player - 1, device.token) }
+                Log.write("ui-script: usedevice \(player) -> \(device.name) [\(device.token)]")
+            }
+        case "padplace":
+            Log.write("ui-script: padplace \(shell.padPlace.map { "\($0)" } ?? "none") welcome=\(shell.library.welcomeStep.map { "\($0)" } ?? "-")")
+        case "padstep" where words.count > 1:
+            // A controller step in Settings as AppPad makes it (up, down, left, right, accept), and
+            // where it lands: the row or action and the stops of the page.
+            let steps: [String: PadStep] = ["up": .up, "down": .down, "left": .left, "right": .right, "accept": .accept]
+            if let model, let step = steps[words[1]] {
+                let rows = model.padRows(developer: shell.preferences.showDeveloperFeatures)
+                model.padStep(step, rows: rows)
+                Log.write("ui-script: padstep \(words[1]) -> \(model.padRow ?? "-") [\(model.padAction?.title ?? "row")] stops=\(model.padIDs(rows).count) actions=\(model.padActions.map(\.id).joined(separator: ","))")
             }
         case "revertcontrollers":
             shell.controllerSheets.model?.revert()
@@ -482,6 +685,69 @@ enum UIScript {
             endActivity()
             quit(shell)
             return
+        case "movein" where words.count > 1 && words[1] == "scan":
+            Log.write("ui-script: movein scan \(MoveInBridge.scanJSON())")
+        case "movein" where words.count > 2 && words[1] == "run":
+            let parts = words[2].split(separator: " ", maxSplits: 1).map(String.init)
+            var choice = (parts.count > 1 ? try? JSONSerialization.jsonObject(with: Data(parts[1].utf8)) as? [String: Any] : nil) ?? [:]
+            choice["source"] = parts[0]
+            let data = (try? JSONSerialization.data(withJSONObject: choice)) ?? Data()
+            MoveInBridge.run(String(decoding: data, as: UTF8.self))
+        case "movein" where words.count > 1 && words[1] == "undo":
+            MoveInBridge.undo()
+        case "movein" where words.count > 1 && words[1] == "state":
+            Log.write("ui-script: movein state \(MoveInBridge.stateJSON())")
+        case "movein" where words.count > 1 && words[1] == "card":
+            Log.write("ui-script: movein card \(shell.moveIn.summary) pad=\(shell.padPlace.map { "\($0)" } ?? "-") item=\(shell.moveIn.padItem.map { "\($0)" } ?? "-")")
+        case "movein" where words.count > 2 && words[1] == "pad":
+            // A controller on the card: up, down, left, right, a, b (as AppPad's .moveIn).
+            let welcome = shell.library.welcomeStep == .moveIn
+            shell.moveIn.padShown = true
+            switch words[2] {
+            case "up": shell.moveIn.padMove(dx: 0, dy: -1, shell, welcome: welcome)
+            case "down": shell.moveIn.padMove(dx: 0, dy: 1, shell, welcome: welcome)
+            case "left": shell.moveIn.padMove(dx: -1, dy: 0, shell, welcome: welcome)
+            case "right": shell.moveIn.padMove(dx: 1, dy: 0, shell, welcome: welcome)
+            case "a": shell.moveIn.padAccept(shell, welcome: welcome)
+            case "b": if welcome { shell.library.padWelcome(forward: true) } else { shell.endMoveIn() }
+            default: Log.write("ui-script: unknown pad step")
+            }
+        case "movein" where words.count > 1 && words[1] == "sheet":
+            shell.showMoveIn()
+        case "movein" where words.count > 1 && words[1] == "endsheet":
+            shell.endMoveIn()
+        case "movein" where words.count > 1 && words[1] == "copy":
+            shell.moveIn.copy(status: shell.setup.status)
+            shell.endMoveIn()
+        case "movein" where words.count > 2 && words[1] == "off":
+            switch words[2] {
+            case "keys": shell.moveIn.keys = false
+            case "firmware": shell.moveIn.firmware = false
+            case "saves": shell.moveIn.saves = false
+            case "playtime": shell.moveIn.playTime = false
+            case "folders": shell.moveIn.folders = false
+            default: Log.write("ui-script: unknown part")
+            }
+        case "dockmenu":
+            // What a right-click on the Dock icon shows (the same menu AppKit gets), or entry n
+            // of it as the Dock's choice does.
+            let menu = DockMenu.menu(shell)
+            if words.count > 1, let index = Int(words[1]) {
+                if let item = menu.items.indices.contains(index) ? menu.items[index] as? ClosureItem : nil {
+                    item.fire()
+                } else {
+                    Log.write("ui-script: dockmenu no entry \(index)")
+                }
+            } else {
+                Log.write("ui-script: dockmenu \(menu.items.count) entries")
+                for (index, item) in menu.items.enumerated() {
+                    Log.write("ui-script: dockmenu \(index) \"\(item.title)\" enabled=\(item.isEnabled) subtitle=\(item.subtitle ?? "-") icon=\(item.image != nil)")
+                }
+            }
+        case "spotlight":
+            Log.write("ui-script: spotlight \(Spotlight.describe(shell))")
+        case "spotlightopen" where words.count > 1:
+            Spotlight.open(words[1], shell: shell)
         default:
             Log.write("ui-script: unknown step")
         }

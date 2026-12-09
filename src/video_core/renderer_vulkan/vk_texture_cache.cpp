@@ -22,6 +22,9 @@
 #include "common/bit_util.h"
 #include "common/div_ceil.h"
 #include "common/literals.h"
+#include "common/nx2_host_fault.h"
+#include "common/nx2_mem_census.h"
+#include "common/nx2_mem_profile.h"
 #include "common/settings.h"
 
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
@@ -221,6 +224,33 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
     return value == "layers";
 }
 
+// Memory profile, sparse array trim (Common::MemProfile, sparse_array_trim; Low memory): the
+// top guest mip levels the host image of a SparseLayers array does not keep, for the compressed
+// formats the host samples as they are (title 1's three 8192x8192x68 terrain arrays: 8.7 GiB
+// with every layer bound, a sixteenth of that from guest mip 2 on), down to 2048 texels on the
+// longer side at most. Such an image serves sampling only and stands alone: the texture cache
+// has it made whole where another image is made over it, or beside aliases, overlaps or GPU data
+// to copy in (KeepUntrimmed).
+[[nodiscard]] u32 SparseArrayTrim(const TextureCacheRuntime& runtime, const ImageInfo& info,
+                                  GPUVAddr gpu_addr) {
+    const u32 trim = Common::MemProfile::Get().sparse_array_trim;
+    if (trim == 0 || info.resources.levels <= 1 ||
+        !(IsPixelFormatASTC(info.format) || IsPixelFormatBCn(info.format)) ||
+        IsHugeAstcArray(runtime.device, info) ||
+        !UsesSparseLayers(runtime.device, info, gpu_addr) ||
+        !SparseImagesAllowed(true, info.format) || runtime.IsKeptUntrimmed(gpu_addr)) {
+        return 0;
+    }
+    // Never below 2048 texels on the longer side, and at least one level stays.
+    constexpr u32 MinSide = 2048;
+    const u32 side = (std::max)(info.size.width, info.size.height);
+    u32 depth = (std::min)(trim, static_cast<u32>(info.resources.levels) - 1);
+    while (depth != 0 && (side >> depth) < MinSide) {
+        --depth;
+    }
+    return depth;
+}
+
 // The most device memory one SparseLayers image binds: 768 MiB, 384 MiB on GPUs with less than
 // 7 GiB (title 1's BC6H arrays are 85 MB a layer). No cap on Apple's unified memory (KosmicKrisp):
 // a layer over it would read zero although it was written, and a dense image there takes the
@@ -353,6 +383,61 @@ constexpr std::array<VkFormat, 2> OpaqueAstcViewFormats{VK_FORMAT_BC1_RGBA_UNORM
                 info.size.width, info.size.height, info.resources.layers, decoded_bytes(0) >> 20,
                 level_offset, host.size.width, host.size.height);
     return host;
+}
+
+// Memory profile, texture trim (Common::MemProfile sampled_trim; Low memory): the same for the
+// other large sampled textures (title 1 holds 3.2 GiB of uncompressed textures over 2048 texels a
+// side with their mip chains). Colour formats the host samples as they are, outside the sparse
+// regions, at native resolution, down to 2048 texels on the longer side at most. The texture
+// cache keeps everything that is not made for sampling whole (KeepUntrimmed) and gives a trimmed
+// image to sampling only.
+[[nodiscard]] u32 SampledTrim(const TextureCacheRuntime& runtime, const ImageInfo& info,
+                              GPUVAddr gpu_addr) {
+    const u32 trim = Common::MemProfile::Get().sampled_trim;
+    if (trim == 0 || info.type != ImageType::e2D || info.size.depth != 1 ||
+        info.num_samples != 1 || info.resources.levels <= 1 ||
+        VideoCore::Surface::GetFormatType(info.format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture ||
+        (IsPixelFormatASTC(info.format) && !runtime.device.IsOptimalAstcSupported()) ||
+        (IsPixelFormatBCn(info.format) && !runtime.device.IsOptimalBcnSupported()) ||
+        Settings::values.resolution_info.active ||
+        Tegra::Nx2InSparseRegion(gpu_addr, VideoCommon::CalculateGuestSizeInBytes(info)) ||
+        runtime.IsKeptUntrimmed(gpu_addr)) {
+        return 0;
+    }
+    constexpr u32 MinSide = 2048;
+    const u32 side = (std::max)(info.size.width, info.size.height);
+    u32 depth = (std::min)(trim, static_cast<u32>(info.resources.levels) - 1);
+    while (depth != 0 && (side >> depth) < MinSide) {
+        --depth;
+    }
+    return depth;
+}
+
+// The memory profile's trim of an image at `gpu_addr`: as a sparse array or as a sampled texture.
+[[nodiscard]] u32 ProfileTrim(const TextureCacheRuntime& runtime, const ImageInfo& info,
+                              GPUVAddr gpu_addr) {
+    const u32 array_trim = SparseArrayTrim(runtime, info, gpu_addr);
+    return array_trim != 0 ? array_trim : SampledTrim(runtime, info, gpu_addr);
+}
+
+// TrimmedHostInfo's result with the memory profile's trim applied: `host` and `level_offset` as
+// they are unless ProfileTrim trims this image. Out of line and noexcept: the image
+// constructor's control flow is profiled.
+[[nodiscard, gnu::noinline]] ImageInfo ArrayTrimmed(const TextureCacheRuntime& runtime,
+                                                    GPUVAddr gpu_addr, const ImageInfo& info,
+                                                    const ImageInfo& host,
+                                                    u32& level_offset) noexcept {
+    const u32 trim = ProfileTrim(runtime, info, gpu_addr);
+    if (trim == 0) {
+        return host;
+    }
+    level_offset = trim;
+    ImageInfo trimmed = info;
+    trimmed.size.width = (std::max)(info.size.width >> trim, 1U);
+    trimmed.size.height = (std::max)(info.size.height >> trim, 1U);
+    trimmed.resources.levels -= static_cast<s32>(trim);
+    return trimmed;
 }
 
 [[nodiscard]] VkImageCreateInfo MakeImageCreateInfo(const Device& device, const ImageInfo& info,
@@ -1228,6 +1313,14 @@ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool defe
 
 StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
     return staging_buffer_pool.Request(size, MemoryUsage::Download, deferred);
+}
+
+bool TextureCacheRuntime::ReserveStaging(size_t size, bool may_flush) {
+    return staging_buffer_pool.Reserve(size, may_flush);
+}
+
+u64 TextureCacheRuntime::StagingBudget() const noexcept {
+    return staging_buffer_pool.Budget();
 }
 
 void TextureCacheRuntime::FreeDeferredStagingBuffer(StagingBufferRef& ref) {
@@ -2113,6 +2206,44 @@ u64 TextureCacheRuntime::GetDeviceMemoryBudget() const {
     return device.GetDeviceMemoryBudget();
 }
 
+bool TextureCacheRuntime::KeepUntrimmed(const VideoCommon::ImageInfo& info,
+                                        GPUVAddr gpu_addr) noexcept {
+    if (ProfileTrim(*this, info, gpu_addr) == 0) {
+        return false;
+    }
+    untrimmed_arrays.push_back(gpu_addr);
+    return true;
+}
+
+bool TextureCacheRuntime::IsKeptUntrimmed(GPUVAddr gpu_addr) const noexcept {
+    return std::ranges::find(untrimmed_arrays, gpu_addr) != untrimmed_arrays.end();
+}
+
+u8 TextureCacheRuntime::TrimSkipReason(const VideoCommon::ImageInfo& info,
+                                       GPUVAddr gpu_addr) const noexcept {
+    // SampledTrim's tests, in its order.
+    if (info.type != ImageType::e2D || info.size.depth != 1 || info.num_samples != 1 ||
+        info.resources.levels <= 1 ||
+        VideoCore::Surface::GetFormatType(info.format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture) {
+        return 1;
+    }
+    if ((IsPixelFormatASTC(info.format) && !device.IsOptimalAstcSupported()) ||
+        (IsPixelFormatBCn(info.format) && !device.IsOptimalBcnSupported())) {
+        return 2;
+    }
+    if (Settings::values.resolution_info.active) {
+        return 3;
+    }
+    if (Tegra::Nx2InSparseRegion(gpu_addr, VideoCommon::CalculateGuestSizeInBytes(info))) {
+        return 4;
+    }
+    if (IsKeptUntrimmed(gpu_addr)) {
+        return 5;
+    }
+    return ((std::max)(info.size.width, info.size.height) >> 1) < 2048 ? 6 : 0;
+}
+
 bool TextureCacheRuntime::CanDownloadMsaa(const VideoCommon::ImageInfo& info) const {
     const VkImageAspectFlags aspect_mask = ImageAspectMask(info.format);
     if ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
@@ -2134,6 +2265,15 @@ bool TextureCacheRuntime::CanReportMemoryUsage() const {
 u32 TextureCacheRuntime::GetMaxScaledExtent() const noexcept {
     return (std::min)({device.GetMaxImageDimension2D(), device.GetMaxFramebufferWidth(),
                        device.GetMaxFramebufferHeight()});
+}
+
+void TextureCacheRuntime::ReadMemCensusHeaps(u64& usage, u64& budget, u64& blocks,
+                                             u64& allocated, u64& heap_size) const {
+    Vulkan::ReadHeapBudgets(device, usage, budget, blocks, allocated, heap_size);
+}
+
+std::string TextureCacheRuntime::ReadMemCensusVmaTypes() const {
+    return Vulkan::ReadVmaTypes(device);
 }
 
 void TextureCacheRuntime::LogMemoryStatistics() {
@@ -2198,7 +2338,70 @@ void TextureCacheRuntime::ReleaseMsaaScratchImage(VkImage image) {
     }
 }
 
+void TextureCacheRuntime::RetireSparseMemory(u64 tick, VmaAllocation allocation) {
+    retired_sparse_memory.emplace_back(tick, allocation);
+}
+
+TextureCacheRuntime::~TextureCacheRuntime() {
+    // The memory census's worker may hold a line to build that reads this runtime's heaps (and,
+    // at level 2, device memory): it finishes first. (The texture cache, which posts those
+    // jobs, is gone by now.)
+    if (Common::MemCensus::Level() > 0) {
+        Common::MemCensus::DrainDetail();
+    }
+    // What an unbind retired and no later frame came to free.
+    for (const auto& [tick, allocation] : retired_sparse_memory) {
+        memory_allocator.FreeSparseMemory(allocation);
+    }
+}
+
+void TextureCacheRuntime::FreeRetiredSparseMemory() {
+    if (Common::HostFault::GpuUnfinished()) {
+        return; // (a reached tick no longer says the GPU is done: kept until the teardown)
+    }
+    std::erase_if(retired_sparse_memory, [this](const auto& retired) {
+        if (!scheduler.IsFree(retired.first)) {
+            return false;
+        }
+        memory_allocator.FreeSparseMemory(retired.second);
+        return true;
+    });
+}
+
+void TextureCacheRuntime::TestFault() {
+    // EDEN_NX2_TEST_GPU_FAULT=<frame>[:worker]: at that frame an out-of-device-memory error is
+    // thrown here (the thread that runs the frame), or with ":worker" from a recorded command
+    // (the scheduler's worker, which then discards its chunks: later ticks are never
+    // submitted). Tests the clean stop and the release of waits.
+    static const std::pair<u64, bool> test = [] {
+        const char* const value = std::getenv("EDEN_NX2_TEST_GPU_FAULT");
+        if (value == nullptr) {
+            return std::pair{u64{0}, false};
+        }
+        return std::pair{std::strtoull(value, nullptr, 10),
+                         std::string_view{value}.ends_with(":worker")};
+    }();
+    if (test.first == 0) [[likely]] {
+        return;
+    }
+    static u64 frames{};
+    if (++frames != test.first) {
+        return;
+    }
+    LOG_WARNING(Render_Vulkan, "EDEN_NX2_TEST_GPU_FAULT: frame {}, {}", frames,
+                test.second ? "thrown by a recorded command" : "thrown here");
+    if (test.second) {
+        scheduler.Record([](vk::CommandBuffer) {
+            throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        });
+        return;
+    }
+    throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
 void TextureCacheRuntime::TickFrame() {
+    TestFault();
+    FreeRetiredSparseMemory();
     while (!pending_transcodes.empty() && scheduler.IsFree(pending_transcodes.front().tick)) {
         pending_transcodes.pop_front();
     }
@@ -2220,7 +2423,10 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
       runtime{&runtime_},
       original_image(MakeImage(runtime_.device, runtime_.memory_allocator,
-                               TrimmedHostInfo(runtime_.device, info, host_level_offset),
+                               ArrayTrimmed(runtime_, gpu_addr_, info,
+                                            TrimmedHostInfo(runtime_.device, info,
+                                                            host_level_offset),
+                                            host_level_offset),
                                IsHugeAstcArray(runtime_.device, info)
                                    ? std::span<const VkFormat>{HugeAstcViewFormats}
                                : IsOpaqueBc1Astc(runtime_.device, info)
@@ -2242,7 +2448,10 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     }
     if (original_image.IsUnbacked()) {
         flags |= VideoCommon::ImageFlagBits::Unbacked;
-        const ImageInfo host_info = TrimmedHostInfo(runtime_.device, info, host_level_offset);
+        const ImageInfo host_info =
+            ArrayTrimmed(runtime_, gpu_addr_, info,
+                         TrimmedHostInfo(runtime_.device, info, host_level_offset),
+                         host_level_offset);
         const u64 texels = u64{host_info.size.width} * host_info.size.height *
                            host_info.size.depth * static_cast<u64>(host_info.resources.layers);
         const u64 bytes =
@@ -2764,7 +2973,8 @@ bool Image::InitSparseLayers() {
     s.requirements = device.GetLogical().GetImageMemoryRequirements(handle);
     s.sparse = *it;
     u32 offset = host_level_offset;
-    const ImageInfo host = TrimmedHostInfo(device, info, offset);
+    const ImageInfo host =
+        ArrayTrimmed(*runtime, gpu_addr, info, TrimmedHostInfo(device, info, offset), offset);
     s.width = host.size.width;
     s.height = host.size.height;
     s.levels = static_cast<u32>(host.resources.levels);
@@ -2814,7 +3024,1008 @@ bool Image::InitSparseLayers() {
              s.tile_width, s.tile_height, it->imageMipTailFirstLod, it->imageMipTailSize,
              it->imageMipTailOffset, it->imageMipTailStride,
              static_cast<u32>(it->formatProperties.flags));
+    InitSparseTiles();
     return true;
+}
+
+void Image::FreeSparseTiles(SparseTileMemory* tiles) noexcept {
+    delete tiles;
+}
+
+void Image::InitSparseTiles() {
+    // EDEN_NX2_SPARSE_TILES=0: memory by whole layer, as before.
+    static const bool allowed = [] {
+        const char* const value = std::getenv("EDEN_NX2_SPARSE_TILES");
+        return value == nullptr || value[0] != '0';
+    }();
+    SparseLayerMemory& s = sparse_layers;
+    const u64 tile = s.requirements.alignment;
+    const u32 tail_lod = (std::min)(s.sparse.imageMipTailFirstLod, s.levels);
+    // By tile only with a mip tail per layer (the layer's own allocation, which also says that
+    // the layer has memory), and with a guest layout whose byte ranges ImageRowRects turns into
+    // rectangles (one layer is asked).
+    ImageInfo one_layer = info;
+    one_layer.resources.layers = 1;
+    const std::array whole{std::pair<u64, u64>{0, info.layer_stride}};
+    if (!allowed || tail_lod == 0 || tail_lod >= s.levels ||
+        tail_lod > std::tuple_size_v<decltype(SparseTileMemory::level_x)> ||
+        (s.sparse.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0 ||
+        s.sparse.imageMipTailSize == 0 || VideoCommon::ImageRowRects(one_layer, whole).empty()) {
+        return;
+    }
+    auto tiles = std::make_unique<SparseTileMemory>();
+    SparseTileMemory& t = *tiles;
+    u32 base = 0;
+    for (u32 level = 0; level < tail_lod; ++level) {
+        t.level_x[level] = Common::DivCeil((std::max)(s.width >> level, 1U), s.tile_width);
+        t.level_y[level] = Common::DivCeil((std::max)(s.height >> level, 1U), s.tile_height);
+        t.level_base[level] = base;
+        base += t.level_x[level] * t.level_y[level];
+    }
+    const size_t layers = static_cast<size_t>(info.resources.layers);
+    t.tail_lod = tail_lod;
+    t.layer_tiles = base;
+    t.slot.assign(layers * base, 0);
+    t.layer_bound.assign(layers, 0);
+    t.slabs.allocator = s.allocator;
+    t.aliased = s.allocator->SparseAliasing();
+    s.tiles = tiles.release();
+    LOG_INFO(Render_Vulkan, "Sparse layered image {:#x}: memory by tile, {} tiles of {} KiB a "
+                            "layer below the mip tail",
+             gpu_addr, base, tile >> 10);
+}
+
+bool Image::SparseLayerWhole(u32 layer) const noexcept {
+    const SparseTileMemory* const t = sparse_layers.tiles;
+    if (t == nullptr) {
+        return SparseLayerBound(layer);
+    }
+    return layer < t->layer_bound.size() && t->layer_bound[layer] == t->layer_tiles;
+}
+
+u64 Image::SparseTileLayers() const noexcept {
+    return static_cast<u64>(
+        std::ranges::count_if(sparse_layers.layer_memory, [](VmaAllocation allocation) {
+            return allocation != VK_NULL_HANDLE;
+        }));
+}
+
+std::vector<std::pair<u64, u64>>& Image::TileDirtyRanges() noexcept {
+    return sparse_layers.tiles->dirty;
+}
+
+u64& Image::SparseHeldDue() noexcept {
+    return sparse_layers.tiles->held_due;
+}
+
+u64 Image::SparseUnmappedBytes() const noexcept {
+    return sparse_layers.tiles != nullptr
+               ? sparse_layers.tiles->unmapped_tiles * sparse_layers.requirements.alignment
+               : 0;
+}
+
+std::pair<u32, u32> Image::TakeTileSlots(u32 count) {
+    using Slab = SparseTileMemory::Slab;
+    constexpr u32 SlabTiles = SparseTileMemory::SlabTiles;
+    SparseTileMemory& t = *sparse_layers.tiles;
+    const auto is_used = [](const Slab& slab, u32 index) {
+        return ((slab.used[index / 64] >> (index % 64)) & 1) != 0;
+    };
+    const auto take = [&](size_t slab_index, u32 first, u32 length) {
+        Slab& slab = t.slabs.list[slab_index];
+        for (u32 index = first; index < first + length; ++index) {
+            slab.used[index / 64] |= u64{1} << (index % 64);
+        }
+        slab.used_count += length;
+        return std::pair{static_cast<u32>(slab_index * SlabTiles + first), length};
+    };
+    count = (std::min)(count, SlabTiles);
+    size_t empty_index = t.slabs.list.size();
+    for (size_t slab_index = 0; slab_index < t.slabs.list.size(); ++slab_index) {
+        const Slab& slab = t.slabs.list[slab_index];
+        if (slab.allocation == VK_NULL_HANDLE) {
+            empty_index = (std::min)(empty_index, slab_index);
+            continue;
+        }
+        if (slab.used_count == SlabTiles) {
+            continue;
+        }
+        u32 first = 0;
+        while (is_used(slab, first)) {
+            ++first;
+        }
+        u32 length = 1;
+        while (length < count && first + length < SlabTiles && !is_used(slab, first + length)) {
+            ++length;
+        }
+        return take(slab_index, first, length);
+    }
+    const u64 tile = sparse_layers.requirements.alignment;
+    const VkMemoryRequirements requirements{
+        .size = u64{SlabTiles} * tile,
+        .alignment = tile,
+        .memoryTypeBits = sparse_layers.requirements.memoryTypeBits,
+    };
+    Slab slab;
+    slab.allocation =
+        sparse_layers.allocator->AllocateSparseSlab(requirements, slab.memory, slab.offset);
+    if (slab.allocation == VK_NULL_HANDLE) {
+        return {0, 0};
+    }
+    if (empty_index == t.slabs.list.size()) {
+        t.slabs.list.emplace_back();
+    }
+    t.slabs.list[empty_index] = slab;
+    return take(empty_index, 0, count);
+}
+
+void Image::FreeTileSlots(u32 first, u32 count) {
+    // The unbind is recorded in this tick: the slots stay taken until the GPU has finished it
+    // (SettleTileSlots), so no later bind hands their memory to another tile before then.
+    auto& freed = sparse_layers.tiles->freed;
+    const u64 tick = scheduler->CurrentTick();
+    constexpr u32 SlabTiles = SparseTileMemory::SlabTiles;
+    if (!freed.empty() && freed.back().tick == tick &&
+        freed.back().first + freed.back().count == first &&
+        freed.back().first / SlabTiles == first / SlabTiles) {
+        freed.back().count += count; // (a run of slots in one slab)
+        return;
+    }
+    freed.push_back({tick, first, count});
+}
+
+u32 Image::ReleaseTileSlot(u32 slot) {
+    SparseTileMemory& t = *sparse_layers.tiles;
+    --t.bound_tiles;
+    if (t.aliased) {
+        if (--t.slot_refs[slot] != 0) {
+            return 0;
+        }
+        if (t.slot_key[slot] != 0) {
+            t.by_key.erase(t.slot_key[slot]);
+            t.slot_key[slot] = 0;
+        }
+    }
+    --t.used_slots;
+    FreeTileSlots(slot, 1);
+    return 1;
+}
+
+bool Image::HoldRemap(size_t index) {
+    SparseTileMemory& t = *sparse_layers.tiles;
+    if (t.remap_tick.empty()) {
+        t.remap_tick.assign(t.slot.size(), 0);
+    }
+    // remap_tick is the last tick in which the tile was held, so the last one whose draws can
+    // have used the old mapping (while tiles are held, every use of the image comes through
+    // HoldTileRemaps). The tile moves when the GPU has finished that tick and nothing recorded
+    // before in the current one used the image; else it is held in this tick too.
+    const u64 now = scheduler->CurrentTick();
+    const u64 last = t.remap_tick[index];
+    if (last != 0 && last != now && t.refresh_first && scheduler->IsFreeRecorded(last)) {
+        return false;
+    }
+    t.remap_tick[index] = now;
+    return true;
+}
+
+bool Image::SparseRemapsHeld() const noexcept {
+    return sparse_layers.tiles != nullptr && sparse_layers.tiles->aliased &&
+           sparse_layers.tiles->held_tick == scheduler->CurrentTick();
+}
+
+std::vector<VideoCommon::ImageRect> Image::HoldTileRemaps(
+    std::span<const VideoCommon::ImageRect> rects, const TileKey& key) {
+    SparseTileMemory& t = *sparse_layers.tiles;
+    const SparseLayerMemory& s = sparse_layers;
+    const u64 now = scheduler->CurrentTick();
+    t.refresh_first = t.refresh_tick != now;
+    t.refresh_tick = now;
+    // Tiles held in tick after tick while the GPU stays behind (the image is used in every
+    // tick, so the last tick it was held in is never finished at the next one's start) are not
+    // left waiting for ever: after RemapStallTicks the last hold's tick is waited for.
+    constexpr u32 RemapStallTicks = 4;
+    if (t.refresh_first && t.held_tick != 0 && t.remap_stalls >= RemapStallTicks) {
+        const u64 recorded = scheduler->RecordedTick(t.held_tick);
+        if (recorded < now) {
+            scheduler->Wait(recorded); // submitted already: no flush
+            t.remap_stalls = 0;
+        }
+    }
+    std::vector<VideoCommon::ImageRect> held;
+    for (const VideoCommon::ImageRect& rect : rects) {
+        const u32 layer = static_cast<u32>(rect.layer);
+        const u32 level = static_cast<u32>(rect.level);
+        if (layer >= t.layer_bound.size() || level >= t.tail_lod) {
+            continue;
+        }
+        const u32 x0 = rect.x / s.tile_width;
+        const u32 x1 = (std::min)(Common::DivCeil(rect.x + rect.width, s.tile_width),
+                                  t.level_x[level]);
+        const u32 y0 = rect.y / s.tile_height;
+        const u32 y1 = (std::min)(Common::DivCeil(rect.y + rect.height, s.tile_height),
+                                  t.level_y[level]);
+        for (u32 y = y0; y < y1; ++y) {
+            const size_t row = size_t{layer} * t.layer_tiles + t.level_base[level] +
+                               size_t{y} * t.level_x[level];
+            for (u32 x = x0; x < x1; ++x) {
+                const u32 cell = t.slot[row + x];
+                if (cell == 0) {
+                    continue;
+                }
+                const u32 slot = (cell & SparseTileMemory::SlotMask) - 1;
+                const u64 wanted = key(layer, level, x, y);
+                if (t.slot_key[slot] == wanted && (wanted != 0 || t.slot_refs[slot] == 1)) {
+                    continue;
+                }
+                if (!HoldRemap(row + x)) {
+                    continue;
+                }
+                held.push_back({
+                    .level = static_cast<s32>(level),
+                    .layer = static_cast<s32>(layer),
+                    .x = x * s.tile_width,
+                    .y = y * s.tile_height,
+                    .width = s.tile_width,
+                    .height = s.tile_height,
+                });
+            }
+        }
+    }
+    if (!held.empty()) {
+        t.remap_stalls += t.refresh_first ? 1 : 0;
+        t.held_tick = now;
+    } else {
+        t.remap_stalls = 0;
+    }
+    return held;
+}
+
+bool Image::SparseAliased() const noexcept {
+    return sparse_layers.tiles != nullptr && sparse_layers.tiles->aliased;
+}
+
+std::pair<u64, bool> Image::SparseTileSlotKey(u32 layer, u32 level, u32 x, u32 y) const noexcept {
+    const SparseTileMemory& t = *sparse_layers.tiles;
+    if (layer >= t.layer_bound.size() || level >= t.tail_lod || x >= t.level_x[level] ||
+        y >= t.level_y[level]) {
+        return {0, false};
+    }
+    const u32 cell = t.slot[size_t{layer} * t.layer_tiles + t.level_base[level] +
+                            size_t{y} * t.level_x[level] + x];
+    if (cell == 0) {
+        return {0, false};
+    }
+    const u32 slot = (cell & SparseTileMemory::SlotMask) - 1;
+    return {slot < t.slot_key.size() ? t.slot_key[slot] : 0, true};
+}
+
+u64 Image::SparseAliasSavedBytes() const noexcept {
+    const SparseTileMemory& t = *sparse_layers.tiles;
+    return (t.bound_tiles - t.used_slots) * sparse_layers.requirements.alignment;
+}
+
+std::vector<std::array<u32, 4>> Image::SparseSharedPairs(size_t max) const {
+    // Tiles of host level 0 that are on one slot with a tile of another layer.
+    std::vector<std::array<u32, 4>> pairs;
+    const SparseTileMemory& t = *sparse_layers.tiles;
+    if (!t.aliased || t.tail_lod == 0) {
+        return pairs;
+    }
+    const u32 layers = static_cast<u32>(t.layer_bound.size());
+    const size_t level_tiles = size_t{t.level_x[0]} * t.level_y[0];
+    std::unordered_map<u32, u32> first_layer; // slot -> the first layer seen on it
+    // (Spread over the level: every 37th tile.)
+    for (size_t tile = 0; tile < level_tiles && pairs.size() < max; tile += 37) {
+        first_layer.clear();
+        for (u32 layer = 0; layer < layers && pairs.size() < max; ++layer) {
+            const u32 cell = t.slot[size_t{layer} * t.layer_tiles + t.level_base[0] + tile];
+            if (cell == 0 || (cell & SparseTileMemory::Unmapped) != 0) {
+                continue;
+            }
+            const u32 slot = (cell & SparseTileMemory::SlotMask) - 1;
+            if (slot >= t.slot_refs.size() || t.slot_refs[slot] < 2) {
+                continue;
+            }
+            const auto [it, is_new] = first_layer.try_emplace(slot, layer);
+            if (!is_new) {
+                pairs.push_back({it->second, layer, static_cast<u32>(tile % t.level_x[0]),
+                                 static_cast<u32>(tile / t.level_x[0])});
+                break;
+            }
+        }
+    }
+    return pairs;
+}
+
+std::pair<u64, u64> Image::SparseTileCounts() const noexcept {
+    return {sparse_layers.tiles->bound_tiles, sparse_layers.tiles->used_slots};
+}
+
+bool Image::BindTilesAliased(std::span<const VideoCommon::ImageRect> rects, const TileKey& key,
+                             u64* new_bytes, std::vector<VideoCommon::ImageRect>* left) {
+    SettleTileSlots();
+    SparseTileMemory& t = *sparse_layers.tiles;
+    SparseLayerMemory& s = sparse_layers;
+    const u64 tile = s.requirements.alignment;
+    std::vector<VkSparseImageMemoryBind> image_binds;
+    std::vector<VkSparseMemoryBind> opaque_binds;
+    bool complete = true;
+    bool no_slots = false; // the allocator has no memory for a new slot
+    u32 last_slot = 0; // of the last bind pushed, for runs
+    const auto bind_tail = [&](u32 layer) {
+        if (s.layer_memory[layer] != VK_NULL_HANDLE) {
+            return true;
+        }
+        const VkMemoryRequirements requirements{
+            .size = Common::AlignUp(s.sparse.imageMipTailSize, tile),
+            .alignment = tile,
+            .memoryTypeBits = s.requirements.memoryTypeBits,
+        };
+        VkSparseMemoryBind bind{
+            .resourceOffset = s.sparse.imageMipTailOffset + layer * s.sparse.imageMipTailStride,
+            .size = s.sparse.imageMipTailSize,
+            .memory = VK_NULL_HANDLE,
+            .memoryOffset = 0,
+            .flags = 0,
+        };
+        const VmaAllocation allocation =
+            s.allocator->AllocateSparseMemory(requirements, bind.memory, bind.memoryOffset);
+        if (allocation == VK_NULL_HANDLE) {
+            return false;
+        }
+        s.layer_memory[layer] = allocation;
+        s.bound_bytes += requirements.size;
+        opaque_binds.push_back(bind);
+        return true;
+    };
+    for (const VideoCommon::ImageRect& rect : rects) {
+        const u32 layer = static_cast<u32>(rect.layer);
+        const u32 level = static_cast<u32>(rect.level);
+        if (layer >= t.layer_bound.size() || level >= s.levels) {
+            continue;
+        }
+        // Out of memory does not end the pass: the uploads that follow go to every tile under
+        // `rects`, so each tile has to end on the slot of what it shows now, or without one. A
+        // tile left on the slot of other memory would get this upload into texels other tiles
+        // show.
+        if (!bind_tail(layer)) {
+            complete = false; // (the layer's tail reads zero; its tiles are still seen to)
+        }
+        if (level >= t.tail_lod) {
+            continue; // in the tail (a layer's own, never shared)
+        }
+        const u32 level_width = (std::max)(s.width >> level, 1U);
+        const u32 level_height = (std::max)(s.height >> level, 1U);
+        const u32 x0 = rect.x / s.tile_width;
+        const u32 x1 = (std::min)(Common::DivCeil(rect.x + rect.width, s.tile_width),
+                                  t.level_x[level]);
+        const u32 y0 = rect.y / s.tile_height;
+        const u32 y1 = (std::min)(Common::DivCeil(rect.y + rect.height, s.tile_height),
+                                  t.level_y[level]);
+        for (u32 y = y0; y < y1; ++y) {
+            u32* const row = t.slot.data() + size_t{layer} * t.layer_tiles + t.level_base[level] +
+                             size_t{y} * t.level_x[level];
+            for (u32 x = x0; x < x1; ++x) {
+                const u64 wanted = key(layer, level, x, y);
+                if (row[x] != 0) {
+                    if ((row[x] & SparseTileMemory::Unmapped) != 0) {
+                        t.unmapped_new -= (row[x] & SparseTileMemory::UnmappedNew) != 0 ? 1 : 0;
+                        row[x] &= SparseTileMemory::SlotMask; // mapped again, uploaded next
+                        --t.unmapped_tiles;
+                    }
+                    const u32 held = row[x] - 1;
+                    const size_t index = static_cast<size_t>(row - t.slot.data()) + x;
+                    if (t.slot_key[held] == wanted && (wanted != 0 || t.slot_refs[held] == 1)) {
+                        if (!t.remap_tick.empty()) {
+                            t.remap_tick[index] = 0;
+                        }
+                        continue; // the same memory as before
+                    }
+                    if (HoldRemap(index)) {
+                        if (left != nullptr) {
+                            left->push_back({
+                                .level = static_cast<s32>(level),
+                                .layer = static_cast<s32>(layer),
+                                .x = x * s.tile_width,
+                                .y = y * s.tile_height,
+                                .width = 1,
+                                .height = 1,
+                            });
+                        }
+                        continue; // (HoldTileRemaps: it stays where it is for now)
+                    }
+                    t.remap_tick[index] = 0;
+                }
+                if (left != nullptr && (wanted == 0 || !t.by_key.contains(wanted))) {
+                    left->push_back({
+                        .level = static_cast<s32>(level),
+                        .layer = static_cast<s32>(layer),
+                        .x = x * s.tile_width,
+                        .y = y * s.tile_height,
+                        .width = 1,
+                        .height = 1,
+                    });
+                    continue; // (no slot with texels to take)
+                }
+                // The slot for what the tile shows now: its key's, or a new one. Taken before
+                // a slot the tile held for other memory is left.
+                u32 slot = 0;
+                bool have = true;
+                bool fresh = false;
+                const auto shared = wanted != 0 ? t.by_key.find(wanted) : t.by_key.end();
+                if (shared != t.by_key.end()) {
+                    slot = shared->second;
+                } else if (no_slots) {
+                    have = false; // (not asked again once the allocator has refused)
+                } else {
+                    const auto [first, count] = TakeTileSlots(1);
+                    have = count != 0;
+                    fresh = have;
+                    slot = first;
+                    no_slots = !have;
+                }
+                if (row[x] != 0) {
+                    // The game shows other memory here now: the tile leaves its slot. Without a
+                    // new one (out of memory) it is unbound outright: left on the old slot, the
+                    // upload that follows would write this tile's texels into memory other
+                    // tiles show, and the slot could be freed while still mapped here.
+                    s.bound_bytes -= ReleaseTileSlot(row[x] - 1) * tile;
+                    row[x] = 0;
+                    --t.layer_bound[layer];
+                    if (!have) {
+                        image_binds.push_back(VkSparseImageMemoryBind{
+                            .subresource{
+                                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                .mipLevel = level,
+                                .arrayLayer = layer,
+                            },
+                            .offset{static_cast<s32>(x * s.tile_width),
+                                    static_cast<s32>(y * s.tile_height), 0},
+                            .extent{(std::min)(s.tile_width, level_width - x * s.tile_width),
+                                    (std::min)(s.tile_height, level_height - y * s.tile_height),
+                                    1},
+                            .memory = VK_NULL_HANDLE,
+                            .memoryOffset = 0,
+                            .flags = 0,
+                        });
+                        last_slot = ~0U - 1; // (no run goes on from an unbind)
+                    }
+                }
+                if (!have) {
+                    complete = false;
+                    continue; // (no slot for this tile; the next may have its key's)
+                }
+                if (!fresh) {
+                    ++t.slot_refs[slot];
+                } else {
+                    const size_t slots = t.slabs.list.size() * SparseTileMemory::SlabTiles;
+                    if (t.slot_refs.size() < slots) {
+                        t.slot_refs.resize(slots, 0);
+                        t.slot_key.resize(slots, 0);
+                    }
+                    t.slot_refs[slot] = 1;
+                    t.slot_key[slot] = wanted;
+                    if (wanted != 0) {
+                        t.by_key.emplace(wanted, slot);
+                    }
+                    ++t.used_slots;
+                    s.bound_bytes += tile;
+                    if (new_bytes != nullptr) {
+                        *new_bytes += tile;
+                    }
+                }
+                row[x] = slot + 1;
+                ++t.bound_tiles;
+                ++t.layer_bound[layer];
+                const SparseTileMemory::Slab& slab =
+                    t.slabs.list[slot / SparseTileMemory::SlabTiles];
+                // A run: the tile to the right of the last bind's, on the next slot of its slab.
+                if (!image_binds.empty() && slot == last_slot + 1 &&
+                    slot % SparseTileMemory::SlabTiles != 0) {
+                    VkSparseImageMemoryBind& last = image_binds.back();
+                    if (last.subresource.mipLevel == level &&
+                        last.subresource.arrayLayer == layer &&
+                        last.offset.y == static_cast<s32>(y * s.tile_height) &&
+                        last.offset.x + static_cast<s32>(last.extent.width) ==
+                            static_cast<s32>(x * s.tile_width)) {
+                        last.extent.width = (std::min)(last.extent.width + s.tile_width,
+                                                       level_width - last.offset.x);
+                        last_slot = slot;
+                        continue;
+                    }
+                }
+                image_binds.push_back(VkSparseImageMemoryBind{
+                    .subresource{
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel = level,
+                        .arrayLayer = layer,
+                    },
+                    .offset{static_cast<s32>(x * s.tile_width),
+                            static_cast<s32>(y * s.tile_height), 0},
+                    .extent{(std::min)(s.tile_width, level_width - x * s.tile_width),
+                            (std::min)(s.tile_height, level_height - y * s.tile_height), 1},
+                    .memory = slab.memory,
+                    .memoryOffset = slab.offset + u64{slot % SparseTileMemory::SlabTiles} * tile,
+                    .flags = 0,
+                });
+                last_slot = slot;
+            }
+        }
+    }
+    if (!complete) {
+        VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::SparseOom, [&] {
+            return fmt::format("sparse image {:#x}: tiles not backed (out of device memory)",
+                               gpu_addr);
+        });
+    }
+    RecordSparseBinds(std::move(image_binds), std::move(opaque_binds));
+    return complete;
+}
+
+bool Image::SettleTileSlots() {
+    if (!sparse_layers.tiles) {
+        return false;
+    }
+    constexpr u32 SlabTiles = SparseTileMemory::SlabTiles;
+    SparseTileMemory& t = *sparse_layers.tiles;
+    if (t.freed.empty() || Common::HostFault::GpuUnfinished()) {
+        return !t.freed.empty();
+    }
+    std::erase_if(t.freed, [&](const SparseTileMemory::Freed& freed) {
+        if (!scheduler->IsFreeRecorded(freed.tick)) {
+            return false;
+        }
+        SparseTileMemory::Slab& slab = t.slabs.list[freed.first / SlabTiles];
+        for (u32 index = freed.first % SlabTiles; index < freed.first % SlabTiles + freed.count;
+             ++index) {
+            slab.used[index / 64] &= ~(u64{1} << (index % 64));
+        }
+        slab.used_count -= freed.count;
+        if (slab.used_count == 0) {
+            // (Its unbind has run and the GPU is done with it: freed at the next frame tick.)
+            runtime->RetireSparseMemory(freed.tick, slab.allocation);
+            slab = {};
+        }
+        return true;
+    });
+    return !t.freed.empty();
+}
+
+void Image::RecordSparseBinds(std::vector<VkSparseImageMemoryBind> image_binds,
+                              std::vector<VkSparseMemoryBind> opaque_binds) {
+    if (image_binds.empty() && opaque_binds.empty()) {
+        return;
+    }
+    ++runtime->sparse_bind_stats.bind_calls;
+    Common::MemCensus::Add(Common::MemCensus::Gauge::SparseBinds, 1);
+    // In command order on the submit thread: after the command buffers submitted so far, before
+    // the one being recorded (whose uploads fill the tiles) is submitted. The queue keeps that
+    // order, so nothing waits for a fence.
+    scheduler->RecordNoAccess([queue = runtime->device.GetGraphicsQueue(), sched = scheduler,
+                               image = *original_image, address = gpu_addr,
+                               image_binds = std::move(image_binds),
+                               opaque_binds = std::move(opaque_binds)](vk::CommandBuffer) {
+        const VkSparseImageMemoryBindInfo image_bind_info{
+            .image = image,
+            .bindCount = static_cast<u32>(image_binds.size()),
+            .pBinds = image_binds.data(),
+        };
+        const VkSparseImageOpaqueMemoryBindInfo opaque_bind_info{
+            .image = image,
+            .bindCount = static_cast<u32>(opaque_binds.size()),
+            .pBinds = opaque_binds.data(),
+        };
+        const VkBindSparseInfo bind_info{
+            .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            .pNext = nullptr,
+            .waitSemaphoreCount = 0,
+            .pWaitSemaphores = nullptr,
+            .bufferBindCount = 0,
+            .pBufferBinds = nullptr,
+            .imageOpaqueBindCount = opaque_binds.empty() ? 0U : 1U,
+            .pImageOpaqueBinds = opaque_binds.empty() ? nullptr : &opaque_bind_info,
+            .imageBindCount = image_binds.empty() ? 0U : 1U,
+            .pImageBinds = image_binds.empty() ? nullptr : &image_bind_info,
+            .signalSemaphoreCount = 0,
+            .pSignalSemaphores = nullptr,
+        };
+        namespace MC = Common::MemCensus;
+        const u64 ops = image_binds.size() + opaque_binds.size();
+        const auto start = std::chrono::steady_clock::now();
+        VkResult result;
+        {
+            std::scoped_lock lock{sched->submit_mutex};
+            result = queue.BindSparse(bind_info);
+        }
+        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count());
+        // (This thread is the only writer of the two maxima.)
+        MC::Add(MC::Gauge::SparseBindOps, ops);
+        MC::Add(MC::Gauge::SparseBindNs, ns);
+        if (ops > MC::Get(MC::Gauge::SparseBindMaxOps)) {
+            MC::Set(MC::Gauge::SparseBindMaxOps, ops);
+        }
+        if (ns > MC::Get(MC::Gauge::SparseBindMaxNs)) {
+            MC::Set(MC::Gauge::SparseBindMaxNs, ns);
+        }
+        if (result != VK_SUCCESS) {
+            // The tile state already counts on these binds: no way back, the session ends.
+            LOG_ERROR(Render_Vulkan, "Sparse image {:#x}: binding {} tile runs failed ({})",
+                      address, ops, static_cast<int>(result));
+            using Kind = Common::HostFault::Kind;
+            const Kind kind = result == VK_ERROR_DEVICE_LOST ? Kind::DeviceLost
+                              : result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                                      result == VK_ERROR_OUT_OF_HOST_MEMORY
+                                    ? Kind::OutOfMemory
+                                    : Kind::DriverError;
+            Common::HostFault::Report(
+                kind, fmt::format("vkQueueBindSparse: {}", vk::Exception(result).what()));
+        }
+    });
+}
+
+bool Image::BindTiles(std::span<const VideoCommon::ImageRect> rects) {
+    SettleTileSlots();
+    SparseTileMemory& t = *sparse_layers.tiles;
+    SparseLayerMemory& s = sparse_layers;
+    const u64 tile = s.requirements.alignment;
+    std::vector<VkSparseImageMemoryBind> image_binds;
+    std::vector<VkSparseMemoryBind> opaque_binds;
+    bool complete = true;
+    const auto slot_memory = [&](u32 slot, VkDeviceMemory& memory, VkDeviceSize& offset) {
+        const SparseTileMemory::Slab& slab = t.slabs.list[slot / SparseTileMemory::SlabTiles];
+        memory = slab.memory;
+        offset = slab.offset + u64{slot % SparseTileMemory::SlabTiles} * tile;
+    };
+    const auto out_of_memory = [&] {
+        complete = false;
+        VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::SparseOom, [&] {
+            return fmt::format("sparse image {:#x}: tiles not backed (out of device memory)",
+                               gpu_addr);
+        });
+        // (The caller decides: TextureCache::NoteTileOutOfMemory collects, tries again, and
+        // ends the session cleanly when that does not help.)
+    };
+    // A layer's mip tail gets memory (an allocation of its own) with the layer's first tile.
+    const auto bind_tail = [&](u32 layer) {
+        if (s.layer_memory[layer] != VK_NULL_HANDLE) {
+            return true;
+        }
+        const VkMemoryRequirements requirements{
+            .size = Common::AlignUp(s.sparse.imageMipTailSize, tile),
+            .alignment = tile,
+            .memoryTypeBits = s.requirements.memoryTypeBits,
+        };
+        VkSparseMemoryBind bind{
+            .resourceOffset = s.sparse.imageMipTailOffset + layer * s.sparse.imageMipTailStride,
+            .size = s.sparse.imageMipTailSize,
+            .memory = VK_NULL_HANDLE,
+            .memoryOffset = 0,
+            .flags = 0,
+        };
+        const VmaAllocation allocation =
+            s.allocator->AllocateSparseMemory(requirements, bind.memory, bind.memoryOffset);
+        if (allocation == VK_NULL_HANDLE) {
+            return false;
+        }
+        s.layer_memory[layer] = allocation;
+        s.bound_bytes += requirements.size;
+        opaque_binds.push_back(bind);
+        return true;
+    };
+    for (const VideoCommon::ImageRect& rect : rects) {
+        const u32 layer = static_cast<u32>(rect.layer);
+        const u32 level = static_cast<u32>(rect.level);
+        if (!complete || layer >= t.layer_bound.size() || level >= s.levels) {
+            continue;
+        }
+        if (!bind_tail(layer)) {
+            out_of_memory();
+            break;
+        }
+        if (level >= t.tail_lod) {
+            continue; // in the tail
+        }
+        const u32 level_width = (std::max)(s.width >> level, 1U);
+        const u32 level_height = (std::max)(s.height >> level, 1U);
+        const u32 x0 = rect.x / s.tile_width;
+        const u32 x1 = (std::min)(Common::DivCeil(rect.x + rect.width, s.tile_width),
+                                  t.level_x[level]);
+        const u32 y0 = rect.y / s.tile_height;
+        const u32 y1 = (std::min)(Common::DivCeil(rect.y + rect.height, s.tile_height),
+                                  t.level_y[level]);
+        for (u32 y = y0; y < y1 && complete; ++y) {
+            u32* const row = t.slot.data() + size_t{layer} * t.layer_tiles + t.level_base[level] +
+                             size_t{y} * t.level_x[level];
+            for (u32 x = x0; x < x1;) {
+                if (row[x] != 0) {
+                    if ((row[x] & SparseTileMemory::Unmapped) != 0) {
+                        t.unmapped_new -= (row[x] & SparseTileMemory::UnmappedNew) != 0 ? 1 : 0;
+                        row[x] &= SparseTileMemory::SlotMask; // mapped again, uploaded next
+                        --t.unmapped_tiles;
+                    }
+                    const size_t index = static_cast<size_t>(row - t.slot.data()) + x;
+                    if (!t.aliased || t.remap_tick.empty() || t.remap_tick[index] == 0) {
+                        ++x;
+                        continue;
+                    }
+                    // A tile that waits for the slot of other memory (HoldTileRemaps) is still
+                    // on its old slot, whose texels other tiles show. What this bind is for
+                    // (a GPU copy into the layer, a whole-layer upload) must not reach them:
+                    // the tile gets a slot of its own now, or none.
+                    t.remap_tick[index] = 0;
+                    const auto [own, got] = TakeTileSlots(1);
+                    s.bound_bytes -= ReleaseTileSlot(row[x] - 1) * tile;
+                    row[x] = 0;
+                    --t.layer_bound[layer];
+                    VkSparseImageMemoryBind move{
+                        .subresource{
+                            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                            .mipLevel = level,
+                            .arrayLayer = layer,
+                        },
+                        .offset{static_cast<s32>(x * s.tile_width),
+                                static_cast<s32>(y * s.tile_height), 0},
+                        .extent{(std::min)(s.tile_width, level_width - x * s.tile_width),
+                                (std::min)(s.tile_height, level_height - y * s.tile_height), 1},
+                        .memory = VK_NULL_HANDLE,
+                        .memoryOffset = 0,
+                        .flags = 0,
+                    };
+                    if (got != 0) {
+                        const size_t slots = t.slabs.list.size() * SparseTileMemory::SlabTiles;
+                        if (t.slot_refs.size() < slots) {
+                            t.slot_refs.resize(slots, 0);
+                            t.slot_key.resize(slots, 0);
+                        }
+                        t.slot_refs[own] = 1;
+                        t.slot_key[own] = 0;
+                        slot_memory(own, move.memory, move.memoryOffset);
+                        row[x] = own + 1;
+                        ++t.bound_tiles;
+                        ++t.used_slots;
+                        ++t.layer_bound[layer];
+                        s.bound_bytes += tile;
+                    } else {
+                        out_of_memory();
+                    }
+                    image_binds.push_back(move);
+                    ++x;
+                    continue;
+                }
+                u32 end = x + 1;
+                while (end < x1 && row[end] == 0) {
+                    ++end;
+                }
+                const auto [first, count] = TakeTileSlots(end - x);
+                if (count == 0) {
+                    out_of_memory();
+                    break;
+                }
+                VkSparseImageMemoryBind bind{
+                    .subresource{
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel = level,
+                        .arrayLayer = layer,
+                    },
+                    .offset{static_cast<s32>(x * s.tile_width),
+                            static_cast<s32>(y * s.tile_height), 0},
+                    .extent{(std::min)(count * s.tile_width, level_width - x * s.tile_width),
+                            (std::min)(s.tile_height, level_height - y * s.tile_height), 1},
+                    .memory = VK_NULL_HANDLE,
+                    .memoryOffset = 0,
+                    .flags = 0,
+                };
+                slot_memory(first, bind.memory, bind.memoryOffset);
+                image_binds.push_back(bind);
+                for (u32 index = 0; index < count; ++index) {
+                    row[x + index] = first + index + 1;
+                }
+                if (t.aliased) {
+                    // On an image whose tiles share memory (this is the whole-layer bind for a
+                    // GPU write, BindLayerTiles): slots of their own, counted like the others.
+                    // Tiles that are on a shared slot already stay there, so the write shows
+                    // through every tile on it, as it does in the game's memory.
+                    const size_t slots = t.slabs.list.size() * SparseTileMemory::SlabTiles;
+                    if (t.slot_refs.size() < slots) {
+                        t.slot_refs.resize(slots, 0);
+                        t.slot_key.resize(slots, 0);
+                    }
+                    for (u32 index = 0; index < count; ++index) {
+                        t.slot_refs[first + index] = 1;
+                        t.slot_key[first + index] = 0;
+                    }
+                }
+                t.bound_tiles += count;
+                t.used_slots += count;
+                s.bound_bytes += count * tile;
+                t.layer_bound[layer] += count;
+                x += count;
+            }
+        }
+    }
+    RecordSparseBinds(std::move(image_binds), std::move(opaque_binds));
+    return complete;
+}
+
+std::vector<u32> Image::BindLayerTiles(std::span<const u32> layers) {
+    const SparseTileMemory& t = *sparse_layers.tiles;
+    const SparseLayerMemory& s = sparse_layers;
+    std::vector<VideoCommon::ImageRect> rects;
+    for (const u32 layer : layers) {
+        for (u32 level = 0; level < t.tail_lod; ++level) {
+            rects.push_back({
+                .level = static_cast<s32>(level),
+                .layer = static_cast<s32>(layer),
+                .x = 0,
+                .y = 0,
+                .width = (std::max)(s.width >> level, 1U),
+                .height = (std::max)(s.height >> level, 1U),
+            });
+        }
+    }
+    BindTiles(rects);
+    std::vector<u32> bound;
+    for (const u32 layer : layers) {
+        if (SparseLayerWhole(layer)) {
+            bound.push_back(layer);
+        }
+    }
+    return bound;
+}
+
+void Image::MarkTilesUnmapped(std::span<const VideoCommon::ImageRect> rects) {
+    SparseTileMemory& t = *sparse_layers.tiles;
+    const SparseLayerMemory& s = sparse_layers;
+    // Into the older batch while it is empty or of this tick, else into the newer one.
+    const u64 tick = scheduler->CurrentTick();
+    const bool newer = t.unmapped_tiles != t.unmapped_new && tick != t.unmapped_tick;
+    const u32 flags =
+        SparseTileMemory::Unmapped | (newer ? SparseTileMemory::UnmappedNew : u32{0});
+    for (const VideoCommon::ImageRect& rect : rects) {
+        const u32 layer = static_cast<u32>(rect.layer);
+        const u32 level = static_cast<u32>(rect.level);
+        if (layer >= t.layer_bound.size() || level >= t.tail_lod) {
+            continue;
+        }
+        // The tiles wholly inside the rectangle (one that reaches the level's edge ends there).
+        const u32 level_width = (std::max)(s.width >> level, 1U);
+        const u32 level_height = (std::max)(s.height >> level, 1U);
+        const u32 x0 = Common::DivCeil(rect.x, s.tile_width);
+        const u32 x1 = rect.x + rect.width >= level_width ? t.level_x[level]
+                                                          : (rect.x + rect.width) / s.tile_width;
+        const u32 y0 = Common::DivCeil(rect.y, s.tile_height);
+        const u32 y1 = rect.y + rect.height >= level_height
+                           ? t.level_y[level]
+                           : (rect.y + rect.height) / s.tile_height;
+        for (u32 y = y0; y < y1; ++y) {
+            u32* const row = t.slot.data() + size_t{layer} * t.layer_tiles + t.level_base[level] +
+                             size_t{y} * t.level_x[level];
+            for (u32 x = x0; x < x1; ++x) {
+                if (row[x] != 0 && (row[x] & SparseTileMemory::Unmapped) == 0) {
+                    row[x] |= flags;
+                    ++t.unmapped_tiles;
+                    t.unmapped_new += newer ? 1 : 0;
+                    (newer ? t.unmapped_new_tick : t.unmapped_tick) = tick;
+                }
+            }
+        }
+    }
+}
+
+u64 Image::UnbindUnmappedTiles() {
+    SparseTileMemory& t = *sparse_layers.tiles;
+    SparseLayerMemory& s = sparse_layers;
+    // The unbind is issued before the command buffer being recorded, and nothing orders it
+    // after work of earlier submissions still on the GPU: draws recorded before the game
+    // unmapped a tile must not lose it, nor see what a later bind puts into its heap slot.
+    SettleTileSlots();
+    const auto promote = [&t] {
+        // The newer batch becomes the older one.
+        for (u32& slot : t.slot) {
+            slot &= ~SparseTileMemory::UnmappedNew;
+        }
+        t.unmapped_tick = t.unmapped_new_tick;
+        t.unmapped_new = 0;
+    };
+    if (t.unmapped_tiles != 0 && t.unmapped_tiles == t.unmapped_new) {
+        promote(); // (the older batch was mapped again)
+    }
+    // (IsFreeRecorded: a mark may come inside a record window, whose work a later tick submits.)
+    if (t.unmapped_tiles == t.unmapped_new || !scheduler->IsFreeRecorded(t.unmapped_tick) ||
+        Common::HostFault::GpuUnfinished()) {
+        return 0;
+    }
+    constexpr u32 OldMask = SparseTileMemory::Unmapped | SparseTileMemory::UnmappedNew;
+    std::vector<VkSparseImageMemoryBind> image_binds;
+    std::vector<VkSparseMemoryBind> opaque_binds;
+    const u64 tile = s.requirements.alignment;
+    const u64 bound_before = s.bound_bytes;
+    const u32 layers = static_cast<u32>(t.layer_bound.size());
+    for (u32 layer = 0; layer < layers; ++layer) {
+        for (u32 level = 0; level < t.tail_lod && t.layer_bound[layer] != 0; ++level) {
+            const u32 level_width = (std::max)(s.width >> level, 1U);
+            const u32 level_height = (std::max)(s.height >> level, 1U);
+            for (u32 y = 0; y < t.level_y[level]; ++y) {
+                u32* const row = t.slot.data() + size_t{layer} * t.layer_tiles +
+                                 t.level_base[level] + size_t{y} * t.level_x[level];
+                for (u32 x = 0; x < t.level_x[level];) {
+                    if ((row[x] & OldMask) != SparseTileMemory::Unmapped) {
+                        ++x;
+                        continue;
+                    }
+                    u32 end = x;
+                    u32 freed_slots = 0;
+                    while (end < t.level_x[level] &&
+                           (row[end] & OldMask) == SparseTileMemory::Unmapped) {
+                        freed_slots += ReleaseTileSlot((row[end] & SparseTileMemory::SlotMask) - 1);
+                        row[end] = 0;
+                        if (!t.remap_tick.empty()) {
+                            t.remap_tick[static_cast<size_t>(row - t.slot.data()) + end] = 0;
+                        }
+                        ++end;
+                    }
+                    const u32 count = end - x;
+                    image_binds.push_back(VkSparseImageMemoryBind{
+                        .subresource{
+                            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                            .mipLevel = level,
+                            .arrayLayer = layer,
+                        },
+                        .offset{static_cast<s32>(x * s.tile_width),
+                                static_cast<s32>(y * s.tile_height), 0},
+                        .extent{(std::min)(count * s.tile_width, level_width - x * s.tile_width),
+                                (std::min)(s.tile_height, level_height - y * s.tile_height), 1},
+                        .memory = VK_NULL_HANDLE,
+                        .memoryOffset = 0,
+                        .flags = 0,
+                    });
+                    s.bound_bytes -= freed_slots * tile; // (a shared slot stays with the others)
+                    t.layer_bound[layer] -= count;
+                    x = end;
+                }
+            }
+        }
+        // (The layer's mip tail stays, 16 KiB or so: a layer may be mapped in its tail alone,
+        // which no tile says.)
+    }
+    t.unmapped_tiles = t.unmapped_new;
+    if (t.unmapped_new != 0) {
+        promote();
+    }
+    RecordSparseBinds(std::move(image_binds), std::move(opaque_binds));
+    return bound_before - s.bound_bytes;
+}
+
+u64 Image::MissingTiles(std::span<const VideoCommon::ImageRect> rects) const {
+    const SparseTileMemory& t = *sparse_layers.tiles;
+    const SparseLayerMemory& s = sparse_layers;
+    u64 missing = 0;
+    for (const VideoCommon::ImageRect& rect : rects) {
+        const u32 layer = static_cast<u32>(rect.layer);
+        const u32 level = static_cast<u32>(rect.level);
+        if (layer >= t.layer_bound.size() || level >= s.levels) {
+            continue;
+        }
+        if (level >= t.tail_lod) {
+            missing += s.layer_memory[layer] == VK_NULL_HANDLE ? 1 : 0;
+            continue;
+        }
+        const u32 x1 = (std::min)(Common::DivCeil(rect.x + rect.width, s.tile_width),
+                                  t.level_x[level]);
+        const u32 y1 = (std::min)(Common::DivCeil(rect.y + rect.height, s.tile_height),
+                                  t.level_y[level]);
+        for (u32 y = rect.y / s.tile_height; y < y1; ++y) {
+            const u32* const row = t.slot.data() + size_t{layer} * t.layer_tiles +
+                                   t.level_base[level] + size_t{y} * t.level_x[level];
+            for (u32 x = rect.x / s.tile_width; x < x1; ++x) {
+                missing += row[x] == 0 ? 1 : 0;
+            }
+        }
+    }
+    return missing;
 }
 
 std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
@@ -2822,6 +4033,9 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
     std::vector<u32> bound;
     if (s.layer_memory.empty()) {
         return bound;
+    }
+    if (s.tiles != nullptr) {
+        return BindLayerTiles(layers);
     }
     const Device& device = runtime->device;
     const u64 tile = s.requirements.alignment;
@@ -2994,6 +4208,8 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
     }
     TextureCacheRuntime::SparseBindStats& stats = runtime->sparse_bind_stats;
     ++stats.bind_calls;
+    Common::MemCensus::Add(Common::MemCensus::Gauge::SparseBinds, 1);
+    Common::MemCensus::NoteEvent(0, true);
     if (result != VK_SUCCESS) {
         LOG_ERROR(Render_Vulkan, "Sparse layered image {:#x}: binding failed ({})", gpu_addr,
                   static_cast<int>(result));
@@ -3409,6 +4625,11 @@ vk::ImageView ImageView::MakeView(VkFormat vk_format, VkImageAspectFlags aspect_
                                   std::optional<Shader::TextureType> texture_type) {
     VkImageViewType view_type = ImageViewType(type);
     VkImageSubresourceRange subresource_range = MakeSubresourceRange(aspect_mask, range);
+    // The levels on the host image, as the first view took them (HostRange: an image that keeps
+    // only its lower levels). A storage view of a trimmed image is then valid; a shader that
+    // fetches by texel coordinate reads the kept level.
+    subresource_range.baseMipLevel = dep_level;
+    subresource_range.levelCount = (std::min)(subresource_range.levelCount, dep_levels);
     const auto is_3d = [](VkImageViewType t) { return t == VK_IMAGE_VIEW_TYPE_3D; };
     if (texture_type && is_3d(ImageViewType(*texture_type)) != is_3d(view_type)) {
         // A 3D view of a 2D image (or the reverse) is invalid in Vulkan and aborts on Metal; keep

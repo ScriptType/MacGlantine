@@ -240,6 +240,8 @@ public:
     void PreSetMotion(const PadIdentifier& identifier, int motion);
     void ResetButtonState();
     void ResetAnalogState();
+    /// Lets go of every button, hat and axis of one pad (it is gone and cannot say so itself).
+    void ResetPadState(const PadIdentifier& identifier);
 
     bool GetButton(const PadIdentifier& identifier, int button) const;
     bool GetHatButton(const PadIdentifier& identifier, int button, u8 direction) const;

@@ -12,21 +12,27 @@
 #include "common/settings_input.h"
 #include "frontend_common/controller_hotkeys.h"
 #include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/hid_core.h"
 
 namespace FrontendCommon {
 
-ControllerHotkeys::ControllerHotkeys(Core::HID::EmulatedController* controller_, Handler handler_)
-    : controller{controller_}, handler{std::move(handler_)} {
+ControllerHotkeys::ControllerHotkeys(Core::HID::HIDCore& hid_, Handler handler_)
+    : hid{hid_}, handler{std::move(handler_)} {
     const Core::HID::ControllerUpdateCallback callback{
         .on_change = [this](Core::HID::ControllerTriggerType type) { Changed(type); },
         .is_npad_service = false,
     };
-    callback_key = controller->SetCallback(callback);
+    for (const auto id : {Core::HID::NpadIdType::Player1, Core::HID::NpadIdType::Handheld}) {
+        auto* controller = hid.GetEmulatedController(id);
+        callbacks.emplace_back(controller, controller->SetCallback(callback));
+    }
 }
 
 ControllerHotkeys::~ControllerHotkeys() {
     // DeleteCallback waits for a callback that is running.
-    controller->DeleteCallback(callback_key);
+    for (const auto& [controller, key] : callbacks) {
+        controller->DeleteCallback(key);
+    }
 }
 
 void ControllerHotkeys::Set(const std::vector<std::pair<std::string, std::string>>& hotkeys) {
@@ -109,32 +115,38 @@ void ControllerHotkeys::Changed(Core::HID::ControllerTriggerType type) {
     if (type != Core::HID::ControllerTriggerType::Button) {
         return;
     }
+    // Whichever of the two changed, the seat's own buttons count (the latch keeps a change of
+    // the other one from firing again).
+    const Core::HID::EmulatedController* controller = hid.GetPlayerOneSeat();
     if (controller->IsConfiguring()) {
         // The pads are taken: the state the game reads is neutral. The one hotkey that may
         // fire is matched on the buttons as they are.
         bool fire = false;
+        bool allowed = false;
         std::string name;
         {
             std::scoped_lock lock{mutex};
-            if (while_taken.empty() || !while_taken_allowed || !while_taken_allowed()) {
-                return;
-            }
+            allowed = !while_taken.empty() && while_taken_allowed && while_taken_allowed();
             u32 down = 0;
             const auto values = controller->GetButtonsValues();
             for (std::size_t i = 0; i < values.size(); ++i) {
                 down |= values[i].value ? 1U << i : 0U;
             }
+            // Every latch follows the buttons (one let go while taken re-arms), only the one
+            // hotkey fires.
             for (Entry& entry : entries) {
-                if (entry.name != while_taken || entry.buttons == 0) {
+                if (entry.buttons == 0) {
                     continue;
                 }
                 const bool held = (down & entry.buttons) == entry.buttons;
-                fire = held && !entry.active;
+                if (entry.name == while_taken) {
+                    fire = held && !entry.active;
+                    name = entry.name;
+                }
                 entry.active = held;
-                name = entry.name;
             }
         }
-        if (fire) {
+        if (fire && allowed) {
             handler(name, true);
         }
         return;
@@ -153,13 +165,12 @@ void ControllerHotkeys::Changed(Core::HID::ControllerTriggerType type) {
             const bool held = (npad & entry.npad.raw) == entry.npad.raw &&
                               (capture & entry.capture.raw) == entry.capture.raw &&
                               (home & entry.home.raw) == entry.home.raw;
+            // Latched: it fires once and again only after its buttons came up (other buttons
+            // pressed or let go meanwhile do not re-arm it).
             if (held && !entry.active) {
-                // The buttons have to come up (or another change arrive) before it fires again.
-                entry.active = true;
                 fired.push_back(entry.name);
-                continue;
             }
-            entry.active = false;
+            entry.active = held;
         }
     }
     for (const auto& name : fired) {

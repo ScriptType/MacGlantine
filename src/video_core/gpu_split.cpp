@@ -22,6 +22,7 @@
 #endif
 #include <cstdio>
 
+#include "common/nx2_host_fault.h"
 #include "common/nx2_direct_hook.h"
 #include "common/logging.h"
 #include "common/nx2_frame_timeline.h"
@@ -719,6 +720,20 @@ void GpuSplit::RunEntries(u64& read_position, u64 available) {
     }
 }
 
+void GpuSplit::RunEntriesGuarded(u64& read_position, u64 available) {
+    // A host graphics fault thrown by an entry that is no draw packet (the frame tick, say: a
+    // draw packet's is latched by its own catch) ends the session, not the process: reported,
+    // and the back goes on with the entries after it (RunEntries is past the entry before it
+    // runs). Out of line, so that the back loop and RunEntries keep their profiled control flow.
+    try {
+        RunEntries(read_position, available);
+    } catch (const std::exception& error) {
+        if (!Common::HostFault::ReportText(error.what())) {
+            throw;
+        }
+    }
+}
+
 void GpuSplit::PaySubmitDebt() {
     switch (system->GPU().PayCommandEpoch()) {
     case VideoCore::EpochPay::Paid:
@@ -910,7 +925,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         const bool timed = batch_end != 0;
         const u64 batch_start = timed ? NowNs() : 0;
         g_back_busy.store(true, std::memory_order_relaxed);
-        RunEntries(read_position, available);
+        RunEntriesGuarded(read_position, available);
         g_back_busy.store(false, std::memory_order_release);
         StoreConsumed(read_position);
         if (timed) {

@@ -37,7 +37,9 @@ struct OverlapResult {
 
 [[nodiscard]] u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept;
 
-[[nodiscard]] u64 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept;
+/// The unswizzled bytes of the levels from `first_level` on.
+[[nodiscard]] u64 CalculateUnswizzledSizeBytes(const ImageInfo& info,
+                                               s32 first_level = 0) noexcept;
 
 [[nodiscard]] u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;
 
@@ -73,9 +75,12 @@ struct OverlapResult {
 
 [[nodiscard]] bool IsValidEntry(const Tegra::MemoryManager& gpu_memory, const TICEntry& config);
 
+/// With `first_level` (block-linear images), only the levels from it on: `input` starts at that
+/// level of the first layer, and the copies count levels from it (a host image that keeps only
+/// those levels, ImageBase::host_level_offset).
 [[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
-    std::span<const u8> input, std::span<u8> output);
+    std::span<const u8> input, std::span<u8> output, s32 first_level = 0);
 
 /// Unswizzles only the blocks of a 2D block-linear image that overlap `dirty_ranges` (sorted,
 /// non-overlapping [begin, end) byte offsets from the image start) into `output`. Returns no copies
@@ -83,6 +88,46 @@ struct OverlapResult {
 [[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
     std::span<const std::pair<u64, u64>> dirty_ranges, std::vector<u8>& output);
+
+/// The block-linear layout of one level, as ImageRowRects and UnswizzleImageRows see it: the
+/// level's bytes start at `offset` in a layer and are bands of `band_bytes`, each `band_px`
+/// texels tall, made of blocks of `block_bytes` that are `block_px` texels wide, left to right.
+struct LevelBands {
+    u64 offset;
+    u64 band_bytes;
+    u32 block_bytes;
+    u32 band_px;
+    u32 block_px;
+};
+
+/// One LevelBands per guest level; empty when the layout is not one ImageRowRects handles.
+[[nodiscard]] std::vector<LevelBands> ImageRowBands(const ImageInfo& info);
+
+/// The guest bytes a host tile of an image is made of: [begin, end) offsets from the image
+/// start that cover the blocks the tile's rectangle touches. `tile` is the tile size in texels,
+/// `first_level` the guest level of host level 0, (x, y) the tile in host level `level`.
+struct TileSpans {
+    std::vector<LevelBands> bands;
+    Extent2D tile;
+    Extent3D size;
+    u64 layer_stride;
+    u32 first_level;
+
+    [[nodiscard]] bool Span(u32 layer, u32 level, u32 x, u32 y, u64& begin,
+                            u64& end) const noexcept;
+    /// The same band by band: for each band the tile lies in, the blocks of its columns only
+    /// (Span also covers what lies between them, which other tiles are made of).
+    void BandSpans(u32 layer, u32 level, u32 x, u32 y, std::vector<std::pair<u64, u64>>& out) const;
+};
+
+/// The texel rectangles UnswizzleImageRows would upload for `ranges` (sorted, non-overlapping
+/// [begin, end) byte offsets from the image start), without reading anything: one per run of
+/// consecutive blocks in a band, in guest levels. Empty when the layout is not one it handles.
+/// With `first_level`, levels below it are left out. With `inside`, only the blocks that lie
+/// wholly in a range count, not every block a range touches.
+[[nodiscard]] std::vector<ImageRect> ImageRowRects(const ImageInfo& info,
+                                                   std::span<const std::pair<u64, u64>> ranges,
+                                                   s32 first_level = 0, bool inside = false);
 
 /// Rewrites `copies` (from UnswizzleImage) to the layout ConvertImage produces, without converting.
 void ConvertedLayout(const ImageInfo& info, std::span<BufferImageCopy> copies);

@@ -184,6 +184,18 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
     };
     const bool is_lhs_compressed = lhs_block.width > 1 || lhs_block.height > 1;
     const bool is_rhs_compressed = rhs_block.width > 1 || rhs_block.height > 1;
+    // An image trimmed for the memory profile (its guest format on the host, without its top
+    // levels) holds guest level L at host level L - host_level_offset: the copies name host
+    // levels, and a level it does not hold is left out. (GPU-decoded ASTC is trimmed for another
+    // reason and keeps what it did.)
+    const auto profile_trim = [](const ImageBase& image) -> s32 {
+        return True(image.flags & ImageFlagBits::TrimmedLevels) &&
+                       False(image.flags & ImageFlagBits::AcceleratedUpload)
+                   ? static_cast<s32>(image.host_level_offset)
+                   : 0;
+    };
+    const s32 lhs_trim = profile_trim(lhs);
+    const s32 rhs_trim = profile_trim(rhs);
     const s32 lhs_mips = lhs.info.resources.levels;
     const s32 rhs_mips = rhs.info.resources.levels;
     const s32 num_mips = (std::min)(lhs_mips - base->level, rhs_mips);
@@ -220,13 +232,17 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
         const s32 lhs_layers = is_lhs_3d ? 1 : lhs.info.resources.layers - base->layer;
         const s32 rhs_layers = is_rhs_3d ? 1 : rhs.info.resources.layers;
         const s32 num_layers = (std::min)(lhs_layers, rhs_layers);
+        // (rhs is at its level mip_level, lhs at base->level + mip_level.)
+        if (mip_level < rhs_trim || base->level + mip_level < lhs_trim) {
+            continue;
+        }
         const SubresourceLayers lhs_subresource{
-            .base_level = mip_level,
+            .base_level = mip_level - rhs_trim,
             .base_layer = 0,
             .num_layers = num_layers,
         };
         const SubresourceLayers rhs_subresource{
-            .base_level = base->level + mip_level,
+            .base_level = base->level + mip_level - lhs_trim,
             .base_layer = is_rhs_3d ? 0 : base->layer,
             .num_layers = num_layers,
         };

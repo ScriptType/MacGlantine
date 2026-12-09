@@ -192,6 +192,13 @@ on in **Settings > Graphics > Display > HDR**, in Quick Settings (⌘J) or with 
 in the game bar. **Auto** uses HDR while the screen showing the game has HDR turned on. For an
 external screen, turn on **High Dynamic Range** for it in **System Settings > Displays** first.
 
+**Low memory mode.** Big games need more memory than a Mac with 16 GB can spare. Low memory mode
+keeps them running at lower picture quality: textures are blurrier and details can appear late.
+On a 16 GB Mac the welcome flow selects it for you. On any Mac you can switch it on or off with
+the **Low memory** card in **Settings > Overview**; it applies to all games from the next game
+start. If a game still runs out of graphics memory, MacGlantine stops it and says so instead of
+crashing, and offers to turn the mode on.
+
 **Mods.** Right-click a game and choose **Open Mod Folder**; each mod goes into a folder of its
 own there. Mods also work for games you added as `.nup` files.
 
@@ -210,6 +217,13 @@ are the defaults; change them in **Settings > Input**. Keys go by the letter pri
 | D-pad | arrow keys | | |
 
 So "Press L + R" means Q and E together.
+
+**Covers and names.** NSP, XCI and NUP files carry a game's name and picture. Folder dumps
+(`exefs` and `romfs`) usually do not: they show a generated cover and the folder's name. After
+the first session, a game without a picture gets a picture of where you stopped as its cover. To
+choose one yourself, right-click the game (**Choose Cover…**, **Use Last Picture as Cover**) or
+drop an image on its tile. A folder dump also takes its control files: put `control.nacp` and
+`icon_AmericanEnglish.dat` next to the `exefs` folder or in the game folder.
 
 **Keys, firmware and games come from you.** MacGlantine contains none of them. Encrypted games
 need `prod.keys` from your own console, and some games need its firmware (a folder or a `.zip`).

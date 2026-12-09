@@ -568,7 +568,7 @@ final class SettingsModel {
             if next != index { set(item, values[next]) }
         case let .slider(range, width):
             guard step != .accept else { return }
-            // Presses do not repeat: a twentieth of the scale each, or the row's own step.
+            // A twentieth of the scale per step (a held direction repeats), or the row's own step.
             let stride = max(width, (range.upperBound - range.lowerBound) / 20)
             let now = Double(item.shown ?? item.defaultValue) ?? range.lowerBound
             let next = min(max(now + (step == .left ? -stride : stride), range.lowerBound), range.upperBound)
@@ -637,21 +637,52 @@ final class SettingsModel {
     /// row it was on that is no longer on the page is let go of first.
     func padStep(_ step: PadStep, rows: [SettingItem]) {
         padShown = true
-        let index = padRow.flatMap { id in rows.firstIndex { $0.id == id } }
+        let ids = padIDs(rows)
+        let index = padRow.flatMap { ids.firstIndex(of: $0) }
         if index == nil, padRow != nil { padRow = nil }
         switch step {
         case .up, .down:
             let next = index.map { $0 + (step == .up ? -1 : 1) } ?? (step == .down ? 0 : -1)
-            guard rows.indices.contains(next) else { return }
-            padRow = rows[next].id
+            guard ids.indices.contains(next) else { return }
+            padRow = ids[next]
             scrollTarget = padRow
         case .left, .right, .accept:
             guard let index else { return }
-            padChange(rows[index], step)
+            if let action = padActions.first(where: { $0.id == ids[index] }) {
+                if step == .accept { action.press() } else { action.change?(step == .right) }
+            } else if let row = rows.first(where: { $0.id == ids[index] }) {
+                padChange(row, step)
+            }
         case .back, .rest, .lost:
             break
         }
     }
+
+    // The page's other rows (PadActions.swift), in the order they stand on it.
+
+    /// Buttons and form rows of the page shown that the controller can reach (not disabled).
+    private(set) var padActions: [PadAction] = []
+
+    func registerPadAction(_ action: PadAction) {
+        padActions.removeAll { $0.id == action.id }
+        padActions.append(action)
+        padActions.sort { $0.order < $1.order }
+    }
+
+    func unregisterPadAction(_ id: String, owner: UUID) {
+        padActions.removeAll { $0.id == id && $0.owner == owner }
+    }
+
+    /// The ids the controller walks on the page: the actions above the registry rows, the rows,
+    /// the actions below them.
+    func padIDs(_ rows: [SettingItem]) -> [String] {
+        let enabled = padIsTried ? [] : padActions.filter(\.enabled)
+        return enabled.filter { $0.order < 1000 }.map(\.id) + rows.map(\.id)
+            + enabled.filter { $0.order >= 1000 }.map(\.id)
+    }
+
+    /// The action the controller is on, if it is on one.
+    var padAction: PadAction? { padRow.flatMap { id in padActions.first { $0.id == id } } }
 
     /// Up and down on the panes: the next pane in the sidebar's order.
     func padWalksPanes(_ delta: Int, developer: Bool) {

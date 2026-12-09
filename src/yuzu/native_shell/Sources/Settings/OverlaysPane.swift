@@ -36,28 +36,32 @@ struct OverlaysPane: View {
     }
 
     private func choices(_ hud: HUDModel) -> some View {
-        SettingsPage {
+        SettingsPage(target: model.scrollTarget) {
             piece("Performance", form: "ui.hud_performance", position: "ui.hud_performance_position",
-                  labels: ["Off", "FPS", "FPS + ms", "Detailed"])
+                  labels: ["Off", "FPS", "FPS + ms", "Detailed"], order: 10)
             piece("Shader activity", form: "ui.hud_shaders", position: "ui.hud_shaders_position",
-                  labels: ["Off", "Dot", "Pill", "Detailed"])
+                  labels: ["Off", "Dot", "Pill", "Detailed"], order: 20)
             SettingsSection("Notices") {
                 if let item = model.item("ui.hud_notices") {
                     SettingRow(model: model, item: item, gameRunning: session.state.active)
+                        .padSetting(model, item.id, order: 30, title: "Notices")
                 }
                 if let item = model.item("ui.hud_notices_position") {
                     PositionRow(model: model, item: item, enabled: hud.notices)
+                        .padSetting(model, item.id, order: 31, title: "Notices: position", enabled: hud.notices)
                 }
             }
             SettingsSection("Appearance") {
                 if let item = model.item("ui.hud_size") {
                     ChoiceRow(model: model, item: item, title: "Size",
                               detail: "Size of everything shown over the game.", labels: ["Small", "Medium", "Large"])
+                        .padSetting(model, item.id, order: 40, title: "Size")
                 }
                 if let item = model.item("ui.game_bar_position") {
                     ChoiceRow(model: model, item: item, title: "Game bar",
                               detail: "The edge the bar with the game controls appears at when the pointer moves.",
                               labels: ["Top", "Bottom"])
+                        .padSetting(model, item.id, order: 41, title: "Game bar edge")
                 }
             } footer: {
                 Text("Whether the game bar appears at all, and whether it hides again, is in General > Game window.")
@@ -66,11 +70,12 @@ struct OverlaysPane: View {
     }
 
     @ViewBuilder
-    private func piece(_ title: String, form: String, position: String, labels: [String]) -> some View {
+    private func piece(_ title: String, form: String, position: String, labels: [String], order: Int) -> some View {
         SettingsSection(title) {
             if let item = model.item(form) {
                 VStack(alignment: .leading, spacing: 10) {
                     ChoiceRow(model: model, item: item, title: "Show", detail: item.info.description, labels: labels)
+                        .padSetting(model, form, order: order, title: "\(title): show")
                     if let guide = SettingsGuide.guide(form) {
                         GuideDetail(item: item, guide: guide, developer: false)
                     }
@@ -78,6 +83,8 @@ struct OverlaysPane: View {
             }
             if let item = model.item(position) {
                 PositionRow(model: model, item: item, enabled: (model.item(form)?.shown ?? "0") != "0")
+                    .padSetting(model, position, order: order + 1, title: "\(title): position",
+                                enabled: (model.item(form)?.shown ?? "0") != "0")
             }
         }
     }

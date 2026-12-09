@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -128,6 +129,20 @@ constexpr bool IsTooLargeToBack(u64 texels, u64 bytes) {
 
         void FreeSparseMemory(VmaAllocation allocation) const;
 
+        /// Sparse images are made with VK_IMAGE_CREATE_SPARSE_ALIASED_BIT, so one heap tile may
+        /// back several of their tiles: the driver can do it (KosmicKrisp probes Metal for it)
+        /// and EDEN_NX2_SPARSE_ALIAS is not 0.
+        [[nodiscard]] bool SparseAliasing() const noexcept {
+            return sparse_aliasing;
+        }
+
+        /// AllocateSparseMemory from a pool of its own whose blocks are `requirements.size`
+        /// each (the first call's): a slab of sparse tiles is a block, so a freed slab's
+        /// memory goes back to the system instead of staying in a shared block. Freed with
+        /// FreeSparseMemory. Falls back to AllocateSparseMemory when the pool cannot be made.
+        VmaAllocation AllocateSparseSlab(const VkMemoryRequirements &requirements,
+                                         VkDeviceMemory &memory, VkDeviceSize &offset) const;
+
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
 
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
@@ -171,6 +186,10 @@ constexpr bool IsTooLargeToBack(u64 texels, u64 bytes) {
         const VkPhysicalDeviceMemoryProperties properties; ///< Physical device memory properties.
         VkDeviceSize buffer_image_granularity;            ///< Adjacent buffer/image granularity
         u32 valid_memory_types{~0u};
+        mutable VmaPool sparse_slab_pool{};      ///< AllocateSparseSlab's (made at first use)
+        mutable VkDeviceSize sparse_slab_size{}; ///< Its block size
+        mutable bool sparse_slab_pool_failed{};
+        bool sparse_aliasing{};
 
         /// SupportsUnbackedImage per format, type, tiling, usage, flags, samples and view formats.
         struct SparseSupport {
@@ -186,5 +205,15 @@ constexpr bool IsTooLargeToBack(u64 texels, u64 bytes) {
 
     /// Logs VMA's blocks and allocations per memory type, and each heap's budget.
     void LogMemoryStatistics(const Device& device);
+
+    /// All heaps: the driver's usage (KosmicKrisp: Metal's currentAllocatedSize) and budget, VMA's
+    /// block bytes and the bytes of its allocations in them, and the heaps' size (KosmicKrisp:
+    /// recommendedMaxWorkingSetSize) (memory census).
+    void ReadHeapBudgets(const Device& device, u64& usage, u64& budget, u64& blocks, u64& allocated,
+                         u64& heap_size);
+
+    /// Memory census (detail lines, the allocating thread only): per memory type with blocks,
+    /// "[type,heap,flags,block MiB,allocation MiB,blocks,allocations]" as a JSON array.
+    [[nodiscard]] std::string ReadVmaTypes(const Device& device);
 
 } // namespace Vulkan

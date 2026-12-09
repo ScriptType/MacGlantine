@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <mutex>
+#include <string>
 #include <string_view>
 #include "common/logging.h"
 #include "common/settings.h"
@@ -99,7 +102,52 @@ VkBool32 DebugUtilCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     return VK_FALSE;
 }
 
+std::mutex last_error_mutex;
+std::string last_error;
+
+void KeepDriverError(const VkDebugUtilsMessengerCallbackDataEXT* data) {
+    if (data == nullptr || data->pMessage == nullptr) {
+        return;
+    }
+    std::scoped_lock lock{last_error_mutex};
+    last_error = data->pMessage;
+}
+
+VkBool32 DriverErrorCallback(VkDebugUtilsMessageSeverityFlagBitsEXT,
+                             VkDebugUtilsMessageTypeFlagsEXT,
+                             const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
+    KeepDriverError(data);
+    static std::atomic<u32> logged{};
+    if (data != nullptr && data->pMessage != nullptr &&
+        logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LOG_ERROR(Render_Vulkan, "Driver error: {}", data->pMessage);
+    }
+    return VK_FALSE;
+}
+
 } // Anonymous namespace
+
+std::string LastDriverError() {
+    std::scoped_lock lock{last_error_mutex};
+    return last_error;
+}
+
+vk::DebugUtilsMessenger CreateDriverErrorCallback(const vk::Instance& instance,
+                                                  const vk::InstanceDispatch& dld) {
+    if (dld.vkCreateDebugUtilsMessengerEXT == nullptr) {
+        return {};
+    }
+    return instance.CreateDebugUtilsMessenger(VkDebugUtilsMessengerCreateInfoEXT{
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+        .pNext = nullptr,
+        .flags = 0,
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                       VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
+        .pfnUserCallback = DriverErrorCallback,
+        .pUserData = nullptr,
+    });
+}
 
 vk::DebugUtilsMessenger CreateDebugUtilsCallback(const vk::Instance& instance) {
     return instance.CreateDebugUtilsMessenger(VkDebugUtilsMessengerCreateInfoEXT{

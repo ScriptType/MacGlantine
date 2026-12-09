@@ -19,6 +19,7 @@
 #include <mutex>
 #include <regex>
 #include <string>
+#include "common/nx2_host_fault.h"
 #include "common/settings_enums.h"
 #include "core/launch_params.h"
 #ifdef __EMSCRIPTEN__
@@ -243,6 +244,14 @@ static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
         }
     }
 
+    // A host graphics fault (device lost, out of graphics memory) ends the run like a quit
+    // request: the core has logged it. Set before the GPU starts (a fault while it starts or
+    // loads its shaders counts too).
+    Common::HostFault::SetHandler([](Common::HostFault::Kind, const std::string&) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&event);
+    });
     // Core is loaded, start the GPU (makes the GPU contexts current to this thread)
     state->system.GPU().Start();
     state->system.GetCpuManager().OnGpuReady();

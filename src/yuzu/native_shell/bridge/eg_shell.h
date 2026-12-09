@@ -45,11 +45,16 @@ void eg_shell_shaders_building(int32_t count);
 /// and the performance HUD is on (ui.hud_performance). frame_ms may be NaN after a stall.
 void eg_shell_stats(double fps, double frame_ms, double speed);
 void eg_shell_screenshot_saved(const char* path);
+/// eg_session_capture_cover: the picture (a temporary JPEG the shell deletes; "" = none).
+void eg_shell_cover_captured(const char* path);
 /// A boot failed: {"title", "path", "reason": plain English, "code": str, "detail": str,
 /// "kind": "keys"|"file"|"addon"|"format"|"driver"|"relaunch"|"busy"|"" (which help to offer)}.
 void eg_shell_load_failed(const char* json);
 /// Fatal guest error while the game runs (it may keep running).
 void eg_shell_guest_error(const char* text);
+/// The host stops the game after a graphics fault (Common::HostFault::Kind: 1 device lost, 2 out
+/// of graphics memory): the shell says so once the game is gone and offers Low memory mode.
+void eg_shell_graphics_fault(int32_t kind);
 /// The emulation thread had to be terminated: offer a relaunch.
 void eg_shell_relaunch_needed(const char* text);
 /// Full screen on/off requested by the host app (controller hotkey).
@@ -79,6 +84,18 @@ void eg_shell_applet(const char* json);
 /// 4 accept (the lower face button), 5 back (the right one), 6 the direction was let go,
 /// 7 the pads were taken away (the bar gives them up). Presses only, never repeats.
 void eg_shell_pad_step(int32_t step);
+/// A controller that held a seat of the running game was removed; its buttons and sticks were
+/// let go first. Once per removal. `player` 0-7 = Player 1-8, 8 = the handheld seat; `name` is
+/// the controller's name. (A reconnected pad takes its seat again without an event.)
+void eg_shell_seat_lost(int32_t player, const char* name);
+
+// ---- Dock menu and Spotlight (comfort P2, P7) ----
+/// The Dock icon's menu (applicationDockMenu:): an NSMenu*, kept alive by the shell until the next
+/// call; NULL: no menu of the app's own. Built on every call (AppKit asks at each right-click).
+void* eg_shell_dock_menu(void);
+/// A Spotlight result of the app was chosen (CSSearchableItemActionType): `id` is the item's
+/// unique identifier (the game's program ID in hex).
+void eg_shell_continue_activity(const char* id);
 
 #ifdef __cplusplus
 } // extern "C"

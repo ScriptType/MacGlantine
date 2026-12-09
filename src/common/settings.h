@@ -564,6 +564,10 @@ struct Values {
                                                            VramUsageMode::Conservative,
                                                            "vram_usage_mode",
                                                            Category::RendererAdvanced};
+    // Low: for 16 GB Macs, less memory at lower picture quality (common/nx2_mem_profile.h resolves
+    // it into levers at each game start). All games.
+    Setting<MemoryProfile, true> memory_profile{linkage, MemoryProfile::Standard, "memory_profile",
+                                                Category::RendererAdvanced};
 
     SwitchableSetting<NvdecEmulation> nvdec_emulation{linkage, NvdecEmulation::Cpu,
                                                       "nvdec_emulation", Category::RendererAdvanced};

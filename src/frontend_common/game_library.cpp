@@ -36,6 +36,7 @@
 #include "core/file_sys/vfs/vfs.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/launch_timestamp_cache.h"
+#include "core/loader/deconstructed_rom_directory.h"
 #include "core/loader/loader.h"
 #include "core/loader/nup.h"
 #include "frontend_common/play_time_manager.h"
@@ -46,7 +47,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr int StoreVersion = 1;
+constexpr int StoreVersion = 2; // 2: loose dump sidecar icons and folder names
 
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
@@ -92,16 +93,11 @@ bool IsLooseMain(const fs::path& path) {
 }
 
 // Storage levels sit between the game folder and its content directories of a loose dump:
-// <game>/exefs/main, <game>/base/exefs/main, <game>/updates/<title id>/exefs/main.
-bool IsStorageLevel(std::string_view name) {
-    if (EqualsIgnoreCase(name, "base") || EqualsIgnoreCase(name, "update") ||
-        EqualsIgnoreCase(name, "updates")) {
-        return true;
-    }
-    // A title ID folder (updates/<title id>).
-    return name.size() == 16 && std::all_of(name.begin(), name.end(), [](char c) {
-        return std::isxdigit(static_cast<unsigned char>(c)) != 0;
-    });
+// <game>/exefs/main, <game>/base/exefs/main, <game>/updates/<title id>/exefs/main. The same rule
+// as the loader's sidecar search.
+bool IsStorageLevel(const fs::path& dir) {
+    return Loader::IsLooseDumpStorageLevel(PathString(dir.filename()),
+                                           PathString(dir.parent_path().filename()));
 }
 
 bool IsUpdateLevel(std::string_view name) {
@@ -146,14 +142,14 @@ u64 LooseDumpSize(const fs::path& main_path) {
 std::string LooseDumpFolderName(const fs::path& main_path, bool& is_update) {
     is_update = false;
     fs::path dir = ContentRoot(main_path);
-    while (!dir.empty() && IsStorageLevel(PathString(dir.filename()))) {
+    while (!dir.empty() && IsStorageLevel(dir)) {
         is_update |= IsUpdateLevel(PathString(dir.filename()));
         if (dir == dir.parent_path()) {
             break;
         }
         dir = dir.parent_path();
     }
-    return PathString(dir.filename());
+    return CleanFileName(PathString(dir.filename()));
 }
 
 std::string FileTypeName(Loader::FileType type) {
@@ -361,10 +357,17 @@ GameEntry ExtractProgram(Loader::AppLoader& loader, Loader::FileType type,
         if (type == Loader::FileType::DeconstructedRomDirectory) {
             bool is_update = false;
             entry.title = LooseDumpFolderName(path, is_update);
-            if (is_update && Lower(entry.title).find("update") == std::string::npos) {
-                entry.title += " (update)";
+            if (const auto folder = Lower(entry.title);
+                folder.empty() || folder == "exefs" || folder == "main" || folder == "/") {
+                // No game folder to name it after: the title ID (shown as "Untitled Game").
+                entry.title = fmt::format("{:016X}", program_id);
+                entry.title_source = TitleSource::FileName;
+            } else {
+                if (is_update && folder.find("update") == std::string::npos) {
+                    entry.title += " (update)";
+                }
+                entry.title_source = TitleSource::FolderName;
             }
-            entry.title_source = TitleSource::FolderName;
         }
         if (entry.title.empty()) {
             entry.title = CleanFileName(PathString(path.stem()));
@@ -668,7 +671,8 @@ void Store::Load() {
                     record.root = item.value("root", std::string{});
                     record.fingerprint = {.size = item.value("size", u64{}),
                                           .mtime = item.value("mtime", s64{}),
-                                          .aux_mtime = item.value("aux_mtime", s64{})};
+                                          .aux_mtime = item.value("aux_mtime", s64{}),
+                                          .sidecars = item.value("sidecars", u64{})};
                     for (const auto& entry : item.at("entries")) {
                         record.entries.push_back(EntryFromJson(entry, record.path));
                     }
@@ -752,6 +756,7 @@ bool Store::Save() {
                         {"size", record.fingerprint.size},
                         {"mtime", record.fingerprint.mtime},
                         {"aux_mtime", record.fingerprint.aux_mtime},
+                        {"sidecars", record.fingerprint.sidecars},
                         {"entries", entries}});
     }
     const nlohmann::json json{{"version", StoreVersion}, {"records", list}};
@@ -972,6 +977,69 @@ std::string Store::AddIcon(std::span<const u8> bytes) {
                : std::string{};
 }
 
+namespace {
+fs::path CoverFile(const fs::path& user_dir, u64 program_id, bool automatic, std::string_view ext) {
+    return user_dir / "covers" /
+           fmt::format("{:016X}{}.{}", program_id, automatic ? ".auto" : "", ext);
+}
+} // namespace
+
+std::optional<Store::Cover> Store::FindCover(u64 program_id, bool automatic) const {
+    if (program_id == 0) {
+        return std::nullopt;
+    }
+    for (const std::string_view ext : {"jpg", "png"}) {
+        const auto path = CoverFile(user_dir, program_id, automatic, ext);
+        std::error_code ec;
+        if (fs::is_regular_file(path, ec)) {
+            return Cover{path, MTime(path)};
+        }
+    }
+    return std::nullopt;
+}
+
+bool Store::AutoCoverAllowed(u64 program_id) const {
+    std::error_code ec;
+    return program_id != 0 && !FindCover(program_id, false) && !FindCover(program_id, true) &&
+           !fs::exists(CoverFile(user_dir, program_id, true, "off"), ec);
+}
+
+bool Store::SetCover(u64 program_id, std::span<const u8> bytes, bool automatic) {
+    if (program_id == 0) {
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(user_dir / "covers", ec);
+    // One cover per kind: the other format's file goes.
+    const std::string ext = bytes.empty() ? std::string{} : IconExtension(bytes);
+    if (!bytes.empty() && ext != "jpg" && ext != "png") {
+        return false;
+    }
+    if (!bytes.empty()) {
+        const std::string_view data{reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+        if (FrontendCommon::WriteFileAtomically(CoverFile(user_dir, program_id, automatic, ext),
+                                                data, true) == FrontendCommon::WriteResult::Failed) {
+            return false;
+        }
+    }
+    bool removed = true;
+    for (const std::string_view other : {"jpg", "png"}) {
+        if (other != ext) {
+            std::error_code remove_ec;
+            fs::remove(CoverFile(user_dir, program_id, automatic, other), remove_ec);
+            removed &= !remove_ec;
+        }
+    }
+    if (bytes.empty() && automatic) {
+        // The automatic cover never comes back by itself.
+        return FrontendCommon::WriteFileAtomically(CoverFile(user_dir, program_id, true, "off"),
+                                                   "", true) !=
+                   FrontendCommon::WriteResult::Failed &&
+               removed;
+    }
+    return removed;
+}
+
 fs::path Store::IconPath(const std::string& key) const {
     return dir / "icons" / key;
 }
@@ -1012,6 +1080,35 @@ std::optional<Fingerprint> ComputeFingerprint(const fs::path& path) {
         const auto content_root = exefs.parent_path();
         fingerprint.aux_mtime = std::max({MTime(exefs), MTime(path.parent_path() / "main.npdm"),
                                           MTime(content_root / "romfs"), MTime(content_root)});
+        // The control package files the loader takes from these folders (its FindSidecarDirs:
+        // the ExeFS, its parent and up through base/, updates/<title id>/): names, sizes and
+        // times, so adding, removing or replacing one in place re-reads the game.
+        std::vector<fs::path> sidecar_dirs{exefs, content_root};
+        for (auto dir = content_root; sidecar_dirs.size() < 4 && IsStorageLevel(dir);) {
+            dir = dir.parent_path();
+            sidecar_dirs.push_back(dir);
+        }
+        u64 hash = 14695981039346656037ULL; // FNV-1a
+        const auto mix = [&hash](std::string_view bytes) {
+            for (const char c : bytes) {
+                hash = (hash ^ static_cast<u8>(c)) * 1099511628211ULL;
+            }
+        };
+        for (const auto& dir : sidecar_dirs) {
+            std::error_code ec;
+            for (fs::directory_iterator it{dir, ec}; !ec && it != fs::directory_iterator();
+                 it.increment(ec)) {
+                const auto name = PathString(it->path().filename());
+                std::error_code file_ec;
+                if (!Loader::IsLooseDumpSidecarFile(name) || !it->is_regular_file(file_ec)) {
+                    continue;
+                }
+                const auto file_size = it->file_size(file_ec);
+                mix(fmt::format("{}|{}|{}|{};", PathString(dir), name, file_ec ? 0 : file_size,
+                                MTime(it->path())));
+            }
+        }
+        fingerprint.sidecars = hash;
     }
     return fingerprint;
 }
@@ -1250,6 +1347,11 @@ fs::path ResolveLooseDump(const fs::path& path) {
 
 fs::path LooseDumpRoot(const fs::path& main_path) {
     return ContentRoot(main_path);
+}
+
+std::string LooseDumpName(const fs::path& main_path) {
+    bool is_update = false;
+    return LooseDumpFolderName(main_path, is_update);
 }
 
 bool IsGameFileExtension(std::string_view extension) {

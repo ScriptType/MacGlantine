@@ -20,6 +20,9 @@
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
 #include "common/logging.h"
+#include "common/memory_pressure.h"
+#include "common/nx2_host_fault.h"
+#include "common/nx2_mem_profile.h"
 #include "common/adpf.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -459,6 +462,10 @@ struct System::Impl {
             IsSwitch2Program(GetGameFileFromPath(virtual_filesystem, filepath), params.program_id,
                              params.program_index);
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
+        // The session's memory levers, before its renderer exists.
+        Common::MemProfile::Resolve();
+        Common::HostFault::Reset();
+        Common::MemoryPressure::Start();
         // The host present's cadence starts at 60 fps; a vi2 title's presents set its own.
         Common::DisplayClock::SetGuestSwap(1, 60);
         Settings::SetAstcRecompressionOverride(std::nullopt);
@@ -536,7 +543,11 @@ struct System::Impl {
         }
 
         std::string name = "Unknown program";
-        if (app_loader->ReadTitle(name) != Loader::ResultStatus::Success) {
+        if (const auto title_status = app_loader->ReadTitle(name);
+            title_status == Loader::ResultStatus::ErrorNoControl) {
+            // Loose dumps and NSOs carry no control data: nothing is wrong with the game.
+            LOG_INFO(Core, "The game has no control data (title)");
+        } else if (title_status != Loader::ResultStatus::Success) {
             LOG_ERROR(Core, "Failed to read title for ROM!");
         }
 

@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Game artwork: the icon embedded in the game file (no other source), or a generated
-// cover when the game has none (common on Switch 2: the MKW dump and Pokopia have no icon).
+// Game artwork: the picture the library hands over (the user's cover, the icon in the game
+// files, or the automatic cover from the first session; Covers.swift), or a generated cover when
+// there is none (common on Switch 2: the MKW dump and Pokopia have no icon).
 // The generated cover takes its colour and its rose (Theme.swift) from the title ID and sets the
 // title in type, so it reads as a deliberate cover, not a missing image.
 

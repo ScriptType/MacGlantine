@@ -345,6 +345,8 @@ void Shutdown() {
 void Start(HostApp& app) {
     g_host = std::make_unique<Host>(app);
     RecordLaunch();
+    Bridge::MoveInRecover();
+    SeatControllers();
     eg_shell_start();
 }
 
@@ -385,11 +387,19 @@ void Reopen() {
     eg_shell_reopen();
 }
 
+void* DockMenu() {
+    return eg_shell_dock_menu();
+}
+
+void ContinueActivity(const std::string& id) {
+    eg_shell_continue_activity(id.c_str());
+}
+
 void Message(int level, const std::string& text) {
     eg_shell_message(level, text.c_str());
 }
 
-void Confirm(ConfirmAction action, ConfirmReason reason) {
+void Confirm(ConfirmAction action, int reason) {
     eg_shell_confirm(action, reason);
 }
 
@@ -415,6 +425,10 @@ void ScreenshotSaved(const std::string& path) {
     eg_shell_screenshot_saved(path.c_str());
 }
 
+void CoverCaptured(const std::string& path) {
+    eg_shell_cover_captured(path.c_str());
+}
+
 void LoadFailed(const std::string& title, const std::string& path, const LoadFailure& failure) {
     LOG_WARNING(Frontend, "native shell: {} did not start: {} [{}] {}", path, failure.reason,
                 failure.code, failure.detail);
@@ -430,6 +444,10 @@ void LoadFailed(const std::string& title, const std::string& path, const LoadFai
 
 void GuestError(const std::string& text) {
     eg_shell_guest_error(text.c_str());
+}
+
+void GraphicsFault(int kind) {
+    eg_shell_graphics_fault(kind);
 }
 
 void RelaunchNeeded(const std::string& text) {

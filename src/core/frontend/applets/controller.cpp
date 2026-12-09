@@ -88,8 +88,19 @@ void DefaultControllerApplet::ReconfigureControllers(ReconfigureCallback callbac
             // We should *never* reach here under any normal circumstances.
             controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Handheld);
             controller->Connect(true);
+        } else if (parameters.allow_left_joycon) {
+            // A game that takes one side only (left-only or right-only request).
+            controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::JoyconLeft);
+            controller->Connect(true);
+        } else if (parameters.allow_right_joycon) {
+            controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::JoyconRight);
+            controller->Connect(true);
+        } else if (parameters.allow_gamecube_controller) {
+            controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::GameCube);
+            controller->Connect(true);
         } else {
-            ASSERT_MSG(false, "Unable to add a new controller based on the given parameters!");
+            LOG_WARNING(Service_HID, "No controller style fits the request for player {}",
+                        index + 1);
         }
     }
 

@@ -15,6 +15,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/nx2_mem_census.h"
 #include "common/sparse_large_vector.h"
 
 namespace Common {
@@ -122,6 +123,8 @@ void DecommitVectorPage(uintptr_t base) noexcept {
 #else
     madvise(reinterpret_cast<void*>(base), HostPageSize, MADV_FREE);
     std::memset(reinterpret_cast<void*>(base), 0, HostPageSize);
+    Common::MemCensus::Add(Common::MemCensus::Gauge::VectorDecommits, 1);
+    Common::MemCensus::Add(Common::MemCensus::Gauge::VectorDecommitBytes, HostPageSize);
 #endif
 }
 

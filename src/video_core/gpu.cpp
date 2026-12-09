@@ -14,6 +14,7 @@
 #include <memory>
 #include <utility>
 
+#include "common/nx2_host_fault.h"
 #include "common/assert.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -349,7 +350,7 @@ struct GPU::Impl {
             [this, current_request_counter, num_fences, composite_layers = std::move(layers),
              composite_fences = std::move(fences), capture = std::move(capture)] {
                 if (num_fences == 0) {
-                    renderer->Composite(composite_layers, capture.get());
+                    CompositeGuarded(composite_layers, capture.get());
                     return;
                 }
                 auto& syncpoint_manager = system.Host1x().GetSyncpointManager();
@@ -361,7 +362,7 @@ struct GPU::Impl {
                         }
                         free_swap_counters.push_back(current_request_counter);
                     }
-                    renderer->Composite(composite_layers, capture.get());
+                    CompositeGuarded(composite_layers, capture.get());
                 };
                 for (size_t i = 0; i < num_fences; i++) {
                     syncpoint_manager.RegisterGuestAction(composite_fences[i].id,
@@ -369,6 +370,22 @@ struct GPU::Impl {
                 }
             });
         gpu_thread.TickGPU(is_async);
+    }
+
+    /// renderer->Composite for RequestComposite's sync operation. A host graphics fault thrown
+    /// in it (the frame tick allocates) ends the session, not the process, and must not leave
+    /// through its caller: with fences that is the syncpoint manager, which runs this from its
+    /// list of registered actions. An exception there left the list half-walked, and the next
+    /// DeregisterAction (a service request, or the session's end) crashed on it.
+    template <typename Layers, typename Capture>
+    void CompositeGuarded(const Layers& layers, Capture* capture) {
+        try {
+            renderer->Composite(layers, capture);
+        } catch (const std::exception& error) {
+            if (!Common::HostFault::ReportText(error.what())) {
+                throw;
+            }
+        }
     }
 
     void WaitForComposite() {

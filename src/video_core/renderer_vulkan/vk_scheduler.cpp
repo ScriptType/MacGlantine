@@ -25,6 +25,7 @@
 #include <fmt/format.h>
 
 #include "common/nx2_frame_timeline.h"
+#include "common/nx2_host_fault.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
 #include "common/assert.h"
@@ -1152,14 +1153,38 @@ void Scheduler::DepPassAttach(const Framebuffer& framebuffer) {
     RecordCommand(command);
 }
 
+void Scheduler::CommandChunk::DiscardAll() {
+    for (Command* command = first; command != nullptr;) {
+        Command* const next = command->GetNext();
+        command->~Command();
+        command = next;
+    }
+    executing = false;
+    submit = false;
+    command_offset = 0;
+    first = nullptr;
+    last = nullptr;
+}
+
+void Scheduler::CommandChunk::operator delete(CommandChunk* chunk,
+                                              std::destroying_delete_t) noexcept {
+    if (chunk->executing) {
+        chunk->DiscardAll();
+    }
+    ::operator delete(static_cast<void*>(chunk));
+}
+
 void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
     auto command = first;
+    executing = true;
     while (command != nullptr) {
         auto next = command->GetNext();
+        first = command; // (for the destructor, should Execute throw; stores only: profiled)
         command->Execute(cmdbuf);
         command->~Command();
         command = next;
     }
+    executing = false;
     submit = false;
     command_offset = 0;
     first = nullptr;
@@ -1239,10 +1264,55 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
 
     AcquireNewChunk();
     AllocateWorkerCommandBuffer();
-    worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
+    // A host graphics fault cancels the GPU work and releases every wait for a tick.
+    Common::HostFault::SetRelease([this] { return master_semaphore->ReleaseWaiters(); });
+    worker_thread = std::jthread([this](std::stop_token token) {
+        // An error that gets here (out of memory while recording, say) ends the session, not
+        // the process: reported (which releases the waits for GPU work), then the chunks are
+        // taken without running them until this thread is stopped.
+        try {
+            WorkerThread(token);
+        } catch (const std::exception& error) {
+            if (!Common::HostFault::ReportText(error.what())) {
+                throw;
+            }
+            executed_chunks.fetch_add(1, std::memory_order_release); // the one that threw
+            DiscardThread(token);
+        }
+    });
 }
 
-Scheduler::~Scheduler() = default;
+Scheduler::~Scheduler() {
+    Common::HostFault::SetRelease({});
+}
+
+void Scheduler::DiscardThread(std::stop_token stop_token) {
+    while (!stop_token.stop_requested()) {
+        std::unique_ptr<CommandChunk> work;
+        {
+            std::unique_lock lk{queue_mutex};
+            event_cv.wait(lk, stop_token, [&] {
+                worker_waiting = work_queue.empty();
+                if (worker_waiting) {
+                    return false;
+                }
+                work = std::move(work_queue.front());
+                work_queue.pop();
+                event_cv.notify_all();
+                return true;
+            });
+            worker_waiting = false;
+            if (!work) {
+                return; // asked to stop
+            }
+            void(std::exchange(lk, std::unique_lock{execution_mutex}));
+            work->DiscardAll();
+            executed_chunks.fetch_add(1, std::memory_order_release);
+        }
+        std::scoped_lock rl{reserve_mutex};
+        chunk_reserve.emplace_back(std::move(work));
+    }
+}
 
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
@@ -2052,7 +2122,10 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
                                      std::chrono::steady_clock::now() - timeline_start)
                                      .count()));
         }
-        switch (const VkResult result = submit_result) {
+        // (A lost device is reported in SubmitResult and comes back as success: the frontend
+        // ends the session, and until then this thread keeps taking chunks. The switch is as
+        // it was profiled.)
+        switch (const VkResult result = device.SubmitResult(submit_result)) {
         case VK_SUCCESS:
             // Log successful queue submission
             if (GPU::Logging::IsActive() &&

@@ -9,6 +9,7 @@
 
 #include <fmt/format.h>
 
+#include "common/fs/file.h"
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "frontend_common/game_library.h"
@@ -57,18 +58,63 @@ char* eg_library_games_json(void) {
         if (!entry.is_object()) {
             continue;
         }
+        // Picture chain: the user's cover, the game's own icon, the automatic cover, else the
+        // shell's generated cover. Cover keys carry the file time: the shell caches by key.
+        const u64 program_id = ProgramId(entry.value("program_id", std::string{}).c_str());
         const auto icon = entry.value("icon", std::string{});
         std::string icon_path;
-        if (!icon.empty() && store != nullptr) {
-            icon_path = Common::FS::PathToUTF8String(store->IconPath(icon));
+        std::string icon_source;
+        bool auto_allowed = false;
+        if (store != nullptr) {
+            const auto use_cover = [&](const GameLibrary::Store::Cover& cover, const char* source) {
+                icon_path = Common::FS::PathToUTF8String(cover.path);
+                entry["icon"] = fmt::format("cover-{:016x}-{}-{}", program_id, source, cover.mtime);
+                icon_source = source;
+            };
+            if (const auto cover = store->FindCover(program_id, false)) {
+                use_cover(*cover, "user");
+            } else if (!icon.empty()) {
+                icon_path = Common::FS::PathToUTF8String(store->IconPath(icon));
+                icon_source = "game";
+            } else if (const auto automatic = store->FindCover(program_id, true)) {
+                use_cover(*automatic, "auto");
+            }
+            auto_allowed = icon.empty() && store->AutoCoverAllowed(program_id);
         }
         entry["icon_path"] = icon_path;
+        entry["icon_source"] = icon_source;
+        entry["cover_auto_allowed"] = auto_allowed;
         entry["group"] = game.group;
         entry["favorite"] = game.favorite;
         entry["removable"] = game.removable;
+        // Save history (eg_bridge.h "Save history").
+        const auto history = GetHost().LibraryHistory(program_id);
+        entry["last_session"] = history.last_session;
+        entry["last_session_played"] = history.last_session_played;
+        entry["last_picture"] = history.last_picture;
         list.push_back(std::move(entry));
     }
     return DupJson(list);
+}
+
+bool eg_library_set_cover(const char* program_id, const char* path, bool automatic) {
+    const u64 id = ProgramId(program_id);
+    const auto store = GetHost().LibraryStore();
+    if (id == 0 || store == nullptr) {
+        return false;
+    }
+    std::vector<u8> bytes;
+    if (const std::string file = Str(path); !file.empty()) {
+        const auto data = Common::FS::ReadStringFromFile(Common::FS::ToU8String(file),
+                                                         Common::FS::FileType::BinaryFile);
+        if (data.empty()) {
+            return false;
+        }
+        bytes.assign(data.begin(), data.end());
+    }
+    const bool ok = store->SetCover(id, bytes, automatic);
+    Queue([] { NativeShell::LibraryChanged(); });
+    return ok;
 }
 
 bool eg_library_scanning(void) {

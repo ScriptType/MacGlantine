@@ -39,6 +39,12 @@ struct LibraryView: View {
                     AmbientBackdrop(palette: palette, strength: model.viewMode == .showcase ? 1 : 0.55)
                         .id(palette)
                         .transition(.opacity)
+                    // Where the player last stopped, over the game's own light (save history).
+                    if let picture = focus?.lastPicture, !picture.isEmpty {
+                        LastFrameBackdrop(path: picture, strength: model.viewMode == .showcase ? 1 : 0.55)
+                            .id(picture)
+                            .transition(.opacity)
+                    }
                 } else if welcome != nil || setup != nil {
                     // Setup screens stand on the app's own colours.
                     AmbientBackdrop(palette: .neutral, strength: 0.7)
@@ -49,6 +55,7 @@ struct LibraryView: View {
             }
             // The light follows the focus slowly, behind the content, so it never competes with it.
             .animation(reduceMotion ? Motion.fade : Motion.ambient, value: palette)
+            .animation(reduceMotion ? Motion.fade : Motion.ambient, value: focus?.lastPicture)
             VStack(spacing: 0) {
                 if let welcome {
                     WelcomeFlow(shell: shell, model: model, step: welcome)
@@ -104,6 +111,20 @@ struct LibraryView: View {
         .animation(model.returning ? nil : (reduceMotion ? Motion.fade : Motion.stage), value: model.returning)
         .coordinateSpace(.named(LibraryLayout.space))
         .overlay(alignment: .bottom) { MessageToast(state: shell.state) }
+        .overlay(alignment: .bottomLeading) {
+            // What the controller's buttons do here, once it is used here.
+            if model.padShown, welcome == nil, setup == nil, launching == nil {
+                PadHint(title: "", keys: [(.accept, "Play"), (.other, "Details"), (.top, "Favourite"),
+                                          (.menu, "Settings")])
+                    .fixedSize()
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(.regularMaterial))
+                    .padding(16)
+                    .transition(.opacity)
+            }
+        }
+        .animation(Motion.quick, value: model.padShown)
         // The narrowest Library; with the inspector the window keeps its column's width on top
         // (LibraryWindowController.fitInspector, windowWillResize).
         .frame(minWidth: LibraryLayout.minWidth, minHeight: 400)

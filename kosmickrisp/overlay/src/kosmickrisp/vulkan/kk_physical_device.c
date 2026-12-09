@@ -273,6 +273,7 @@ kk_get_device_features(
       .sparseBinding = true,
       .sparseResidencyBuffer = true,
       .sparseResidencyImage2D = info->sparse_image,
+      .sparseResidencyAliased = info->sparse_image && info->sparse_aliased,
       .tessellationShader = true,
       .textureCompressionASTC_LDR = true,
       .textureCompressionBC = info->supports_bc_texture_compression,
@@ -1226,13 +1227,19 @@ get_metal_limits(struct kk_physical_device *pdev)
    assert(pdev->info.supported_sample_counts <= (KK_MAX_SAMPLES << 1) - 1);
 
    char why[128];
+   char alias_why[128] = "not probed";
    if (KK_DEBUG(NO_SPARSE_IMAGE)) {
       pdev->info.sparse_image = false;
       snprintf(why, sizeof(why), "MESA_KK_DEBUG=nosparseimage");
    } else {
       pdev->info.sparse_image = mtl_device_probe_sparse_textures(
-         pdev->mtl_dev_handle, &pdev->info.sparse_strict, why, sizeof(why));
+         pdev->mtl_dev_handle, &pdev->info.sparse_strict,
+         &pdev->info.sparse_aliased, why, sizeof(why), alias_why,
+         sizeof(alias_why));
    }
+   if (pdev->info.sparse_image && !pdev->info.sparse_aliased)
+      mesa_logi("kk: sparseResidencyAliased off: the alias probe failed: %s",
+                alias_why[0] ? alias_why : "no step recorded");
    if (!pdev->info.sparse_image)
       mesa_logi("kk: sparseResidencyImage2D off: %s", why);
    else if (!pdev->info.sparse_strict)

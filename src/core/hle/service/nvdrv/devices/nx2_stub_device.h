@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <compare>
@@ -186,6 +187,33 @@ public:
             }
         }
         fn(std::span<const std::pair<u64, u64>>{ranges});
+    }
+
+    /// Memory census: the parts of [gpu_address, +size) mapped sparse tiles cover, as
+    /// {GPU address, the game memory's CPU address behind it, size} in address order.
+    std::vector<std::array<u64, 3>> MappedTilesIn(u64 gpu_address, u64 size) {
+        std::scoped_lock lk{mutex};
+        const u64 end = gpu_address + size;
+        std::vector<std::array<u64, 3>> ranges;
+        auto region = sparse_regions.upper_bound(gpu_address);
+        if (region != sparse_regions.begin()) {
+            --region;
+        }
+        for (; region != sparse_regions.end() && region->first < end; ++region) {
+            const auto& tiles = region->second.tiles;
+            auto tile = tiles.upper_bound(gpu_address);
+            if (tile != tiles.begin()) {
+                --tile;
+            }
+            for (; tile != tiles.end() && tile->first < end; ++tile) {
+                const u64 first = (std::max)(tile->first, gpu_address);
+                const u64 last = (std::min)(tile->first + tile->second.size, end);
+                if (first < last) {
+                    ranges.push_back({first, tile->second.cpu + (first - tile->first), last - first});
+                }
+            }
+        }
+        return ranges;
     }
 
     std::optional<u64> AcquireNative(u64 address, u64 size) {

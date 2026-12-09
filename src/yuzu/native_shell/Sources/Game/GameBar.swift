@@ -150,6 +150,10 @@ struct GameBarView: View {
                 SessionBridge.screenshot()
             }
             .disabled(state.phase != .running)
+            BarIcon(symbol: "photo", focused: pad == .cover, help: "Use this picture as the game's cover") {
+                SessionBridge.captureCover()
+            }
+            .disabled(state.phase != .running)
             BarIcon(symbol: "slider.horizontal.3", highlighted: game.state.quickShown,
                     focused: pad == .quick, help: "Quick Settings (Cmd-J)") { game.toggleQuickSettings() }
             separator
@@ -183,6 +187,7 @@ struct GameBarView: View {
         case .mute: return state.muted ? "Sound: muted" : "Sound: on"
         case .volume: return "Volume: \(game.state.padVolume ?? state.volume) %"
         case .screenshot: return state.phase == .running ? "Save a screenshot" : "Screenshot: not while paused"
+        case .cover: return state.phase == .running ? "Use as cover" : "Cover: not while paused"
         case .quick: return "Quick Settings"
         case .fullScreen: return game.state.fullScreen ? "Leave full screen" : "Full screen"
         case .stop: return "Stop the game"
@@ -202,8 +207,9 @@ struct GameBarView: View {
         let move = (PadKey.sides, "Move")
         switch item {
         case .volume: return [move, (.accept, "Adjust"), (.back, "Close")]
-        case .screenshot where state.phase != .running: return [move, (.back, "Close")]
-        case .pause, .screenshot, .fullScreen, .stop: return [move, (.accept, "Do it"), (.back, "Close")]
+        case .screenshot where state.phase != .running, .cover where state.phase != .running:
+            return [move, (.back, "Close")]
+        case .pause, .screenshot, .cover, .fullScreen, .stop: return [move, (.accept, "Do it"), (.back, "Close")]
         case .quick: return [move, (.accept, "Open"), (.back, "Close")]
         default: return [move, (.accept, "Change"), (.back, "Close")]
         }
@@ -426,17 +432,21 @@ struct PadRing<Outline: InsettableShape>: View {
 /// circle on others), so the hint names the button the player sees.
 enum PadKey: Hashable {
     case accept, back, menu, other, sides, rows
+    /// The top face button (Y on most pads).
+    case top
 
     /// A controller is connected to this Mac (a button outside the controller's own places
     /// shows its input only then).
     @MainActor static var connected: Bool { !GCController.controllers().isEmpty }
 
     @MainActor var symbol: String {
-        let pad = (GCController.current ?? GCController.controllers().first)?.extendedGamepad
+        // The controller that steered last (the app's own windows), else the one macOS saw last.
+        let pad = (AppPad.operating ?? GCController.current ?? GCController.controllers().first)?.extendedGamepad
         switch self {
         case .accept: return pad?.buttonA.sfSymbolsName ?? "a.circle"
         case .back: return pad?.buttonB.sfSymbolsName ?? "b.circle"
         case .other: return pad?.buttonX.sfSymbolsName ?? "x.circle"
+        case .top: return pad?.buttonY.sfSymbolsName ?? "y.circle"
         case .menu: return pad?.buttonMenu.sfSymbolsName ?? "line.3.horizontal.circle"
         case .sides: return "arrow.left.and.right.circle"
         case .rows: return "arrow.up.and.down.circle"
@@ -449,6 +459,7 @@ enum PadKey: Hashable {
         case .accept: "Accept button"
         case .back: "Back button"
         case .other: "X button"
+        case .top: "Y button"
         case .menu: "Menu button"
         case .sides: "Left and right"
         case .rows: "Up and down"

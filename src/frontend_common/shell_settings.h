@@ -96,6 +96,13 @@ struct Values {
     Setting<bool> hide_mouse{
         linkage, true, "hideInactiveMouse", Category::UiGeneral, Settings::Specialization::Default,
         true,    true};
+    // Auto-pause: Mac sleep, display sleep, screen saver, screen lock, user switch; controller
+    // disconnect while a game runs.
+    Setting<bool> pause_on_sleep{linkage, true, "pauseOnSleep", Category::UiGeneral};
+    Setting<bool> pause_on_controller_loss{linkage, true, "pauseOnControllerLoss",
+                                           Category::UiGeneral};
+    // A newly connected controller takes the next free player; its layout is kept per controller.
+    Setting<bool> auto_seat{linkage, true, "autoSeat", Category::Ui};
     Setting<bool> select_user_on_boot{linkage,
                                       false,
                                       "select_user_on_boot",
@@ -111,6 +118,10 @@ struct Values {
 
     // Library
     Setting<bool> cache_game_list{linkage, true, "cache_game_list", Category::UiGameList};
+    // Save history (a copy of the save at each clean stop) and its last-frame pictures.
+    Setting<bool> save_history{linkage, true, "saveHistory", Category::Ui};
+    Setting<bool> save_history_pictures{linkage, true, "saveHistoryPictures", Category::Ui};
+    Setting<bool> spotlight{linkage, true, "spotlight", Category::Ui};
 
     std::vector<GameDir> game_dirs;
     /// Games added one by one (files, or the game folder of a loose dump), beside game_dirs.

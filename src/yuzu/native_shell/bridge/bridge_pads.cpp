@@ -10,13 +10,17 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <tuple>
 #include <utility>
 
+#include "common/param_package.h"
 #include "common/settings.h"
 #include "common/settings_input.h"
 #include "core/core.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
+#include "input_common/main.h"
 #include "yuzu/native_shell/bridge/bridge_internal.h"
 #include "yuzu/native_shell/native_shell.h"
 
@@ -34,10 +38,13 @@ namespace {
 /// start is queued to the main thread.
 ///
 /// Accept is the lower face button and back the right one, as everywhere on a Mac and in the
-/// Library (the controller's own A and B on most pads). In the console's names those are B and A.
+/// Library (the controller's own A and B on most pads). In the console's names those are B and A
+/// by default; a mapping that moved them follows the buttons where they are (FaceButtons), so the
+/// bar and the Library answer the same physical buttons.
 class PadSteps {
 public:
     explicit PadSteps(Core::HID::HIDCore& hid_) : hid{hid_} {
+        std::tie(accept, back) = FaceButtons(*hid.GetPlayerOneSeat());
         hid.EnableAllControllerConfiguration();
         pads = {hid.GetEmulatedController(Core::HID::NpadIdType::Player1),
                 hid.GetEmulatedController(Core::HID::NpadIdType::Handheld)};
@@ -142,8 +149,48 @@ private:
 
     /// Accept or back is down. (Not every button: one that never comes up, a toggle or a
     /// resting trigger, must not take the answers away.)
-    static bool AnswerDown(const Buttons& now) {
-        return now[Settings::NativeButton::A] || now[Settings::NativeButton::B];
+    bool AnswerDown(const Buttons& now) const {
+        return now[accept] || now[back];
+    }
+
+    /// The Switch buttons on the controller's lower and right face buttons: the ones bound to
+    /// what its own default mapping puts on B (lower) and A (right). B and A when the seat is not
+    /// one controller or nothing is bound there.
+    static std::pair<std::size_t, std::size_t> FaceButtons(const Core::HID::EmulatedController& pad) {
+        using Settings::NativeButton::Values;
+        std::pair<std::size_t, std::size_t> face{Values::B, Values::A};
+        const auto devices = pad.GetMappedDevices();
+        if (devices.size() != 1 || devices[0].Get("engine", "") == "keyboard" ||
+            devices[0].Get("engine", "") == "mouse") {
+            return face;
+        }
+        const auto defaults = GetHost().Input().GetButtonMappingForDevice(devices[0]);
+        const auto bound = [&pad](const Common::ParamPackage& input) -> std::optional<std::size_t> {
+            for (std::size_t i = 0; i < Settings::NativeButton::NumButtons; ++i) {
+                const auto param = pad.GetButtonParam(i);
+                bool same = param.Get("engine", "") == input.Get("engine", "") &&
+                            param.Get("guid", "") == input.Get("guid", "") &&
+                            param.Get("port", 0) == input.Get("port", 0);
+                for (const char* key : {"button", "hat", "direction", "axis"}) {
+                    same = same && param.Has(key) == input.Has(key) &&
+                           param.Get(key, "") == input.Get(key, "");
+                }
+                if (same) {
+                    return i;
+                }
+            }
+            return std::nullopt;
+        };
+        if (const auto it = defaults.find(Values::B); it != defaults.end()) {
+            face.first = bound(it->second).value_or(face.first);
+        }
+        if (const auto it = defaults.find(Values::A); it != defaults.end()) {
+            face.second = bound(it->second).value_or(face.second);
+        }
+        if (face.first == face.second) {
+            return {Values::B, Values::A};
+        }
+        return face;
     }
 
     void Changed(Core::HID::ControllerTriggerType type) {
@@ -195,11 +242,10 @@ private:
             await_release = AnswerDown(now);
             return;
         }
-        using Settings::NativeButton::Values;
-        const auto pressed = [&](Values button) { return now[button] && !before[button]; };
-        if (pressed(Values::B)) {
+        const auto pressed = [&](std::size_t button) { return now[button] && !before[button]; };
+        if (pressed(accept)) {
             step(NativeShell::PadAccept);
-        } else if (pressed(Values::A)) {
+        } else if (pressed(back)) {
             step(NativeShell::PadBack);
         }
     }
@@ -221,6 +267,9 @@ private:
     bool releasing{};
     bool await_release{};
     std::function<void()> done;
+    /// The Switch buttons that accept and go back (FaceButtons).
+    std::size_t accept{Settings::NativeButton::B};
+    std::size_t back{Settings::NativeButton::A};
 };
 
 std::unique_ptr<PadSteps> pad_steps;
@@ -248,8 +297,9 @@ bool Host::TakePads(bool taken) {
         return true;
     }
     const auto end = [turn = pad_turn] {
-        if (turn == pad_turn) {
+        if (turn == pad_turn && pad_steps) {
             pad_steps.reset();
+            SeatsReleased();
         }
     };
     pad_steps->Release(end);

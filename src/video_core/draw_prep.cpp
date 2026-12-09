@@ -27,6 +27,7 @@
 #include <fmt/ranges.h>
 
 #include "common/alignment.h"
+#include "common/nx2_host_fault.h"
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/nx2_direct_hook.h"
@@ -292,7 +293,16 @@ u64 verify_checks{};
 
 /// The first failure: logged once, prep_verify_failed reads 1 in every frame line from then on
 /// (the harness fails the run), EDEN_NX2_PREP_VERIFY_FATAL=1 aborts.
+/// A back exception that is a host graphics fault (device lost, out of memory) ends the session:
+/// reported once, the frontend stops the game. The back thread goes on taking packets meanwhile
+/// (the front and the guest wait for it); a packet that fails again is dropped as before.
+/// Out of line and noexcept: LatchPrepFailure's callers are profiled.
+[[gnu::noinline]] void HostFaultFromPrep(std::string_view what) noexcept {
+    Common::HostFault::ReportText(what);
+}
+
 void LatchPrepFailure(std::string_view what) {
+    HostFaultFromPrep(what);
     static std::atomic<bool> latched{};
     if (latched.exchange(true, std::memory_order_relaxed)) {
         return;

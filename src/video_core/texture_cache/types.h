@@ -151,6 +151,16 @@ struct BufferImageCopy {
     Extent3D image_extent;
 };
 
+/// A texel rectangle of one layer of one level.
+struct ImageRect {
+    s32 level;
+    s32 layer;
+    u32 x;
+    u32 y;
+    u32 width;
+    u32 height;
+};
+
 struct BufferCopy {
     u64 src_offset;
     u64 dst_offset;

@@ -66,6 +66,11 @@ const EnumLabelMap& Enumerations() {
                               PAIR(VramUsageMode, Conservative, "Conservative"),
                               PAIR(VramUsageMode, Aggressive, "Aggressive"),
                           }});
+    table.insert({Settings::EnumMetadata<Settings::MemoryProfile>::Index(),
+                          {
+                              PAIR(MemoryProfile, Standard, "Standard"),
+                              PAIR(MemoryProfile, Low, "Low memory"),
+                          }});
     table.insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {
                               PAIR(GpuAccuracy, Low, "Fast"),

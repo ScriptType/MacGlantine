@@ -74,7 +74,7 @@ GameLibrary::GameEntry MissingEntry(const fs::path& path) {
     GameLibrary::GameEntry entry;
     entry.path = ToUtf8(path);
     if (path.filename() == "main") {
-        entry.title = ToUtf8(GameLibrary::LooseDumpRoot(path).filename());
+        entry.title = GameLibrary::LooseDumpName(path);
         entry.title_source = GameLibrary::TitleSource::FolderName;
     } else {
         entry.title = GameLibrary::CleanFileName(ToUtf8(path.stem()));

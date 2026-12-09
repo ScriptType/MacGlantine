@@ -31,6 +31,7 @@
 #include "common/alignment.h"
 #include "common/cityhash.h"
 #include "common/nx2_direct_hook.h"
+#include "common/nx2_mem_census.h"
 #include "common/scope_exit.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
@@ -93,6 +94,16 @@
 namespace Vulkan {
 
 namespace {
+/// Memory census: live pipelines and their Shader::Info copies (5 per graphics pipeline, one per
+/// compute pipeline).
+void PublishPipelineCensus(size_t graphics, size_t compute) noexcept {
+    namespace MC = Common::MemCensus;
+    MC::Set(MC::Gauge::GraphicsPipelines, graphics);
+    MC::Set(MC::Gauge::ComputePipelines, compute);
+    MC::Set(MC::Gauge::PipelineInfoBytes,
+            (graphics * Tegra::Engines::Maxwell3D::Regs::MaxShaderStage + compute) * sizeof(Shader::Info));
+}
+
 /// Nx2Diag: a draw dropped because its graphics pipeline's environments could not be built.
 void NoteGraphicsPipelineRejected(u64 hash, std::string_view error) {
     VideoCommon::Nx2Diag::NoteKey(
@@ -2590,6 +2601,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             lock.lock();
             if (pipeline) {
                 compute_cache.emplace(key, std::move(pipeline));
+                PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
             } else if (!known) {
                 failed_compute.push_back(key);
             }
@@ -2703,6 +2715,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             lock.lock();
             if (pipeline) {
                 graphics_cache.emplace(key, std::move(pipeline));
+                PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
             }
             ++state.built;
             if (state.has_loaded) {
@@ -2757,6 +2770,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         pipeline->OnBuilt(compile_done);
         lock.lock();
         compute_cache.emplace(key, std::move(pipeline));
+        PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
         lock.unlock();
     }
     for (const GraphicsPipelineCacheKey& key : dropped_graphics) {
@@ -2785,6 +2799,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         pipeline->OnBuilt(compile_done);
         lock.lock();
         graphics_cache.emplace(key, std::move(pipeline));
+        PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
         lock.unlock();
     }
     // Always: the first report (0 of the total) may have come after every build was done.
@@ -3659,6 +3674,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
             return nullptr;
         }
         it = graphics_cache.emplace(graphics_key, std::move(built)).first;
+        PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
         FinishBuildRequest(build_log, it->second != nullptr, true);
     }
     auto& pipeline{it->second};

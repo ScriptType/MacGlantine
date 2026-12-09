@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include "common/common_types.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/program_metadata.h"
@@ -19,6 +20,15 @@ class System;
 }
 
 namespace Loader {
+
+/// Loose dumps: a folder between the game folder and the ExeFS (<game>/base/exefs,
+/// <game>/updates/<title id>/exefs). `parent` is the name of the folder holding it: a title ID
+/// folder counts only directly under update/updates. Shared with the game library.
+bool IsLooseDumpStorageLevel(std::string_view name, std::string_view parent);
+
+/// A control package file the loader reads beside a loose dump (*.nacp, icon_*.dat, icon.jpg,
+/// icon.png); the game library's fingerprint covers these.
+bool IsLooseDumpSidecarFile(std::string_view name);
 
 /**
  * This class loads a "deconstructed ROM directory", which are the typical format we see for Switch
@@ -55,6 +65,7 @@ public:
     ResultStatus ReadRomFS(FileSys::VirtualFile& out_dir) override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadTitle(std::string& title) override;
+    ResultStatus ReadIcon(std::vector<u8>& buffer) override;
     ResultStatus ReadControlData(FileSys::NACP& control) override;
     ResultStatus ReadDisplayVersion(std::string& version) override;
     bool IsRomFSUpdatable() const override;
@@ -75,6 +86,7 @@ private:
 
     std::string name;
     std::optional<FileSys::NACP> control; ///< control.nacp next to the dump, if it has one
+    FileSys::VirtualFile icon_file;       ///< icon_<Language>.dat next to the dump, if it has one
     std::string romfs_version;            ///< "1.8.0" from the RomFS's Product.180 tables, if any
     u64 title_id{};
     bool override_update;

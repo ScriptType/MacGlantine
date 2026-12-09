@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include "common/container/unordered_map.h"
@@ -166,6 +167,20 @@ public:
 
     /// Signals SDL driver for new input events
     void PumpEvents() const;
+
+    /// A controller (SDL) was connected (true) or removed (false; its buttons and axes were let
+    /// go first), on the thread that pumps the events. `device` as GetInputDevices lists it, plus
+    /// "name" (the controller's name).
+    void SetDeviceChangedCallback(
+        std::function<void(const Common::ParamPackage& device, bool connected)> callback);
+
+    /// The controller (SDL) whose button went down last, if at most `milliseconds` ago; an empty
+    /// package otherwise.
+    [[nodiscard]] Common::ParamPackage LastPressedDevice(int milliseconds) const;
+
+    /// The controller (SDL) whose lower face button went down about `milliseconds_ago` (within
+    /// `slack`); an empty package when none did.
+    [[nodiscard]] Common::ParamPackage SouthPressedDevice(int milliseconds_ago, int slack) const;
 
 private:
     struct Impl;

@@ -47,7 +47,8 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
       uint64_t used = mtl_device_current_allocated_size(dev->mtl_handle);
       /* Only allow 95% */
       uint64_t limit = (budget / 100) * 95;
-      if (size_B > limit - used)
+      /* (`used` can be over the limit: limit - used would wrap and pass) */
+      if (used > limit || size_B > limit - used)
          return vk_errorf(
             log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
             "Allocation could potentially trigger a known kernel panic");

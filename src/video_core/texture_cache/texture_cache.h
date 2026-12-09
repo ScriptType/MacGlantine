@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <unordered_set>
 #include <algorithm>
 #include <numeric>
 #include <cstdlib>
@@ -19,6 +20,11 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
+#include "common/bit_util.h"
+#include "common/memory_pressure.h"
+#include "common/nx2_mem_census.h"
+#include "common/nx2_host_fault.h"
+#include "common/nx2_mem_profile.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/slot_vector.h"
@@ -483,6 +489,630 @@ void TextureCache<P>::ApplyThresholdOverrides(bool log) {
 }
 
 template <class P>
+void TextureCache<P>::MemCensusTick() noexcept {
+    namespace MC = Common::MemCensus;
+    const int level = MC::Level();
+    if (level <= 0) {
+        return;
+    }
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point now = Clock::now();
+    const u64 frame = ++census_frames;
+    MC::Set(MC::Gauge::CensusFrame, frame);
+    if (frame == 1) {
+        census_start = now;
+    }
+    if (level >= 2 && frame % 60 == 0 && frame % 600 != 0) { // 600: the detail job's frame
+        MemCensusTiles(frame);
+    }
+    // Triggers, first match: boot (first tick), periodic (600 frames), early (every 250 ms in the
+    // first 15 s), event (an image >= 64 MiB or a sparse bind; at most every 100 ms), peak
+    // (footprint or driver usage 512 MiB past the last line; checked every 30 frames).
+    const char* trigger = nullptr;
+    bool event_bind = false;
+    const u64 event_bytes = MC::TakeEvent(event_bind);
+    if (frame == 1) {
+        trigger = "boot";
+    } else if (frame % 600 == 0) {
+        trigger = "periodic";
+    } else if (now - census_start < std::chrono::seconds{15} &&
+               now - census_last >= std::chrono::milliseconds{250}) {
+        trigger = "early";
+    } else if (MC::Get(MC::Gauge::StagingBytes) >= census_staging_logged + (u64{256} << 20)) {
+        trigger = "staging"; // the staging pool grew 256 MiB since the last line
+    } else if (event_bytes != 0 && now - census_last >= std::chrono::milliseconds{100}) {
+        trigger = "event";
+    } else if (frame % 30 == 0) {
+        constexpr u64 PeakStep = u64{512} << 20;
+        if (MC::PhysFootprint() >= census_phys_logged + PeakStep ||
+            total_used_memory >= census_metal_logged + PeakStep) {
+            trigger = "peak";
+        }
+    }
+    if (trigger == nullptr) {
+        return;
+    }
+    census_last = now;
+    census_staging_logged = MC::Get(MC::Gauge::StagingBytes);
+    census_phys_logged = (std::max)(census_phys_logged, MC::PhysFootprint());
+    census_metal_logged = (std::max)(census_metal_logged, total_used_memory);
+    try {
+        // The frame thread only copies what the line needs (one small record per image and
+        // the counters); the census worker sums, reads the host and the driver and logs.
+        // Level 2, first and periodic lines also queue the guest census (`memcensus_guest`).
+        const bool detail = level >= 2 && (frame == 1 || frame % 600 == 0);
+        struct CensusImage {
+            u64 bytes;
+            u64 age;
+            u32 side;
+            s32 levels;
+            u8 kind; // 0 backed, 1 unbacked, 2 SparseLayers
+            bool written;
+            bool compressed;
+            u32 sparse_layers;
+            bool trimmed;  ///< Top levels left out for the memory profile
+            bool by_tile;  ///< SparseLayers with memory by tile
+            u64 unmapped;  ///< By tile: bound bytes the game has unmapped since
+            u64 saved;     ///< Trimmed texture: the bytes left out
+            u64 alias_tiles, alias_slots, alias_saved; ///< By tile: sharing (SparseTileCounts)
+            u8 skip;       ///< TrimSkipReason of a large sampled texture with all its levels
+        };
+        std::vector<CensusImage> snapshot;
+        snapshot.reserve(slot_images.size());
+        std::vector<std::pair<u64, u64>> image_ranges; // (device address, guest size)
+        for (const auto [image_id, image] : slot_images) {
+            CensusImage item{};
+            item.age = frame_tick - LruStamp(*image);
+            // The GPU page table is read here, on its own thread (the worker would race its
+            // updates): the image's first device address; the worker takes the image as
+            // contiguous in device memory from there (approximate for scattered mappings).
+            if (detail && image->guest_size_bytes != 0 && gpu_memory != nullptr) {
+                if (const auto daddr = gpu_memory->GpuToCpuAddress(image->gpu_addr)) {
+                    image_ranges.emplace_back(*daddr, image->guest_size_bytes);
+                }
+            }
+            if (True(image->flags & ImageFlagBits::SparseLayers)) {
+                item.kind = 2;
+                if constexpr (requires { &Image::BindLayers; }) {
+                    item.sparse_layers = static_cast<u32>(image->SparseBoundLayers());
+                    item.bytes = image->SparseBoundBytes();
+                    item.trimmed = True(image->flags & ImageFlagBits::TrimmedLevels);
+                }
+                if constexpr (requires { image->SparseTileCounts(); }) {
+                    if (image->UsesSparseTiles()) {
+                        std::tie(item.alias_tiles, item.alias_slots) = image->SparseTileCounts();
+                        item.alias_saved = image->SparseAliasSavedBytes();
+                    }
+                }
+                if constexpr (requires { image->UsesSparseTiles(); }) {
+                    item.by_tile = image->UsesSparseTiles();
+                    item.unmapped = image->SparseUnmappedBytes();
+                    if (item.by_tile) { // the layers that have any memory
+                        item.sparse_layers = static_cast<u32>(image->SparseTileLayers());
+                    }
+                }
+            } else if (True(image->flags & ImageFlagBits::Unbacked)) {
+                item.kind = 1;
+            } else {
+                item.bytes = GetScaledImageSizeBytes(*image);
+                if (image->host_level_offset != 0 &&
+                    False(image->flags &
+                          (ImageFlagBits::AcceleratedUpload | ImageFlagBits::Converted))) {
+                    // Trimmed for the memory profile: the levels the host keeps.
+                    const u64 kept = (std::min<u64>)(
+                        item.bytes, CalculateUnswizzledSizeBytes(
+                                        image->info, static_cast<s32>(image->host_level_offset)));
+                    item.trimmed = true;
+                    item.saved = item.bytes - kept;
+                    item.bytes = kept;
+                }
+                item.written = True(image->flags & ImageFlagBits::GpuModified);
+                item.side = (std::max)(image->info.size.width, image->info.size.height);
+                item.skip = 0xff;
+                if constexpr (requires { runtime.TrimSkipReason(image->info, image->gpu_addr); }) {
+                    if (!item.trimmed && !item.written && item.side > 2048) {
+                        item.skip = runtime.TrimSkipReason(image->info, image->gpu_addr);
+                    }
+                }
+                item.levels = image->info.resources.levels;
+                item.compressed = VideoCore::Surface::IsPixelFormatASTC(image->info.format) ||
+                                  VideoCore::Surface::IsPixelFormatBCn(image->info.format);
+            }
+            snapshot.push_back(item);
+        }
+        struct Counters {
+            u64 tc_used, expected, critical, layer_staging, layer_staging_peak, created, deleted,
+                collected, uploaded, uploaded_bytes;
+            // Memory profile (windowed values are reset by the frame thread: copied here).
+            u64 untrimmed_replacements, tile_uploads, tile_upload_bytes, tile_unbound_bytes,
+                staging_budget, staging_deferrals, pressure_collections, tile_remaps_held,
+                tile_shared_upload_bytes;
+        };
+        const Counters counters{total_used_memory,
+                                expected_memory,
+                                critical_memory,
+                                MC::Get(MC::Gauge::StagingInFlight),
+                                MC::Get(MC::Gauge::StagingInFlightPeak),
+                                images_created,
+                                images_deleted,
+                                gc_deletes + gc_costly_deletes,
+                                images_uploaded,
+                                uploaded_bytes,
+                                untrimmed_replacements,
+                                tile_uploads,
+                                tile_upload_bytes,
+                                tile_unbound_bytes,
+                                StagingBudget(),
+                                staging_deferrals,
+                                pressure_collections,
+                                tile_remaps_held,
+                                tile_shared_upload_bytes};
+        // VMA is externally synchronized (vulkan_device.cpp): read it here, on the thread that
+        // allocates, never on the worker. Per memory type (blocks vs allocations) on detail lines.
+        u64 metal_alloc = 0, heap_budget = 0, vma_blocks = 0, vma_alloc = 0, heap_size = 0;
+        std::string vma_types;
+        if constexpr (requires {
+                          runtime.ReadMemCensusHeaps(metal_alloc, heap_budget, vma_blocks, vma_alloc,
+                                                     heap_size);
+                      }) {
+            runtime.ReadMemCensusHeaps(metal_alloc, heap_budget, vma_blocks, vma_alloc, heap_size);
+        }
+        if constexpr (requires { runtime.ReadMemCensusVmaTypes(); }) {
+            if (detail) {
+                vma_types = runtime.ReadMemCensusVmaTypes();
+            }
+        }
+        const s64 since_start =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - census_start).count();
+        const s64 frame_cost =
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count();
+        MC::PostDetail([trigger, frame, since_start, frame_cost, event_bytes, event_bind, counters,
+                        metal_alloc, heap_budget, vma_blocks, vma_alloc, heap_size,
+                        vma_types = std::move(vma_types),
+                        state = census_state, snapshot = std::move(snapshot)] {
+            const auto start = std::chrono::steady_clock::now();
+            const MC::HostStats host = MC::ReadHost(false);
+            u64 images = 0, rt_bytes = 0, sampled_bytes = 0, unbacked = 0;
+            u64 arrays = 0, array_layers = 0, array_bytes = 0;
+            u64 arrays_trimmed = 0, arrays_by_tile = 0, arrays_unmapped = 0;
+            u64 alias_tiles = 0, alias_slots = 0, alias_saved = 0;
+            u64 textures_trimmed = 0, textures_trimmed_saved = 0;
+            std::array<u64, 7> big_whole{}; // by TrimSkipReason
+            std::array<u64, 4> age_bytes{};
+            // Backed images other than SparseLayers: [gpu-written][max side <=512,1024,2048,
+            // more][levels 1,2,3+][block-compressed] in bytes.
+            std::array<u64, 2 * 4 * 3 * 2> hist{};
+            for (const CensusImage& item : snapshot) {
+                ++images;
+                if (item.kind == 2) {
+                    ++arrays;
+                    array_layers += item.sparse_layers;
+                    array_bytes += item.bytes;
+                    arrays_trimmed += item.trimmed ? 1 : 0;
+                    arrays_by_tile += item.by_tile ? 1 : 0;
+                    arrays_unmapped += item.unmapped;
+                    alias_tiles += item.alias_tiles;
+                    alias_slots += item.alias_slots;
+                    alias_saved += item.alias_saved;
+                } else if (item.kind == 1) {
+                    ++unbacked;
+                } else {
+                    textures_trimmed += item.trimmed ? 1 : 0;
+                    textures_trimmed_saved += item.saved;
+                    if (item.skip < big_whole.size()) {
+                        big_whole[item.skip] += item.bytes;
+                    }
+                    (item.written ? rt_bytes : sampled_bytes) += item.bytes;
+                    const size_t side_bucket =
+                        item.side <= 512 ? 0 : item.side <= 1024 ? 1 : item.side <= 2048 ? 2 : 3;
+                    const size_t level_bucket = item.levels <= 1 ? 0 : item.levels == 2 ? 1 : 2;
+                    hist[((size_t{item.written} * 4 + side_bucket) * 3 + level_bucket) * 2 +
+                         size_t{item.compressed}] += item.bytes;
+                }
+                age_bytes[item.age < 10 ? 0 : item.age < 25 ? 1 : item.age < 50 ? 2 : 3] +=
+                    item.bytes;
+            }
+            state->metal_alloc_peak = (std::max)(state->metal_alloc_peak, metal_alloc);
+            const auto mib = [](u64 bytes) { return bytes >> 20; };
+            const auto g = [](MC::Gauge gauge) { return MC::Get(gauge); };
+            using G = MC::Gauge;
+            // Separate measures, never summed: metal_alloc_mib = the driver's raw usage (KosmicKrisp:
+            // Metal currentAllocatedSize); tc_used_mib = the texture cache's figure (driver usage
+            // net of VMA's unused block space); vma_blocks_mib / vma_alloc_mib = VMA's blocks and
+            // the allocations in them.
+            std::string line = fmt::format(
+                "memcensus {{\"trigger\":\"{}\",\"frame\":{},\"ms\":{},\"profile\":\"{}\","
+                "\"host_ram_mib\":{},\"phys_mib\":{},\"phys_peak_mib\":{},\"internal_mib\":{},"
+                "\"compressed_mib\":{},\"gfx_footprint_mib\":{},\"gfx_footprint_compressed_mib\":{},"
+                "\"malloc_mib\":{},"
+                "\"metal_alloc_mib\":{},\"metal_alloc_peak_mib\":{},\"tc_used_mib\":{},"
+                "\"heap_size_mib\":{},\"heap_budget_mib\":{},\"vma_blocks_mib\":{},\"vma_alloc_mib\":{},"
+                "\"vma_unused_mib\":{},\"expected_mib\":{},"
+                "\"critical_mib\":{},\"images\":{},\"unbacked\":{},\"img_rt_mib\":{},"
+                "\"img_sampled_mib\":{},\"arrays\":{},\"array_layers\":{},\"arrays_bound_mib\":{},"
+                "\"tiles_mapped_mib\":{},\"gpu_only_tiles_mib\":{},\"age_lt10_mib\":{},"
+                "\"age_lt25_mib\":{},\"age_lt50_mib\":{},\"age_ge50_mib\":{},\"buf_cache_mib\":{},"
+                "\"buf_cache_n\":{},\"layer_staging_mib\":{},\"layer_staging_tick_peak_mib\":{},"
+                "\"staging_pool_mib\":{},\"staging_big_n\":{},\"staging_big_mib\":{},"
+                "\"staging_big_peak_n\":{},\"spill_req\":{},\"spill_full_req\":{},\"spill_req_mib\":{},"
+                "\"direct_live_mib\":{},\"direct_sticky_mib\":{},\"gfx_pipelines\":{},"
+                "\"compute_pipelines\":{},\"pipeline_info_mib\":{},\"clear_granules\":{},"
+                "\"clear_mib\":{},\"vec_decommits\":{},\"vec_decommit_mib\":{},\"sparse_binds\":{},"
+                "\"event_mib\":{},\"event_bind\":{},\"created\":{},\"deleted\":{},\"collected\":{},"
+                "\"uploaded\":{},\"uploaded_mib\":{}",
+                trigger, frame,
+                since_start, Common::MemProfile::Name(),
+                mib(host.host_ram), mib(host.phys_footprint), mib(host.phys_footprint_peak),
+                mib(host.internal), mib(host.compressed), mib(host.graphics_footprint),
+                mib(host.graphics_footprint_compressed),
+                mib(host.malloc_in_use), mib(metal_alloc), mib(state->metal_alloc_peak),
+                mib(counters.tc_used), mib(heap_size), mib(heap_budget), mib(vma_blocks), mib(vma_alloc),
+                mib(vma_blocks > vma_alloc ? vma_blocks - vma_alloc : 0),
+                mib(counters.expected), mib(counters.critical), images, unbacked, mib(rt_bytes),
+                mib(sampled_bytes), arrays, array_layers, mib(array_bytes), mib(g(G::TileBytes)),
+                mib(g(G::GpuOnlyTileBytes)), mib(age_bytes[0]), mib(age_bytes[1]), mib(age_bytes[2]),
+                mib(age_bytes[3]), mib(g(G::BufferCacheBytes)), g(G::BufferCacheCount),
+                mib(counters.layer_staging), mib(counters.layer_staging_peak), mib(g(G::StagingBytes)),
+                g(G::StagingBigCount), mib(g(G::StagingBigBytes)), g(G::StagingBigPeak),
+                g(G::SpillRequests), g(G::SpillFullRequests), mib(g(G::SpillBytes)),
+                mib(g(G::DirectLiveBytes)), mib(g(G::DirectStickyBytes)), g(G::GraphicsPipelines),
+                g(G::ComputePipelines), mib(g(G::PipelineInfoBytes)), g(G::ClearGranules),
+                mib(g(G::ClearBytes)), g(G::VectorDecommits), mib(g(G::VectorDecommitBytes)),
+                g(G::SparseBinds), mib(event_bytes), event_bind ? 1 : 0, counters.created,
+                counters.deleted, counters.collected, counters.uploaded, mib(counters.uploaded_bytes));
+            // Memory profile: the sparse array trim depth, the arrays held trimmed and the
+            // trimmed images replaced whole so far (a use other than sampling).
+            line += fmt::format(",\"array_trim\":{},\"arrays_trimmed\":{},"
+                                "\"untrimmed_replacements\":{},\"texture_trim\":{},"
+                                "\"textures_trimmed\":{},\"textures_trimmed_saved_mib\":{}",
+                                Common::MemProfile::Get().sparse_array_trim, arrays_trimmed,
+                                counters.untrimmed_replacements,
+                                Common::MemProfile::Get().sampled_trim, textures_trimmed,
+                                mib(textures_trimmed_saved));
+            // Sampled textures over 2048 texels a side that keep all their levels, by the rule
+            // that keeps them whole (TrimSkipReason; "eligible": none, the Low profile would
+            // trim them).
+            line += fmt::format(",\"big_whole_mib\":{{\"eligible\":{},\"shape\":{},\"format\":{},"
+                                "\"scaled\":{},\"sparse_region\":{},\"kept_address\":{},"
+                                "\"under_4096\":{}}}",
+                                mib(big_whole[0]), mib(big_whole[1]), mib(big_whole[2]),
+                                mib(big_whole[3]), mib(big_whole[4]), mib(big_whole[5]),
+                                mib(big_whole[6]));
+            // Arrays with memory by tile: how many, the bound bytes the game has unmapped
+            // since, tile upload batches and their guest bytes (since the last 600-frame log),
+            // unbound so far. Their binds (this run): tile runs and tails bound or unbound, the
+            // most in one vkQueueBindSparse, and the submit thread's time in those calls.
+            line += fmt::format(",\"arrays_by_tile\":{},\"arrays_unmapped_mib\":{},"
+                                "\"tile_uploads\":{},\"tile_upload_mib\":{},"
+                                "\"tile_unbound_mib\":{},\"sparse_bind_ops\":{},"
+                                "\"sparse_bind_max_ops\":{},\"sparse_bind_us\":{},"
+                                "\"sparse_bind_max_us\":{}",
+                                arrays_by_tile, mib(arrays_unmapped), counters.tile_uploads,
+                                mib(counters.tile_upload_bytes), mib(counters.tile_unbound_bytes),
+                                g(G::SparseBindOps), g(G::SparseBindMaxOps),
+                                g(G::SparseBindNs) / 1000, g(G::SparseBindMaxNs) / 1000);
+            // Tiles with memory and the heap slots they take (fewer where tiles that show the
+            // same game memory share, EDEN_NX2_SPARSE_ALIAS), and what the sharing saves.
+            // (tile_remaps_held: refreshes, this run, in which tiles had to wait for the slot
+            // of the memory the game mapped anew. tile_upload_shared_mib: guest bytes, this
+            // run, not uploaded because another tile due in the same refresh uploaded them.)
+            line += fmt::format(",\"tile_tiles\":{},\"tile_slots\":{},\"tile_shared_mib\":{},"
+                                "\"tile_remaps_held\":{},\"tile_upload_shared_mib\":{}",
+                                alias_tiles, alias_slots, mib(alias_saved),
+                                counters.tile_remaps_held,
+                                mib(counters.tile_shared_upload_bytes));
+            // Staging budget (all staging the stream buffer does not serve; layer_staging_mib
+            // and layer_staging_tick_peak_mib above are staging in flight and its 600-frame
+            // peak).
+            line += fmt::format(",\"staging_budget_mib\":{},\"staging_waits\":{},"
+                                "\"staging_flushes\":{},\"staging_retries\":{},"
+                                "\"staging_deferrals\":{},\"staging_over_budget\":{}",
+                                mib(counters.staging_budget), g(G::StagingWaits),
+                                g(G::StagingFlushes), g(G::StagingRetries),
+                                counters.staging_deferrals, g(G::StagingOverBudget));
+            line += fmt::format(",\"pressure_level\":{},\"pressure_events\":{},"
+                                "\"pressure_collections\":{}",
+                                static_cast<u32>(Common::MemoryPressure::Current()),
+                                Common::MemoryPressure::Events(), counters.pressure_collections);
+            // Texture histogram (backed images other than SparseLayers): "<r|s><side>_l<levels>_<bc|un>"
+            // = MiB, non-zero cells only; r = GPU-written, side 512/1024/2048/4096 (= more).
+            line += ",\"hist\":{";
+            bool first_cell = true;
+            for (size_t cell = 0; cell < hist.size(); ++cell) {
+                if (hist[cell] < (u64{1} << 20)) {
+                    continue;
+                }
+                static constexpr std::array<const char*, 4> Sides{"512", "1024", "2048", "4096"};
+                static constexpr std::array<const char*, 3> Levels{"1", "2", "3"};
+                line += fmt::format("{}\"{}{}_l{}_{}\":{}", first_cell ? "" : ",",
+                                    cell / 24 != 0 ? 'r' : 's', Sides[(cell / 6) % 4],
+                                    Levels[(cell / 2) % 3], cell % 2 != 0 ? "bc" : "un",
+                                    mib(hist[cell]));
+                first_cell = false;
+            }
+            line += '}';
+            if (!vma_types.empty()) {
+                line += ",\"vma_types\":" + vma_types;
+            }
+            line += fmt::format(",\"cost_us\":{},\"worker_us\":{}}}", frame_cost,
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count());
+            LOG_INFO(HW_GPU, "{}", line);
+        });
+        if (detail) {
+            auto& device = device_memory;
+            constexpr u64 device_as_limit = u64{1} << std::remove_reference_t<decltype(device)>::AS_BITS;
+            MC::PostDetail([frame, &device, ranges = std::move(image_ranges)] {
+                const auto start = std::chrono::steady_clock::now();
+                MC::GuestMap guest_map;
+                const MC::HostStats host = MC::ReadHost(true, &guest_map);
+                // Guest memory under live images: distinct host pages by pool (application,
+                // applet, system, graphics server = emulator-backed GPU-only, other) and the
+                // resident part; pages with no translation or outside the backing.
+                std::array<u64, MC::NumPools + 1> img_guest{}, img_guest_resident{};
+                u64 img_guest_unmapped = 0;
+                if (!guest_map.incore.empty()) {
+                    std::vector<u8> seen(guest_map.incore.size(), 0);
+                    const u64 page = guest_map.page;
+                    for (const auto& [address, size] : ranges) {
+                        for (u64 at = address & ~(page - 1); at < address + size; at += page) {
+                            // Device page table entries are read atomically (LoadPhysical). The
+                            // table has no bounds check: an image taken as contiguous from its
+                            // first address must not index past the device address space.
+                            if (at >= device_as_limit) {
+                                img_guest_unmapped += page;
+                                continue;
+                            }
+                            const u8* const host_ptr = device.template GetPointer<u8>(at);
+                            const size_t offset =
+                                host_ptr != nullptr ? guest_map.OffsetOf(host_ptr) : guest_map.size;
+                            if (offset >= guest_map.size) {
+                                img_guest_unmapped += page;
+                                continue;
+                            }
+                            u8& mark = seen[offset / page];
+                            if (mark != 0) {
+                                continue;
+                            }
+                            mark = 1;
+                            const u32 pool = guest_map.PoolOf(offset);
+                            img_guest[pool] += page;
+                            img_guest_resident[pool] += guest_map.Resident(offset) ? page : 0;
+                        }
+                    }
+                }
+                const auto m = [](u64 bytes) { return bytes >> 20; };
+                LOG_INFO(HW_GPU,
+                         "memcensus_guest {{\"frame\":{},\"guest_resident_mib\":{},\"guest_dirty_mib\":{},"
+                         "\"pool_mib\":[{},{},{},{}],\"pool_resident_mib\":[{},{},{},{}],"
+                         "\"pool_dirty_mib\":[{},{},{},{}],\"free_mib\":{},"
+                         "\"free_dirty_granule_mib\":{},\"free_resident_mib\":{},"
+                         "\"img_guest_mib\":[{},{},{},{},{}],\"img_guest_resident_mib\":[{},{},{},{},{}],"
+                         "\"img_guest_unmapped_mib\":{},\"cost_ms\":{}}}",
+                         frame, m(host.guest_resident), m(host.guest_dirty), m(host.pool_size[0]),
+                         m(host.pool_size[1]), m(host.pool_size[2]), m(host.pool_size[3]),
+                         m(host.pool_resident[0]), m(host.pool_resident[1]),
+                         m(host.pool_resident[2]), m(host.pool_resident[3]), m(host.pool_dirty[0]),
+                         m(host.pool_dirty[1]), m(host.pool_dirty[2]), m(host.pool_dirty[3]),
+                         m(host.free_bytes), m(host.free_dirty_granules), m(host.free_resident),
+                         m(img_guest[0]), m(img_guest[1]), m(img_guest[2]), m(img_guest[3]),
+                         m(img_guest[4]), m(img_guest_resident[0]), m(img_guest_resident[1]),
+                         m(img_guest_resident[2]), m(img_guest_resident[3]),
+                         m(img_guest_resident[4]), m(img_guest_unmapped),
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count());
+            });
+        }
+    } catch (...) {
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteBigUpload(const typename P::Image& image, u64 size, int site) noexcept {
+    if (size == 0) {
+        size = MapSizeBytes(image); // callers pass 0 rather than computing it in a profiled function
+    }
+    if (size < Common::MemCensus::LogBytes() || Common::MemCensus::Level() <= 0) {
+        return;
+    }
+    try {
+        // Sites: 1 whole-image upload, 2 SparseLayers layers, 3 SparseLayers mip tail,
+        // 4 CPU-decoded/unswizzled, 5 async decode result, 6 async decode task, 7 UploadInChunks
+        // (size = the whole image, staged in 32 MiB chunks).
+        // rounded = the staging pool's power-of-two buffer; written = bytes of the guest range in
+        // written 4 MiB sparse blocks (= guest size outside sparse regions); tiles = bytes the
+        // game's mapped sparse tiles cover.
+        u64 tiles = 0;
+        for (const auto& [address, bytes] :
+             Common::MemCensus::MappedTileRanges(image.gpu_addr, image.guest_size_bytes)) {
+            tiles += bytes;
+        }
+        const u64 written = Tegra::Nx2SparseWrittenBytes(image.gpu_addr, image.guest_size_bytes);
+        LOG_INFO(HW_GPU,
+                 "memcensus_upload {{\"site\":{},\"frame\":{},\"size_mib\":{:.1f},\"rounded_mib\":{},"
+                 "\"addr\":\"{:#x}\",\"format\":{},\"type\":{},\"w\":{},\"h\":{},\"layers\":{},"
+                 "\"levels\":{},\"guest_mib\":{:.1f},\"written_mib\":{:.1f},\"tiles_mib\":{:.1f},"
+                 "\"flags\":\"{:#x}\"}}",
+                 site, Common::MemCensus::Get(Common::MemCensus::Gauge::CensusFrame),
+                 double(size) / double(1 << 20), (u64{1} << Common::Log2Ceil<u64>(size)) >> 20,
+                 image.gpu_addr, static_cast<u32>(image.info.format),
+                 static_cast<u32>(image.info.type), image.info.size.width, image.info.size.height,
+                 image.info.resources.layers, image.info.resources.levels,
+                 double(image.guest_size_bytes) / double(1 << 20), double(written) / double(1 << 20),
+                 double(tiles) / double(1 << 20), static_cast<u32>(image.flags));
+    } catch (...) {
+    }
+}
+
+template <class P>
+void TextureCache<P>::MemCensusTiles(u64 frame) noexcept {
+    namespace MC = Common::MemCensus;
+    try {
+        struct Array {
+            GPUVAddr address;
+            u64 layer_stride;
+            s32 layers;
+            s32 levels;
+            LevelArray offsets;
+            LevelArray sizes;
+            u32 format;
+            u32 width;
+            u32 height;
+            u64 bound;
+        };
+        std::vector<Array> arrays;
+        if constexpr (requires { &Image::BindLayers; }) {
+            for (const auto [image_id, image] : slot_images) {
+                if (False(image->flags & ImageFlagBits::SparseLayers)) {
+                    continue;
+                }
+                arrays.push_back({image->gpu_addr, image->info.layer_stride,
+                                  image->info.resources.layers, image->info.resources.levels,
+                                  CalculateMipLevelOffsets(image->info),
+                                  CalculateMipLevelSizes(image->info),
+                                  static_cast<u32>(image->info.format), image->info.size.width,
+                                  image->info.size.height, image->SparseBoundBytes()});
+            }
+        }
+        const u64 maps = MC::Get(MC::Gauge::TileMaps);
+        const u64 unmaps = MC::Get(MC::Gauge::TileUnmaps);
+        const u64 frames = frame - census_tile_frame_last;
+        const u64 d_maps = maps - census_tile_maps_last;
+        const u64 d_unmaps = unmaps - census_tile_unmaps_last;
+        const bool posted = MC::PostDetail([frame, frames, d_maps, d_unmaps, arrays = std::move(arrays),
+                        peaks = census_tile_peaks] {
+            const auto start = std::chrono::steady_clock::now();
+            constexpr u64 Chunk = u64{64} << 10;
+            std::string out = fmt::format(
+                "memcensus_tiles {{\"frame\":{},\"frames\":{},\"maps\":{},\"unmaps\":{},"
+                "\"maps_per_frame\":{:.2f},\"unmaps_per_frame\":{:.2f},\"arrays\":[",
+                frame, frames, d_maps, d_unmaps, frames ? double(d_maps) / double(frames) : 0.0,
+                frames ? double(d_unmaps) / double(frames) : 0.0);
+            bool first_array = true;
+            // Aliasing (all arrays together): virtual 4 KiB pages per game-memory (backing) page.
+            // The backing address is the game's CPU address, not a device address: no device page
+            // table lookup on it (an out-of-range index read stray memory; R1h crash 2026-12-09).
+            std::unordered_map<u64, u32> backing_all;
+            u64 virtual_all = 0;
+            for (const Array& a : arrays) {
+                const u64 span = a.layer_stride * static_cast<u64>(a.layers);
+                const MC::Tiles tiles = MC::MappedTiles(a.address, span);
+                MC::Ranges ranges;
+                ranges.reserve(tiles.size());
+                std::unordered_map<u64, u32> backing;
+                u64 backing_lo = ~u64{0}, backing_hi = 0;
+                for (const auto& tile : tiles) {
+                    ranges.emplace_back(tile[0], tile[2]);
+                    for (u64 off = 0; off < tile[2]; off += 4096) {
+                        const u64 page = (tile[1] + off) >> 12;
+                        ++backing[page];
+                        ++backing_all[page];
+                    }
+                    virtual_all += tile[2];
+                    backing_lo = (std::min)(backing_lo, tile[1]);
+                    backing_hi = (std::max)(backing_hi, tile[1] + tile[2]);
+                }
+                // Histogram of virtual pages per backing page: 1, 2, 3-4, 5-8, 9-64, more.
+                std::array<u64, 6> share{};
+                for (const auto& [page, count] : backing) {
+                    share[count <= 1 ? 0 : count == 2 ? 1 : count <= 4 ? 2 : count <= 8 ? 3 : count <= 64 ? 4 : 5]++;
+                }
+                // Mapped bytes of [first, +size) (ranges sorted by address).
+                const auto mapped = [&](u64 first, u64 size) {
+                    u64 total = 0;
+                    const u64 end = first + size;
+                    auto it = std::upper_bound(
+                        ranges.begin(), ranges.end(), first,
+                        [](u64 value, const std::pair<u64, u64>& r) { return value < r.first; });
+                    if (it != ranges.begin()) {
+                        --it;
+                    }
+                    for (; it != ranges.end() && it->first < end; ++it) {
+                        const u64 lo = (std::max)(it->first, first);
+                        const u64 hi = (std::min)(it->first + it->second, end);
+                        total += lo < hi ? hi - lo : 0;
+                    }
+                    return total;
+                };
+                std::array<u64, 16> level_mapped{}, level_written{};
+                u64 orphan = 0, with_parent = 0;
+                const s32 levels = (std::min)(a.levels, 16);
+                for (s32 layer = 0; layer < a.layers; ++layer) {
+                    const u64 base = a.address + static_cast<u64>(layer) * a.layer_stride;
+                    for (s32 l = 0; l < levels; ++l) {
+                        level_mapped[l] += mapped(base + a.offsets[l], a.sizes[l]);
+                        level_written[l] += Tegra::Nx2SparseWrittenBytes(base + a.offsets[l], a.sizes[l]);
+                    }
+                    // Orphans (approximate: same relative position in mip 1, 64 KiB chunks).
+                    if (levels >= 2 && a.sizes[0] != 0) {
+                        for (u64 at = 0; at < a.sizes[0]; at += Chunk) {
+                            const u64 here = mapped(base + a.offsets[0] + at, Chunk);
+                            if (here == 0) {
+                                continue;
+                            }
+                            const u64 parent = (at * a.sizes[1] / a.sizes[0]) & ~(Chunk - 1);
+                            const u64 parent_size = (std::min<u64>)(Chunk, a.sizes[1] - (std::min<u64>)(parent, a.sizes[1]));
+                            (parent_size != 0 && mapped(base + a.offsets[1] + parent, parent_size) != 0
+                                 ? with_parent
+                                 : orphan) += here;
+                        }
+                    }
+                }
+                std::array<u64, 16>& peak = (*peaks)[a.address];
+                u64 total_mapped = 0;
+                std::string mapped_kib, peak_kib, written_kib;
+                for (s32 l = 0; l < levels; ++l) {
+                    peak[l] = (std::max)(peak[l], level_mapped[l]);
+                    total_mapped += level_mapped[l];
+                    mapped_kib += fmt::format("{}{}", l ? "," : "", level_mapped[l] >> 10);
+                    peak_kib += fmt::format("{}{}", l ? "," : "", peak[l] >> 10);
+                    written_kib += fmt::format("{}{}", l ? "," : "", level_written[l] >> 10);
+                }
+                peak[15] = (std::max)(peak[15], total_mapped);
+                out += fmt::format(
+                    "{}{{\"addr\":\"{:#x}\",\"format\":{},\"w\":{},\"h\":{},\"layers\":{},\"levels\":{},"
+                    "\"bound_mib\":{},\"mapped_mib\":{},\"mapped_peak_mib\":{},\"mapped_kib\":[{}],"
+                    "\"mapped_peak_kib\":[{}],\"written_kib\":[{}],\"orphan_mib\":{},"
+                    "\"mip0_with_parent_mib\":{},\"backing_mib\":{},\"backing_span_mib\":{},"
+                    "\"backing_lo\":\"{:#x}\",\"share_pages\":[{},{},{},{},{},{}]}}",
+                    first_array ? "" : ",", a.address, a.format, a.width, a.height, a.layers,
+                    a.levels, a.bound >> 20, total_mapped >> 20, peak[15] >> 20, mapped_kib, peak_kib,
+                    written_kib, orphan >> 20, with_parent >> 20, (u64{backing.size()} << 12) >> 20,
+                    backing.empty() ? 0 : (backing_hi - backing_lo) >> 20, backing.empty() ? 0 : backing_lo,
+                    share[0], share[1], share[2], share[3], share[4], share[5]);
+                first_array = false;
+            }
+            std::array<u64, 6> share_all{};
+            for (const auto& [page, count] : backing_all) {
+                share_all[count <= 1 ? 0 : count == 2 ? 1 : count <= 4 ? 2 : count <= 8 ? 3 : count <= 64 ? 4 : 5]++;
+            }
+            out += fmt::format("],\"virtual_mib\":{},\"backing_mib\":{},\"share_pages\":[{},{},{},{},{},{}],"
+                               "\"unmap_whole\":{},\"unmap_partial\":{},\"unmap_mib\":{},\"map_whole\":{},"
+                               "\"map_partial\":{},\"gpu_only_maps\":{},\"gpu_only_unmaps\":{}",
+                               virtual_all >> 20, (u64{backing_all.size()} << 12) >> 20, share_all[0],
+                               share_all[1], share_all[2], share_all[3], share_all[4], share_all[5],
+                               MC::Get(MC::Gauge::TileUnmapWhole), MC::Get(MC::Gauge::TileUnmapPartial),
+                               MC::Get(MC::Gauge::TileUnmapBytes) >> 20, MC::Get(MC::Gauge::TileMapWhole),
+                               MC::Get(MC::Gauge::TileMapPartial), MC::Get(MC::Gauge::GpuOnlyMaps),
+                               MC::Get(MC::Gauge::GpuOnlyUnmaps));
+            out += fmt::format(",\"cost_ms\":{}}}",
+                               std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count());
+            LOG_INFO(HW_GPU, "{}", out);
+        });
+        if (posted) {
+            census_tile_maps_last = maps;
+            census_tile_unmaps_last = unmaps;
+            census_tile_frame_last = frame;
+        }
+    } catch (...) {
+    }
+}
+
+template <class P>
 void TextureCache<P>::TickFrame() {
     // Upload buffers grown for one huge image (title 1's 341 MiB terrain layer pools) are freed
     // rather than kept for the rest of the session.
@@ -521,6 +1151,7 @@ void TextureCache<P>::TickFrame() {
                     const u64 margin = (std::min)(budget / 8, 1_GiB);
                     critical_memory = budget - margin;
                     expected_memory = budget - 2 * margin;
+                    ApplyMemoryPressure();
                     // Log the first values and real changes (the budget moves by a few MiB all
                     // the time).
                     const u64 change = critical_memory > old_critical
@@ -537,7 +1168,10 @@ void TextureCache<P>::TickFrame() {
     }
     // Every 600 frames: device memory in use against the collector's thresholds, and what the
     // images themselves account for (VRAM pressure makes the collector thrash).
+    MemCensusTick();
+    DeleteReplacedTrimmed();
     if (static u64 frames{}; ++frames % 600 == 0) {
+        VerifySparseTiles();
         u64 image_bytes{};
         size_t images{};
         std::vector<std::pair<u64, const Image*>> largest;
@@ -634,14 +1268,17 @@ void TextureCache<P>::TickFrame() {
                      unbacked_written_views);
             LOG_INFO(HW_GPU, "Sparse writes the texture cache was not told of this run: {} layers "
                              "of SparseLayers images, {} UnwrittenSparse images; {} layers given "
-                             "memory for GPU writes; layer staging {} MiB in flight, {} waits for "
-                             "the GPU, {} submits; last 600 frames: at most {} MiB in one tick",
+                             "memory for GPU writes; staging {} MiB in flight, {} waits for "
+                             "the GPU, {} submits; last 600 frames: at most {} MiB in flight",
                      unnotified_sparse_layers, unnotified_unwritten, gpu_write_sparse_layers,
-                     sparse_staging_bytes >> 20, sparse_staging_waits, sparse_staging_flushes,
-                     sparse_staging_tick_peak >> 20);
-            sparse_staging_tick_peak = 0;
+                     Common::MemCensus::Get(Common::MemCensus::Gauge::StagingInFlight) >> 20,
+                     Common::MemCensus::Get(Common::MemCensus::Gauge::StagingWaits),
+                     Common::MemCensus::Get(Common::MemCensus::Gauge::StagingFlushes),
+                     Common::MemCensus::Get(Common::MemCensus::Gauge::StagingInFlightPeak) >> 20);
+            Common::MemCensus::Set(Common::MemCensus::Gauge::StagingInFlightPeak, 0);
         }
         images_uploaded = uploaded_bytes = largest_upload = layer_uploads = 0;
+        tile_uploads = tile_upload_bytes = 0;
         zero_cleared_images = zero_cleared_bytes = 0;
         astc_opaque_images = astc_alpha_images = 0;
         std::vector<std::pair<u32, u64>> shapes;
@@ -1039,7 +1676,8 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                 const ImageId image_id = slot_image_views[view.id].image_id;
                 Image& image = slot_images[image_id];
                 if (view.blacklist) {
-                    ReplaceUnwrittenSparse(image_id);
+                    ReplaceTrimmedStorage(image_id); // (first: the control flow stays as profiled)
+                    ReplaceUnwrittenSparse(image_id, view.written);
                 }
                 if (True(image.flags & ImageFlagBits::UnwrittenSparse) &&
                     True(image.flags & ImageFlagBits::Remapped)) {
@@ -1057,7 +1695,7 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                 }
             }
             if (blacklist) {
-                if (view.blacklist && view.id != NULL_IMAGE_VIEW_ID) {
+                if (view.written && view.id != NULL_IMAGE_VIEW_ID) {
                     const ImageViewBase& image_view = slot_image_views[view.id];
                     auto& image = slot_images[image_view.image_id];
                     has_blacklisted |= ScaleDown(image);
@@ -1351,6 +1989,7 @@ void TextureCache<P>::RtClipWidthPreCheck(std::span<const ImageViewInOut> views)
             if (!clip_info) {
                 continue;
             }
+            ReplaceTrimmedAt(*clip_info, gpu_addr); // (not found below, as for a render target)
             image_id = FindImage(*clip_info, gpu_addr, RelaxedOptions{});
             if (!image_id) {
                 continue;
@@ -3116,8 +3755,11 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     ++images_uploaded;
     uploaded_bytes += image.guest_size_bytes;
     largest_upload = (std::max<u64>)(largest_upload, image.guest_size_bytes);
-    if (!UploadInChunks(image)) {
-        auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
+    if (!UploadTrimmedOrInChunks(image)) {
+        // (Size 0: MapSizeBytes is taken there. A call after the inlined size computation
+        // would change this function's profiled control flow.)
+        NoteBigUpload(image, 0, 1);
+        auto staging = UploadStaging(MapSizeBytes(image));
         UploadImageContents(image, staging);
         runtime.InsertUploadMemoryBarrier();
     }
@@ -3143,6 +3785,7 @@ bool TextureCache<P>::UploadsByLayer(const ImageBase& image) const noexcept {
 
 template <class P>
 void TextureCache<P>::MarkLayersWritten(Image& image, DAddr cpu_addr, size_t size) {
+    NoteTileWrite(image, cpu_addr, size);
     if (True(image.flags & ImageFlagBits::CpuModified) && image.dirty_layers.empty()) {
         return; // all of it is dirty already
     }
@@ -3186,7 +3829,966 @@ bool TextureCache<P>::UploadWrittenLayers(Image& image) {
 }
 
 template <class P>
+void TextureCache<P>::NoteTileWrite(Image& image, DAddr cpu_addr, size_t size) noexcept {
+    if constexpr (requires { image.UsesSparseTiles(); }) {
+        if (!image.UsesSparseTiles() ||
+            (True(image.flags & ImageFlagBits::CpuModified) && image.dirty_layers.empty())) {
+            return; // not by tile, or all of it is due already
+        }
+        const u64 begin = (std::max<DAddr>)(cpu_addr, image.cpu_addr) - image.cpu_addr;
+        const u64 end = (std::min<DAddr>)(cpu_addr + size, image.cpu_addr + image.guest_size_bytes) -
+                        image.cpu_addr;
+        if (cpu_addr + size <= image.cpu_addr || end <= begin) {
+            return;
+        }
+        auto& ranges = image.TileDirtyRanges();
+        try {
+            constexpr size_t MaxRanges = 16384;
+            if (!ranges.empty() && begin <= ranges.back().second && ranges.back().first <= end) {
+                ranges.back().first = (std::min)(ranges.back().first, begin);
+                ranges.back().second = (std::max)(ranges.back().second, end);
+            } else if (ranges.size() < MaxRanges) {
+                ranges.emplace_back(begin, end);
+            } else {
+                // Too many to keep apart: one range over all of them (more is looked at, and
+                // uploaded where mapped, than was written).
+                u64 low = begin, high = end;
+                for (const auto& [range_begin, range_end] : ranges) {
+                    low = (std::min)(low, range_begin);
+                    high = (std::max)(high, range_end);
+                }
+                ranges.assign(1, {low, high});
+            }
+        } catch (...) {
+            // Out of memory for the note: every layer's bit is still set by the caller, and a
+            // dirty layer without a range is due whole.
+            ranges.clear();
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::SplitByMapping(const ImageBase& image, u64 begin, u64 end,
+                                     std::vector<std::pair<u64, u64>>& mapped,
+                                     std::vector<std::pair<u64, u64>>& unmapped) const {
+    constexpr u64 page = u64{1} << 12; // device pages
+    u64 run_begin = begin;
+    bool run_mapped = false;
+    for (u64 offset = Common::AlignDown(begin, page); offset < end; offset += page) {
+        // (The page the way the uploader's read reaches it: through the GPU page table, a small
+        // mapping under a reserved big page not counted, then the device page table. Not the
+        // image's first device address plus an offset.)
+        const std::optional<DAddr> device = gpu_memory->GpuToCpuAddressWalked(image.gpu_addr + offset);
+        const bool is_mapped =
+            device && device_memory.GetPhysicalRawAddressFromDAddr(*device) != 0;
+        const u64 at = (std::max)(offset, begin);
+        if (at == begin) {
+            run_mapped = is_mapped;
+        } else if (is_mapped != run_mapped) {
+            (run_mapped ? mapped : unmapped).emplace_back(run_begin, at);
+            run_begin = at;
+            run_mapped = is_mapped;
+        }
+    }
+    if (run_begin < end) {
+        (run_mapped ? mapped : unmapped).emplace_back(run_begin, end);
+    }
+}
+
+template <class P>
+void TextureCache<P>::RefreshSparseTiles(Image& image) {
+    // (What is due, in one number: the count and the last of the noted ranges and the dirty
+    // layers. A write noted since changes it, except one inside a range that is due already.)
+    const auto due_mark = [&image]() -> u64 {
+        u64 mark = 0;
+        if constexpr (requires { image.TileDirtyRanges(); }) {
+            const auto& noted = image.TileDirtyRanges();
+            mark = noted.size();
+            if (!noted.empty()) {
+                mark = (mark * 0x9E3779B97F4A7C15ULL + noted.back().first) * 31 +
+                       noted.back().second;
+            }
+            for (const u64 word : image.dirty_layers) {
+                mark = mark * 0x100000001B3ULL + word;
+            }
+        }
+        return mark;
+    };
+    if constexpr (requires { image.SparseRemapsHeld(); }) {
+        if (image.SparseRemapsHeld() && image.SparseHeldDue() == due_mark()) {
+            // Tiles wait for their new memory (Image::HoldTileRemaps) and cannot get it before
+            // the next tick, and nothing else has become due since: what is due stays due, at
+            // no cost for this use. (With new writes or mappings the refresh runs: those
+            // tiles get their memory and texels now, the held ones are held again.)
+            image.flags |= ImageFlagBits::CpuModified;
+            return;
+        }
+    }
+    if constexpr (requires { image.UsesSparseTiles(); }) {
+        const u32 num_layers = static_cast<u32>(image.info.resources.layers);
+        const u64 stride = image.info.layer_stride;
+        // 1. What is due: everything for a new image, else the ranges noted (NoteTileWrite) and,
+        //    whole, each dirty layer none of them lies in (a write found without its range).
+        std::vector<std::pair<u64, u64>> ranges;
+        if (image.dirty_layers.empty()) {
+            ranges.emplace_back(0, image.guest_size_bytes);
+        } else {
+            ranges = std::move(image.TileDirtyRanges());
+            std::ranges::sort(ranges);
+            std::vector<std::pair<u64, u64>> whole_layers;
+            for (u32 layer = 0; layer < num_layers; ++layer) {
+                if (((image.dirty_layers[layer / 64] >> (layer % 64)) & 1) == 0) {
+                    continue;
+                }
+                const u64 layer_begin = layer * stride;
+                const bool noted = std::ranges::any_of(ranges, [&](const auto& range) {
+                    return range.first < layer_begin + stride && layer_begin < range.second;
+                });
+                if (!noted) {
+                    whole_layers.emplace_back(layer_begin, layer_begin + stride);
+                }
+            }
+            ranges.insert(ranges.end(), whole_layers.begin(), whole_layers.end());
+            std::ranges::sort(ranges);
+        }
+        image.TileDirtyRanges().clear();
+        image.dirty_layers.clear();
+        // 2. Of each layer only the levels the host keeps (an array trimmed for the memory
+        //    profile), and merged.
+        const s32 first_level = static_cast<s32>(image.host_level_offset);
+        const u64 kept_from =
+            first_level != 0 ? FullUploadSwizzles(image.info)[first_level].buffer_offset : 0;
+        std::vector<std::pair<u64, u64>> due;
+        const auto add_due = [&due](u64 begin, u64 end) {
+            if (begin >= end) {
+                return;
+            }
+            if (!due.empty() && begin <= due.back().second) {
+                due.back().second = (std::max)(due.back().second, end);
+            } else {
+                due.emplace_back(begin, end);
+            }
+        };
+        for (const auto& [range_begin, range_end] : ranges) {
+            const u64 end = (std::min<u64>)(range_end, image.guest_size_bytes);
+            for (u64 begin = range_begin; begin < end;) {
+                const u64 layer_begin = begin / stride * stride;
+                const u64 layer_end = (std::min)(layer_begin + stride, end);
+                add_due((std::max)(begin, layer_begin + kept_from), layer_end);
+                begin = layer_end;
+            }
+        }
+        // 3. By the device page map: what the game maps memory at, and what it maps nothing at.
+        std::vector<std::pair<u64, u64>> mapped;
+        std::vector<std::pair<u64, u64>> unmapped;
+        for (const auto& [begin, end] : due) {
+            SplitByMapping(image, begin, end, mapped, unmapped);
+        }
+        const auto host_levels = [first_level](std::vector<ImageRect>& rects) {
+            for (ImageRect& rect : rects) {
+                rect.level -= first_level;
+            }
+        };
+        // 4. Tiles wholly under unmapped blocks keep their memory for now.
+        if (!unmapped.empty()) {
+            std::vector<ImageRect> rects = ImageRowRects(image.info, unmapped, first_level, true);
+            host_levels(rects);
+            image.MarkTilesUnmapped(rects);
+        }
+        // 4b. Shared tile memory: tiles that are on the slot of memory the game has replaced
+        //     keep it for now (Image::HoldTileRemaps). The guest bytes they are made of leave
+        //     this refresh (no upload may reach those tiles while they are on the old slot)
+        //     and are due again.
+        std::function<u64(u32, u32, u32, u32)> tile_key;
+        std::vector<std::pair<u64, u64>> held_ranges;
+        std::vector<ImageRect> shared_tiles; // (4c: one texel each, to take their slots in 5b)
+        if constexpr (requires { image.SparseAliased(); }) {
+            if (image.SparseAliased() && !mapped.empty()) {
+                // One key per tile for the whole refresh: the hold (here), the dedup (4c) and
+                // the bind (5) decide on the same answer, also when the game changes a mapping
+                // while this runs.
+                tile_key = [key = MakeTileKey(image),
+                            memo = std::make_shared<std::unordered_map<u64, u64>>()](
+                               u32 layer, u32 level, u32 x, u32 y) -> u64 {
+                    if (x >= 1024 || y >= 1024 || level >= 16) {
+                        return 0;
+                    }
+                    const u64 tile =
+                        (u64{layer} << 24) | (u64{level} << 20) | (u64{y} << 10) | u64{x};
+                    const auto [entry, is_new] = memo->try_emplace(tile, 0);
+                    if (is_new) {
+                        entry->second = key(layer, level, x, y);
+                    }
+                    return entry->second;
+                };
+                std::vector<ImageRect> rects = ImageRowRects(image.info, mapped, first_level);
+                host_levels(rects);
+                const std::vector<ImageRect> held = image.HoldTileRemaps(rects, tile_key);
+                if (!held.empty()) {
+                    const TileSpans spans = MakeTileSpans(image);
+                    std::vector<std::pair<u64, u64>> out;
+                    for (const ImageRect& rect : held) {
+                        spans.BandSpans(static_cast<u32>(rect.layer),
+                                        static_cast<u32>(rect.level), rect.x / spans.tile.width,
+                                        rect.y / spans.tile.height, out);
+                    }
+                    std::ranges::sort(out);
+                    out.erase(std::unique(out.begin(), out.end()), out.end());
+                    // The tiles' blocks are due again in full, not only where they were due
+                    // now: when a tile moves, its whole footprint is uploaded into the new
+                    // slot. (Band by band: what lies between a tile's rows in the image's
+                    // bytes belongs to other tiles, which are not uploaded for this one.)
+                    held_ranges = out;
+                    // `mapped` without those blocks.
+                    std::vector<std::pair<u64, u64>> kept;
+                    size_t cut = 0;
+                    for (auto [begin, end] : mapped) {
+                        while (cut < out.size() && out[cut].second <= begin) {
+                            ++cut;
+                        }
+                        for (size_t at = cut; at < out.size() && out[at].first < end; ++at) {
+                            const u64 hole_begin = (std::max)(out[at].first, begin);
+                            const u64 hole_end = (std::min)(out[at].second, end);
+                            if (hole_begin >= hole_end) {
+                                continue; // (spans may overlap: already cut)
+                            }
+                            if (begin < hole_begin) {
+                                kept.emplace_back(begin, hole_begin);
+                            }
+                            begin = hole_end;
+                        }
+                        if (begin < end) {
+                            kept.emplace_back(begin, end);
+                        }
+                    }
+                    mapped = std::move(kept);
+                }
+                // 4c. One upload per slot: where several tiles that are due show the same
+                //     memory (a write the game made shows at every layer its pool is mapped
+                //     at), the first uploads and the others only take the slot afterwards
+                //     (step 5b). By column: the tiles one above the other in a band are made
+                //     of the same blocks, so their bytes are left out only when all of them
+                //     have an earlier tile with their key. Levels where a tile is not a whole
+                //     part of a band are not looked at.
+                const TileSpans spans = MakeTileSpans(image);
+                std::unordered_set<u64> owned;
+                std::unordered_set<u64> seen_columns;
+                std::vector<std::pair<u64, u64>> shared_spans;
+                rects = ImageRowRects(image.info, mapped, first_level);
+                host_levels(rects);
+                for (const ImageRect& rect : rects) {
+                    const u32 level = static_cast<u32>(rect.level);
+                    const size_t guest_level = level + static_cast<u32>(first_level);
+                    if (guest_level >= spans.bands.size()) {
+                        continue;
+                    }
+                    const LevelBands& band = spans.bands[guest_level];
+                    // (Nor in the mip tail: a layer's own memory, never a shared slot.)
+                    if (level >= image.SparseTailLevel() || band.band_px < spans.tile.height ||
+                        band.band_px % spans.tile.height != 0 ||
+                        spans.tile.width % band.block_px != 0) {
+                        continue;
+                    }
+                    const u32 per_band = band.band_px / spans.tile.height;
+                    const u32 layer = static_cast<u32>(rect.layer);
+                    const u32 x1 = Common::DivCeil(rect.x + rect.width, spans.tile.width);
+                    const u32 y1 = Common::DivCeil(rect.y + rect.height, spans.tile.height);
+                    for (u32 y = rect.y / spans.tile.height / per_band * per_band; y < y1;
+                         y += per_band) {
+                        for (u32 x = rect.x / spans.tile.width; x < x1; ++x) {
+                            u64 begin = 0, end = 0;
+                            if (!spans.Span(layer, level, x, y, begin, end) ||
+                                !seen_columns.insert(begin).second) {
+                                continue;
+                            }
+                            // Due in full? Only then does its upload fill its tiles' slots
+                            // entirely, and only then may another column lean on it.
+                            const auto range = std::ranges::upper_bound(
+                                mapped, begin, {}, &std::pair<u64, u64>::first);
+                            const bool whole = range != mapped.begin() &&
+                                               std::prev(range)->second >= end;
+                            // The column's keys: all there and all owned already?
+                            boost::container::small_vector<u64, 8> keys;
+                            bool all_owned = true;
+                            for (u32 row = y; row < y + per_band; ++row) {
+                                u64 row_begin = 0, row_end = 0;
+                                if (!spans.Span(layer, level, x, row, row_begin, row_end)) {
+                                    break; // past the level's last row
+                                }
+                                const u64 key = tile_key(layer, level, x, row);
+                                keys.push_back(key);
+                                all_owned &= key != 0 && owned.contains(key);
+                            }
+                            if (all_owned && !keys.empty()) {
+                                shared_spans.emplace_back(begin, end);
+                                for (u32 row = y; row < y + static_cast<u32>(keys.size()); ++row) {
+                                    shared_tiles.push_back({
+                                        .level = static_cast<s32>(level),
+                                        .layer = static_cast<s32>(layer),
+                                        .x = x * spans.tile.width,
+                                        .y = row * spans.tile.height,
+                                        .width = 1,
+                                        .height = 1,
+                                    });
+                                }
+                                continue;
+                            }
+                            for (const u64 key : keys) {
+                                if (whole && key != 0) {
+                                    owned.insert(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!shared_spans.empty()) {
+                    std::ranges::sort(shared_spans);
+                    std::vector<std::pair<u64, u64>> kept;
+                    size_t cut = 0;
+                    for (auto [begin, end] : mapped) {
+                        while (cut < shared_spans.size() && shared_spans[cut].second <= begin) {
+                            ++cut;
+                        }
+                        for (size_t at = cut;
+                             at < shared_spans.size() && shared_spans[at].first < end; ++at) {
+                            const u64 hole_begin = (std::max)(shared_spans[at].first, begin);
+                            const u64 hole_end = (std::min)(shared_spans[at].second, end);
+                            if (hole_begin >= hole_end) {
+                                continue;
+                            }
+                            if (begin < hole_begin) {
+                                kept.emplace_back(begin, hole_begin);
+                            }
+                            tile_shared_upload_bytes += hole_end - hole_begin;
+                            begin = hole_end;
+                        }
+                        if (begin < end) {
+                            kept.emplace_back(begin, end);
+                        }
+                    }
+                    mapped = std::move(kept);
+                }
+            }
+        }
+        // 5. Mapped ranges, in groups of upload batches (at most batch_size each) that the
+        //    staging budget admits together: a group's tiles get memory in one sparse bind,
+        //    then its batches upload. Only what is uploaded here is bound: a tile with memory
+        //    and no upload would show what its heap slot held before. A refresh within the
+        //    budget is one group, so one bind.
+        const u64 batch_size = (std::min<u64>)(32_MiB, StagingBudget());
+        std::vector<std::pair<u64, u64>> pieces;
+        u64 mapped_bytes = 0;
+        for (const auto& [begin, end] : mapped) {
+            for (u64 low = begin; low < end; low += batch_size) {
+                pieces.emplace_back(low, (std::min)(low + batch_size, end));
+            }
+            mapped_bytes += end - begin;
+        }
+        std::vector<u8> data;
+        std::vector<size_t> batch_ends;
+        bool uploaded = false;
+        for (size_t next = 0; next < pieces.size();) {
+            const size_t group_first = next;
+            u64 group_bytes = 0;
+            batch_ends.clear();
+            while (next < pieces.size()) {
+                size_t end = next;
+                u64 bytes = 0;
+                while (end < pieces.size() &&
+                       (end == next ||
+                        bytes + pieces[end].second - pieces[end].first <= batch_size)) {
+                    bytes += pieces[end].second - pieces[end].first;
+                    ++end;
+                }
+                if (group_bytes != 0 && group_bytes + bytes > StagingBudget()) {
+                    break; // the next group, once this one is in flight
+                }
+                if (!ReserveStaging(group_bytes + bytes)) {
+                    staging_deferrals -= group_bytes != 0 ? 1 : 0; // (asked again below)
+                    break;
+                }
+                group_bytes += bytes;
+                batch_ends.push_back(end);
+                next = end;
+            }
+            if (batch_ends.empty()) {
+                // No room in the staging budget now (a dispatch is being set up: what is in
+                // flight can be neither submitted nor waited for). The rest is due again and
+                // comes with the image's next use; its tiles get memory then.
+                image.flags |= ImageFlagBits::CpuModified;
+                image.dirty_layers.assign(Common::DivCeil(num_layers, 64U), 0);
+                auto& dirty = image.TileDirtyRanges();
+                for (size_t piece = group_first; piece < pieces.size(); ++piece) {
+                    dirty.push_back(pieces[piece]);
+                    mapped_bytes -= pieces[piece].second - pieces[piece].first;
+                    const u32 last = static_cast<u32>((pieces[piece].second - 1) / stride);
+                    for (u32 layer = static_cast<u32>(pieces[piece].first / stride);
+                         layer <= last && layer < num_layers; ++layer) {
+                        image.dirty_layers[layer / 64] |= u64{1} << (layer % 64);
+                    }
+                }
+                break;
+            }
+            {
+                std::vector<ImageRect> tiles = ImageRowRects(
+                    image.info, std::span{pieces}.subspan(group_first, next - group_first),
+                    first_level);
+                host_levels(tiles);
+                const u64 bound_bytes = ImageMemoryBytes(image);
+                bool bound = false;
+                if constexpr (requires { image.SparseAliased(); }) {
+                    if (image.SparseAliased()) {
+                        if (!tile_key) {
+                            tile_key = MakeTileKey(image);
+                        }
+                        bound = image.BindTilesAliased(tiles, tile_key);
+                    } else {
+                        bound = image.BindTiles(tiles);
+                    }
+                } else {
+                    bound = image.BindTiles(tiles);
+                }
+                if (True(image.flags & ImageFlagBits::Registered)) {
+                    total_used_memory += ImageMemoryBytes(image) - bound_bytes;
+                }
+                if (bound) {
+                    tile_oom_frame = 0;
+                } else {
+                    // No device memory for some of the group's tiles (they read zero; the
+                    // group still uploads into those that got memory). The group and what
+                    // follows it is due again; NoteTileOutOfMemory makes room meanwhile, or
+                    // ends the session when that did not help.
+                    NoteTileOutOfMemory(image);
+                    image.flags |= ImageFlagBits::CpuModified;
+                    image.dirty_layers.assign(Common::DivCeil(num_layers, 64U), 0);
+                    auto& dirty = image.TileDirtyRanges();
+                    for (size_t piece = group_first; piece < pieces.size(); ++piece) {
+                        dirty.push_back(pieces[piece]);
+                        const u32 last = static_cast<u32>((pieces[piece].second - 1) / stride);
+                        for (u32 layer = static_cast<u32>(pieces[piece].first / stride);
+                             layer <= last && layer < num_layers; ++layer) {
+                            image.dirty_layers[layer / 64] |= u64{1} << (layer % 64);
+                        }
+                    }
+                    for (size_t piece = next; piece < pieces.size(); ++piece) {
+                        mapped_bytes -= pieces[piece].second - pieces[piece].first;
+                    }
+                    next = pieces.size(); // (this group's batches, then the loop ends)
+                }
+            }
+            size_t first = group_first;
+            for (const size_t end : batch_ends) {
+                data.clear();
+                auto copies =
+                    UnswizzleImageRows(*gpu_memory, image.gpu_addr, image.info,
+                                       std::span{pieces}.subspan(first, end - first), data);
+                first = end;
+                if (copies.empty()) {
+                    continue; // padding between levels or layers
+                }
+                for (BufferImageCopy& copy : copies) {
+                    copy.image_subresource.base_level -= first_level;
+                }
+                auto staging = UploadStaging(data.size());
+                std::memcpy(staging.mapped_span.data(), data.data(), data.size());
+                image.UploadMemory(staging, copies);
+                uploaded = true;
+                ++tile_uploads;
+            }
+        }
+        // 5b. The tiles 4c left without an upload take the slot of their key, which a tile
+        //     uploaded above (or earlier) holds. Where there is none after all (its upload
+        //     was put off, or memory ran out) the tile's bytes are due again.
+        if constexpr (requires { image.SparseAliased(); }) {
+            if (!shared_tiles.empty()) {
+                std::vector<ImageRect> left;
+                const u64 bound_bytes = ImageMemoryBytes(image);
+                if (!image.BindTilesAliased(shared_tiles, tile_key, nullptr, &left)) {
+                    NoteTileOutOfMemory(image); // (a layer's mip tail found no memory)
+                }
+                if (True(image.flags & ImageFlagBits::Registered)) {
+                    total_used_memory += ImageMemoryBytes(image) - bound_bytes;
+                }
+                if (!left.empty()) {
+                    const TileSpans spans = MakeTileSpans(image);
+                    for (const ImageRect& rect : left) {
+                        u64 begin = 0, end = 0;
+                        if (spans.Span(static_cast<u32>(rect.layer), static_cast<u32>(rect.level),
+                                       rect.x / spans.tile.width, rect.y / spans.tile.height,
+                                       begin, end)) {
+                            held_ranges.emplace_back(begin, end);
+                        }
+                    }
+                }
+            }
+        }
+        tile_upload_bytes += mapped_bytes;
+        if (uploaded) {
+            ++images_uploaded;
+            uploaded_bytes += mapped_bytes;
+            runtime.InsertUploadMemoryBarrier();
+        } else {
+            runtime.TransitionImageLayout(image);
+        }
+        if (!held_ranges.empty()) {
+            // (After the branches above, which set the dirty layers anew.)
+            image.flags |= ImageFlagBits::CpuModified;
+            if (image.dirty_layers.empty()) {
+                image.dirty_layers.assign(Common::DivCeil(num_layers, 64U), 0);
+            }
+            auto& dirty = image.TileDirtyRanges();
+            for (const auto& [begin, end] : held_ranges) {
+                dirty.emplace_back(begin, end);
+                const u32 last = static_cast<u32>((end - 1) / stride);
+                for (u32 layer = static_cast<u32>(begin / stride);
+                     layer <= last && layer < num_layers; ++layer) {
+                    image.dirty_layers[layer / 64] |= u64{1} << (layer % 64);
+                }
+            }
+            ++tile_remaps_held;
+            if constexpr (requires { image.SparseHeldDue(); }) {
+                image.SparseHeldDue() = due_mark();
+            }
+        }
+        // 6. Unmapped tiles keep their memory until all the images' together are over the
+        //    slack: ApplyMemoryPressure (the 30-frame step) looks.
+        tile_unbind_due |= image.SparseUnmappedBytes() != 0;
+    }
+}
+
+template <class P>
+TileSpans TextureCache<P>::MakeTileSpans(const Image& image) {
+    TileSpans spans{};
+    if constexpr (requires { image.SparseTileSize(); }) {
+        spans.bands = ImageRowBands(image.info);
+        spans.tile = image.SparseTileSize();
+        spans.size = image.info.size;
+        spans.layer_stride = image.info.layer_stride;
+        spans.first_level = image.host_level_offset;
+    }
+    return spans;
+}
+
+template <class P>
+std::function<u64(u32, u32, u32, u32)> TextureCache<P>::MakeTileKey(const Image& image) {
+    // A tile's backing key: where in the host's memory the guest bytes it is made of lie, with
+    // its place in the level. The game maps the same memory at several layers of an array (a
+    // pool of a few layers behind many virtual ones): their tiles at the same place then have
+    // the same bytes, unswizzle to the same texels and share one heap slot. The bytes are the
+    // blocks the tile's rectangle touches (LevelBands); they must be one run in host memory, or
+    // the tile is not shared (key 0).
+    if constexpr (requires { image.SparseTileSize(); }) {
+        auto spans = std::make_shared<const TileSpans>(MakeTileSpans(image));
+        // The host address of a guest byte the way the uploader reaches it: the image's GPU
+        // address through the GPU page table, then the device page table. (Not the image's
+        // first device address plus an offset: that holds only for a mapping that is linear.)
+        Tegra::MemoryManager* const memory = gpu_memory;
+        const GPUVAddr base = image.gpu_addr;
+        struct Run {
+            GPUVAddr begin;
+            GPUVAddr end;
+            u64 host;
+        };
+        auto run = std::make_shared<Run>();
+        return [this, spans, memory, base, run](u32 layer, u32 level, u32 x, u32 y) -> u64 {
+            constexpr u64 Page = u64{1} << 12;
+            u64 begin = 0, end = 0;
+            if (x >= 1024 || y >= 1024 || level >= 16 ||
+                !spans->Span(layer, level, x, y, begin, end)) {
+                return 0;
+            }
+            const auto raw = [&](GPUVAddr address) -> u64 {
+                const std::optional<DAddr> device = memory->GpuToCpuAddressWalked(address);
+                return device ? device_memory.GetPhysicalRawAddressFromDAddr(*device) : 0;
+            };
+            const GPUVAddr from = base + begin;
+            const GPUVAddr to = base + end;
+            // One run in host memory: found once, page by page on absolute page boundaries, a
+            // good way past the tile, and kept for the tiles that follow (they are asked in
+            // order; the mappings do not change while this function lives).
+            if (from < run->begin || to > run->end) {
+                constexpr u64 MaxRun = 4_MiB;
+                const GPUVAddr start = Common::AlignDown(from, Page);
+                const u64 host = raw(start);
+                GPUVAddr at = start + Page;
+                if (host != 0) {
+                    while (at < start + MaxRun && raw(at) == host + (at - start)) {
+                        at += Page;
+                    }
+                }
+                *run = {start, host != 0 ? at : start, host};
+                if (to > run->end) {
+                    return 0;
+                }
+            }
+            const u64 first = run->host + (from - run->begin);
+            if (first >= (u64{1} << 40)) {
+                return 0;
+            }
+            return (first << 24) | (u64{level} << 20) | (u64{y} << 10) | u64{x};
+        };
+    } else {
+        return {};
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteTileOutOfMemory(const Image& image) noexcept {
+    // First: make room. The collector runs at the next frame tick against thresholds a
+    // quarter under what is in use, and every unmapped tile is unbound as on a pressure
+    // warning; the image's next use tries again. Still nothing after TileOomFrames: the
+    // session ends cleanly (what an allocation failure means everywhere else).
+    constexpr u64 TileOomFrames = 120;
+    try {
+        if (tile_oom_frame == 0) {
+            tile_oom_frame = (std::max<u64>)(frame_tick, 1);
+            tile_oom_limit = total_used_memory - total_used_memory / 4;
+            critical_memory = (std::min)(critical_memory, tile_oom_limit);
+            expected_memory = (std::min)(expected_memory, tile_oom_limit - tile_oom_limit / 16);
+            tile_pressure_due = true;
+            LOG_WARNING(HW_GPU, "Sparse image {:#x}: no device memory for its tiles; collecting "
+                                "down to {} MiB and trying again",
+                        image.gpu_addr, tile_oom_limit >> 20);
+            return;
+        }
+        if (frame_tick - tile_oom_frame < TileOomFrames) {
+            return;
+        }
+        Common::HostFault::Report(
+            Common::HostFault::Kind::OutOfMemory,
+            fmt::format("sparse image {:#x}: no device memory for its tiles after {} frames of "
+                        "collecting (VK_ERROR_OUT_OF_DEVICE_MEMORY)",
+                        image.gpu_addr, frame_tick - tile_oom_frame));
+    } catch (...) {
+    }
+}
+
+template <class P>
+void TextureCache<P>::ApplyMemoryPressure() noexcept {
+    namespace Pressure = Common::MemoryPressure;
+    try {
+        const u64 events = Pressure::Events();
+        // A new warning: tiles the game has unmapped go now, whatever the slack. Without one,
+        // those over the slack that a refresh could not unbind yet (marked in its own tick).
+        const bool warned = std::exchange(pressure_events_seen, events) != events;
+        // (A warning is served only when every image could unbind: tiles marked in a tick the
+        // GPU has not finished wait, and the warning waits with them.)
+        const bool all = warned || tile_pressure_due;
+        if (all || tile_unbind_due) {
+            if constexpr (requires(Image& image) { image.UnbindUnmappedTiles(); }) {
+                // The slack is one total for all the images with memory by tile.
+                const u64 slack = Common::MemProfile::Get().sparse_tile_slack;
+                tile_unbind_due = false;
+                tile_pressure_due = false;
+                boost::container::small_vector<Image*, 8> tiled;
+                u64 unmapped = 0;
+                for (const auto [image_id, image] : slot_images) {
+                    if (!image->UsesSparseTiles()) {
+                        continue;
+                    }
+                    // (Heap slots of earlier unbinds come free once the GPU is done with them.)
+                    tile_unbind_due |= image->SettleTileSlots();
+                    if (True(image->flags & ImageFlagBits::Registered)) {
+                        tiled.push_back(image);
+                        unmapped += image->SparseUnmappedBytes();
+                    }
+                }
+                u64 unbound = 0;
+                if (all || unmapped > slack) {
+                    for (Image* const image : tiled) {
+                        const u64 bytes = image->UnbindUnmappedTiles();
+                        tile_unbind_due |= bytes != 0; // (their slots are to settle)
+                        unbound += bytes;
+                    }
+                    // What could not go yet (marked in a tick the GPU has not finished).
+                    // (Counted again: with shared slots an unbind may free no memory.)
+                    u64 left = 0;
+                    for (Image* const image : tiled) {
+                        left += image->SparseUnmappedBytes();
+                    }
+                    tile_unbind_due |= left > slack;
+                    tile_pressure_due = all && left != 0;
+                    tile_unbind_due |= tile_pressure_due;
+                }
+                tile_unbound_bytes += unbound;
+                total_used_memory -= (std::min)(total_used_memory, unbound);
+                if (warned) {
+                    LOG_INFO(HW_GPU, "Memory pressure: {} MiB of unmapped sparse tiles unbound",
+                             unbound >> 20);
+                }
+            }
+        }
+        if (Common::MemProfile::Get().pressure_collect &&
+            Pressure::Current() != Pressure::Level::Normal) {
+            // An eighth under what is in use when the warning came: the collector runs,
+            // aggressively, until that much went. While the pressure lasts the limit stays; it
+            // goes down another step only after PressureCooldown frames, PressureSteps times at
+            // most, so a warning that never ends does not empty the cache. (Env overrides,
+            // applied next, still win.)
+            constexpr u64 PressureCooldown = 600;
+            constexpr u32 PressureSteps = 3;
+            if (pressure_steps < PressureSteps &&
+                (pressure_step_frame == 0 || frame_tick - pressure_step_frame >= PressureCooldown)) {
+                pressure_limit = total_used_memory - total_used_memory / 8;
+                pressure_step_frame = (std::max<u64>)(frame_tick, 1);
+                ++pressure_steps;
+                ++pressure_collections;
+            }
+            if (pressure_limit != 0 && pressure_limit < critical_memory) {
+                critical_memory = pressure_limit;
+                expected_memory =
+                    (std::min)(expected_memory, pressure_limit - pressure_limit / 16);
+            }
+        } else {
+            pressure_limit = 0;
+            pressure_steps = 0;
+        }
+        // NoteTileOutOfMemory's clamp, while a tile bind still waits for memory (and a while
+        // after: the collector's frees take frames to arrive).
+        if (tile_oom_frame != 0) {
+            if (frame_tick - tile_oom_frame > 600) {
+                tile_oom_frame = 0;
+            } else if (tile_oom_limit < critical_memory) {
+                critical_memory = tile_oom_limit;
+                expected_memory = (std::min)(expected_memory, tile_oom_limit - tile_oom_limit / 16);
+            }
+        }
+    } catch (...) {
+    }
+}
+
+template <class P>
+u64 TextureCache<P>::VerifyTileContents(Image& image,
+                                        std::span<const std::pair<u64, u64>> mapped,
+                                        u64& checked) {
+    // Reads spans of the top level the host keeps back from the host image and compares them
+    // with what guest memory unswizzles to now. First the spans of tiles that are on one slot
+    // (two layers the game maps the same memory at): each must show what its own layer's
+    // memory holds, which they only both do when the slot is the right one for both. Where
+    // nothing is shared yet, a few mapped spans in different places instead.
+    // The level is filled from the game's memory in the games known (their GPU writes go to the
+    // lower levels); a game that writes it on the GPU would show differences that are none,
+    // which is why the log line says when the GPU has written the image.
+    u64 differ = 0;
+    if constexpr (requires { runtime.DownloadStagingBuffer(size_t{}); }) {
+        if (mapped.empty()) {
+            return 0;
+        }
+        constexpr size_t Samples = 4;
+        constexpr u64 Span = 64_KiB;
+        struct Sample {
+            std::vector<u8> expected;
+            decltype(runtime.DownloadStagingBuffer(size_t{})) staging;
+        };
+        std::vector<Sample> samples;
+        const TileSpans spans = MakeTileSpans(image);
+        const s32 first_level = static_cast<s32>(image.host_level_offset);
+        const size_t top = static_cast<size_t>(first_level);
+        if (top + 1 >= spans.bands.size() || spans.layer_stride == 0) {
+            return 0;
+        }
+        // One span read back; false when it is not whole rows of whole blocks (a clipped copy
+        // leaves padding unwritten) or lies in a level the host does not keep.
+        const auto take = [&](u64 at, u64 size) {
+            const std::array range{std::pair<u64, u64>{at, at + size}};
+            Sample sample;
+            auto copies = UnswizzleImageRows(*gpu_memory, image.gpu_addr, image.info, range,
+                                             sample.expected);
+            const bool whole = std::ranges::all_of(copies, [&](const BufferImageCopy& copy) {
+                return copy.image_subresource.base_level >= first_level &&
+                       copy.buffer_row_length == copy.image_extent.width &&
+                       copy.buffer_image_height == copy.image_extent.height;
+            });
+            if (copies.empty() || sample.expected.empty() || !whole) {
+                return false;
+            }
+            for (BufferImageCopy& copy : copies) {
+                copy.image_subresource.base_level -= first_level;
+            }
+            sample.staging = runtime.DownloadStagingBuffer(sample.expected.size());
+            image.DownloadMemory(sample.staging, copies);
+            samples.push_back(std::move(sample));
+            return true;
+        };
+        // (A tile's span takes in its neighbours in the band: all of it has to be mapped.)
+        const auto is_mapped = [&](u64 begin, u64 end) {
+            const auto next = std::ranges::upper_bound(
+                mapped, begin, {}, [](const std::pair<u64, u64>& range) { return range.first; });
+            return next != mapped.begin() && std::prev(next)->second >= end;
+        };
+        u64 shared_taken = 0;
+        for (const auto& [layer, other, x, y] : image.SparseSharedPairs(Samples)) {
+            for (const u32 pair_layer : {layer, other}) {
+                u64 begin = 0, end = 0;
+                if (spans.Span(pair_layer, 0, x, y, begin, end) && is_mapped(begin, end)) {
+                    shared_taken += take(begin, end - begin) ? 1 : 0;
+                }
+            }
+        }
+        if (samples.empty()) {
+            // The stretches of whole blocks of the level that are mapped, layer by layer (the
+            // game maps the upper levels in pieces of a few tiles, most of which have nothing
+            // of this level in them), and of those a few, in different places.
+            const u64 level_begin = spans.bands[top].offset;
+            const u64 level_end = spans.bands[top + 1].offset;
+            const u64 block = (std::max<u64>)(spans.bands[top].block_bytes, 1);
+            const u64 stride = spans.layer_stride;
+            std::vector<std::pair<u64, u64>> stretches;
+            for (const auto& [begin, end] : mapped) {
+                for (u64 layer = begin / stride; layer * stride < end; ++layer) {
+                    const u64 base = layer * stride + level_begin;
+                    const u64 low = (std::max)(begin, base);
+                    const u64 high = (std::min)(end, layer * stride + level_end);
+                    if (low >= high) {
+                        continue;
+                    }
+                    const u64 first = base + Common::AlignUp(low - base, block);
+                    const u64 last = base + Common::AlignDown(high - base, block);
+                    if (first < last) {
+                        stretches.emplace_back(first, last);
+                    }
+                }
+            }
+            for (size_t index = 0; index < Samples && !stretches.empty(); ++index) {
+                const auto& [first, last] = stretches[stretches.size() * index / Samples];
+                const u64 size = (std::min)(Common::AlignUp(Span, block), last - first);
+                const u64 room = last - first - size;
+                take(first + Common::AlignDown((std::min)(room, index * 5 * Span), block), size);
+            }
+        }
+        if (samples.empty()) {
+            return 0;
+        }
+        runtime.Finish();
+        for (const Sample& sample : samples) {
+            ++checked;
+            differ += std::memcmp(sample.expected.data(), sample.staging.mapped_span.data(),
+                                  sample.expected.size()) != 0;
+        }
+        if (differ != 0) {
+            LOG_ERROR(HW_GPU, "Sparse tiles verify: image {:#x}{}: {} of {} sampled spans differ "
+                              "from guest memory ({} of the spans are of tiles on a shared slot)",
+                      image.gpu_addr,
+                      True(image.flags & ImageFlagBits::GpuModified) ? " (written by the GPU)" : "",
+                      differ, samples.size(), shared_taken);
+        }
+        verify_shared += shared_taken;
+    }
+    return differ;
+}
+
+template <class P>
+void TextureCache<P>::VerifySparseTiles() noexcept {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_SPARSE_TILES_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    if constexpr (requires(Image& image) { image.UsesSparseTiles(); }) {
+        try {
+            u64 arrays = 0, pending = 0, mapped_bytes = 0, bound_bytes = 0, unmapped_bytes = 0;
+            u64 missing = 0;
+            u64 alias_stale = 0, alias_tiles = 0, alias_slots = 0, alias_differ = 0;
+            u64 alias_alone = 0;
+            u64 alias_checked = 0;
+            verify_shared = 0;
+            for (const auto [image_id, image] : slot_images) {
+                if (!image->UsesSparseTiles() || False(image->flags & ImageFlagBits::Registered)) {
+                    continue;
+                }
+                ++arrays;
+                bound_bytes += image->SparseBoundBytes();
+                unmapped_bytes += image->SparseUnmappedBytes();
+                std::vector<std::pair<u64, u64>> mapped;
+                std::vector<std::pair<u64, u64>> unmapped;
+                SplitByMapping(*image, 0, image->guest_size_bytes, mapped, unmapped);
+                for (const auto& [begin, end] : mapped) {
+                    mapped_bytes += end - begin;
+                }
+                if (True(image->flags & ImageFlagBits::CpuModified)) {
+                    ++pending; // written since its last upload: its new tiles come with that
+                    continue;
+                }
+                const s32 first_level = static_cast<s32>(image->host_level_offset);
+                std::vector<ImageRect> rects = ImageRowRects(image->info, mapped, first_level);
+                for (ImageRect& rect : rects) {
+                    rect.level -= first_level;
+                }
+                const u64 image_missing = image->MissingTiles(rects);
+                if (image_missing != 0) {
+                    LOG_ERROR(HW_GPU, "Sparse tiles verify: image {:#x} has {} mapped tiles "
+                                      "without memory",
+                              image->gpu_addr, image_missing);
+                }
+                missing += image_missing;
+                if (image->SparseAliased()) {
+                    // Sharing: every mapped tile is on the slot of what backs it now (so tiles
+                    // with the same backing are on one slot and read the same).
+                    const auto key = MakeTileKey(*image);
+                    const Extent2D tile = image->SparseTileSize();
+                    u64 stale = 0;
+                    for (const ImageRect& rect : rects) {
+                        const u32 x1 = Common::DivCeil(rect.x + rect.width, tile.width);
+                        const u32 y1 = Common::DivCeil(rect.y + rect.height, tile.height);
+                        for (u32 y = rect.y / tile.height; y < y1; ++y) {
+                            for (u32 x = rect.x / tile.width; x < x1; ++x) {
+                                const u32 layer = static_cast<u32>(rect.layer);
+                                const u32 level = static_cast<u32>(rect.level);
+                                const auto [held, bound] =
+                                    image->SparseTileSlotKey(layer, level, x, y);
+                                if (!bound) {
+                                    continue;
+                                }
+                                // (On a slot of its own although it could share: a layer bound
+                                // whole for a GPU write. Counted, no fault.)
+                                // (Nor a tile on a shared slot that is partly unmapped now,
+                                // so has no key: it keeps the old texels there, as accepted.)
+                                const u64 wanted = key(layer, level, x, y);
+                                alias_alone += held == 0 && wanted != 0 ? 1 : 0;
+                                stale += held != 0 && wanted != 0 && held != wanted ? 1 : 0;
+                            }
+                        }
+                    }
+                    if (stale != 0) {
+                        LOG_ERROR(HW_GPU, "Sparse tiles verify: image {:#x} has {} mapped tiles "
+                                          "on the slot of other memory than backs them now",
+                                  image->gpu_addr, stale);
+                    }
+                    alias_stale += stale;
+                    const auto [tiles, slots] = image->SparseTileCounts();
+                    alias_tiles += tiles;
+                    alias_slots += slots;
+                    alias_differ += VerifyTileContents(*image, mapped, alias_checked);
+                }
+            }
+            LOG_INFO(HW_GPU, "Sparse tiles verify: {} arrays ({} with writes pending), mapped {} "
+                             "MiB, bound {} MiB, of it unmapped {} MiB, unbound so far {} MiB, "
+                             "missing tiles {}",
+                     arrays, pending, mapped_bytes >> 20, bound_bytes >> 20, unmapped_bytes >> 20,
+                     tile_unbound_bytes >> 20, missing);
+            if (alias_tiles != 0) {
+                LOG_INFO(HW_GPU, "Sparse tiles verify, sharing: {} tiles on {} slots, {} on a "
+                                 "stale slot, {} alone that could share, {} of {} sampled spans "
+                                 "differ from guest memory ({} of the spans are of tiles on a "
+                                 "shared slot)",
+                         alias_tiles, alias_slots, alias_stale, alias_alone, alias_differ,
+                         alias_checked, verify_shared);
+            }
+        } catch (...) {
+        }
+    }
+}
+
+template <class P>
 void TextureCache<P>::RefreshSparseLayers(Image& image) {
+    if constexpr (requires { image.UsesSparseTiles(); }) {
+        if (image.UsesSparseTiles()) {
+            RefreshSparseTiles(image);
+            return;
+        }
+    }
     if constexpr (requires { &Image::BindLayers; }) {
         // The layers written since the last upload, or, for a new image, every layer any of whose
         // blocks has been written.
@@ -3205,23 +4807,26 @@ void TextureCache<P>::RefreshSparseLayers(Image& image) {
         image.dirty_layers.clear();
         const std::vector<u32> bound =
             layers.empty() ? std::vector<u32>{} : BindSparseLayers(image, layers);
-        if (bound.size() < layers.size()) {
-            // Read as zero although written (over the cap or out of memory, logged there): due
-            // again, so the next use of the image tries to bind them again.
+        // Uploaded as far as the staging budget has room now; the rest with the next use.
+        const size_t uploaded = bound.empty() ? 0 : UploadLayers(image, bound, true);
+        if (bound.size() < layers.size() || uploaded < bound.size()) {
+            // Without memory, the layers read as zero although written (over the cap or out of
+            // memory, logged there); those and the ones not uploaded yet are due again, so the
+            // next use of the image tries again.
             omitted_written_layers += layers.size() - bound.size();
             image.flags |= ImageFlagBits::CpuModified;
             image.dirty_layers.assign(Common::DivCeil(num_layers, 64U), 0);
             for (const u32 layer : layers) {
-                if (std::ranges::find(bound, layer) == bound.end()) {
+                const auto at = std::ranges::find(bound, layer);
+                if (at == bound.end() || static_cast<size_t>(at - bound.begin()) >= uploaded) {
                     image.dirty_layers[layer / 64] |= u64{1} << (layer % 64);
                 }
             }
         }
-        if (bound.empty()) {
+        if (uploaded == 0) {
             runtime.TransitionImageLayout(image);
             return;
         }
-        UploadLayers(image, bound);
         runtime.InsertUploadMemoryBarrier();
     }
 }
@@ -3282,9 +4887,16 @@ void TextureCache<P>::PrepareSparseLayersWrite(Image& image, std::span<const u32
             return;
         }
         std::vector<u32> fresh;
+        // (With memory by tile a layer the game maps part of has some memory: every tile of it.)
+        const auto has_memory = [&image](u32 layer) {
+            if constexpr (requires { image.SparseLayerWhole(layer); }) {
+                return image.SparseLayerWhole(layer);
+            } else {
+                return image.SparseLayerBound(layer);
+            }
+        };
         for (const u32 layer : layers) {
-            if (layer < static_cast<u32>(image.info.resources.layers) &&
-                !image.SparseLayerBound(layer) &&
+            if (layer < static_cast<u32>(image.info.resources.layers) && !has_memory(layer) &&
                 std::ranges::find(fresh, layer) == fresh.end()) {
                 fresh.push_back(layer);
             }
@@ -3332,78 +4944,73 @@ std::vector<u32> TextureCache<P>::BindSparseLayers(Image& image, std::span<const
 }
 
 template <class P>
-void TextureCache<P>::ChargeSparseStaging(const Image& image, u64 bytes) {
-    if (False(image.flags & ImageFlagBits::SparseLayers)) {
-        return;
+auto TextureCache<P>::UploadStaging(size_t bytes)
+    -> decltype(std::declval<Runtime&>().UploadStagingBuffer(size_t{})) {
+    if constexpr (requires { runtime.ReserveStaging(bytes, true); }) {
+        runtime.ReserveStaging(bytes, !draw_setup_in_progress);
     }
-    if constexpr (requires { runtime.scheduler.CurrentTick(); }) {
-        auto& scheduler = runtime.scheduler;
-        const auto release_done = [&] {
-            while (!sparse_staging.empty() && scheduler.IsFree(sparse_staging.front().first)) {
-                sparse_staging_bytes -= sparse_staging.front().second;
-                sparse_staging.pop_front();
-            }
-        };
-        release_done();
-        const u64 rounded = std::bit_ceil(bytes);
-        u64 current_tick = scheduler.CurrentTick();
-        if (sparse_staging_bytes + rounded > SparseStagingLimit && !sparse_staging.empty() &&
-            sparse_staging.front().first >= current_tick && !draw_setup_in_progress) {
-            // Only this tick's staging is outstanding: submit it (no wait), so it can be waited
-            // for below like any older tick.
-            scheduler.Flush();
-            ++sparse_staging_flushes;
-            current_tick = scheduler.CurrentTick();
+    return runtime.UploadStagingBuffer(bytes);
+}
+
+template <class P>
+bool TextureCache<P>::ReserveStaging(size_t bytes) {
+    if constexpr (requires { runtime.ReserveStaging(bytes, true); }) {
+        if (!runtime.ReserveStaging(bytes, !draw_setup_in_progress)) {
+            ++staging_deferrals;
+            return false;
         }
-        while (sparse_staging_bytes + rounded > SparseStagingLimit && !sparse_staging.empty() &&
-               sparse_staging.front().first < current_tick) {
-            scheduler.Wait(sparse_staging.front().first); // submitted already: no flush
-            ++sparse_staging_waits;
-            release_done();
-        }
-        sparse_staging.emplace_back(current_tick, rounded);
-        sparse_staging_bytes += rounded;
-        if (sparse_staging_tick != current_tick) {
-            sparse_staging_tick = current_tick;
-            sparse_staging_tick_bytes = 0;
-        }
-        sparse_staging_tick_bytes += rounded;
-        sparse_staging_tick_peak = (std::max)(sparse_staging_tick_peak, sparse_staging_tick_bytes);
+    }
+    return true;
+}
+
+template <class P>
+u64 TextureCache<P>::StagingBudget() const noexcept {
+    if constexpr (requires { runtime.StagingBudget(); }) {
+        return runtime.StagingBudget();
+    } else {
+        return u64{512} << 20;
     }
 }
 
 template <class P>
-void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
+size_t TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers, bool may_defer) {
+    size_t done = 0;
     if constexpr (requires { &Runtime::AccelerateImageUploadLayers; }) {
         if (False(image.flags & ImageFlagBits::AcceleratedUpload)) {
             // Plain formats: each layer unswizzled on its own into its layer of the image, in
-            // staging buffers of at most SparseStagingLimit (title 1's BC6H layers are 85 MiB
-            // each), charged to sparse_staging as the pool allocates them.
+            // staging buffers of at most the staging budget (title 1's BC6H layers are 85 MiB
+            // each; UploadStaging waits for the GPU over it). Of an array trimmed for the memory
+            // profile only the levels the host keeps (host_level_offset on) are read and
+            // unswizzled.
             ImageInfo layer_info = image.info;
             layer_info.resources.layers = 1;
-            const size_t layer_size = CalculateUnswizzledSizeBytes(layer_info);
-            size_t batch = (std::max<size_t>)(1, SparseStagingLimit / layer_size);
-            while (batch > 1 && std::bit_ceil(layer_size * batch) > SparseStagingLimit) {
-                --batch;
-            }
+            const s32 first_level = static_cast<s32>(image.host_level_offset);
+            const size_t level_offset = FullUploadSwizzles(image.info)[first_level].buffer_offset;
+            const size_t tail = image.info.layer_stride - level_offset;
+            const size_t layer_size = CalculateUnswizzledSizeBytes(layer_info, first_level);
+            const size_t batch = (std::max<size_t>)(1, StagingBudget() / layer_size);
             for (size_t first = 0; first < layers.size(); first += batch) {
                 const size_t count = (std::min)(batch, layers.size() - first);
-                ChargeSparseStaging(image, layer_size * count);
-                auto staging = runtime.UploadStagingBuffer(layer_size * count);
+                if (may_defer && !ReserveStaging(layer_size * count)) {
+                    break;
+                }
+                done = first + count;
+                NoteBigUpload(image, layer_size * count, 2);
+                auto staging = UploadStaging(layer_size * count);
                 std::vector<BufferImageCopy> copies;
                 for (size_t i = 0; i < count; ++i) {
                     const u32 layer = layers[first + i];
                     const GPUVAddr layer_addr = image.gpu_addr + u64{layer} * image.info.layer_stride;
                     // Copied, not read in place: the layer's sparse blocks nobody wrote have no
                     // memory, and ReadBlockUnsafe reads them as zero.
-                    swizzle_data_buffer.resize_destructive(image.info.layer_stride);
-                    gpu_memory->ReadBlockUnsafe(layer_addr, swizzle_data_buffer.data(),
-                                                image.info.layer_stride);
-                    const std::span<const u8> swizzle_data{swizzle_data_buffer.data(),
-                                                           image.info.layer_stride};
+                    swizzle_data_buffer.resize_destructive(tail);
+                    gpu_memory->ReadBlockUnsafe(layer_addr + level_offset,
+                                                swizzle_data_buffer.data(), tail);
+                    const std::span<const u8> swizzle_data{swizzle_data_buffer.data(), tail};
                     auto layer_copies =
                         UnswizzleImage(*gpu_memory, layer_addr, layer_info, swizzle_data,
-                                       staging.mapped_span.subspan(i * layer_size, layer_size));
+                                       staging.mapped_span.subspan(i * layer_size, layer_size),
+                                       first_level);
                     for (BufferImageCopy copy : layer_copies) {
                         copy.buffer_offset += i * layer_size;
                         copy.image_subresource.base_layer = static_cast<s32>(layer);
@@ -3413,12 +5020,12 @@ void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
                 image.UploadMemory(staging, copies);
             }
             ++images_uploaded;
-            uploaded_bytes += u64{image.info.layer_stride} * layers.size();
+            uploaded_bytes += u64{tail} * done;
             ++layer_uploads;
-            return;
+            return done;
         }
         // Each layer's mip chain from the first level the host keeps on (as UploadImageContents).
-        // In staging buffers of at most SparseStagingLimit, as above.
+        // In staging buffers of at most the staging budget, as above.
         auto uploads = FullUploadSwizzles(image.info);
         const size_t level_offset = uploads[image.host_level_offset].buffer_offset;
         const size_t tail = image.info.layer_stride - level_offset;
@@ -3426,14 +5033,15 @@ void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
         for (auto& upload : uploads) {
             upload.buffer_offset -= level_offset;
         }
-        size_t batch = (std::max<size_t>)(1, SparseStagingLimit / tail);
-        while (batch > 1 && std::bit_ceil(tail * batch) > SparseStagingLimit) {
-            --batch;
-        }
+        const size_t batch = (std::max<size_t>)(1, StagingBudget() / tail);
         for (size_t first = 0; first < layers.size(); first += batch) {
             const size_t count = (std::min)(batch, layers.size() - first);
-            ChargeSparseStaging(image, tail * count);
-            auto staging = runtime.UploadStagingBuffer(tail * count);
+            if (may_defer && !ReserveStaging(tail * count)) {
+                break;
+            }
+            done = first + count;
+            NoteBigUpload(image, tail * count, 3);
+            auto staging = UploadStaging(tail * count);
             for (size_t i = 0; i < count; ++i) {
                 gpu_memory->ReadBlock(image.gpu_addr +
                                           u64{layers[first + i]} * image.info.layer_stride +
@@ -3446,9 +5054,10 @@ void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
                                                 layers.subspan(first, count));
         }
         ++images_uploaded;
-        uploaded_bytes += tail * layers.size();
+        uploaded_bytes += tail * done;
         ++layer_uploads;
     }
+    return done;
 }
 
 template <class P>
@@ -3716,6 +5325,12 @@ u64 TextureCache<P>::ImageMemoryBytes(const Image& image) const {
         return 0;
     }
     u64 tentative_size = (std::max)(image.guest_size_bytes, image.unswizzled_size_bytes);
+    // An image trimmed for the memory profile holds a quarter per level left out. (Arithmetic,
+    // no branch: the callers are profiled. GPU-decoded ASTC keeps its estimate.)
+    constexpr u32 accelerated_bit =
+        std::countr_zero(static_cast<u32>(ImageFlagBits::AcceleratedUpload));
+    tentative_size >>= 2 * image.host_level_offset *
+                       (~(static_cast<u32>(image.flags) >> accelerated_bit) & 1u);
     if ((IsPixelFormatASTC(image.info.format) &&
          True(image.flags & ImageFlagBits::AcceleratedUpload)) ||
         True(image.flags & ImageFlagBits::Converted)) {
@@ -3747,7 +5362,8 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
         image.flags |= ImageFlagBits::ZeroFilled;
         auto zero_copies = copies;
         ConvertedLayout(image.info, zero_copies);
-        auto staging = runtime.UploadStagingBuffer(out_size);
+        NoteBigUpload(image, out_size, 4);
+        auto staging = UploadStaging(out_size);
         std::memset(staging.mapped_span.data(), 0, out_size);
         image.UploadMemory(staging, zero_copies);
         runtime.InsertUploadMemoryBarrier();
@@ -3809,7 +5425,8 @@ void TextureCache<P>::TickAsyncDecode() {
             i = async_decodes.erase(i);
             continue;
         }
-        auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
+        NoteBigUpload(image, 0, 5);
+        auto staging = UploadStaging(MapSizeBytes(image));
         std::memcpy(staging.mapped_span.data(), async_decode->decoded_data.data(),
                     async_decode->decoded_data.size());
         image.UploadMemory(staging, async_decode->copies);
@@ -3838,6 +5455,7 @@ void TextureCache<P>::TickAsyncUnswizzle() {
 
     if (!task.initialized) {
         task.total_size = MapSizeBytes(image);
+        NoteBigUpload(image, task.total_size, 6);
         task.staging_buffer = runtime.UploadStagingBuffer(task.total_size, true);
 
         const auto& info = image.info;
@@ -4152,6 +5770,10 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     join_bad_overlap_ids.clear();
     join_copies_to_do.clear();
     join_alias_indices.clear();
+    // Memory profile: a trimmed array serves sampling only and stands alone. One that another
+    // image is made over goes before the scan below sees it (an unconditional out-of-line call:
+    // this function's control flow is profiled).
+    ReplaceTrimmedOverlaps(cpu_addr, size_bytes, &info, static_cast<s32>(request));
     const bool this_is_linear = info.type == ImageType::Linear;
     const auto region_check = [&](ImageId overlap_id, ImageBase& overlap) {
         if (True(overlap.flags & ImageFlagBits::Remapped)) {
@@ -4209,6 +5831,9 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     };
     ForEachSparseImageInRegion(channel_state->gpu_memory.GetID(), gpu_addr, size_bytes,
                                region_check_gpu);
+    // ... and an array made beside aliases, overlaps or GPU data that is copied in keeps all its
+    // mip levels (out of line as above).
+    KeepJoinedUntrimmed(new_info, gpu_addr, request);
 
     // The new image's guest range (a join may have moved its base and grown it).
     const u64 new_size = CalculateGuestSizeInBytes(new_info);
@@ -4411,6 +6036,8 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     new_image.census_use = census_request_use;
 
     new_image.allocation_tick = frame_tick;
+    NoteTrimmedImage(new_image);
+    Common::MemCensus::NoteEvent(new_image.guest_size_bytes, false);
     {
         // Which shapes are being created (periodic log): format, type, levels, layers, size.
         const u64 key = (u64{static_cast<u32>(new_info.format)} << 56) |
@@ -4686,7 +6313,8 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             const SubresourceBase base = new_image.TryFindBase(overlap.gpu_addr).value();
             const u32 up_scale = can_rescale ? resolution.up_scale : 1;
             const u32 down_shift = can_rescale ? resolution.down_shift : 0;
-            auto copies = MakeShrinkImageCopies(new_info, overlap.info, base, up_scale, down_shift);
+            auto copies =
+                JoinShrinkCopies(new_image, new_info, overlap, base, up_scale, down_shift);
             Nx2Perf::BreakSite nx2_site{Nx2Perf::Counter::SiteTexJoinCopy};
             if (True(new_image.flags & ImageFlagBits::SparseLayers)) {
                 std::vector<u32> layers;
@@ -4742,6 +6370,9 @@ std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImag
     bool replaced_unwritten = false;
     do {
         has_deleted_images = false;
+        // (An image trimmed for the memory profile serves sampling only: not found below.)
+        ReplaceTrimmedAt(src_info, src_addr);
+        ReplaceTrimmedAt(dst_info, dst_addr);
         src_id = FindImage(src_info, src_addr, try_options);
         dst_id = FindImage(dst_info, dst_addr, try_options);
         if (!replaced_unwritten && dst_id && ReplaceUnwrittenSparse(dst_id)) {
@@ -5078,6 +6709,7 @@ u32 TextureCache<P>::TargetDrawnRejects(u32 index) {
         if (RtClipWidthInfo(*info, gpu_addr, false)) {
             rejects |= DrawnDirtyClipShape;
         }
+        ReplaceTrimmedAt(*info, gpu_addr); // (not found below, as for a render target)
         image_id = FindImage(*info, gpu_addr, RelaxedOptions{});
         if (!image_id) {
             return rejects | DrawnDirtyNotFound;
@@ -5357,6 +6989,9 @@ ImageViewId TextureCache<P>::FindRenderTargetView(const ImageInfo& info, GPUVAdd
     bool replaced_unwritten = false;
     do {
         has_deleted_images = false;
+        // (An image trimmed for the memory profile serves sampling only: not found below, so a
+        // whole one is made. An unconditional out-of-line call: this function is profiled.)
+        ReplaceTrimmedAt(info, gpu_addr);
         image_id = FindOrInsertImage(info, gpu_addr, RelaxedOptions{},
                                      request_use == static_cast<u8>(GpuCensus::ImageUse::Color)
                                          ? ImageRequest::ColorTarget
@@ -5902,7 +7537,7 @@ bool TextureCache<P>::UploadWrittenSparse(Image& image) {
     }
     while (true) {
         if (!copies.empty()) {
-            auto staging = runtime.UploadStagingBuffer(data.size());
+            auto staging = UploadStaging(data.size());
             std::memcpy(staging.mapped_span.data(), data.data(), data.size());
             image.UploadMemory(staging, copies);
         }
@@ -5922,6 +7557,7 @@ bool TextureCache<P>::UploadWrittenSparse(Image& image) {
 
 template <class P>
 bool TextureCache<P>::UploadInChunks(Image& image) {
+    NoteBigUpload(image, image.guest_size_bytes, 7); // memory census: whole image, 32 MiB chunks
     // A whole upload of a very large image needs a staging buffer of its full size (rounded up to
     // a power of two: 1 GiB for 600 MiB of data), which can fail when memory is tight.
     constexpr u64 min_size = 64_MiB;
@@ -5945,7 +7581,7 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
             }
             continue; // padding between levels or layers
         }
-        auto staging = runtime.UploadStagingBuffer(data.size());
+        auto staging = UploadStaging(data.size());
         std::memcpy(staging.mapped_span.data(), data.data(), data.size());
         image.UploadMemory(staging, copies);
     }
@@ -6049,7 +7685,7 @@ bool TextureCache<P>::RefreshPartialContents(Image& image, std::span<const u32> 
     if (copies.empty()) {
         return false;
     }
-    auto staging = runtime.UploadStagingBuffer(data.size());
+    auto staging = UploadStaging(data.size());
     std::memcpy(staging.mapped_span.data(), data.data(), data.size());
     image.UploadMemory(staging, copies);
     runtime.InsertUploadMemoryBarrier();
@@ -6359,6 +7995,25 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
 }
 
 template <class P>
+void TextureCache<P>::SynchronizeUsedAliases(ImageId image_id) {
+    if constexpr (requires(const Image& image) { image.SparseAliased(); }) {
+        // An array whose tiles share memory, and whose refresh just now left work for later
+        // (tiles that wait for the slot of other memory, HoldTileRemaps; uploads over the
+        // staging budget; no memory): it takes no alias copies yet. A copy now would go
+        // through the mappings the tiles still have, into memory that other layers show, and
+        // the upload that follows the move would write over what it brought. Nothing is
+        // marked as synchronized (modification_tick stays), so the copies come with the use
+        // after the refresh that completes.
+        const Image& image = slot_images[image_id];
+        if (True(image.flags & ImageFlagBits::SparseLayers) &&
+            True(image.flags & ImageFlagBits::CpuModified) && image.SparseAliased()) {
+            return;
+        }
+    }
+    SynchronizeAliases(image_id);
+}
+
+template <class P>
 void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     boost::container::small_vector<const AliasedImage*, 8> aliased_images;
     Image& image = slot_images[image_id];
@@ -6453,15 +8108,290 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
 }
 
 template <class P>
-bool TextureCache<P>::ReplaceUnwrittenSparse(ImageId image_id) {
+bool TextureCache<P>::ReplaceUnwrittenSparse(ImageId image_id, bool written) {
     Image& image = slot_images[image_id];
-    if (False(image.flags & ImageFlagBits::UnwrittenSparse) ||
+    // (Not for a binding that only reads it, ImageViewInOut::written. One bitwise condition:
+    // this is inlined into profiled callers, whose control flow stays as it was.)
+    if (!written | False(image.flags & ImageFlagBits::UnwrittenSparse) ||
         True(image.flags & ImageFlagBits::Remapped)) {
         return false;
     }
     Tegra::Nx2SparseMarkWritten(image.gpu_addr, image.guest_size_bytes);
     image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
     return true;
+}
+
+template <class P>
+void TextureCache<P>::ReplaceTrimmedOverlaps(DAddr cpu_addr, size_t size, const ImageInfo* cause,
+                                             s32 request) noexcept {
+    if (Common::MemProfile::Get().sparse_array_trim == 0 &&
+        Common::MemProfile::Get().sampled_trim == 0) {
+        return; // nothing is trimmed
+    }
+    if constexpr (requires(Image& image) { runtime.KeepUntrimmed(image.info, image.gpu_addr); }) {
+        // A trimmed sparse array stays when what is made over it is no texture request: the
+        // game writes the lower mip levels of its terrain layers on the GPU through small
+        // block-sized images inside the array (title 1: level 3, which the array keeps). The
+        // array then takes part in the alias handling like a whole one; AddImageAlias names
+        // its host levels and leaves out the ones it does not hold. A texture request with
+        // another descriptor over it still replaces it.
+        const bool arrays_stay = request != static_cast<s32>(ImageRequest::Texture);
+        boost::container::small_vector<ImageId, 4> found;
+        ForEachImageInRegion(cpu_addr, size, [&](ImageId image_id, Image& image) {
+            // (Also for a texture request once the GPU has written the array: its lower levels
+            // then hold what guest memory may lack. It stays for the join, which copies them
+            // into the image that replaces it, JoinShrinkCopies.)
+            if (True(image.flags & ImageFlagBits::SparseLayers) &&
+                (arrays_stay || True(image.flags & ImageFlagBits::GpuModified))) {
+                return;
+            }
+            // Only an image trimmed for the memory profile (its guest format on the host);
+            // other trimmed images (GPU-decoded ASTC) stay.
+            if (True(image.flags & ImageFlagBits::TrimmedLevels) &&
+                False(image.flags & (ImageFlagBits::AcceleratedUpload | ImageFlagBits::Remapped)) &&
+                runtime.KeepUntrimmed(image.info, image.gpu_addr)) {
+                found.push_back(image_id);
+            }
+        });
+        for (const ImageId image_id : found) {
+            Image& image = slot_images[image_id];
+            ++untrimmed_replacements;
+            // (What is made over it: the request, -1 for a lookup that is not for sampling, and
+            // the new image's shape.)
+            LOG_WARNING(HW_GPU, "Trimmed image {:#x} ({}x{}x{} format {} levels {}): another image "
+                                "is made over it; it goes, and its address stays whole from now "
+                                "on. Cause: request {} at {:#x}+{:#x}, {}x{}x{} type {} format {} "
+                                "levels {} layers {}",
+                        image.gpu_addr, image.info.size.width, image.info.size.height,
+                        image.info.resources.layers, static_cast<u32>(image.info.format),
+                        image.info.resources.levels, request, cpu_addr, size,
+                        cause != nullptr ? cause->size.width : 0,
+                        cause != nullptr ? cause->size.height : 0,
+                        cause != nullptr ? cause->size.depth : 0,
+                        cause != nullptr ? static_cast<u32>(cause->type) : 0,
+                        cause != nullptr ? static_cast<u32>(cause->format) : 0,
+                        cause != nullptr ? cause->resources.levels : 0,
+                        cause != nullptr ? cause->resources.layers : 0);
+            // It was only ever loaded from guest memory, which the image made there next reads
+            // again. Lookups and joins no longer see it (unregistered), but it is not deleted
+            // here: the draw being set up may hold its views. DeleteReplacedTrimmed takes it
+            // at the end of the frame.
+            if (True(image.flags & ImageFlagBits::Tracked)) {
+                UntrackImage(image, image_id);
+            }
+            UnregisterImage(image_id);
+            image.flags |= ImageFlagBits::Remapped;
+            replaced_trimmed.push_back(image_id);
+            // No lookup by texture descriptor may hand out its views any more (a later draw of
+            // this frame with the same descriptor gets the whole image): what UnlinkImage does
+            // for a deleted image, with the view objects left alive.
+            RemoveImageViewReferences(image.image_view_ids);
+            for (size_t c : active_channel_ids) {
+                auto& channel_info = channel_storage[c];
+                if constexpr (ENABLE_VALIDATION) {
+                    for (auto& e : channel_info.image_view_ids) {
+                        e.second = CORRUPT_ID;
+                    }
+                }
+                channel_info.graphics_image_table.Invalidate();
+                channel_info.compute_image_table.Invalidate();
+            }
+            has_deleted_images = true;
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::DeleteReplacedTrimmed() noexcept {
+    for (const ImageId image_id : std::exchange(replaced_trimmed, {})) {
+        churn_reason = ChurnOther;
+        DeleteImage(image_id);
+    }
+}
+
+template <class P>
+boost::container::small_vector<ImageCopy, 16> TextureCache<P>::JoinShrinkCopies(
+    const ImageBase& new_image, const ImageInfo& new_info, const ImageBase& overlap,
+    SubresourceBase base, u32 up_scale, u32 down_shift) {
+    // MakeShrinkImageCopies, and for an image trimmed for the memory profile its host levels:
+    // guest level minus its offset, the levels it does not hold left out (as AddImageAlias
+    // does for alias copies). The GPU-written lower levels of a trimmed sparse array go over
+    // into the image that replaces it this way.
+    auto copies = MakeShrinkImageCopies(new_info, overlap.info, base, up_scale, down_shift);
+    const auto profile_trim = [](const ImageBase& image) -> s32 {
+        return True(image.flags & ImageFlagBits::TrimmedLevels) &&
+                       False(image.flags & ImageFlagBits::AcceleratedUpload)
+                   ? static_cast<s32>(image.host_level_offset)
+                   : 0;
+    };
+    const s32 src_trim = profile_trim(overlap);
+    const s32 dst_trim = profile_trim(new_image);
+    if ((src_trim | dst_trim) != 0) {
+        copies.erase(std::remove_if(copies.begin(), copies.end(),
+                                    [=](const ImageCopy& copy) {
+                                        return copy.src_subresource.base_level < src_trim ||
+                                               copy.dst_subresource.base_level < dst_trim;
+                                    }),
+                     copies.end());
+        for (ImageCopy& copy : copies) {
+            copy.src_subresource.base_level -= src_trim;
+            copy.dst_subresource.base_level -= dst_trim;
+        }
+    }
+    return copies;
+}
+
+template <class P>
+void TextureCache<P>::NoteTrimmedImage(const ImageBase& image) noexcept {
+    if (False(image.flags & ImageFlagBits::TrimmedLevels) ||
+        True(image.flags & ImageFlagBits::AcceleratedUpload)) {
+        return;
+    }
+    try {
+        const std::pair<DAddr, u64> range{image.cpu_addr, image.guest_size_bytes};
+        // Ranges over TrimmedBigRange (the sparse arrays, a handful) are kept apart and looked
+        // through one by one, so that the search window of the sorted list (its largest size)
+        // stays small.
+        auto& list = range.second > TrimmedBigRange ? trimmed_big_ranges : trimmed_ranges;
+        const auto it = std::ranges::lower_bound(list, range);
+        if (it != list.end() && *it == range) {
+            return;
+        }
+        list.insert(it, range);
+        if (trimmed_ranges.size() + trimmed_big_ranges.size() < trimmed_prune_at) {
+            trimmed_max_size = range.second > TrimmedBigRange
+                                   ? trimmed_max_size
+                                   : (std::max)(trimmed_max_size, range.second);
+            return;
+        }
+        // Ranges whose image is gone are forgotten (here, and where a probe finds them): the
+        // lists stay within twice the trimmed images there are.
+        const auto dead = [this, range](const std::pair<DAddr, u64>& old) {
+            bool live = false;
+            ForEachImageInRegion(old.first, old.second, [&](ImageId, ImageBase& other) {
+                live |= True(other.flags & ImageFlagBits::TrimmedLevels) &&
+                        False(other.flags & ImageFlagBits::Remapped);
+            });
+            return !live && old != range; // (the new image may not be registered yet)
+        };
+        std::erase_if(trimmed_ranges, dead);
+        std::erase_if(trimmed_big_ranges, dead);
+        trimmed_max_size = 0;
+        for (const auto& [address, size] : trimmed_ranges) {
+            trimmed_max_size = (std::max)(trimmed_max_size, size);
+        }
+        trimmed_prune_at = 2 * (trimmed_ranges.size() + trimmed_big_ranges.size()) + 32;
+    } catch (...) {
+    }
+}
+
+template <class P>
+void TextureCache<P>::ReplaceTrimmedAt(const ImageInfo& info, GPUVAddr gpu_addr) noexcept {
+    if (trimmed_ranges.empty() && trimmed_big_ranges.empty()) {
+        return; // no image was ever trimmed (Standard)
+    }
+    const size_t size = CalculateGuestSizeInBytes(info);
+    const std::optional<DAddr> cpu_addr = ImageCpuAddress(gpu_addr, size);
+    if (!cpu_addr) {
+        return;
+    }
+    const auto overlaps = [&](const std::pair<DAddr, u64>& range) {
+        return range.first < *cpu_addr + size && *cpu_addr < range.first + range.second;
+    };
+    // Sorted by address: only ranges that begin within the largest one's size below the probe
+    // can reach it.
+    const DAddr lowest = *cpu_addr > trimmed_max_size ? *cpu_addr - trimmed_max_size : 0;
+    auto first = std::ranges::lower_bound(trimmed_ranges, lowest, {},
+                                          &std::pair<DAddr, u64>::first);
+    bool found = std::ranges::any_of(trimmed_big_ranges, overlaps);
+    for (; first != trimmed_ranges.end() && first->first < *cpu_addr + size; ++first) {
+        found |= overlaps(*first);
+    }
+    if (!found) {
+        return;
+    }
+    // The trimmed images there go the way ReplaceTrimmedOverlaps sends them; ranges whose image
+    // is gone are forgotten.
+    ReplaceTrimmedOverlaps(*cpu_addr, size, &info, -1);
+    const auto gone = [&](const std::pair<DAddr, u64>& range) {
+        if (!overlaps(range)) {
+            return false;
+        }
+        bool live = false;
+        ForEachImageInRegion(range.first, range.second, [&](ImageId, ImageBase& image) {
+            live |= True(image.flags & ImageFlagBits::TrimmedLevels) &&
+                    False(image.flags & ImageFlagBits::Remapped);
+        });
+        return !live;
+    };
+    std::erase_if(trimmed_ranges, gone);
+    std::erase_if(trimmed_big_ranges, gone);
+}
+
+template <class P>
+void TextureCache<P>::ReplaceTrimmedStorage(ImageId image_id) noexcept {
+    if constexpr (requires(Image& image) { runtime.KeepUntrimmed(image.info, image.gpu_addr); }) {
+        Image& image = slot_images[image_id];
+        // (Read-only bindings too: imageLoad takes texel coordinates, at the kept levels it
+        // would return other texels than the shader asks for. A trimmed sparse array too.
+        // GPU-decoded ASTC is trimmed for another reason and is no storage format.)
+        if (False(image.flags & ImageFlagBits::TrimmedLevels) ||
+            False(image.flags & ImageFlagBits::Registered) || // ReplaceTrimmedOverlaps took it
+            True(image.flags & (ImageFlagBits::AcceleratedUpload |
+                                ImageFlagBits::UnwrittenSparse))) {
+            return;
+        }
+        if (False(image.flags & ImageFlagBits::Remapped)) {
+            runtime.KeepUntrimmed(image.info, image.gpu_addr);
+            ++untrimmed_replacements;
+            LOG_WARNING(HW_GPU, "Trimmed image {:#x} ({}x{}x{} format {}) is used through a storage "
+                                "image binding: a whole one replaces it",
+                        image.gpu_addr, image.info.size.width, image.info.size.height,
+                        image.info.resources.layers, static_cast<u32>(image.info.format));
+        }
+        image.flags |= ImageFlagBits::UnwrittenSparse | ImageFlagBits::Remapped;
+    }
+}
+
+template <class P>
+bool TextureCache<P>::UploadTrimmedOrInChunks(Image& image) {
+    if (image.host_level_offset == 0 ||
+        True(image.flags & (ImageFlagBits::AcceleratedUpload | ImageFlagBits::Converted |
+                            ImageFlagBits::Unbacked | ImageFlagBits::SparseLayers))) {
+        return UploadInChunks(image);
+    }
+    // Each layer's levels from the first one the host keeps: read from that level of the first
+    // layer to the image's end, unswizzled into a staging buffer of those levels' size.
+    const s32 first_level = static_cast<s32>(image.host_level_offset);
+    const size_t level_offset = FullUploadSwizzles(image.info)[first_level].buffer_offset;
+    const size_t guest_bytes = image.guest_size_bytes - level_offset;
+    auto staging = UploadStaging(CalculateUnswizzledSizeBytes(image.info, first_level));
+    swizzle_data_buffer.resize_destructive(guest_bytes);
+    gpu_memory->ReadBlockUnsafe(image.gpu_addr + level_offset, swizzle_data_buffer.data(),
+                                guest_bytes);
+    const auto copies =
+        UnswizzleImage(*gpu_memory, image.gpu_addr, image.info,
+                       std::span<const u8>{swizzle_data_buffer.data(), guest_bytes},
+                       staging.mapped_span, first_level);
+    image.UploadMemory(staging, copies);
+    runtime.InsertUploadMemoryBarrier();
+    return true;
+}
+
+template <class P>
+void TextureCache<P>::KeepJoinedUntrimmed(const ImageInfo& new_info, GPUVAddr gpu_addr,
+                                          ImageRequest request) noexcept {
+    if constexpr (requires { runtime.KeepUntrimmed(new_info, gpu_addr); }) {
+        // (Anything not made for sampling, too: a render target, a blit's surface.)
+        if (request != ImageRequest::Texture || !join_left_aliased_ids.empty() ||
+            !join_right_aliased_ids.empty() ||
+            !join_bad_overlap_ids.empty() ||
+            std::ranges::any_of(join_copies_to_do, [this](const JoinCopy& copy) {
+                return True(slot_images[copy.id].flags & ImageFlagBits::GpuModified);
+            })) {
+            runtime.KeepUntrimmed(new_info, gpu_addr);
+        }
+    }
 }
 
 template <class P>
@@ -6502,7 +8432,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
             RefreshContents(image, image_id);
         }
         if (!image.aliased_images.empty()) {
-            SynchronizeAliases(image_id);
+            SynchronizeUsedAliases(image_id);
         }
     }
     if (is_modification) {

@@ -28,7 +28,9 @@ add_executable(glantine_native MACOSX_BUNDLE
     ${_bridge}/bridge_applets.mm
     ${_bridge}/bridge_input.cpp
     ${_bridge}/bridge_internal.h
+    ${_bridge}/bridge_history.cpp
     ${_bridge}/bridge_library.cpp
+    ${_bridge}/bridge_movein.cpp
     ${_bridge}/bridge_pads.cpp
     ${_bridge}/bridge_session.cpp
     ${_bridge}/bridge_settings.cpp
@@ -57,7 +59,8 @@ target_link_libraries(glantine_native PRIVATE
     common core input_common frontend_common hid_core network video_core
     nlohmann_json::nlohmann_json Boost::headers Threads::Threads
     "-framework AppKit" "-framework SwiftUI" "-framework QuartzCore" "-framework ImageIO"
-    "-framework UniformTypeIdentifiers" "-framework IOKit" "-framework CoreGraphics")
+    "-framework UniformTypeIdentifiers" "-framework IOKit" "-framework CoreGraphics"
+    "-framework CoreSpotlight")
 
 target_compile_definitions(glantine_native PRIVATE
     GLANTINE_SOURCE_URL="${GLANTINE_SOURCE_URL}")

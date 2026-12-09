@@ -491,6 +491,31 @@ void InputSubsystem::PumpEvents() const {
     impl->PumpEvents();
 }
 
+Common::ParamPackage InputSubsystem::LastPressedDevice(int milliseconds) const {
+#ifdef HAVE_SDL3
+    return impl->sdl->LastPressedDevice(std::chrono::milliseconds{milliseconds});
+#else
+    return {};
+#endif
+}
+
+Common::ParamPackage InputSubsystem::SouthPressedDevice(int milliseconds_ago, int slack) const {
+#ifdef HAVE_SDL3
+    return impl->sdl->SouthPressedDevice(
+        std::chrono::steady_clock::now() - std::chrono::milliseconds{milliseconds_ago},
+        std::chrono::milliseconds{slack});
+#else
+    return {};
+#endif
+}
+
+void InputSubsystem::SetDeviceChangedCallback(
+    std::function<void(const Common::ParamPackage& device, bool connected)> callback) {
+#ifdef HAVE_SDL3
+    impl->sdl->SetDeviceChangedCallback(std::move(callback));
+#endif
+}
+
 std::string GenerateKeyboardParam(int key_code) {
     Common::ParamPackage param;
     param.Set("engine", "keyboard");

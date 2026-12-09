@@ -791,7 +791,16 @@ private:
 
     class CommandChunk final {
     public:
+        /// A chunk a command's exception interrupted destroys that command and those after it
+        /// when it is deleted (ExecuteAll keeps `first` on the command it runs). A destroying
+        /// delete, out of line, in place of a destructor: for the chunks' owners, which are
+        /// profiled, deleting a chunk stays the one call it was.
+        [[gnu::noinline]] static void operator delete(CommandChunk* chunk,
+                                                      std::destroying_delete_t) noexcept;
+
         void ExecuteAll(vk::CommandBuffer cmdbuf);
+        /// Destroys the commands without running them.
+        void DiscardAll();
 
         template <typename T>
         bool Record(T& command) {
@@ -832,6 +841,7 @@ private:
 
         size_t command_offset = 0;
         bool submit = false;
+        bool executing = false; ///< In ExecuteAll (stays set when a command throws)
         alignas(std::max_align_t) std::array<u8, 0x8000> data{};
     };
 
@@ -1076,6 +1086,9 @@ private:
                               std::source_location site = std::source_location::current());
 
     void WorkerThread(std::stop_token stop_token);
+    /// The worker after a host graphics fault ended WorkerThread with an exception: chunks are
+    /// still taken (nobody may wait for this thread for ever), their commands are not run.
+    void DiscardThread(std::stop_token stop_token);
 
     void AllocateWorkerCommandBuffer();
 

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <climits>
+#include <deque>
 #include <vector>
 
 #include "common/common_types.h"
@@ -44,6 +45,21 @@ public:
     StagingBufferRef RequestUniform(size_t size);
     void FreeDeferred(StagingBufferRef& ref);
 
+    /// The staging budget (Common::MemProfile staging_budget): the bytes of staging buffers,
+    /// other than the stream buffer, that the GPU may still read at one time.
+    [[nodiscard]] u64 Budget() const noexcept {
+        return budget;
+    }
+    /// Before `size` bytes of staging are taken: while they would go over the budget, waits for
+    /// the oldest staging whose work is already submitted. With `may_flush` and only the tick
+    /// being recorded holding staging, that tick is submitted first (the caller is at a point
+    /// where a submit loses nothing: no draw or dispatch is being set up). Every request the
+    /// stream buffer does not serve does this with `may_flush` false; a request larger than the
+    /// budget is served once nothing else is in flight. False when the request would still go
+    /// over the budget (only staging of the tick being recorded is left, and it could not be
+    /// submitted): a caller that can put the work off does.
+    [[gnu::noinline]] bool Reserve(size_t size, bool may_flush);
+
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return *stream_buffer;
     }
@@ -63,8 +79,15 @@ private:
         MemoryUsage usage;
         u32 log2_level;
         u64 index;
+        u64 size = 0;  ///< The buffer's bytes (mapped_span is empty for memory that is not mapped)
         u64 tick = 0;
+        u64 frame = 0; ///< TickFrame count when it was last handed out (large classes' sweep)
         bool deferred{};
+        // Memory census (buffers of 64 MiB and more): request size, census frame at creation,
+        // times handed out again.
+        u64 census_request{};
+        u64 census_frame{};
+        u32 census_reuses{};
 
         StagingBufferRef Ref() const noexcept {
             return {
@@ -105,6 +128,38 @@ private:
     void ReleaseCache(MemoryUsage usage);
 
     void ReleaseLevel(StagingBuffersCache& cache, size_t log2);
+
+    /// A free buffer of a larger size class for a request over LargeMin, or none.
+    std::optional<StagingBufferRef> TryGetLargerBuffer(size_t size, MemoryUsage usage,
+                                                       bool deferred);
+
+    /// memory_allocator.CreateBuffer; out of memory, everything submitted is waited for, the
+    /// free large buffers go and it is tried once more (which throws if it fails again).
+    vk::Buffer CreateBufferRetrying(const VkBufferCreateInfo& buffer_ci, MemoryUsage usage);
+
+    /// Frees the large classes' buffers that are done and were not handed out for `grace`
+    /// frames. Every frame (TickFrame): the other classes go one level a frame.
+    [[gnu::noinline]] void SweepLarge(u64 grace);
+
+    /// Budget: `bytes` handed out for the tick being recorded (not for a deferred request).
+    /// Out of line and noexcept: its callers' control flow is profiled.
+    [[gnu::noinline]] void NoteInFlight(u64 bytes, bool deferred) noexcept;
+    /// Budget: forgets the staging whose work is done (and all noted up to `done_tick`).
+    void ReleaseDone(u64 done_tick = 0);
+    /// Waits for every tick in flight that is submitted.
+    void WaitSubmitted();
+    /// See the definition: after a fault the GPU did not finish its work after.
+    void Quarantine() noexcept;
+    bool quarantined{};
+
+    /// Memory census: `count` buffers of `bytes` each made (+) or freed (-).
+    void NoteCensus(u64 bytes, s64 count) noexcept;
+    /// `memcensus_staging` line for a buffer of the census log size or more: created (with the
+    /// caller's stack) or freed (with its life in census frames and its reuses).
+    void LogBigStaging(const StagingBuffer& entry, bool created) noexcept;
+    s64 census_bytes{};
+    s64 census_big{};
+    s64 census_big_bytes{};
     size_t Region(size_t iter) const noexcept {
         return iter / region_size;
     }
@@ -131,6 +186,13 @@ private:
     size_t current_delete_level = 0;
     u64 buffer_index = 0;
     u64 unique_ids{};
+
+    /// (tick noted, bytes) of the staging handed out, oldest first, until its work is done.
+    std::deque<std::pair<u64, u64>> in_flight;
+    u64 in_flight_bytes{};
+    const u64 budget;
+    u64 frame_index{};
+    u64 grown_bytes{}; ///< Created since the last TickFrame (census line at 256 MiB)
 };
 
 } // namespace Vulkan

@@ -8,6 +8,7 @@
 #import <AppKit/AppKit.h>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include "common/nx2_switches.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/crypto/key_manager.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/vfs/vfs_real.h"
@@ -31,6 +33,7 @@
 #include "frontend_common/emu_thread.h"
 #include "frontend_common/game_library.h"
 #include "frontend_common/library_service.h"
+#include "frontend_common/play_time_manager.h"
 #include "frontend_common/shell_config.h"
 #include "frontend_common/shell_settings.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -282,6 +285,9 @@ SessionInfo Host::Session() const {
         info.program_id = window.program_id; // Cached at boot / program change
         info.title = window.game_title;
         info.path = window.current_game_path;
+        if (info.phase == SessionInfo::Phase::Paused) {
+            info.pause_reason = window.pause_reason;
+        }
     }
     info.docked = Settings::IsDockedMode();
     info.uncapped = !Settings::values.use_speed_limit.GetValue();
@@ -322,7 +328,13 @@ void Host::UseLibraryTitle(const std::string& path) {
     if (window.emulation_running &&
         window.game_title == Common::FS::PathToUTF8String(
                                  std::filesystem::path{Common::FS::ToU8String(path)}.filename())) {
-        if (const std::string title = LibraryTitle(path); !title.empty()) {
+        if (std::string title = LibraryTitle(path); !title.empty()) {
+            // Named only by its title ID: what the shell shows (LibraryModel.swift displayTitle).
+            if (title.size() == 16 && std::all_of(title.begin(), title.end(), [](char c) {
+                    return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+                })) {
+                title = "Untitled Game";
+            }
             window.game_title = title;
             window.UpdateWindowTitle(title);
             SessionChanged();
@@ -340,6 +352,10 @@ void Host::SetPaused(bool paused) {
     } else if (!paused && !window.emu_thread->IsRunning()) {
         window.OnStartGame();
     }
+}
+
+bool Host::AutoPause(PauseReason reason) {
+    return window.AutoPause(reason);
 }
 
 void Host::Stop() {
@@ -404,6 +420,10 @@ void Host::Screenshot() {
     window.OnCaptureScreenshot();
 }
 
+void Host::CaptureCover() {
+    window.OnCaptureCover();
+}
+
 bool Host::MayChangeLive(std::string_view what) const {
     // While a boot or a stop is under way the core and the controllers are being set up or torn
     // down; an orphaned session still has the old core powered on. Live changes wait for a
@@ -451,6 +471,10 @@ void Host::SetControllerHotkey(const std::string& name, const std::string& butto
     window.ApplyControllerHotkeys();
     SaveConfig();
     SettingsChanged();
+}
+
+void Host::SuspendControllerHotkeys(bool suspended) {
+    window.hotkeys_suspended = suspended;
 }
 
 void Host::SetUncapped(bool uncapped) {
@@ -686,6 +710,33 @@ void Host::LibraryOpenModFolder(u64 program_id, const std::string& path) {
     }
 }
 
+// ---- Save history ---------------------------------------------------------------------------------
+
+std::string Host::HistoryJson(u64 program_id) {
+    return window.HistoryJson(program_id);
+}
+
+std::string Host::HistoryRestore(u64 program_id, const std::string& id) {
+    return window.HistoryRestore(program_id, id);
+}
+
+std::string Host::HistoryUndo(u64 program_id) {
+    return window.HistoryUndo(program_id);
+}
+
+std::string Host::HistoryClear(u64 program_id) {
+    return window.HistoryClear(program_id);
+}
+
+std::string Host::HistoryKeepAsIs() {
+    return window.HistoryKeepAsIs();
+}
+
+Host::HistoryRow Host::LibraryHistory(u64 program_id) const {
+    const auto latest = window.HistoryLatestOf(program_id);
+    return {latest.ended, latest.played_seconds, Common::FS::PathToUTF8String(latest.picture)};
+}
+
 // ---- Setup ---------------------------------------------------------------------------------------
 
 std::string Host::InstallKeys(const std::string& path) {
@@ -710,6 +761,42 @@ void Host::InstallFirmware(const std::string& path) {
                       "stopping.");
     }
     window.InstallFirmware(path);
+}
+
+std::string Host::InstallFirmwareFolder(const std::string& folder,
+                                        const std::function<bool(double fraction)>& progress) {
+    if (window.session_orphaned) {
+        return "Relaunch MacGlantine first: the last game had to be terminated.";
+    }
+    if (!Idle()) {
+        return "Firmware cannot be installed while a game is starting, running or stopping.";
+    }
+    return window.InstallFirmwareFolder(folder, progress);
+}
+
+void Host::ContentChanged() {
+    const FrontendCommon::LibraryService::Suspension suspension{*window.library};
+    Core::Crypto::KeyManager::Instance().ResetKeys();
+    window.system->GetFileSystemController().CreateFactories(*window.vfs);
+    window.library->Store()->Invalidate();
+    window.library->Populate();
+    SettingsChanged();
+}
+
+std::string Host::HistoryBeforeMoveIn(u64 program_id, const std::string& title) {
+    return window.HistoryBeforeMoveIn(program_id, title);
+}
+
+u64 Host::PlayTime(u64 program_id) const {
+    return window.play_time_manager->GetPlayTime(program_id);
+}
+
+void Host::SetPlayTime(u64 program_id, u64 seconds) {
+    if (seconds == 0) {
+        window.play_time_manager->ResetProgramPlayTime(program_id);
+    } else {
+        window.play_time_manager->SetPlayTime(program_id, seconds);
+    }
 }
 
 } // namespace NativeShell

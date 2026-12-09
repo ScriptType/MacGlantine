@@ -44,6 +44,8 @@ final class GameState {
     var precacheRemaining: Int?
     /// The pause card has the controller: the control it is on (nil: it has not).
     var pausePad: PauseItem?
+    /// The controller whose loss paused the game (pauseForLostSeat), for the pause card's line.
+    var lostSeatName = ""
     var notices: [Notice] = []
     var guestError = ""
     var guestErrorCount = 0
@@ -75,8 +77,8 @@ enum PauseItem: Int {
 
 /// The bar's controls in the order the controller walks them.
 enum PadItem: Int, CaseIterable {
-    case pause, frameRate, vsync, docked, filter, antiAliasing, hdr, mute, volume, screenshot, quick,
-         fullScreen, stop
+    case pause, frameRate, vsync, docked, filter, antiAliasing, hdr, mute, volume, screenshot, cover,
+         quick, fullScreen, stop
 }
 
 /// What arrives from the controller: a press of a direction, of accept (the lower face button)
@@ -421,6 +423,7 @@ final class GameController {
             state.loading = false
             loadingPanel.hide()
             Log.write("loading done")
+            teachGameBarChord()
             if let shell {
                 sessionChanged(shell.session.state)
             }
@@ -677,6 +680,15 @@ final class GameController {
 
     /// The confirmation that comes up now belongs to that choice (asked within the last two
     /// seconds, the controller still in the bar). Taken once.
+    /// A controller hotkey asks a question: the controller gets the bar (if it has neither the
+    /// bar nor the pause card) so it can answer. False when it cannot have it.
+    func padTakesForQuestion() -> Bool {
+        if state.padItem == nil && state.pausePad == nil {
+            padAsksForBar()
+        }
+        return state.padItem != nil || state.pausePad != nil
+    }
+
     func takePadStopRequest() -> Bool {
         let asked = (state.padItem != nil || state.pausePad != nil)
             && ProcessInfo.processInfo.systemUptime - padStopRequest < 2
@@ -913,6 +925,8 @@ final class GameController {
             case .volume: state.padVolume = session.volume
             case .screenshot:
                 if session.phase == .running { SessionBridge.screenshot() }
+            case .cover:
+                if session.phase == .running { SessionBridge.captureCover() }
             case .quick:
                 showQuickSettings()
                 if quickPanel.isShown { state.padQuickRow = 0 }
@@ -1154,6 +1168,29 @@ final class GameController {
         }
     }
 
+    /// Once per Mac user, the first time a game shows with a controller connected: which buttons
+    /// bring up the game bar.
+    private func teachGameBarChord() {
+        let key = "PadGameBarTaught"
+        guard PadKey.connected, !UserDefaults.standard.bool(forKey: key),
+              let chord = SettingsBridge.hotkeys().first(where: { $0.group == "Main Window" && $0.name == "Game Bar" })?
+                  .controller, !chord.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        let text = chord == "Left_Stick+Right_Stick" ? "Press both sticks in for the game bar"
+            : "Press \(ControllerHotkeysSection.pretty(chord)) for the game bar"
+        notice(.controller, text, "gamecontroller", seconds: 7)
+    }
+
+    /// A controller that held a seat went away (eg_shell_seat_lost; its buttons were let go). The
+    /// pause on a lost controller (General > Background) is its notice; without it a toast says so.
+    func seatLost(player: Int, name: String) {
+        guard window != nil else { return }
+        if pauseForLostSeat(player: player, name: name) { return }
+        let seat = player == 8 ? "Handheld" : "Player \(player + 1)"
+        notice(.controller, "\(name.isEmpty ? "A controller" : name) disconnected · \(seat)",
+               "gamecontroller", seconds: 6)
+    }
+
     func notice(_ kind: GameState.Notice.Kind, _ text: String, _ symbol: String, path: String = "",
                 seconds: TimeInterval = 4) {
         guard window != nil, hud.notices else { return }
@@ -1203,6 +1240,23 @@ final class GameController {
                     game.updateHUD()
                 }
             }
+        }
+    }
+
+    /// Game bar "Use as Cover": the running game's picture becomes its cover.
+    func coverCaptured(_ path: String) {
+        let id = String(format: "%016llX", shell?.session.state.programId ?? 0)
+        guard !path.isEmpty,
+              let game = shell?.library.games.first(where: { $0.programId.uppercased() == id })
+        else {
+            if !path.isEmpty { try? FileManager.default.removeItem(atPath: path) }
+            notice(.screenshot, "No picture for the cover", "exclamationmark.triangle.fill", seconds: 3)
+            return
+        }
+        Covers.set(game, from: URL(fileURLWithPath: path)) { [weak self] ok in
+            try? FileManager.default.removeItem(atPath: path)
+            self?.notice(.screenshot, ok ? "Now the cover of \(game.displayTitle)" : "The cover could not be saved",
+                         ok ? "photo.fill" : "exclamationmark.triangle.fill", seconds: 4)
         }
     }
 

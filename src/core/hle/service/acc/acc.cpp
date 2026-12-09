@@ -1008,7 +1008,8 @@ void Module::Interface::IsUserAccountSwitchLocked(HLERequestContext& ctx) {
         if (nacp_unique != nullptr) {
             is_locked = nacp_unique->GetUserAccountSwitchLock();
         } else {
-            LOG_ERROR(Service_ACC, "nacp_unique is null!");
+            // Loose dumps carry no control data: not locked, as on a console without it.
+            LOG_INFO(Service_ACC, "No control data: user account switch not locked");
         }
     } else {
         is_locked = nacp.GetUserAccountSwitchLock();

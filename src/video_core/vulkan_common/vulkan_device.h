@@ -253,6 +253,12 @@ public:
     /// Reports a device loss.
     void ReportLoss() const;
 
+    /// The result of a queue submit for its caller: a lost device is reported (ReportLoss) and
+    /// comes back as success, so the submitting thread goes on until the frontend has stopped
+    /// the session. EDEN_NX2_TEST_DEVICE_LOSS=<n> makes the n-th submit count as lost (test).
+    /// Out of line and noexcept: the callers are profiled.
+    [[nodiscard, gnu::noinline]] VkResult SubmitResult(VkResult result) const noexcept;
+
     /// Reports a shader to Nsight Aftermath.
     void SaveShader(std::span<const u32> spirv) const;
 
@@ -331,6 +337,13 @@ public:
 
     bool IsSparseBindingSupported() const {
         return features.features.sparseBinding && graphics_family_sparse_binding;
+    }
+
+    /// One block of memory may be bound at several places of sparse images made with
+    /// VK_IMAGE_CREATE_SPARSE_ALIASED_BIT, and reads the same through all of them.
+    bool IsSparseAliasedImageSupported() const {
+        return IsSparseResidencyImageSupported(VK_IMAGE_TYPE_2D) &&
+               features.features.sparseResidencyAliased;
     }
 
     /// Images whose memory can be bound in parts, on the graphics queue, and whose parts without

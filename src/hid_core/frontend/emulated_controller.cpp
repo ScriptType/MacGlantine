@@ -213,8 +213,12 @@ void EmulatedController::LoadDevices() {
     std::ranges::transform(ring_params, ring_analog_devices.begin(),
                            Common::Input::CreateInputDevice);
     std::ranges::transform(nfc_params, nfc_devices.begin(), Common::Input::CreateInputDevice);
-    std::ranges::transform(output_params, output_devices.begin(),
-                           Common::Input::CreateOutputDevice);
+    {
+        // The guest may be sending vibration through the old ones right now.
+        std::scoped_lock output_lock{output_mutex};
+        std::ranges::transform(output_params, output_devices.begin(),
+                               Common::Input::CreateOutputDevice);
+    }
 
     // Initialize TAS devices
     std::ranges::transform(tas_button_params, tas_button_devices.begin(),
@@ -548,8 +552,11 @@ void EmulatedController::UnloadInput() {
     for (auto& color : color_devices) {
         color.reset();
     }
-    for (auto& output : output_devices) {
-        output.reset();
+    {
+        std::scoped_lock output_lock{output_mutex};
+        for (auto& output : output_devices) {
+            output.reset();
+        }
     }
     for (auto& button : tas_button_devices) {
         button.reset();
@@ -1052,6 +1059,13 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
     emulated.UpdateOrientation(raw_status.delta_timestamp);
 
     auto& motion = controller.motion_state[index];
+    if (is_configuring) {
+        // The game reads a controller at rest while the app has the pads (the mapper still gets
+        // the raw sensors above): it keeps the last pose and no rotation.
+        motion.gyro = {};
+        motion.is_at_rest = true;
+        return;
+    }
     motion.accel = emulated.GetAcceleration();
     motion.gyro = emulated.GetGyroscope();
     motion.rotation = emulated.GetRotations();
@@ -1229,6 +1243,8 @@ bool EmulatedController::SetVibration(u32 slot, Core::HID::VibrationGcErmCommand
 }
 
 bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return false;
     }
@@ -1303,6 +1319,8 @@ VibrationValue EmulatedController::GetActualVibrationValue(DeviceIndex device_in
 }
 
 bool EmulatedController::IsVibrationEnabled(std::size_t device_index) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
     const auto& player = Settings::values.players.GetValue()[player_index];
 
@@ -1327,6 +1345,8 @@ bool EmulatedController::IsVibrationEnabled(std::size_t device_index) {
 
 Common::Input::DriverResult EmulatedController::SetPollingMode(
     EmulatedDeviceIndex device_index, Common::Input::PollingMode polling_mode) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     LOG_INFO(Service_HID, "Set polling mode {}, device_index={}", polling_mode, device_index);
 
     if (!is_initialized) {
@@ -1376,6 +1396,8 @@ Common::Input::PollingMode EmulatedController::GetPollingMode(
 
 bool EmulatedController::SetCameraFormat(
     Core::IrSensor::ImageTransferProcessorFormat camera_format) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     LOG_INFO(Service_HID, "Set camera format {}", camera_format);
 
     if (!is_initialized) {
@@ -1405,6 +1427,8 @@ void EmulatedController::SetRingParam(Common::ParamPackage param) {
 }
 
 bool EmulatedController::HasNfc() const {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
 
     if (!is_initialized) {
         return false;
@@ -1447,6 +1471,8 @@ bool EmulatedController::RemoveNfcHandle() {
 }
 
 bool EmulatedController::StartNfcPolling() {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return false;
     }
@@ -1462,6 +1488,8 @@ bool EmulatedController::StartNfcPolling() {
 }
 
 bool EmulatedController::StopNfcPolling() {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return false;
     }
@@ -1477,6 +1505,8 @@ bool EmulatedController::StopNfcPolling() {
 }
 
 bool EmulatedController::ReadAmiiboData(std::vector<u8>& data) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return false;
     }
@@ -1493,6 +1523,8 @@ bool EmulatedController::ReadAmiiboData(std::vector<u8>& data) {
 
 bool EmulatedController::ReadMifareData(const Common::Input::MifareRequest& request,
                                         Common::Input::MifareRequest& out_data) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return false;
     }
@@ -1509,6 +1541,8 @@ bool EmulatedController::ReadMifareData(const Common::Input::MifareRequest& requ
 }
 
 bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& request) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return false;
     }
@@ -1524,6 +1558,8 @@ bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& req
 }
 
 bool EmulatedController::WriteNfc(const std::vector<u8>& data) {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return false;
     }
@@ -1539,6 +1575,8 @@ bool EmulatedController::WriteNfc(const std::vector<u8>& data) {
 }
 
 void EmulatedController::SetLedPattern() {
+    // ReloadInput replaces the output devices on the main thread.
+    std::scoped_lock output_lock{output_mutex};
     if (!is_initialized) {
         return;
     }

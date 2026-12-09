@@ -21,6 +21,7 @@
 
 namespace Core::HID {
 class EmulatedController;
+class HIDCore;
 enum class ControllerTriggerType;
 } // namespace Core::HID
 
@@ -32,7 +33,9 @@ public:
     /// `taken`: the pads were in configuration mode (see SetWhileTaken).
     using Handler = std::function<void(const std::string& name, bool taken)>;
 
-    ControllerHotkeys(Core::HID::EmulatedController* controller, Handler handler);
+    /// Listens to player 1's seat (HIDCore::GetPlayerOneSeat: the handheld controller while it
+    /// is connected, else Player 1).
+    ControllerHotkeys(Core::HID::HIDCore& hid, Handler handler);
     ~ControllerHotkeys();
 
     /// Replaces the hotkeys (name, chord). A chord is button names joined by "+": A, B, X, Y, L,
@@ -57,9 +60,10 @@ private:
 
     void Changed(Core::HID::ControllerTriggerType type);
 
-    Core::HID::EmulatedController* controller;
+    Core::HID::HIDCore& hid;
     Handler handler;
-    int callback_key{};
+    /// Callbacks on Player 1 and on the handheld controller.
+    std::vector<std::pair<Core::HID::EmulatedController*, int>> callbacks;
     std::mutex mutex;
     std::vector<Entry> entries;
     std::string while_taken;

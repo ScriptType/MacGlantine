@@ -16,12 +16,17 @@ struct PicturePreset: Identifiable {
     var points: [String]
     /// Row id -> value (Settings enum number); rows not named go back to their default.
     var options: [String: String]
+    /// A line over the name (LowMemory.swift: "Recommended for this Mac").
+    var badge: String? = nil
 
     /// The rows a preset owns.
     static let rows = ["resolution_setup", "scaling_filter", "anti_aliasing", "max_anisotropy",
-                       "fsr_sharpening_slider"]
+                       "fsr_sharpening_slider", "memory_profile"]
 
-    static let all = [
+    /// The cards: the picture presets and Low memory (LowMemory.swift).
+    static let all = cards(picture)
+
+    static let picture = [
         PicturePreset(id: "balanced", name: "Balanced", symbol: "circle.lefthalf.filled",
                       summary: "The picture as the console draws it. The right start on every Mac.",
                       points: ["1X resolution", "No extra smoothing", "Recommended"],
@@ -46,16 +51,19 @@ extension SettingsModel {
         return item.info.options.contains { $0.value == wanted } ? wanted : nil
     }
 
-    /// Every row of the preset exists with the value it needs.
+    /// Every row of the preset exists with the value it needs. (A row this build lacks is no
+    /// obstacle only for a preset that leaves it alone.)
     func available(_ preset: PicturePreset) -> Bool {
-        PicturePreset.rows.allSatisfy { id in item(id).map { value(of: preset, for: $0) != nil } ?? true }
+        PicturePreset.rows.allSatisfy { id in
+            item(id).map { value(of: preset, for: $0) != nil } ?? (preset.options[id] == nil)
+        }
     }
 
     /// The preset the picture rows match now; nil = Custom.
     var currentPreset: PicturePreset? {
         PicturePreset.all.first { preset in
             PicturePreset.rows.allSatisfy { id in
-                guard let item = item(id) else { return true }
+                guard let item = item(id) else { return preset.options[id] == nil }
                 return (item.shown ?? item.defaultValue) == value(of: preset, for: item)
             }
         }

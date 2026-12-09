@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 
 #include "common/nx2_frame_timeline.h"
+#include "common/nx2_host_fault.h"
 #include "common/display_clock.h"
 #include "common/logging.h"
 #include "common/display_hdr.h"
@@ -276,7 +277,20 @@ PresentManager::PresentManager(const vk::Instance& instance_,
              lead_env ? fmt::format("{} us", lead_env) : std::string{"half a refresh period"});
 
     if (use_present_thread) {
-        present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
+        present_thread = std::jthread([this](std::stop_token token) {
+            // A graphics fault ends the session, not the process: reported, and the loop goes
+            // on taking frames (nobody may wait for this thread for ever) until it is stopped.
+            while (!token.stop_requested()) {
+                try {
+                    PresentThread(token);
+                    return;
+                } catch (const std::exception& error) {
+                    if (!Common::HostFault::ReportText(error.what())) {
+                        throw;
+                    }
+                }
+            }
+        });
     }
     if (present_wait) {
         present_wait_thread =
@@ -292,23 +306,47 @@ PresentManager::~PresentManager() {
 
 Frame* PresentManager::GetRenderFrame() {
 
-    // Wait for free presentation frames
+    // Wait for free presentation frames. After a host graphics fault presenting is cancelled
+    // (Present, CopyToSwapchain): frames may never come back, and their fences may never be
+    // signalled, so neither is waited for; a frame is handed out all the same, and what is
+    // recorded into it is never submitted. (In slices: a wait that began before the fault.)
+    constexpr auto Slice = std::chrono::milliseconds{50};
     std::unique_lock lock{free_mutex};
-    free_cv.wait(lock, [this] { return !free_queue.empty(); });
+    while (!free_cv.wait_for(lock, Slice, [this] {
+        return !free_queue.empty() || Common::HostFault::Latched();
+    })) {
+    }
+    if (free_queue.empty()) {
+        return &frames.front();
+    }
 
     // Take the frame from the queue
     Frame* frame = free_queue.front();
     free_queue.pop_front();
 
     // Wait for the presentation to be finished so all frame resources are free
-    frame->present_done.Wait();
-    frame->present_done.Reset();
+    constexpr u64 SliceNs = 50'000'000;
+    VkResult done = VK_TIMEOUT;
+    while ((done = frame->present_done.Wait(SliceNs)) == VK_TIMEOUT &&
+           !Common::HostFault::Latched()) {
+    }
+    if (done == VK_SUCCESS) {
+        frame->present_done.Reset();
+    }
     frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 
     return frame;
 }
 
 void PresentManager::Present(Frame* frame) {
+    if (Common::HostFault::Latched()) {
+        // Cancelled: the frame's rendering was not submitted. Straight back to the free frames
+        // (the scheduler's worker may be discarding its commands).
+        std::scoped_lock lock{free_mutex};
+        free_queue.push_back(frame);
+        free_cv.notify_one();
+        return;
+    }
     if (use_present_thread) {
         scheduler.Record([this, frame](vk::CommandBuffer) {
             std::unique_lock lock{queue_mutex};
@@ -573,6 +611,10 @@ void PresentManager::DiscardFrame(Frame* frame) {
 }
 
 void PresentManager::CopyToSwapchain(Frame* frame) {
+    if (Common::HostFault::Latched()) {
+        // Cancelled: its copy would wait on a render_ready semaphore nothing signals now.
+        return;
+    }
     bool requires_recreation = false;
     PresentFault::frames.fetch_add(1, std::memory_order_relaxed);
 
@@ -781,8 +823,9 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     // Submit the image copy/blit to the swapchain
     {
         std::scoped_lock submit_lock{scheduler.submit_mutex};
-        switch (const VkResult result =
-                    device.GetGraphicsQueue().Submit(submit_info, *frame->present_done)) {
+        // (A lost device comes back from SubmitResult as success, reported: see the scheduler.)
+        switch (const VkResult result = device.SubmitResult(
+                    device.GetGraphicsQueue().Submit(submit_info, *frame->present_done))) {
         case VK_SUCCESS:
             break;
         case VK_ERROR_DEVICE_LOST:

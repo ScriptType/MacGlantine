@@ -172,6 +172,12 @@ struct SessionState: Equatable {
     var gameWindow = false
     var firstBoot = false
     var orphaned = false
+    /// Why the game is paused (EG_PAUSE_*); .user while it is not.
+    var pauseReason: PauseReason = .user
+
+    enum PauseReason: Int32 {
+        case user = 0, background = 1, sleep = 2, controller = 3, away = 4
+    }
 
     var active: Bool { phase != .idle }
 }
@@ -199,7 +205,8 @@ enum SessionBridge {
                             programId: raw.program_id, docked: raw.docked,
                             uncapped: raw.uncapped, muted: raw.muted, volume: Int(raw.volume),
                             perfOverlay: raw.perf_overlay, gameWindow: raw.game_window,
-                            firstBoot: raw.first_boot, orphaned: raw.orphaned)
+                            firstBoot: raw.first_boot, orphaned: raw.orphaned,
+                            pauseReason: SessionState.PauseReason(rawValue: raw.pause_reason) ?? .user)
     }
 
     static var title: String { Bridge.take(eg_session_title()) }
@@ -210,6 +217,8 @@ enum SessionBridge {
     static func stop() { eg_session_stop() }
     static func restart() { eg_session_restart() }
     static func screenshot() { eg_session_screenshot() }
+    /// Game bar "Use as Cover": the picture arrives as eg_shell_cover_captured.
+    static func captureCover() { eg_session_capture_cover() }
     /// The game bar takes the controllers, or gives them back to the game.
     @discardableResult
     static func takePads(_ taken: Bool) -> Bool { eg_session_take_pads(taken) }
@@ -227,6 +236,10 @@ enum SessionBridge {
     /// The user agreed to an eg_shell_confirm request.
     static func confirmed(_ action: ConfirmAction) { eg_session_confirmed(action.rawValue) }
     static func forceStop() { eg_session_force_stop() }
+    /// A pause only the player ends: .sleep / .away (what the Mac's notifications do; UI scripts)
+    /// or .controller (pauseForLostSeat). True when the game is now held for that reason.
+    @discardableResult
+    static func autoPause(_ reason: SessionState.PauseReason) -> Bool { eg_session_auto_pause(reason.rawValue) }
     /// Where the game window will appear at the next start: its frame on screen and the height
     /// of its title bar. Nil: not known.
     static var gameWindowFrame: (frame: NSRect, titleBar: CGFloat)? {
@@ -267,6 +280,8 @@ struct LibraryGame: Decodable, Identifiable, Hashable {
     var size: UInt64
     var icon: String
     var iconPath: String
+    var iconSource: String = "" // "user" | "game" | "auto" | "" (generated cover)
+    var coverAutoAllowed: Bool = false
     var status: String // "ok" | "needs_keys" | "unreadable" | "missing"
     var statusReason: String
     var addons: [LibraryAddOn]
@@ -276,6 +291,11 @@ struct LibraryGame: Decodable, Identifiable, Hashable {
     var group: String
     var favorite: Bool
     var removable: Bool
+    /// Save history: end of the newest kept session copy (unix, 0 = none), its play time, and
+    /// the newest picture of where the player stopped ("" = none).
+    var lastSession: Int64 = 0
+    var lastSessionPlayed: Int64 = 0
+    var lastPicture: String = ""
 
     var id: String { path }
 }
@@ -298,6 +318,11 @@ enum LibraryBridge {
     static func setUserTitle(_ game: LibraryGame, _ title: String) {
         eg_library_set_user_title(game.path, game.programId, title)
     }
+    /// The game's cover from a square image file (Covers.swift); "" removes it. Thread-safe;
+    /// the file is read before this returns.
+    nonisolated static func setCover(programId: String, path: String, automatic: Bool) -> Bool {
+        eg_library_set_cover(programId, path, automatic)
+    }
     static func setAddOn(_ game: LibraryGame, _ addon: LibraryAddOn, enabled: Bool) {
         eg_library_set_addon_enabled(game.programId, addon.name, addon.version, enabled)
     }
@@ -307,6 +332,46 @@ enum LibraryBridge {
     static func shaderCachePath(_ game: LibraryGame) -> String {
         Bridge.take(eg_library_shader_cache_path(game.programId))
     }
+}
+
+// MARK: - Save history
+
+/// A kept copy of a game's save (eg_history_json).
+struct HistorySession: Decodable, Identifiable, Equatable {
+    var id: String
+    var kind: String
+    var started: Int64
+    var ended: Int64
+    var playedSeconds: Int64
+    var userName: String
+    var picture: String
+    var bytes: Int64
+    var unclean: Bool
+    var restorable: Bool
+}
+
+struct HistoryList: Decodable, Equatable {
+    var sessions: [HistorySession]
+    var undo: String
+    var bytes: Int64
+    /// An interrupted restore of this game could not be undone: the game does not start until
+    /// HistoryBridge.keepAsIs.
+    var pending: Bool
+}
+
+enum HistoryBridge {
+    static func list(_ game: LibraryGame) -> HistoryList {
+        Bridge.decode(HistoryList.self, eg_history_json(game.programId))
+            ?? HistoryList(sessions: [], undo: "", bytes: 0, pending: false)
+    }
+    /// "" on success, else the reason. Idle only.
+    static func restore(_ game: LibraryGame, _ id: String) -> String {
+        Bridge.take(eg_history_restore(game.programId, id))
+    }
+    static func undo(_ game: LibraryGame) -> String { Bridge.take(eg_history_undo(game.programId)) }
+    static func clear(_ game: LibraryGame) -> String { Bridge.take(eg_history_clear(game.programId)) }
+    /// After an interrupted restore that could not be undone: the save stays as it is on disk.
+    static func keepAsIs() -> String { Bridge.take(eg_history_keep_as_is()) }
 }
 
 // MARK: - Settings
@@ -556,4 +621,17 @@ enum SetupBridge {
 
     /// Asks the running task to stop at its next step.
     static func cancelTask() { eg_task_cancel() }
+}
+
+// MARK: - Move-in
+
+enum MoveInBridge {
+    /// What the other emulators on this Mac have to bring over (eg_movein_scan_json), as JSON.
+    static func scanJSON() -> String { Bridge.take(eg_movein_scan_json()) }
+    /// Copies from one source (queued; progress and the outcome are task events of kind "movein").
+    static func run(_ choiceJSON: String) { eg_movein_run(choiceJSON) }
+    /// Undoes the newest move-in (queued; task events of kind "movein").
+    static func undo() { eg_movein_undo() }
+    /// The newest move-in's manifest (eg_movein_state_json), as JSON.
+    static func stateJSON() -> String { Bridge.take(eg_movein_state_json()) }
 }

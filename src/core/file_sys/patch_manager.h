@@ -111,6 +111,10 @@ public:
     // Version of GetControlMetadata that takes an arbitrary NCA
     [[nodiscard]] Metadata ParseControlNCA(const NCA& nca) const;
 
+    // The icon_<Language>.dat in an extracted control directory that best matches the system
+    // language (same priority as ParseControlNCA); nullptr when there is none.
+    [[nodiscard]] static VirtualFile FindControlIcon(const VirtualDir& dir);
+
     /// @brief Gets NACP metadata (accounting for any patches or updates)
     [[nodiscard]] static PatchManager::Metadata GetMetadataFromBaseOrUpdate(Core::System& system, u64 application_id) noexcept;
 

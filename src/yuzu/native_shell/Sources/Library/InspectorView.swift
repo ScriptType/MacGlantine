@@ -123,6 +123,7 @@ private struct GameInspector: View {
                     if game.titleSource != "embedded" {
                         row("Name From", nameSource)
                     }
+                    if game.hasProgramId { row("Cover", coverSource) }
                 }
             }
 
@@ -162,8 +163,20 @@ private struct GameInspector: View {
 
             if game.hasProgramId {
                 InspectorSection("Save Data") {
-                    Button("Show in Finder") { LibraryBridge.openSaveData(game) }
-                        .disabled(!game.canPlay || shell.state.busy)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if game.lastSession > 0 {
+                            Text("Last kept: \(HistoryFormat.when(game.lastSession))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Button("Save History…") { shell.showHistory(game) }
+                                .disabled(!game.canPlay || shell.session.state.active)
+                                .help(shell.session.state.active ? "Stop the game to restore a save" : "")
+                            Button("Show in Finder") { LibraryBridge.openSaveData(game) }
+                                .disabled(!game.canPlay || shell.state.busy)
+                        }
+                        .controlSize(.small)
+                    }
                 }
                 InspectorSection("Shader Cache") {
                     HStack {
@@ -178,6 +191,15 @@ private struct GameInspector: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var coverSource: String {
+        switch game.iconSource {
+        case "user": "Yours"
+        case "game": "From game"
+        case "auto": "Last session"
+        default: "Generated"
+        }
     }
 
     private var nameSource: String {

@@ -476,13 +476,17 @@ private struct SettingsPadHint: View {
         Group {
             if model.padIsTried {
                 PadHint(title: "Input: the other buttons show in the test",
-                        keys: [(.rows, "Pane"), (.menu, "Close")])
+                        keys: [(.rows, "Pane"), (.sides, "Customize Buttons"), (.menu, "Close")])
             } else if let row {
                 PadHint(title: row.info.label,
                         keys: [(.rows, "Row"), (.sides, "Change"), (.back, "Panes"), (.menu, "Close")])
+            } else if let action = model.padAction {
+                PadHint(title: action.title,
+                        keys: [(.rows, "Row")] + (action.change == nil ? [(.accept, "Press")] : [(.sides, "Change")])
+                            + [(.back, "Panes"), (.menu, "Close")])
             } else {
                 PadHint(title: (model.pane ?? .overview).title,
-                        keys: [(.rows, "Pane")] + (rows.isEmpty ? [] : [(.accept, "Open")])
+                        keys: [(.rows, "Pane")] + (model.padIDs(rows).isEmpty ? [] : [(.accept, "Open")])
                             + (model.runningConsole == nil
                                 ? [(.other, model.console == .switch2 ? "Switch 1" : "Switch 2")] : [])
                             + [(.back, "Close")])

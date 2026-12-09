@@ -37,6 +37,7 @@
 #include <fmt/format.h>
 
 #include "common/nx2_frame_timeline.h"
+#include "common/nx2_mem_census.h"
 #include "common/alignment.h"
 #include "common/display_clock.h"
 #include "common/display_hdr.h"
@@ -390,6 +391,10 @@ class INx2GpuSession final : public ServiceFramework<INx2GpuSession> {
 public:
     explicit INx2GpuSession(Core::System& system_)
         : ServiceFramework{system_, "nx2:gpu"}, m_context{system_, "nx2:gpu"} {
+        // Memory census (M-g): the page-exact tile map for the texture cache's tile census.
+        Common::MemCensus::SetTileQuery([](u64 gpu_address, u64 size) {
+            return Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MappedTilesIn(gpu_address, size);
+        });
         RegisterHandlersTipc({
             {0, &INx2GpuSession::Handshake, "Handshake"},
             {11, &INx2GpuSession::GetIdRange, "GetIdRange (guessed)"},
@@ -935,6 +940,10 @@ private:
                 kinds[i] = request.kind;
                 ApplySparseMapRequest(request, calls);
             }
+            Common::MemCensus::Set(Common::MemCensus::Gauge::TileBytes, m_tile_bytes);
+            Common::MemCensus::Set(Common::MemCensus::Gauge::TileMaps, m_tile_maps);
+            Common::MemCensus::Set(Common::MemCensus::Gauge::TileUnmaps, m_tile_unmaps);
+            Common::MemCensus::Set(Common::MemCensus::Gauge::GpuOnlyTileBytes, m_gpu_only_tile_bytes);
             // The first requests, then at most every 30 s.
             const auto now = std::chrono::steady_clock::now();
             if (count != 0 && (m_tile_requests == count ||
@@ -1010,6 +1019,13 @@ private:
             ++m_tile_unmaps;
             LOG_DEBUG(Service, "nx2:gpu 216 unmap [{:#x}, +{:#x}]", gpu_address, size);
             if (region != nullptr) {
+                // Memory census: do the game's unmaps cover whole 16 KiB host tiles?
+                namespace MC = Common::MemCensus;
+                constexpr u64 HostTile = u64{16} << 10;
+                MC::Add((gpu_address | size) % HostTile == 0 ? MC::Gauge::TileUnmapWhole
+                                                             : MC::Gauge::TileUnmapPartial,
+                        1);
+                MC::Add(MC::Gauge::TileUnmapBytes, size);
                 if (!region->tiles) {
                     StartTiles(start, *region, calls);
                 }
@@ -1043,6 +1059,10 @@ private:
         if (!region->tiles) {
             StartTiles(start, *region, calls);
         }
+        Common::MemCensus::Add((gpu_address | size) % (u64{16} << 10) == 0
+                                   ? Common::MemCensus::Gauge::TileMapWhole
+                                   : Common::MemCensus::Gauge::TileMapPartial,
+                               1);
         // The game's memory already holds what the tile shows (upstream: title 1 fills nine
         // world-sized masks in its own memory before mapping them): the blocks count as written,
         // so the texture cache gives the images over them memory and loads them.
@@ -1080,10 +1100,12 @@ private:
         const u64 size = request.size;
         if (request.memory_handle == 0) {
             ++m_tile_unmaps;
+            Common::MemCensus::Add(Common::MemCensus::Gauge::GpuOnlyUnmaps, 1);
             DropGpuOnlyTiles(gpu_address, size, true, calls);
             return;
         }
         ++m_tile_maps;
+        Common::MemCensus::Add(Common::MemCensus::Gauge::GpuOnlyMaps, 1);
         if (m_shared_regions.contains(region)) {
             m_shared_memory[{request.memory_handle, request.offset}] = region;
             ++m_tile_kept;

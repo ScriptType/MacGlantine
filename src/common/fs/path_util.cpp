@@ -188,6 +188,10 @@ public:
         GenerateEdenPath(EdenPath::ShaderDir, eden_path_cache / SHADER_DIR);
 #ifdef _WIN32
         GenerateLegacyPath(EmuPath::RyujinxDir, GetAppDataRoamingDirectory() / RYUJINX_DIR);
+#elif defined(__APPLE__)
+        // Ryujinx for macOS keeps everything in Application Support (seen on a real install).
+        GenerateLegacyPath(EmuPath::RyujinxDir,
+                           GetHomeDirectory() / "Library" / "Application Support" / RYUJINX_DIR);
 #else
         // In Ryujinx's infinite wisdom, it places EVERYTHING in the config directory on UNIX
         // This is incredibly stupid and violates a million XDG standards, but whatever

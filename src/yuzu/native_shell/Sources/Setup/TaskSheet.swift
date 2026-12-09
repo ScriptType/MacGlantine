@@ -60,7 +60,10 @@ struct TaskSheet: View {
             }
             HStack(spacing: 10) {
                 Spacer()
-                if running {
+                // Undoing a move-in runs to its end (it puts saves back).
+                if running && event?.title == "Undoing the move-in" {
+                    EmptyView()
+                } else if running {
                     Button("Cancel", role: .cancel) { cancel() }
                         .keyboardShortcut(.cancelAction)
                         .disabled(model.cancelling)
@@ -99,7 +102,9 @@ struct TaskSheet: View {
                 .accessibilityLabel("Not finished")
         default:
             // The mark of the pane the task belongs to (Firmware; Library & Data for a check).
-            GlyphTile(event?.kind == "verify" ? SettingsPane.library.symbol : SettingsPane.firmware.symbol, side: 40)
+            GlyphTile(event?.kind == "verify" ? SettingsPane.library.symbol
+                      : event?.kind == "movein" ? "square.and.arrow.down.on.square" : SettingsPane.firmware.symbol,
+                      side: 40)
         }
     }
 }
@@ -124,6 +129,7 @@ final class TaskSheets {
         if event.state != "running" {
             Log.write("task \(event.kind): \(event.state) - \(event.detail)")
             shell.setup.refresh()
+            if event.kind == "movein" { shell.moveIn.taskEnded(event) }
         }
         guard sheet == nil else { return }
         if let window = shell.workWindow {

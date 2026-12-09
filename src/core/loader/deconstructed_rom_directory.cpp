@@ -190,31 +190,22 @@ std::string RomFSProductVersion(const FileSys::VirtualDir& romfs_dir) {
     return fmt::format("{}.{}.{}", best[0], best[1], best[2]);
 }
 
-// Loose ExeFS dumps carry no control data, but a nacp sidecar can be dropped next to the ExeFS
-// or in the game folder above it (<game>/exefs/main, <game>/base/exefs/main and
-// <game>/updates/<title id>/exefs/main layouts). Icons are taken from game files only.
+// Loose ExeFS dumps carry no control data, but the control package's files can be dropped next
+// to the ExeFS or in the game folder above it (<game>/exefs/main, <game>/base/exefs/main and
+// <game>/updates/<title id>/exefs/main layouts): a nacp for the name and its icon_<Language>.dat
+// (or a plain icon.jpg / icon.png) for the picture. The library's fingerprint walks the same
+// folders (IsLooseDumpStorageLevel, IsLooseDumpSidecarFile).
 std::vector<FileSys::VirtualDir> FindSidecarDirs(const FileSys::VirtualDir& exefs_dir) {
-    const auto equals_ignore_case = [](const std::string& a, std::string_view b) {
-        return a.size() == b.size() &&
-               std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-                   return std::tolower(static_cast<unsigned char>(x)) ==
-                          std::tolower(static_cast<unsigned char>(y));
-               });
-    };
-
     std::vector<FileSys::VirtualDir> dirs{exefs_dir};
     for (auto dir = exefs_dir; dirs.size() < 4;) {
         const auto parent = dir->GetParentDirectory();
         if (parent == nullptr) {
             break;
         }
-        const auto& name = parent->GetName();
         dirs.push_back(parent);
-        const bool storage_level =
-            equals_ignore_case(name, "base") || equals_ignore_case(name, "update") ||
-            equals_ignore_case(name, "updates") ||
-            (!name.empty() && name.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos);
-        if (!storage_level) {
+        const auto grandparent = parent->GetParentDirectory();
+        if (!IsLooseDumpStorageLevel(parent->GetName(),
+                                     grandparent != nullptr ? grandparent->GetName() : "")) {
             break;
         }
         dir = parent;
@@ -223,6 +214,30 @@ std::vector<FileSys::VirtualDir> FindSidecarDirs(const FileSys::VirtualDir& exef
 }
 
 } // namespace
+
+bool IsLooseDumpStorageLevel(std::string_view name, std::string_view parent) {
+    const auto is = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() &&
+               std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+                   return std::tolower(static_cast<unsigned char>(x)) ==
+                          std::tolower(static_cast<unsigned char>(y));
+               });
+    };
+    const auto is_update = [&](std::string_view n) { return is(n, "update") || is(n, "updates"); };
+    if (is(name, "base") || is_update(name)) {
+        return true;
+    }
+    // A title ID folder only below update(s): <tid>/exefs elsewhere is a game folder of its own.
+    return is_update(parent) && name.size() == 16 &&
+           std::all_of(name.begin(), name.end(),
+                       [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+}
+
+bool IsLooseDumpSidecarFile(std::string_view name) {
+    const auto lower = Common::ToLower(std::string{name});
+    return lower.ends_with(".nacp") || (lower.starts_with("icon_") && lower.ends_with(".dat")) ||
+           lower == "icon.jpg" || lower == "icon.png";
+}
 
 AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys::VirtualFile file_, bool override_update_)
     : AppLoader(std::move(file_))
@@ -259,6 +274,18 @@ AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys
     if (nacp_file != nullptr) {
         control.emplace(nacp_file);
         name = control->GetApplicationName();
+    }
+
+    for (const auto& sidecar_dir : sidecar_dirs) {
+        icon_file = FileSys::PatchManager::FindControlIcon(sidecar_dir);
+        for (const char* plain : {"icon.jpg", "icon.png"}) {
+            if (icon_file == nullptr) {
+                icon_file = sidecar_dir->GetFile(plain);
+            }
+        }
+        if (icon_file != nullptr) {
+            break;
+        }
     }
 
     // The RomFS and its version tag are looked up on first use (ReadRomFS, ReadDisplayVersion,
@@ -471,6 +498,14 @@ ResultStatus AppLoader_DeconstructedRomDirectory::ReadTitle(std::string& out_tit
     }
 
     out_title = name;
+    return ResultStatus::Success;
+}
+
+ResultStatus AppLoader_DeconstructedRomDirectory::ReadIcon(std::vector<u8>& buffer) {
+    if (icon_file == nullptr) {
+        return ResultStatus::ErrorNoIcon;
+    }
+    buffer = icon_file->ReadAllBytes();
     return ResultStatus::Success;
 }
 

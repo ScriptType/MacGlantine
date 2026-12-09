@@ -8,10 +8,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <deque>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <type_traits>
@@ -25,6 +27,7 @@
 #include <boost/container/static_vector.hpp>
 #include <queue>
 
+#include "common/nx2_mem_profile.h"
 #include "common/common_types.h"
 #include "common/spin_recursive_mutex.h"
 #include "common/hash.h"
@@ -227,9 +230,17 @@ inline bool LtRejectEarly() {
     return on;
 }
 
+struct TileSpans; // util.h
+
 struct ImageViewInOut {
     u32 index{};
+    /// A storage image binding the shader writes, or, where the memory profile trims images
+    /// (TextureCache::storage_read), any storage image binding: a trimmed image is replaced
+    /// whole for it. (A bool as it always was: FillImageViews is profiled.)
     bool blacklist{};
+    /// The shader writes it (what `blacklist` alone used to say): no rescaling, and an
+    /// unwritten sparse image gets memory.
+    bool written{};
     /// A handle table element (light tables): FillImageViews reuses the view of a table
     /// element before it with the same index.
     bool table{};
@@ -326,19 +337,7 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     u64 unnotified_sparse_layers{}; ///< Layers found written without a write notification
     u64 unnotified_unwritten{};     ///< UnwrittenSparse images found written that way
     u64 gpu_write_sparse_layers{};  ///< Layers given memory for a GPU write (copy, render)
-    /// Staging of SparseLayers uploads the GPU may still read: (tick, bytes as the pool allocates
-    /// them, a power of two). Over SparseStagingLimit, UploadLayers waits for the oldest ticks
-    /// that were already submitted, so the pool reuses their buffers. It never submits the
-    /// command buffer being recorded (a draw may be half set up): staging of the current tick
-    /// may go over the limit.
-    std::deque<std::pair<u64, u64>> sparse_staging;
-    u64 sparse_staging_bytes{};
-    u64 sparse_staging_waits{};   ///< Waits for the GPU that took (600-frame log)
-    u64 sparse_staging_flushes{}; ///< Submits of the current tick it made (600-frame log)
-    u64 sparse_staging_tick{};    ///< Tick sparse_staging_tick_bytes counts
-    u64 sparse_staging_tick_bytes{};
-    u64 sparse_staging_tick_peak{}; ///< Most staging one tick took (600-frame log)
-    static constexpr u64 SparseStagingLimit = u64{512} << 20;
+    u64 untrimmed_replacements{};   ///< Trimmed arrays replaced whole (another image over them)
     bool native_thresholds_applied{};
     u64 native_critical_memory{};
     u64 native_expected_memory{};
@@ -348,6 +347,35 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     std::vector<u8> astc_scan_buffer;
     u64 images_deleted{};
     std::map<u64, std::pair<u32, GPUVAddr>> created_shapes;
+    /// Memory census (common/nx2_mem_census.h), built on the census worker from a per-image copy
+    /// the frame thread makes: `memcensus {json}` lines at the first tick, every
+    /// 600 frames (before the 600-frame log resets its counters), every 250 ms in the first 15 s,
+    /// after a large image or sparse bind, and when the footprint or the device memory grew
+    /// 512 MiB past the last line. Called once per TickFrame; a noinline noexcept call keeps
+    /// TickFrame's control flow (PGO profile) unchanged.
+    [[gnu::noinline]] void MemCensusTick() noexcept;
+    /// Level 2, every 60 frames: tile census of the SparseLayers arrays on the census worker
+    /// (`memcensus_tiles` line): mapped tile bytes per mip now and peak this run, 4 MiB-block
+    /// written bytes, bound bytes, approximate orphan tiles, map/unmap requests per frame.
+    void MemCensusTiles(u64 frame) noexcept;
+    /// `memcensus_upload` line for an upload staging request of 64 MiB or more (size check inside:
+    /// a noinline noexcept call keeps the callers' control flow).
+    [[gnu::noinline]] void NoteBigUpload(const typename P::Image& image, u64 size, int site) noexcept;
+    u64 census_tile_maps_last{};
+    u64 census_tile_unmaps_last{};
+    u64 census_tile_frame_last{};
+    std::shared_ptr<std::map<u64, std::array<u64, 16>>> census_tile_peaks =
+        std::make_shared<std::map<u64, std::array<u64, 16>>>();
+    u64 census_frames{};
+    u64 census_phys_logged{};
+    u64 census_metal_logged{};
+    struct CensusState {
+        u64 metal_alloc_peak{}; ///< Worker only
+    };
+    std::shared_ptr<CensusState> census_state = std::make_shared<CensusState>();
+    u64 census_staging_logged{};
+    std::chrono::steady_clock::time_point census_start{};
+    std::chrono::steady_clock::time_point census_last{};
     // Last 600 frames (TickFrame's log).
     u64 overlap_evictions{};   ///< EDEN_NX2_TC_OVERLAP_EVICT: images a new render target overwrote
     /// TcChurnCensus: GPU-written eviction candidates [0..3] and stale-skip candidates [4..7] by
@@ -479,6 +507,60 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// Gives the written layers of a SparseLayers image memory and uploads them.
     void RefreshSparseLayers(Image& image);
 
+    /// SparseLayers images with memory by tile (Image::UsesSparseTiles): notes the byte range
+    /// of a write or remap for RefreshSparseTiles. Out of line and noexcept: MarkLayersWritten's
+    /// callers are profiled.
+    [[gnu::noinline]] void NoteTileWrite(Image& image, DAddr cpu_addr, size_t size) noexcept;
+    /// RefreshSparseLayers for such an image: of the ranges written since the last upload, the
+    /// parts the game maps memory at (the device page map) get tiles and are uploaded; the tiles
+    /// under the parts it maps nothing at are marked, and unbound once they pass the slack
+    /// (Common::MemProfile sparse_tile_slack).
+    void RefreshSparseTiles(Image& image);
+    /// Splits [begin, end) (offsets from the image start) by the device page map.
+    void SplitByMapping(const ImageBase& image, u64 begin, u64 end,
+                        std::vector<std::pair<u64, u64>>& mapped,
+                        std::vector<std::pair<u64, u64>>& unmapped) const;
+    /// EDEN_NX2_SPARSE_TILES_VERIFY=1, every 600 frames: every page the game maps in such an
+    /// image must lie under tiles with memory; logs the tiles that have none.
+    [[gnu::noinline]] void VerifySparseTiles() noexcept;
+    /// With the 30-frame budget refresh (out of line and noexcept: TickFrame is profiled): at a
+    /// new memory pressure warning the arrays by tile give up the tiles the game has unmapped;
+    /// in the Low profile, while the pressure lasts, the thresholds just set are brought under
+    /// what is in use, so the collector takes what is not in use now.
+    [[gnu::noinline]] void ApplyMemoryPressure() noexcept;
+    u64 pressure_events_seen{};
+    bool tile_unbind_due{}; ///< A refresh was over the tile slack and could not unbind yet
+    bool tile_pressure_due{}; ///< A pressure warning has unmapped tiles left to unbind
+    /// A tile bind found no device memory at this frame_tick (0: none): see NoteTileOutOfMemory.
+    u64 tile_oom_frame{};
+    u64 tile_oom_limit{}; ///< Its clamp of the collector's thresholds
+    void NoteTileOutOfMemory(const Image& image) noexcept;
+    /// JoinImages' MakeShrinkImageCopies with the host levels of a trimmed source. Out of line:
+    /// JoinImages is profiled, one call stands for the other.
+    [[gnu::noinline]] boost::container::small_vector<ImageCopy, 16> JoinShrinkCopies(
+        const ImageBase& new_image, const ImageInfo& new_info, const ImageBase& overlap,
+        SubresourceBase base, u32 up_scale, u32 down_shift);
+    /// PrepareImage's SynchronizeAliases, not yet for an array with shared tiles whose refresh
+    /// is incomplete. Out of line for the same reason.
+    [[gnu::noinline]] void SynchronizeUsedAliases(ImageId image_id);
+    u64 verify_shared{}; ///< VerifyTileContents: spans of tiles on a shared slot (per pass)
+    /// The guest byte spans of an image's host tiles (util.h), and refreshes that held remaps.
+    TileSpans MakeTileSpans(const Image& image);
+    u64 tile_remaps_held{};
+    u64 tile_shared_upload_bytes{}; ///< Guest bytes left to another tile's upload (this run)
+    /// The backing key function of an image with shared tile memory (Image::BindTilesAliased).
+    std::function<u64(u32, u32, u32, u32)> MakeTileKey(const Image& image);
+    /// The verifier's readback of sampled spans; returns how many differ from guest memory.
+    u64 VerifyTileContents(Image& image, std::span<const std::pair<u64, u64>> mapped,
+                           u64& checked);
+    u64 pressure_collections{}; ///< Per run: steps the thresholds were clamped by
+    u64 pressure_limit{};       ///< The clamp while memory pressure lasts (0: none)
+    u64 pressure_step_frame{};  ///< frame_tick of the last step (0: none yet)
+    u32 pressure_steps{};       ///< Steps in the current spell of pressure
+    u64 tile_uploads{};      ///< Per 600 frames: RefreshSparseTiles batches uploaded
+    u64 tile_upload_bytes{}; ///< Guest bytes in them
+    u64 tile_unbound_bytes{}; ///< Per run: tile memory unbound after the game unmapped it
+
     /// SparseLayers and UnwrittenSparse images: marks what was written to their sparse blocks
     /// since the last check without the texture cache being told (see Nx2SparseWriteGeneration).
     void CheckSparseWrites(Image& image);
@@ -488,15 +570,28 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// would hold them. Layers past the image's are ignored.
     void PrepareSparseLayersWrite(Image& image, std::span<const u32> layers);
 
-    /// Records `bytes` of staging for a SparseLayers image in sparse_staging, first waiting for
-    /// already submitted ticks while that would go over SparseStagingLimit. With only the current
-    /// tick outstanding it submits it first, unless a draw or dispatch is being set up.
-    void ChargeSparseStaging(const Image& image, u64 bytes);
+    /// A staging buffer for an image upload, within the staging budget (Common::MemProfile
+    /// staging_budget, kept by the runtime's staging pool): while `bytes` more would go over it,
+    /// first waits for staging whose work is submitted; with only the current tick's staging
+    /// outstanding that tick is submitted first, unless a draw or dispatch is being set up.
+    /// Out of line: its callers' control flow is profiled.
+    [[gnu::noinline]] auto UploadStaging(size_t bytes)
+        -> decltype(std::declval<Runtime&>().UploadStagingBuffer(size_t{}));
+    /// The staging budget in bytes: layer uploads are batched to fit it.
+    [[nodiscard]] u64 StagingBudget() const noexcept;
+    /// Makes room in the staging budget for `bytes` as UploadStaging does. False when there is
+    /// none to be had now: an upload that can wait for the image's next use does.
+    [[nodiscard]] bool ReserveStaging(size_t bytes);
+    u64 staging_deferrals{}; ///< Per run: uploads put off for want of room in the budget
 
 public:
     /// Set by the pipelines from the first command a submit would lose (geometry buffer binds,
     /// the descriptor queue) until the draw or dispatch is recorded: nothing may submit then.
     bool draw_setup_in_progress{};
+    /// The memory profile trims images: the pipelines flag every storage image binding, also
+    /// those only read (ImageViewInOut::blacklist).
+    const bool storage_read = Common::MemProfile::Get().sparse_array_trim != 0 ||
+                              Common::MemProfile::Get().sampled_trim != 0;
 
 private:
 
@@ -506,8 +601,11 @@ private:
     /// Image::BindLayers, with the memory it binds counted in total_used_memory.
     std::vector<u32> BindSparseLayers(Image& image, std::span<const u32> layers);
 
-    /// Uploads `layers` of the image from guest memory.
-    void UploadLayers(Image& image, std::span<const u32> layers);
+    /// Uploads `layers` of the image from guest memory, in batches within the staging budget.
+    /// With `may_defer` it stops before a batch the budget has no room for (a dispatch is being
+    /// set up, so the staging in flight can be neither submitted nor waited for). Returns how
+    /// many of `layers`, from the first on, it uploaded.
+    size_t UploadLayers(Image& image, std::span<const u32> layers, bool may_defer = false);
 
     struct PendingUnswizzle {
         ImageId image_id;
@@ -1062,7 +1160,44 @@ private:
     bool RefreshPartialContents(Image& image, std::span<const u32> dirty_pages,
                                 std::span<const std::pair<u64, u64>> remapped);
 
-    bool ReplaceUnwrittenSparse(ImageId image_id);
+    bool ReplaceUnwrittenSparse(ImageId image_id, bool written = true);
+
+    /// Memory profile, sparse array trim (JoinImages; out of line and noexcept: its control flow
+    /// is profiled). A trimmed array has no aliases or overlaps and takes no copies: one that a
+    /// new image over [cpu_addr, cpu_addr + size) overlaps is marked Remapped, so the join
+    /// deletes it and the next lookup makes a whole image there (counted) ...
+    [[gnu::noinline]] void ReplaceTrimmedOverlaps(DAddr cpu_addr, size_t size,
+                                                  const ImageInfo* cause, s32 request) noexcept;
+    /// ... and a new image the join's scan found aliases, overlaps or GPU-written sources for
+    /// is made with all its mip levels.
+    [[gnu::noinline]] void KeepJoinedUntrimmed(const ImageInfo& new_info, GPUVAddr gpu_addr,
+                                               ImageRequest request) noexcept;
+    /// ... and a lookup that is not for sampling must not find a trimmed image. Before such a
+    /// lookup (a render target, a blit's surfaces): the trimmed images over the range are marked
+    /// like ReplaceTrimmedOverlaps marks them, so the lookup passes them over and a whole image
+    /// is made. Does nothing while no image was ever trimmed. Out of line and noexcept, as above.
+    [[gnu::noinline]] void ReplaceTrimmedAt(const ImageInfo& info, GPUVAddr gpu_addr) noexcept;
+    /// The trimmed images ReplaceTrimmedOverlaps took out of use, deleted at the end of the
+    /// frame (TickFrame; out of line and noexcept, as above).
+    [[gnu::noinline]] void DeleteReplacedTrimmed() noexcept;
+    std::vector<ImageId> replaced_trimmed;
+    /// A new image, for ReplaceTrimmedAt: notes its range when it is trimmed.
+    [[gnu::noinline]] void NoteTrimmedImage(const ImageBase& image) noexcept;
+    /// Guest ranges (device address, size) images were trimmed over; one whose image is gone
+    /// is dropped when ReplaceTrimmedAt meets it.
+    /// (Sorted; trimmed_max_size is the largest size in it, trimmed_prune_at the length at
+    /// which ranges without an image are dropped. Ranges over TrimmedBigRange: the second list.)
+    static constexpr u64 TrimmedBigRange = u64{512} << 20;
+    std::vector<std::pair<DAddr, u64>> trimmed_ranges;
+    std::vector<std::pair<DAddr, u64>> trimmed_big_ranges;
+    u64 trimmed_max_size{};
+    size_t trimmed_prune_at{32};
+    /// A trimmed image a shader writes as a storage image: marked like an unwritten sparse image
+    /// that was written, so FillImageViews deletes it and its views get a whole image.
+    [[gnu::noinline]] void ReplaceTrimmedStorage(ImageId image_id) noexcept;
+    /// RefreshContents' whole upload of an image trimmed for the memory profile (the levels the
+    /// host keeps), or UploadInChunks for any other. Out of line: RefreshContents is profiled.
+    [[gnu::noinline]] bool UploadTrimmedOrInChunks(Image& image);
 
     /// Delete image from the cache
     void DeleteImage(ImageId image, bool immediate_delete = false);

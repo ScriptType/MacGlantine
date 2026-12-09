@@ -9,10 +9,14 @@
 
 bool
 mtl_device_probe_sparse_textures(mtl_device *device, bool *strict,
-                                 char *reason, size_t reason_size)
+                                 bool *aliased, char *reason,
+                                 size_t reason_size, char *alias_reason,
+                                 size_t alias_reason_size)
 {
    *strict = false;
+   *aliased = false;
    snprintf(reason, reason_size, "no Metal");
+   snprintf(alias_reason, alias_reason_size, "no Metal");
    return false;
 }
 

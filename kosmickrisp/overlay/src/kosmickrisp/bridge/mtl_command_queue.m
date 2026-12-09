@@ -28,10 +28,20 @@ mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
       [opt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
          @autoreleasepool {
             NSError *error = feedback.error;
+            /* Domain, code and reason with the description: the description
+             * alone does not tell an out-of-memory loss from the others. */
+            NSString *message = nil;
+            if (error) {
+               message = [NSString
+                  stringWithFormat:@"%@ (domain %@, code %ld%@%@)",
+                                   error.localizedDescription, error.domain,
+                                   (long)error.code,
+                                   error.localizedFailureReason ? @", reason: " : @"",
+                                   error.localizedFailureReason ?: @""];
+            }
             struct mtl_feedback_data feedback_data = (struct mtl_feedback_data){
                .user_data = data,
-               .error_message =
-                  error ? error.localizedDescription.UTF8String : NULL,
+               .error_message = message ? message.UTF8String : NULL,
                .gpu_start = feedback.GPUStartTime,
                .gpu_end = feedback.GPUEndTime,
                .error = error

@@ -130,6 +130,7 @@ void ComputePipeline::Configure() {
             views.push_back({
                 .index = handle.first,
                 .blacklist = blacklist,
+                .written = blacklist,
                 .id = {},
             });
         }

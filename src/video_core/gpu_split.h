@@ -256,6 +256,7 @@ private:
     void BackLoop(std::stop_token stop_token);
     /// Runs the entries up to `available` from `read_position` on (the back, or inline).
     void RunEntries(u64& read_position, u64 available);
+    [[gnu::noinline]] void RunEntriesGuarded(u64& read_position, u64 available);
     void Service() {
         if (urgent_posted.load(std::memory_order_acquire) !=
             urgent_done.load(std::memory_order_relaxed)) [[unlikely]] {

@@ -151,6 +151,10 @@ NpadIdType HIDCore::GetFirstNpadId() const {
     return NpadIdType::Player1;
 }
 
+EmulatedController* HIDCore::GetPlayerOneSeat(bool temporary) {
+    return handheld->IsConnected(temporary) ? handheld.get() : player_1.get();
+}
+
 NpadIdType HIDCore::GetFirstDisconnectedNpadId() const {
     for (std::size_t player_index = 0; player_index < available_controllers; ++player_index) {
         const auto* const controller = GetEmulatedControllerByIndex(player_index);

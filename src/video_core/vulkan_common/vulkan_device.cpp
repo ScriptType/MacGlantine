@@ -16,6 +16,7 @@
 #include <string_view>
 #include <thread>
 #include "common/container/unordered_map.h"
+#include "common/nx2_host_fault.h"
 #include "common/container/unordered_set.h"
 #include <utility>
 #include <vector>
@@ -31,6 +32,7 @@
 #include "common/settings_enums.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
+#include "video_core/vulkan_common/vulkan_debug_callback.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -952,10 +954,34 @@ VkFormat Device::GetSupportedFormat(VkFormat wanted_format, VkFormatFeatureFlags
 }
 
 void Device::ReportLoss() const {
-    LOG_CRITICAL(Render_Vulkan, "Device loss occurred!");
+    // Latched and logged once; the frontend ends the session (no wait here: the old 15 s sleep
+    // was for Nsight Aftermath, and only kept a dead session on screen).
+    // With the driver's own account of it when it gave one (KosmicKrisp: the Metal error).
+    const std::string driver_error = LastDriverError();
+    Common::HostFault::Report(Common::HostFault::Kind::DeviceLost,
+                              driver_error.empty()
+                                  ? std::string{"VK_ERROR_DEVICE_LOST"}
+                                  : fmt::format("VK_ERROR_DEVICE_LOST; driver: {}", driver_error));
+}
 
-    // Wait for the log to flush and for Nsight Aftermath to dump the results
-    std::this_thread::sleep_for(std::chrono::seconds{15});
+VkResult Device::SubmitResult(VkResult result) const noexcept {
+    static const s64 test_at = [] {
+        const char* const value = std::getenv("EDEN_NX2_TEST_DEVICE_LOSS");
+        return value != nullptr ? std::atoll(value) : 0LL;
+    }();
+    if (test_at > 0) [[unlikely]] {
+        static std::atomic<s64> submits{};
+        if (submits.fetch_add(1, std::memory_order_relaxed) + 1 == test_at) {
+            LOG_WARNING(Render_Vulkan, "EDEN_NX2_TEST_DEVICE_LOSS: submit {} counts as lost",
+                        test_at);
+            result = VK_ERROR_DEVICE_LOST;
+        }
+    }
+    if (result != VK_ERROR_DEVICE_LOST) {
+        return result;
+    }
+    ReportLoss();
+    return VK_SUCCESS;
 }
 
 void Device::SaveShader(std::span<const u32> spirv) const {

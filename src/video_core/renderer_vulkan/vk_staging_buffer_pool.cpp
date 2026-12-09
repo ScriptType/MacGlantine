@@ -10,11 +10,15 @@
 
 #include <fmt/ranges.h>
 
+#include "common/nx2_host_fault.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/literals.h"
+#include "common/logging.h"
+#include "common/nx2_mem_census.h"
+#include "common/nx2_mem_profile.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -45,9 +49,26 @@ constexpr VkDeviceSize MAX_STREAM_BUFFER_SIZE = 256_MiB;
 // length(65536)"). The tail is never handed out, so every binding has the full 64 KiB behind it.
 constexpr VkDeviceSize STREAM_BUFFER_TAIL = 64_KiB;
 
+// Requests over LargeMin get a buffer of their size rounded up to LargeAlign, not to a power of
+// two (341 MiB of data took 512 MiB), and any free buffer of the large classes that holds them
+// serves them. The large classes are swept every frame.
+constexpr size_t LargeMin = 64_MiB;
+constexpr size_t LargeAlign = 16_MiB;
+constexpr size_t LargeFirstLevel = 27; // sizes over 64 MiB
+constexpr size_t LargeLevelEnd = 40;
+// Frames a free large buffer is kept for the next request (a stream of layer uploads takes the
+// same buffer again instead of a new one whose pages must be faulted in).
+constexpr u64 LargeGraceFrames = 4;
+
+[[nodiscard]] constexpr u64 BufferSize(size_t size) noexcept {
+    return size > LargeMin ? Common::AlignUp(u64{size}, u64{LargeAlign})
+                           : u64{1} << Common::Log2Ceil<u64>(u64{size});
+}
+
 size_t GetStreamBufferSize(const Device& device) {
     if (!device.HasDebuggingToolAttached()) {
-        return MAX_STREAM_BUFFER_SIZE;
+        // (Common::MemProfile stream_buffer: 64 MiB in the Low profile.)
+        return (std::min<size_t>)(MAX_STREAM_BUFFER_SIZE, Common::MemProfile::Get().stream_buffer);
     }
 
     VkDeviceSize size{0};
@@ -74,8 +95,9 @@ size_t GetStreamBufferSize(const Device& device) {
 StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& memory_allocator_,
                                      Scheduler& scheduler_)
     : device{device_}, memory_allocator{memory_allocator_}, scheduler{scheduler_},
-      stream_buffer_size{GetStreamBufferSize(device)}, region_size{stream_buffer_size /
-                                                                   StagingBufferPool::NUM_SYNCS} {
+      stream_buffer_size{GetStreamBufferSize(device)},
+      region_size{stream_buffer_size / StagingBufferPool::NUM_SYNCS},
+      budget{Common::MemProfile::Get().staging_budget} {
     VkBufferCreateInfo stream_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
@@ -145,6 +167,130 @@ void StagingBufferPool::TickFrame() {
     ReleaseCache(MemoryUsage::DeviceLocal);
     ReleaseCache(MemoryUsage::Upload);
     ReleaseCache(MemoryUsage::Download);
+    ++frame_index;
+    grown_bytes = 0;
+    SweepLarge(LargeGraceFrames);
+}
+
+void StagingBufferPool::SweepLarge(u64 grace) {
+    for (StagingBuffersCache* const cache : {&device_local_cache, &upload_cache, &download_cache}) {
+        for (size_t level = LargeFirstLevel; level < LargeLevelEnd; ++level) {
+            StagingBuffers& staging = (*cache)[level];
+            const size_t erased = std::erase_if(staging.entries, [&](const StagingBuffer& entry) {
+                if (entry.deferred || frame_index - entry.frame < grace ||
+                    !scheduler.IsFreeRecorded(entry.tick) ||
+                    Common::HostFault::GpuUnfinished()) {
+                    return false;
+                }
+                NoteCensus(entry.size, -1);
+                if (entry.size >= Common::MemCensus::LogBytes()) {
+                    LogBigStaging(entry, false);
+                }
+                return true;
+            });
+            if (erased != 0) {
+                staging.delete_index = 0;
+                staging.iterate_index = 0;
+            }
+        }
+    }
+    ReleaseDone();
+}
+
+void StagingBufferPool::NoteInFlight(u64 bytes, bool deferred) noexcept {
+    if (deferred) {
+        return; // held until FreeDeferred: no tick to wait for
+    }
+    namespace MC = Common::MemCensus;
+    const u64 tick = scheduler.CurrentTick();
+    try {
+        if (!in_flight.empty() && in_flight.back().first == tick) {
+            in_flight.back().second += bytes;
+        } else {
+            in_flight.emplace_back(tick, bytes);
+        }
+    } catch (...) {
+        return; // out of memory for the note: uncounted
+    }
+    in_flight_bytes += bytes;
+    if (in_flight_bytes > budget) {
+        MC::Add(MC::Gauge::StagingOverBudget, 1);
+    }
+    MC::Set(MC::Gauge::StagingInFlight, in_flight_bytes);
+    if (in_flight_bytes > MC::Get(MC::Gauge::StagingInFlightPeak)) {
+        MC::Set(MC::Gauge::StagingInFlightPeak, in_flight_bytes);
+    }
+}
+
+void StagingBufferPool::ReleaseDone(u64 done_tick) {
+    while (!in_flight.empty() && (scheduler.RecordedTick(in_flight.front().first) <= done_tick ||
+                                  scheduler.IsFreeRecorded(in_flight.front().first))) {
+        in_flight_bytes -= in_flight.front().second;
+        in_flight.pop_front();
+    }
+    Common::MemCensus::Set(Common::MemCensus::Gauge::StagingInFlight, in_flight_bytes);
+}
+
+void StagingBufferPool::Quarantine() noexcept {
+    // After a fault the GPU did not finish its work after (Common::HostFault::GpuUnfinished) a
+    // reached tick no longer says a buffer is free: the buffers there are take no request any
+    // more (size 0 holds none; TryGetReservedBuffer's test is profiled and stays as it is) and
+    // are not freed before the teardown. Buffers made from now on are never submitted.
+    quarantined = true;
+    for (StagingBuffersCache* const cache : {&device_local_cache, &upload_cache, &download_cache}) {
+        for (StagingBuffers& staging : *cache) {
+            for (StagingBuffer& entry : staging.entries) {
+                entry.size = 0;
+            }
+        }
+    }
+}
+
+bool StagingBufferPool::Reserve(size_t size, bool may_flush) {
+    if (Common::HostFault::GpuUnfinished() && !quarantined) [[unlikely]] {
+        Quarantine();
+    }
+    size = BufferSize(size); // what a buffer for it takes
+    if (in_flight_bytes + size <= budget) {
+        return true;
+    }
+    ReleaseDone();
+    if (in_flight_bytes + size <= budget || in_flight.empty()) {
+        return true;
+    }
+    namespace MC = Common::MemCensus;
+    u64 current_tick = scheduler.CurrentTick();
+    if (may_flush && scheduler.RecordWindowDepth() == 0 &&
+        scheduler.RecordedTick(in_flight.front().first) >= current_tick) {
+        // Only the tick being recorded holds staging: submitted (no wait here), so that it can
+        // be waited for below like any older one. (Not inside a record window: what was noted
+        // in it counts as recorded in the current tick whatever is submitted.)
+        scheduler.Flush();
+        MC::Add(MC::Gauge::StagingFlushes, 1);
+        current_tick = scheduler.CurrentTick();
+    }
+    while (in_flight_bytes + size > budget && !in_flight.empty()) {
+        const u64 tick = scheduler.RecordedTick(in_flight.front().first);
+        if (tick >= current_tick) {
+            break; // not submitted (a draw is being set up): this request goes over the budget
+        }
+        scheduler.Wait(tick); // submitted already: no flush
+        MC::Add(MC::Gauge::StagingWaits, 1);
+        ReleaseDone(tick);
+    }
+    return in_flight_bytes + size <= budget || in_flight.empty();
+}
+
+void StagingBufferPool::WaitSubmitted() {
+    const u64 current_tick = scheduler.CurrentTick();
+    while (!in_flight.empty()) {
+        const u64 tick = scheduler.RecordedTick(in_flight.front().first);
+        if (tick >= current_tick) {
+            break;
+        }
+        scheduler.Wait(tick);
+        ReleaseDone(tick);
+    }
 }
 
 StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size, size_t spill_min) {
@@ -196,6 +342,7 @@ bool StagingBufferPool::AreRegionsActive(size_t region_begin, size_t region_end)
 
 StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage usage,
                                                      bool deferred) {
+    Reserve(size, false);
     if (const std::optional<StagingBufferRef> ref = TryGetReservedBuffer(size, usage, deferred)) {
         return *ref;
     }
@@ -207,8 +354,11 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
                                                                         bool deferred) {
     StagingBuffers& cache_level = GetCache(usage)[Common::Log2Ceil(size)];
 
-    const auto is_free = [this](const StagingBuffer& entry) {
-        return !entry.deferred && scheduler.IsFreeRecorded(entry.tick);
+    // (A large class holds buffers of several sizes: one that holds the request. One bitwise
+    // condition: the control flow stays as it was profiled.)
+    const auto is_free = [this, size](const StagingBuffer& entry) {
+        return (!entry.deferred & (entry.size >= size)) &&
+               scheduler.IsFreeRecorded(entry.tick);
     };
     auto& entries = cache_level.entries;
     const auto hint_it = entries.begin() + cache_level.iterate_index;
@@ -220,19 +370,67 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
         }
     }
     cache_level.iterate_index = std::distance(entries.begin(), it) + 1;
+    ++it->census_reuses;
     it->tick = deferred ? (std::numeric_limits<u64>::max)() : scheduler.CurrentTick();
+    it->frame = frame_index;
     ASSERT(!it->deferred);
     it->deferred = deferred;
+    NoteInFlight(it->size, deferred);
     return it->Ref();
 }
 
+std::optional<StagingBufferRef> StagingBufferPool::TryGetLargerBuffer(size_t size,
+                                                                      MemoryUsage usage,
+                                                                      bool deferred) {
+    StagingBuffersCache& cache = GetCache(usage);
+    for (size_t level = Common::Log2Ceil<u64>(u64{size}) + 1; level < LargeLevelEnd; ++level) {
+        for (StagingBuffer& entry : cache[level].entries) {
+            if (entry.deferred || !scheduler.IsFreeRecorded(entry.tick) || entry.size < size) {
+                continue; // (size: a quarantined buffer, see Quarantine)
+            }
+            entry.tick = deferred ? (std::numeric_limits<u64>::max)() : scheduler.CurrentTick();
+            entry.frame = frame_index;
+            entry.deferred = deferred;
+            NoteInFlight(entry.size, deferred);
+            return entry.Ref();
+        }
+    }
+    return std::nullopt;
+}
+
+vk::Buffer StagingBufferPool::CreateBufferRetrying(const VkBufferCreateInfo& buffer_ci,
+                                                   MemoryUsage usage) {
+    try {
+        return memory_allocator.CreateBuffer(buffer_ci, usage);
+    } catch (const vk::Exception& exception) {
+        if (exception.GetResult() != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            exception.GetResult() != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw;
+        }
+        LOG_WARNING(Render_Vulkan, "Staging buffer of {} MiB: {}; waiting for {} MiB in flight "
+                                   "and trying once more",
+                    buffer_ci.size >> 20, exception.what(), in_flight_bytes >> 20);
+    }
+    Common::MemCensus::Add(Common::MemCensus::Gauge::StagingRetries, 1);
+    WaitSubmitted();
+    SweepLarge(0);
+    return memory_allocator.CreateBuffer(buffer_ci, usage);
+}
+
 StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {
+    if (size > LargeMin) {
+        if (const std::optional<StagingBufferRef> ref = TryGetLargerBuffer(size, usage, deferred)) {
+            return *ref;
+        }
+    }
+    // (The size class of a large buffer is that of the request: LargeAlign divides the classes'
+    // bounds.)
     const u32 log2_size = static_cast<u32>(Common::Log2Ceil<u64>(u64{size}));
     VkBufferCreateInfo buffer_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .size = 1ULL << log2_size,
+        .size = BufferSize(size),
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -247,7 +445,7 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
     if (device.IsBufferDeviceAddressSupported()) {
         buffer_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
-    vk::Buffer buffer = memory_allocator.CreateBuffer(buffer_ci, usage);
+    vk::Buffer buffer = CreateBufferRetrying(buffer_ci, usage);
     if (device.HasDebuggingToolAttached()) {
         ++buffer_index;
         buffer.SetObjectNameEXT(fmt::format("Staging Buffer {}", buffer_index).c_str());
@@ -264,10 +462,74 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         .usage = usage,
         .log2_level = log2_size,
         .index = unique_ids++,
+        .size = buffer_ci.size,
         .tick = deferred ? (std::numeric_limits<u64>::max)() : scheduler.CurrentTick(),
+        .frame = frame_index,
         .deferred = deferred,
+        .census_request = size,
+        .census_frame = Common::MemCensus::Get(Common::MemCensus::Gauge::CensusFrame),
     });
+    NoteCensus(buffer_ci.size, 1);
+    NoteInFlight(buffer_ci.size, deferred);
+    if (buffer_ci.size >= Common::MemCensus::LogBytes()) {
+        LogBigStaging(entry, true);
+    }
+    // A memory census line for a frame in which the pool grows by 256 MiB or more.
+    const u64 grown_before = std::exchange(grown_bytes, grown_bytes + buffer_ci.size);
+    if (grown_before < 256_MiB && grown_bytes >= 256_MiB) {
+        Common::MemCensus::NoteEvent(grown_bytes, false);
+    }
     return entry.Ref();
+}
+
+void StagingBufferPool::LogBigStaging(const StagingBuffer& entry, bool created) noexcept {
+    namespace MC = Common::MemCensus;
+    if (MC::Level() <= 0) {
+        return;
+    }
+    try {
+        const char* const usage = entry.usage == MemoryUsage::Upload     ? "upload"
+                                  : entry.usage == MemoryUsage::Download ? "download"
+                                                                         : "device";
+        const u64 frame = MC::Get(MC::Gauge::CensusFrame);
+        if (created) {
+            LOG_INFO(Render_Vulkan,
+                     "memcensus_staging {{\"event\":\"create\",\"index\":{},\"usage\":\"{}\","
+                     "\"request_mib\":{:.1f},\"size_mib\":{},\"deferred\":{},\"frame\":{},"
+                     "\"tick\":{},\"big_n\":{},\"big_mib\":{},\"pool_mib\":{},\"caller\":\"{}\"}}",
+                     entry.index, usage, double(entry.census_request) / double(1 << 20),
+                     entry.size >> 20, entry.deferred ? 1 : 0, frame,
+                     scheduler.CurrentTick(), census_big, census_big_bytes >> 20,
+                     census_bytes >> 20,
+                     // (Symbolising costs milliseconds on this, the frame's, thread.)
+                     MC::Level() >= 2 ? MC::Backtrace(2, 5) : std::string{});
+        } else {
+            LOG_INFO(Render_Vulkan,
+                     "memcensus_staging {{\"event\":\"free\",\"index\":{},\"usage\":\"{}\","
+                     "\"request_mib\":{:.1f},\"size_mib\":{},\"created_frame\":{},\"frame\":{},"
+                     "\"life_frames\":{},\"reuses\":{},\"big_n\":{},\"big_mib\":{}}}",
+                     entry.index, usage, double(entry.census_request) / double(1 << 20),
+                     entry.size >> 20, entry.census_frame, frame,
+                     frame - entry.census_frame, entry.census_reuses, census_big,
+                     census_big_bytes >> 20);
+        }
+    } catch (...) {
+    }
+}
+
+void StagingBufferPool::NoteCensus(u64 bytes, s64 count) noexcept {
+    namespace MC = Common::MemCensus;
+    census_bytes += count * static_cast<s64>(bytes);
+    if (bytes >= 64_MiB) {
+        census_big += count;
+        census_big_bytes += count * static_cast<s64>(bytes);
+        MC::Set(MC::Gauge::StagingBigCount, static_cast<u64>(census_big));
+        MC::Set(MC::Gauge::StagingBigBytes, static_cast<u64>(census_big_bytes));
+        if (static_cast<u64>(census_big) > MC::Get(MC::Gauge::StagingBigPeak)) {
+            MC::Set(MC::Gauge::StagingBigPeak, static_cast<u64>(census_big));
+        }
+    }
+    MC::Set(MC::Gauge::StagingBytes, static_cast<u64>(census_bytes));
 }
 
 StagingBufferPool::StagingBuffersCache& StagingBufferPool::GetCache(MemoryUsage usage) {
@@ -294,13 +556,22 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     auto& entries = staging.entries;
     const size_t old_size = entries.size();
 
+    // (Not after a fault the GPU did not finish its work after: Common::HostFault.)
     const auto is_deletable = [this](const StagingBuffer& entry) {
-        return scheduler.IsFreeRecorded(entry.tick);
+        return !Common::HostFault::GpuUnfinished() & scheduler.IsFreeRecorded(entry.tick);
     };
     const size_t begin_offset = staging.delete_index;
     const size_t end_offset = (std::min)(begin_offset + deletions_per_tick, old_size);
     const auto begin = entries.begin() + begin_offset;
     const auto end = entries.begin() + end_offset;
+    for (auto it = begin; it != end; ++it) {
+        if (is_deletable(*it)) {
+            NoteCensus(it->size, -1);
+            if (it->size >= Common::MemCensus::LogBytes()) {
+                LogBigStaging(*it, false);
+            }
+        }
+    }
     entries.erase(std::remove_if(begin, end, is_deletable), end);
 
     const size_t new_size = entries.size();

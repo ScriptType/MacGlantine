@@ -4,7 +4,9 @@
 // Help > Export Diagnostics… (also offered after a crash): one zip with the newest crash reports
 // of the app (~/Library/Logs/DiagnosticReports, glantine-*), the emulator log of this and the
 // previous session, the effective switches with their provenance (registry query) and the build
-// info. Nothing else: no saves, keys, game files or settings files.
+// info. Nothing else: no saves, keys, game files or settings files. The zip goes to public issue
+// trackers, so every file in it has the home folder and login name replaced like the log does
+// (/Users/user), crash reports included.
 
 import AppKit
 import Foundation
@@ -37,7 +39,7 @@ enum Diagnostics {
         panel.nameFieldStringValue = "MacGlantine Diagnostics \(stamp.string(from: Date())).zip"
         panel.allowedContentTypes = [.zip]
         panel.prompt = "Export"
-        panel.message = "Crash reports, the log, the effective settings and build info. No saves, keys or game files; the log and crash reports contain file paths and your login name."
+        panel.message = "Crash reports, the log, the effective settings and build info. No saves, keys or game files; file paths are included, with your login name replaced by \"user\"."
         let finish = { (response: NSApplication.ModalResponse) in
             guard response == .OK, let url = panel.url else { return }
             export(to: url) { error in
@@ -105,6 +107,33 @@ enum Diagnostics {
         return text
     }
 
+    /// The log's censoring (common/logging.cpp: the login name becomes "user"), plus the real
+    /// home folder in case it is not named after the login. Byte-wise, so JSON (.ips, switches)
+    /// stays valid and log bytes that are not UTF-8 stay as they are; "\/"-escaped paths in
+    /// .ips files are covered by the login name.
+    nonisolated private static func redacted(_ data: Data) -> Data {
+        var result = data
+        var home = ""
+        if let entry = getpwuid(getuid()), let dir = entry.pointee.pw_dir {
+            home = String(cString: dir)
+        }
+        for (needle, replacement) in [(home, "/Users/user"), (NSUserName(), "user")]
+        where !needle.isEmpty && needle != replacement {
+            let pattern = Data(needle.utf8)
+            var out = Data()
+            out.reserveCapacity(result.count)
+            var start = result.startIndex
+            while let found = result.range(of: pattern, in: start..<result.endIndex) {
+                out.append(result[start..<found.lowerBound])
+                out.append(contentsOf: replacement.utf8)
+                start = found.upperBound
+            }
+            out.append(result[start...])
+            result = out
+        }
+        return result
+    }
+
     nonisolated private static func write(folder: String, reports: [String], logs: [String],
                                           switches: Data, build: String, to url: URL) -> String? {
         let manager = FileManager.default
@@ -118,16 +147,18 @@ enum Diagnostics {
                                         withIntermediateDirectories: true)
             for path in reports where manager.fileExists(atPath: path) {
                 let source = URL(fileURLWithPath: path)
-                try manager.copyItem(at: source, to: dir.appendingPathComponent("crash reports")
-                    .appendingPathComponent(source.lastPathComponent))
+                try redacted(Data(contentsOf: source))
+                    .write(to: dir.appendingPathComponent("crash reports")
+                        .appendingPathComponent(source.lastPathComponent))
             }
             for path in logs where manager.fileExists(atPath: path) {
                 let source = URL(fileURLWithPath: path)
-                try manager.copyItem(at: source, to: dir.appendingPathComponent("log")
-                    .appendingPathComponent(source.lastPathComponent))
+                try redacted(Data(contentsOf: source))
+                    .write(to: dir.appendingPathComponent("log")
+                        .appendingPathComponent(source.lastPathComponent))
             }
-            try switches.write(to: dir.appendingPathComponent("switches.json"))
-            try Data(build.utf8).write(to: dir.appendingPathComponent("build-info.txt"))
+            try redacted(switches).write(to: dir.appendingPathComponent("switches.json"))
+            try redacted(Data(build.utf8)).write(to: dir.appendingPathComponent("build-info.txt"))
             if manager.fileExists(atPath: url.path) {
                 try manager.removeItem(at: url)
             }

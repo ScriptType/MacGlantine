@@ -14,9 +14,11 @@ set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "")
 add_library(glantine_native_shell STATIC
     Sources/App/AboutWindow.swift
     Sources/App/Diagnostics.swift
+    Sources/App/DockMenu.swift
     Sources/App/EntryPoints.swift
     Sources/App/MainMenu.swift
     Sources/App/Shell.swift
+    Sources/App/Spotlight.swift
     Sources/Common/AppPad.swift
     Sources/Common/Bridge.swift
     Sources/Common/ControllerWatch.swift
@@ -29,14 +31,18 @@ add_library(glantine_native_shell STATIC
     Sources/Game/GameViews.swift
     Sources/Game/HUD.swift
     Sources/Game/OverlayPanel.swift
+    Sources/Game/SeatLostPause.swift
     Sources/Game/SessionModel.swift
     Sources/Library/GameActions.swift
+    Sources/Library/Covers.swift
     Sources/Library/GameArtwork.swift
     Sources/Library/GameSettingsSheet.swift
+    Sources/Library/HistoryViews.swift
     Sources/Library/InspectorView.swift
     Sources/Library/LibraryModel.swift
     Sources/Library/LibraryView.swift
     Sources/Library/LibraryWindow.swift
+    Sources/Library/MoveIn.swift
     Sources/Library/SetupView.swift
     Sources/Library/Showcase.swift
     Sources/Library/WelcomeFlow.swift
@@ -45,7 +51,9 @@ add_library(glantine_native_shell STATIC
     Sources/Settings/HotkeysSection.swift
     Sources/Settings/OverlaysPane.swift
     Sources/Settings/OverviewPane.swift
+    Sources/Settings/PadActions.swift
     Sources/Settings/Preferences.swift
+    Sources/Settings/LowMemory.swift
     Sources/Settings/Presets.swift
     Sources/Settings/SettingRow.swift
     Sources/Settings/SettingsDesign.swift

@@ -10,19 +10,22 @@ final class SessionModel {
     private(set) var title = ""
     /// Boot path of the running game ("" when idle).
     private(set) var path = ""
+    /// The library's name for a boot path (Shell sets it), so the game bar, the game window
+    /// and the library call a game the same.
+    @ObservationIgnored var libraryTitle: (String) -> String? = { _ in nil }
 
     func refresh() {
         let next = SessionBridge.state()
         if next != state {
             state = next
         }
-        let nextTitle = next.active ? SessionBridge.title : ""
-        if nextTitle != title {
-            title = nextTitle
-        }
         let nextPath = next.active ? SessionBridge.path : ""
         if nextPath != path {
             path = nextPath
+        }
+        let nextTitle = next.active ? (libraryTitle(nextPath) ?? SessionBridge.title) : ""
+        if nextTitle != title {
+            title = nextTitle
         }
     }
 

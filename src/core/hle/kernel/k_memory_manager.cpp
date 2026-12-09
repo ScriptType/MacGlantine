@@ -7,11 +7,14 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
 #include "common/nx2_direct_hook.h"
+#include "common/nx2_mem_census.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/device_memory.h"
@@ -176,6 +179,39 @@ void KMemoryManager::Initialize(KVirtualAddress management_region, size_t manage
     for (size_t i = 0; i < m_num_managers; ++i) {
         m_managers[i].SetInitialUsedHeapSize(reserved_sizes[i]);
     }
+
+    // Memory census (level 2): each pool's range and a walk over the free blocks, as offsets
+    // into the DRAM backing. The walk copies each manager's free blocks under its pool lock (the
+    // census worker registers as a host thread for that; the bitmaps change under that lock),
+    // then hands them on outside it.
+    Common::MemCensus::ClearPools();
+    for (size_t i = 0; i < m_num_managers; ++i) {
+        const u64 end = GetInteger(m_managers[i].GetEndAddress()) - Core::DramMemoryMap::Base;
+        Common::MemCensus::AddPoolRange(static_cast<u32>(m_managers[i].GetPool()),
+                                        end - m_managers[i].GetSize(), m_managers[i].GetSize());
+    }
+    Common::MemCensus::SetFreeWalker([this](const Common::MemCensus::BlockFn& f) {
+        thread_local bool registered = false;
+        if (!registered) {
+            m_system.Kernel().RegisterHostThread();
+            registered = true;
+        }
+        std::vector<std::pair<u64, u64>> blocks;
+        for (size_t i = 0; i < m_num_managers; ++i) {
+            KScopedLightLock lk(m_pool_locks[static_cast<size_t>(m_managers[i].GetPool())]);
+            m_managers[i].ForEachFreeBlock([&](KPhysicalAddress address, size_t size) {
+                blocks.emplace_back(GetInteger(address) - Core::DramMemoryMap::Base, size);
+            });
+        }
+        for (const auto& [offset, size] : blocks) {
+            f(offset, size);
+        }
+    });
+}
+
+KMemoryManager::~KMemoryManager() {
+    Common::MemCensus::SetFreeWalker(nullptr);
+    Common::MemCensus::ClearPools();
 }
 
 Result KMemoryManager::InitializeOptimizedMemory(u64 process_id, Pool pool) {

@@ -258,6 +258,8 @@ enum SettingsGuide {
             when: "Leave it on Auto. Try another engine only when sound crackles or is missing.",
             tradeoff: "Null plays nothing at all."),
         // Input
+        "ui.auto_seat": SettingGuide(
+            when: "Turn it off when you want to choose each controller's player yourself."),
         "motion_enabled": SettingGuide(
             when: "Turn it off when the camera or pointer drifts in a game that aims with motion."),
         "vibration_enabled": SettingGuide(when: "Turn it off when you do not want the controller to rumble."),
@@ -280,6 +282,10 @@ enum SettingsGuide {
             when: "Turn it on when you switch to other apps often and do not want the game to run on."),
         "ui.mute_when_in_background": SettingGuide(
             when: "Turn it on when game sound should stop as soon as you use another app."),
+        "ui.pause_on_sleep": SettingGuide(
+            when: "Turn it off when a game should keep running while the screen is locked or asleep."),
+        "ui.pause_on_controller_loss": SettingGuide(
+            when: "Turn it off when a controller often drops out for a moment and the game should run on."),
         "ui.enable_screenshot_save_as": SettingGuide(
             when: "Turn it on when you want to name each screenshot yourself."),
         // Overlays
@@ -296,6 +302,13 @@ enum SettingsGuide {
             when: "Turn it on when several people play on this Mac."),
         "ext_content_from_game_dirs": SettingGuide(
             when: "Turn it off when an update or DLC lying in a game folder should not be used."),
+        "ui.save_history": SettingGuide(
+            when: "Turn it off when a game's saves are very large and disk space is short.",
+            tradeoff: "Without it, a save you overwrote cannot be brought back."),
+        "ui.save_history_pictures": SettingGuide(
+            when: "Turn it off when you do not want pictures of your games kept on this Mac."),
+        "ui.spotlight": SettingGuide(
+            when: "Turn it off when your games should not appear in Spotlight search."),
         "censor_username": SettingGuide(when: "Leave it on when you share logs with others."),
         "ui.show_developer_features": SettingGuide(
             when: "Turn it on only to work on MacGlantine itself.",

@@ -11,6 +11,7 @@
 #include "core/core.h"
 #include "core/memory.h"
 #include "common/nx2_direct_hook.h"
+#include "common/nx2_mem_census.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/nx2_direct.h"
 #include <algorithm>
@@ -276,6 +277,8 @@ void BufferCache<P>::TickFrame() {
         }
         std::partial_sort(largest.begin(), largest.begin() + std::min<size_t>(6, largest.size()),
                           largest.end(), std::greater<>{});
+        Common::MemCensus::Set(Common::MemCensus::Gauge::BufferCacheBytes, total);
+        Common::MemCensus::Set(Common::MemCensus::Gauge::BufferCacheCount, count);
         LOG_INFO(HW_GPU, "Buffer cache: {} buffers {} MiB; largest {}", count, total >> 20,
                  fmt::join(largest.begin(), largest.begin() + std::min<size_t>(6, largest.size()), ", "));
         if (Nx2Alias::StatsEnabled() || Nx2Alias::ShadowEnabled()) {

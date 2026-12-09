@@ -99,6 +99,7 @@ struct Fingerprint {
     u64 size{};
     s64 mtime{};
     s64 aux_mtime{}; ///< Loose dumps: newest of the ExeFS, RomFS and game folders
+    u64 sidecars{};  ///< Loose dumps: hash of the control package files beside them
 
     bool operator==(const Fingerprint&) const = default;
 };
@@ -151,6 +152,20 @@ public:
 
     /// Forces every record to be re-read on the next scan (user titles stay).
     void Invalidate();
+
+    /// Covers by title ID in <user dir>/covers, never touched by cache clears or PruneIcons:
+    /// the user's (<TITLE ID>.jpg|png) and the automatic one (<TITLE ID>.auto.jpg|png), which a
+    /// user cover wins over; <TITLE ID>.auto.off once the automatic one was removed.
+    struct Cover {
+        std::filesystem::path path;
+        s64 mtime{};
+    };
+    std::optional<Cover> FindCover(u64 program_id, bool automatic) const;
+    /// No cover yet and none removed: the game may still get its automatic cover.
+    bool AutoCoverAllowed(u64 program_id) const;
+    /// Stores the image bytes (atomically, flushed) as the cover; empty bytes remove it (the
+    /// automatic one: for good). False when it could not be written or removed.
+    bool SetCover(u64 program_id, std::span<const u8> bytes, bool automatic);
 
     /// Stores icon bytes unchanged (atomically) and returns their key.
     std::string AddIcon(std::span<const u8> bytes);
@@ -211,6 +226,10 @@ std::filesystem::path ResolveLooseDump(const std::filesystem::path& path);
 
 /// Game folder of a loose dump main (<game>/exefs/main -> <game>).
 std::filesystem::path LooseDumpRoot(const std::filesystem::path& main_path);
+
+/// A loose dump's name from its folders: the game folder above base/ and updates/<title id>/,
+/// cleaned like file names (<game>/updates/<tid>/exefs/main -> "<game>").
+std::string LooseDumpName(const std::filesystem::path& main_path);
 
 /// File extensions (lower case, no dot) the library treats as game files.
 bool IsGameFileExtension(std::string_view extension);

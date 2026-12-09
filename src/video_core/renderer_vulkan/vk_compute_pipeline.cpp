@@ -16,6 +16,7 @@
 #include <boost/container/small_vector.hpp>
 #include <fmt/format.h>
 
+#include "common/nx2_mem_census.h"
 #include "shader_recompiler/exception.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/draw_prep.h"
@@ -376,12 +377,13 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         }
         return TexturePair(gpu_memory.Read<u32>(addr), via_header_index);
     }};
-    const auto add_image{[&](const auto& desc, bool blacklist) {
+    const auto add_image{[&](const auto& desc, bool blacklist, bool written = false) {
         for (u32 index = 0; index < desc.count; ++index) {
             const auto handle{read_handle(desc, index)};
             views.push_back({
                 .index = handle.first,
                 .blacklist = blacklist,
+                .written = written,
                 .id = {},
             });
         }
@@ -411,7 +413,8 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         }
     }
     for (const auto& desc : info.image_descriptors) {
-        add_image(desc, desc.is_written);
+        // (Storage images: written, or read where the memory profile trims images.)
+        add_image(desc, desc.is_written | texture_cache.storage_read, desc.is_written);
     }
     texture_cache.FillImageViews(std::span(views.data(), views.size()), true);
     if (VideoCommon::Prov::On()) {
@@ -564,8 +567,12 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                        indirect ? " (indirect)" : "", info.shared_spill_slots);
                 });
         }
-        buffer_cache.runtime.BindScratchStorageBuffer(
-            Shader::SHARED_SPILL_HEADER_BYTES + slots * info.shared_spill_stride, slots);
+        const u32 spill_bytes = Shader::SHARED_SPILL_HEADER_BYTES + slots * info.shared_spill_stride;
+        Common::MemCensus::Add(Common::MemCensus::Gauge::SpillRequests, 1);
+        Common::MemCensus::Add(Common::MemCensus::Gauge::SpillFullRequests,
+                               u64{slots == info.shared_spill_slots});
+        Common::MemCensus::Add(Common::MemCensus::Gauge::SpillBytes, spill_bytes);
+        buffer_cache.runtime.BindScratchStorageBuffer(spill_bytes, slots);
     }
     if (info.write_bound_check) [[unlikely]] {
         // After every other descriptor (DescriptorLayoutBuilder::Add).

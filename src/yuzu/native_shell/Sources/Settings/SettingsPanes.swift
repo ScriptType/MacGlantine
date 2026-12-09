@@ -28,7 +28,7 @@ struct PaneExtras: View {
             ControllerTestSection(shell: shell, session: session)
         case (.profiles, .top): UsersSection(shell: shell, model: shell.users, settings: model, session: session)
         case (.library, .top): GameFoldersSection(shell: shell, model: model)
-        case (.library, .bottom): DataSection(shell: shell, model: shell.dataFolders)
+        case (.library, .bottom): DataSection(shell: shell, model: shell.dataFolders, settings: model)
         case (.shortcuts, .top): ShortcutsSection(shell: shell, model: model)
         case (.advanced, .bottom): ResetSection(shell: shell, model: model)
         default: EmptyView()
@@ -81,6 +81,8 @@ private struct FirmwareSection: View {
                           : "Not installed. Games in NSP, XCI and NCA files cannot be read without them; .nup files and loose dumps start anyway.",
                       mark: status.keys ? .ok : .attention) {
                 Button(status.keys ? "Replace…" : "Install Keys…") { installKeys() }.disabled(busy)
+                    .padAction(model, "fw.keys", order: 10, title: status.keys ? "Replace the keys" : "Install the keys",
+                               enabled: !busy) { installKeys() }
             }
             ActionRow(title: "Firmware",
                       detail: status.firmware
@@ -90,6 +92,9 @@ private struct FirmwareSection: View {
                       mark: status.firmware ? .ok : .attention) {
                 Button(status.firmware ? "Replace…" : "Install Firmware…") { installFirmware() }
                     .disabled(busy || !status.keys)
+                    .padAction(model, "fw.firmware", order: 20,
+                               title: status.firmware ? "Replace the firmware" : "Install the firmware",
+                               enabled: !busy && status.keys) { installFirmware() }
             }
             if !model.setupError.isEmpty {
                 Label(model.setupError, systemImage: "exclamationmark.triangle.fill")
@@ -229,7 +234,7 @@ private struct GameFoldersSection: View {
                 Text("No game folders yet. Add one, or drag games onto the Library.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
-            ForEach(model.folders) { folder in
+            ForEach(Array(model.folders.enumerated()), id: \.element.id) { index, folder in
                 HStack(spacing: 12) {
                     Image(systemName: "folder.fill").foregroundStyle(.secondary).frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
@@ -253,6 +258,10 @@ private struct GameFoldersSection: View {
                     .help("Remove from the library (the folder and its games stay on disk)")
                     .accessibilityLabel("Remove folder \((folder.path as NSString).lastPathComponent)")
                 }
+                .padAction(model, "folder.\(folder.path)", order: 10 + index,
+                           title: "Show \((folder.path as NSString).lastPathComponent) in the Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: folder.path)])
+                }
                 .contextMenu {
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: folder.path)])
@@ -265,6 +274,7 @@ private struct GameFoldersSection: View {
                           ? "\(added) \(added == 1 ? "game was" : "games were") added on \(added == 1 ? "its" : "their") own; the Library lists \(added == 1 ? "it" : "them") (Remove from Library)."
                           : "Folders are scanned for games; single games can be added too.") {
                 Button("Add Games…") { shell.addGames() }
+                    .padAction(model, "folders.add", order: 500, title: "Add games") { shell.addGames() }
             }
         } footer: {
             Text("The library shows the games in these folders. Removing a folder keeps its files on disk.")
@@ -379,11 +389,12 @@ final class DataFoldersModel {
 private struct DataSection: View {
     let shell: Shell
     let model: DataFoldersModel
+    let settings: SettingsModel
 
     var body: some View {
         let idle = shell.canStartGame
         SettingsSection("Data") {
-            ForEach(DataFoldersModel.kinds) { kind in
+            ForEach(Array(DataFoldersModel.kinds.enumerated()), id: \.element.id) { index, kind in
                 HStack(spacing: 12) {
                     Image(systemName: kind.symbol).font(.system(size: 15)).foregroundStyle(.secondary).frame(width: 22)
                     VStack(alignment: .leading, spacing: 3) {
@@ -393,6 +404,8 @@ private struct DataSection: View {
                     Spacer(minLength: 12)
                     Text(model.text(kind)).font(.numeric(12, weight: .medium)).foregroundStyle(.secondary)
                     Button("Show in Finder") { model.show(kind) }
+                        .padAction(settings, "data.\(kind.id)", order: 1000 + index,
+                                   title: "Show \(kind.title) in the Finder") { model.show(kind) }
                     Button("Move to Trash\u{2026}") { model.clear(kind, shell: shell, window: shell.settingsNSWindow) }
                         .disabled(!idle || model.isEmpty(kind))
                         .help(idle ? "Asks first; the files can be put back from the Trash" : "Not while a game runs")
@@ -409,8 +422,13 @@ private struct DataSection: View {
             ActionRow(title: "Everything else", detail: "Installed content, logs and screenshots.",
                       symbol: "externaldrive.fill") {
                 Button("Data Folder") { Folders.data.show() }
+                    .padAction(settings, "data.folder", order: 1100, title: "Show the data folder") { Folders.data.show() }
                 Button("Logs") { Folders.logs.show() }
+                    .padAction(settings, "data.logs", order: 1101, title: "Show the logs") { Folders.logs.show() }
                 Button("Screenshots") { Folders.screenshots.show() }
+                    .padAction(settings, "data.screenshots", order: 1102, title: "Show the screenshots") {
+                        Folders.screenshots.show()
+                    }
             }
         } footer: {
             Text(idle ? "Sizes are what the folders take on disk." : "Data can be moved to the Trash while no game runs.")
@@ -472,6 +490,18 @@ private struct GameBarChordRow: View {
                 model.reload()
             }
         }
+        .padAction(model, "hotkey.gamebar", order: 5,
+                   title: "Game bar: \(options.first { $0.value == current }?.label ?? current)",
+                   change: { right in step(options, current, right ? 1 : -1) },
+                   press: { step(options, current, 1) })
+    }
+
+    /// The choice before or after (the controller's left and right).
+    private func step(_ options: [(value: String, label: String)], _ current: String, _ delta: Int) {
+        guard let at = options.firstIndex(where: { $0.value == current }) else { return }
+        let next = options[(at + delta + options.count) % options.count].value
+        SettingsBridge.setControllerHotkey(Self.name, next)
+        model.reload()
     }
 }
 

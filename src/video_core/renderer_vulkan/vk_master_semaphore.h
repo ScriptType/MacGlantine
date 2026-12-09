@@ -70,6 +70,14 @@ public:
     /// releaser has new work that does not wait for a completion. Call after making it visible.
     void WakeGpuWaiters();
 
+    /// After a host graphics fault (Common::HostFault), in this order: SubmitQueue submits
+    /// nothing more; what was submitted is waited for (the timeline itself, for ReleaseBound at
+    /// most); then every tick counts as reached, so no wait hangs on work that was cancelled or
+    /// may never be signalled. Returns whether the submitted work finished: then a reached
+    /// tick still means the GPU is done with what it used (nothing is in flight, nothing
+    /// follows). False: a lost or hung device, or no timeline semaphore.
+    [[nodiscard]] bool ReleaseWaiters() noexcept;
+
     /// Refresh the known GPU tick
     void Refresh();
 
@@ -109,6 +117,9 @@ private:
     const Device& device;             ///< Device.
     vk::Semaphore semaphore;          ///< Timeline semaphore.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
+    std::mutex release_mutex;         ///< A submit against ReleaseWaiters' cancel
+    bool released{};                  ///< Cancelled: SubmitQueue submits nothing (release_mutex)
+    u64 submitted_tick{};             ///< The last tick handed to the queue (release_mutex)
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
     std::atomic<u32> submit_sleepers{}; ///< WaitSubmit address waiters (NextTick wakes them).
     std::atomic<u32> gpu_generation{};  ///< GpuGeneration (WaitGpu's address word).

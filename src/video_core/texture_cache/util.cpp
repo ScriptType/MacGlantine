@@ -490,9 +490,10 @@ template <u32 GOB_EXTENT>
     };
 }
 
-[[nodiscard]] constexpr u32 NumBlocksPerLayer(const ImageInfo& info, Extent2D tile_size) noexcept {
+[[nodiscard]] constexpr u32 NumBlocksPerLayer(const ImageInfo& info, Extent2D tile_size,
+                                             s32 first_level = 0) noexcept {
     u32 num_blocks = 0;
-    for (s32 level = 0; level < info.resources.levels; ++level) {
+    for (s32 level = first_level; level < info.resources.levels; ++level) {
         const Extent3D mip_size = AdjustMipSize(info.size, level);
         num_blocks += NumBlocks(mip_size, tile_size);
     }
@@ -598,7 +599,7 @@ u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept {
     }
 }
 
-u64 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
+u64 CalculateUnswizzledSizeBytes(const ImageInfo& info, s32 first_level) noexcept {
     if (info.type == ImageType::Buffer) {
         return u64{info.size.width} * BytesPerBlock(info.format);
     }
@@ -606,8 +607,8 @@ u64 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
         return u64{info.pitch} * Common::DivCeil(info.size.height, DefaultBlockHeight(info.format));
     }
     const Extent2D tile_size = DefaultBlockSize(info.format);
-    return u64{NumBlocksPerLayer(info, tile_size)} * static_cast<u32>(info.resources.layers) *
-           BytesPerBlock(info.format);
+    return u64{NumBlocksPerLayer(info, tile_size, first_level)} *
+           static_cast<u32>(info.resources.layers) * BytesPerBlock(info.format);
 }
 
 bool AstcDataLooksOpaque(std::span<const u8> data) noexcept {
@@ -861,7 +862,8 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
                                                                    GPUVAddr gpu_addr,
                                                                    const ImageInfo& info,
                                                                    std::span<const u8> input,
-                                                                   std::span<u8> output) {
+                                                                   std::span<u8> output,
+                                                                   s32 first_level) {
     const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexLayoutNs, Nx2Perf::enabled}; // copycensus
     const size_t guest_size_bytes = input.size_bytes();
     Nx2Perf::Add(info.type == ImageType::Linear ? Nx2Perf::Counter::CcTexLinearBytes
@@ -900,20 +902,20 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
         info.layer_stride != 0 ? info.layer_stride : CalculateLayerStride(info);
     size_t guest_offset = 0;
     size_t host_offset = 0;
-    boost::container::small_vector<BufferImageCopy, 16> copies(num_levels);
+    boost::container::small_vector<BufferImageCopy, 16> copies(num_levels - first_level);
 
-    for (s32 level = 0; level < num_levels; ++level) {
+    for (s32 level = first_level; level < num_levels; ++level) {
         const Extent3D level_size = AdjustMipSize(size, level);
         const u32 num_blocks_per_layer = NumBlocks(level_size, tile_size);
         const u32 host_bytes_per_layer = num_blocks_per_layer << bpp_log2;
-        copies[level] = BufferImageCopy{
+        copies[level - first_level] = BufferImageCopy{
             .buffer_offset = host_offset,
             .buffer_size = static_cast<size_t>(host_bytes_per_layer) * num_layers,
             .buffer_row_length = Common::AlignUp(level_size.width, tile_size.width),
             .buffer_image_height = Common::AlignUp(level_size.height, tile_size.height),
             .image_subresource =
                 {
-                    .base_level = level,
+                    .base_level = level - first_level,
                     .base_layer = 0,
                     .num_layers = info.resources.layers,
                 },
@@ -1057,6 +1059,184 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
         level_offset += level_sizes[level];
     }
     return copies;
+}
+
+std::vector<LevelBands> ImageRowBands(const ImageInfo& info) {
+    // (ImageRowRects' geometry, kept in step with it.)
+    std::vector<LevelBands> bands;
+    if (info.type != ImageType::e2D || info.size.depth != 1 || info.block.depth != 0 ||
+        info.num_samples != 1) {
+        return bands;
+    }
+    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const s32 num_levels = info.resources.levels;
+    const std::array level_sizes = CalculateLevelSizes(level_info, num_levels);
+    const Extent2D gob = GobSize(bpp_log2, info.block.height, info.tile_width_spacing);
+    const u32 gob_tiles = 1U << (GOB_SIZE_X_SHIFT - bpp_log2);
+    u64 level_offset = 0;
+    for (s32 level = 0; level < num_levels; level_offset += level_sizes[level], ++level) {
+        const Extent3D level_size = AdjustMipSize(info.size, level);
+        const Extent3D num_tiles = AdjustTileSize(level_size, tile_size);
+        const Extent3D block =
+            AdjustMipBlockSize(num_tiles, level_info.block, level, level_info.num_levels);
+        const u32 rows_per_band = GOB_SIZE_Y << block.height;
+        const u32 block_bytes = GOB_SIZE << block.height;
+        const u32 num_bands = Common::DivCeil(num_tiles.height, rows_per_band);
+        const u32 stride_alignment = StrideAlignment(num_tiles, info.block, gob, bpp_log2);
+        const u32 row_bytes = Common::AlignUpLog2(num_tiles.width, stride_alignment) << bpp_log2;
+        const u32 blocks_per_band = Common::DivCeilLog2(row_bytes, GOB_SIZE_X_SHIFT);
+        const u64 band_bytes = u64{blocks_per_band} * block_bytes;
+        if (num_bands == 0 || u64{num_bands} * band_bytes > level_sizes[level]) {
+            return {};
+        }
+        bands.push_back({
+            .offset = level_offset,
+            .band_bytes = band_bytes,
+            .block_bytes = block_bytes,
+            .band_px = rows_per_band * tile_size.height,
+            .block_px = gob_tiles * tile_size.width,
+        });
+    }
+    return bands;
+}
+
+bool TileSpans::Span(u32 layer, u32 level, u32 x, u32 y, u64& begin, u64& end) const noexcept {
+    const u32 guest_level = level + first_level;
+    if (guest_level >= bands.size()) {
+        return false;
+    }
+    const LevelBands& g = bands[guest_level];
+    const u32 level_width = (std::max)(size.width >> guest_level, 1U);
+    const u32 level_height = (std::max)(size.height >> guest_level, 1U);
+    const u64 left = u64{x} * tile.width;
+    const u64 top = u64{y} * tile.height;
+    if (left >= level_width || top >= level_height) {
+        return false;
+    }
+    const u64 right = (std::min<u64>)(left + tile.width, level_width);
+    const u64 bottom = (std::min<u64>)(top + tile.height, level_height);
+    const u64 layer_base = u64{layer} * layer_stride + g.offset;
+    begin = layer_base + top / g.band_px * g.band_bytes + left / g.block_px * g.block_bytes;
+    end = layer_base + (bottom - 1) / g.band_px * g.band_bytes +
+          ((right - 1) / g.block_px + 1) * g.block_bytes;
+    return begin < end;
+}
+
+void TileSpans::BandSpans(u32 layer, u32 level, u32 x, u32 y,
+                          std::vector<std::pair<u64, u64>>& out) const {
+    const u32 guest_level = level + first_level;
+    if (guest_level >= bands.size()) {
+        return;
+    }
+    const LevelBands& g = bands[guest_level];
+    const u32 level_width = (std::max)(size.width >> guest_level, 1U);
+    const u32 level_height = (std::max)(size.height >> guest_level, 1U);
+    const u64 left = u64{x} * tile.width;
+    const u64 top = u64{y} * tile.height;
+    if (left >= level_width || top >= level_height) {
+        return;
+    }
+    const u64 right = (std::min<u64>)(left + tile.width, level_width);
+    const u64 bottom = (std::min<u64>)(top + tile.height, level_height);
+    const u64 layer_base = u64{layer} * layer_stride + g.offset;
+    const u64 first = left / g.block_px * g.block_bytes;
+    const u64 last = ((right - 1) / g.block_px + 1) * g.block_bytes;
+    for (u64 band = top / g.band_px; band <= (bottom - 1) / g.band_px; ++band) {
+        out.emplace_back(layer_base + band * g.band_bytes + first,
+                         layer_base + band * g.band_bytes + last);
+    }
+}
+
+std::vector<ImageRect> ImageRowRects(const ImageInfo& info,
+                                     std::span<const std::pair<u64, u64>> ranges,
+                                     s32 first_level, bool inside) {
+    // The geometry of UnswizzleImageRows (kept in step with it): blocks one GOB wide and
+    // GOB height << block height tall, left to right in bands.
+    std::vector<ImageRect> rects;
+    if (info.type != ImageType::e2D || info.size.depth != 1 || info.block.depth != 0 ||
+        info.num_samples != 1 || ranges.empty()) {
+        return rects;
+    }
+    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const s32 num_levels = info.resources.levels;
+    const std::array level_sizes = CalculateLevelSizes(level_info, num_levels);
+    const Extent2D gob = GobSize(bpp_log2, info.block.height, info.tile_width_spacing);
+    const u32 layer_stride =
+        info.layer_stride != 0 ? info.layer_stride : CalculateLayerStride(info);
+    const u32 gob_tiles = 1U << (GOB_SIZE_X_SHIFT - bpp_log2);
+    u32 level_offset = 0;
+    for (s32 level = 0; level < num_levels; level_offset += level_sizes[level], ++level) {
+        const Extent3D level_size = AdjustMipSize(info.size, level);
+        const Extent3D num_tiles = AdjustTileSize(level_size, tile_size);
+        const Extent3D block =
+            AdjustMipBlockSize(num_tiles, level_info.block, level, level_info.num_levels);
+        const u32 rows_per_band = GOB_SIZE_Y << block.height;
+        const u32 block_bytes = GOB_SIZE << block.height;
+        const u32 num_bands = Common::DivCeil(num_tiles.height, rows_per_band);
+        const u32 stride_alignment = StrideAlignment(num_tiles, info.block, gob, bpp_log2);
+        const u32 row_bytes = Common::AlignUpLog2(num_tiles.width, stride_alignment) << bpp_log2;
+        const u32 blocks_per_band = Common::DivCeilLog2(row_bytes, GOB_SIZE_X_SHIFT);
+        const u64 band_bytes = u64{blocks_per_band} * block_bytes;
+        if (num_bands == 0 || u64{num_bands} * band_bytes > level_sizes[level]) {
+            return {};
+        }
+        if (level < first_level) {
+            continue;
+        }
+        for (s32 layer = 0; layer < info.resources.layers; ++layer) {
+            const u64 segment_begin = static_cast<u64>(layer) * layer_stride + level_offset;
+            const u64 segment_end = segment_begin + u64{num_bands} * band_bytes;
+            auto it = std::ranges::lower_bound(
+                ranges, segment_begin, {}, [](const auto& range) { return range.second; });
+            for (; it != ranges.end() && it->first < segment_end; ++it) {
+                if (it->second <= segment_begin) {
+                    continue;
+                }
+                // The blocks [first, last) of the segment, band by band.
+                const u64 low = (std::max)(it->first, segment_begin) - segment_begin;
+                const u64 high = (std::min)(it->second, segment_end) - segment_begin;
+                u64 first = inside ? Common::DivCeil(low, u64{block_bytes}) : low / block_bytes;
+                const u64 last =
+                    inside ? high / block_bytes : Common::DivCeil(high, u64{block_bytes});
+                while (first < last) {
+                    const u32 band = static_cast<u32>(first / blocks_per_band);
+                    const u32 in_band = static_cast<u32>(first % blocks_per_band);
+                    const u32 count = static_cast<u32>(
+                        (std::min<u64>)(last - first, blocks_per_band - in_band));
+                    first += count;
+                    const u32 x = in_band * gob_tiles * tile_size.width;
+                    const u32 y = band * rows_per_band * tile_size.height;
+                    if (x >= level_size.width || y >= level_size.height) {
+                        continue; // padding blocks past the level's width
+                    }
+                    const ImageRect rect{
+                        .level = level,
+                        .layer = layer,
+                        .x = x,
+                        .y = y,
+                        .width = (std::min)(count * gob_tiles * tile_size.width,
+                                            level_size.width - x),
+                        .height = (std::min)(rows_per_band * tile_size.height,
+                                             level_size.height - y),
+                    };
+                    // A range that goes on where the last one stopped in the band.
+                    if (!rects.empty() && rects.back().level == level &&
+                        rects.back().layer == layer && rects.back().y == y &&
+                        rects.back().x + rects.back().width >= x) {
+                        rects.back().width =
+                            (std::max)(rects.back().width, x + rect.width - rects.back().x);
+                    } else {
+                        rects.push_back(rect);
+                    }
+                }
+            }
+        }
+    }
+    return rects;
 }
 
 void ConvertedLayout(const ImageInfo& info, std::span<BufferImageCopy> copies) {

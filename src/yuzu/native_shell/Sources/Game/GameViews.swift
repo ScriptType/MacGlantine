@@ -335,6 +335,13 @@ struct PauseView: View {
                     Text(shell.session.title).font(.system(size: 13)).foregroundStyle(.white.opacity(0.65))
                         .lineLimit(1).padding(.top, 4)
                 }
+                // Why the game was held when the player did not do it (one quiet line).
+                if let line = Self.reasonLine(shell.session.state.pauseReason,
+                                              controller: shell.game.state.lostSeatName) {
+                    Text(line).font(.system(size: 12)).foregroundStyle(.white.opacity(0.55))
+                        .multilineTextAlignment(.center).padding(.top, 10)
+                        .transition(.opacity)
+                }
                 // The controller, while the card has it, is on one control (PauseItem).
                 let pad = shell.game.state.pausePad
                 Button {
@@ -375,6 +382,7 @@ struct PauseView: View {
                 }
             }
             .animation(Motion.quick, value: shell.game.state.pausePad)
+            .animation(Motion.fade, value: shell.session.state.pauseReason)
             .foregroundStyle(.white)
             .opacity(arrived.wrappedValue ? 1 : 0)
             .offset(y: arrived.wrappedValue ? 0 : 10 * Motion.travel)
@@ -385,6 +393,19 @@ struct PauseView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 MainActor.assumeIsolated { withAnimation(Motion.calm) { arrived.wrappedValue = true } }
             }
+        }
+    }
+}
+
+extension PauseView {
+    /// The pause card's line for a pause the player did not ask for (nil: none).
+    static func reasonLine(_ reason: SessionState.PauseReason, controller: String) -> String? {
+        switch reason {
+        case .user, .background: nil
+        case .sleep: "Paused while your Mac slept"
+        case .away: "Paused while you were away"
+        case .controller:
+            "\(controller.isEmpty ? "Controller" : controller) disconnected · Reconnect it or press Resume"
         }
     }
 }

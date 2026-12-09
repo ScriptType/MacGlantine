@@ -215,9 +215,10 @@ bool Swapchain::Create(
         std::scoped_lock lock{scheduler.submit_mutex};
         const VkResult result = device.GetLogical().WaitIdle();
         if (result == VK_ERROR_DEVICE_LOST) {
-            device.ReportLoss();
+            device.ReportLoss(); // the frontend ends the session
+        } else {
+            vk::Check(result);
         }
-        vk::Check(result);
     }
     Destroy();
 

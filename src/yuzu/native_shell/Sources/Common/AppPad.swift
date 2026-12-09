@@ -9,8 +9,11 @@
 //   Settings         up and down walk the panes; right or A goes into the pane, where up and down
 //                    walk its rows and left, right and A change one; B goes back to the panes and
 //                    then closes the window, Menu closes it from anywhere, X shows the other
-//                    console's settings. In the Input pane, where buttons are pressed to try the
-//                    controller, only the directions (panes) and Menu (close) steer.
+//                    console's settings, L and R go to the pane before or after. In the Input
+//                    pane, where buttons are pressed to try the controller, only the directions
+//                    (panes) and Menu (close) steer.
+//   Everywhere       a held direction repeats after 0.4 s, 12 steps a second; the right stick
+//                    scrolls what is in the middle of the window.
 //   A game's sheet   the same rows; B or Menu is Done.
 //   "Who is playing?" (before a game starts, when Settings > Users asks): up and down mark a
 //                    user, A starts the game as that user, B cancels.
@@ -20,9 +23,15 @@
 //   A stop that hangs: once the closing sheet offers Force Stop, A takes it.
 //   A paused game    (its card led to Settings or the Library): Settings as above, with B and
 //                    Menu leading back to the game; in the Library only B, back to the game.
-// A is the controller's lower face button and B its right one, as in the game bar.
+//   Welcome flow     A goes on (the step's Continue or Not Now), B goes back; the controller
+//                    step goes on once its player 1 answered.
+//   Customize Buttons up and down walk the players; A gives the controller that pressed it to
+//                    the player shown; B or Menu is Done.
+// A is the controller's lower face button and B its right one, as in the game bar. Hints draw the
+// buttons of the controller that pressed last (AppPad.operating).
 //
-// Event-driven: the controllers' own change handlers, no timer and no polling. The handlers
+// Event-driven: the controllers' own change handlers; timers only while a direction is held
+// (repeat) or the right stick is pushed (scroll). The handlers
 // exist only while Shell.padPlace names a place: the app is active, one of those windows has the
 // keyboard, and no game runs, starts or stops. Everything that can change that calls sync()
 // (window and app notifications, the observed state, the shell at a game start), and every
@@ -42,13 +51,24 @@ enum PadPlace: Equatable {
     case library, setup, settings, gameSettings, whoPlays, failure, sheet, closing
     /// The Library in front of a paused game: back returns to the game.
     case pausedGame
+    /// The welcome flow of a fresh install.
+    case welcome
+    /// Customize Buttons (the Controllers sheet on Settings).
+    case controllers
+    /// A game's Save History sheet on the Library.
+    case history
+    /// The Move-in card: the welcome step, or the sheet from Settings > Overview.
+    case moveIn
 }
 
 @MainActor
 final class AppPad {
     private enum Button {
-        case a, b, x, y, menu
+        case a, b, x, y, menu, l, r
     }
+
+    /// The controller that steered last: hints draw its buttons (PadKey).
+    private(set) static weak var operating: GCController?
 
     private var armed = false
     private var connections: [NSObjectProtocol] = []
@@ -60,6 +80,11 @@ final class AppPad {
     /// The direction each stick or pad holds now (-1, 0 or 1 per axis), by element: one step per
     /// push, and one source letting go does not release another.
     private var held: [ObjectIdentifier: (x: Int, y: Int)] = [:]
+    /// Repeats the step of a held direction (0.4 s, then 12 a second).
+    private var repeatTimer: Timer?
+    /// The right stick's push (0 at rest) and the timer that scrolls while it is pushed.
+    private var scrollPush: Float = 0
+    private var scrollTimer: Timer?
 
     /// Once, at app start: follows everything that decides whose turn the controller is.
     func start() {
@@ -105,6 +130,7 @@ final class AppPad {
     /// belongs to the place before.
     private func enter(_ next: PadPlace?) {
         guard next != place else { return }
+        stopRepeat()
         place = next
         awaitRelease = next != nil && anyButtonDown
     }
@@ -112,7 +138,8 @@ final class AppPad {
     private var pads: [GCExtendedGamepad] { GCController.controllers().compactMap(\.extendedGamepad) }
 
     private func buttons(_ pad: GCExtendedGamepad) -> [(Button, GCControllerButtonInput)] {
-        [(.a, pad.buttonA), (.b, pad.buttonB), (.x, pad.buttonX), (.y, pad.buttonY), (.menu, pad.buttonMenu)]
+        [(.a, pad.buttonA), (.b, pad.buttonB), (.x, pad.buttonX), (.y, pad.buttonY), (.menu, pad.buttonMenu),
+         (.l, pad.leftShoulder), (.r, pad.rightShoulder)]
     }
 
     private var anyButtonDown: Bool {
@@ -133,10 +160,13 @@ final class AppPad {
             }
         })
         connections.append(center.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { _ in
-            // A button that went away with its controller is not held any more.
+            // A button, direction or stick that went away with its controller is not held any more.
             MainActor.assumeIsolated {
-                guard let pad = Shell.shared?.pad, pad.awaitRelease else { return }
-                pad.awaitRelease = pad.anyButtonDown
+                guard let pad = Shell.shared?.pad else { return }
+                pad.held.removeAll()
+                pad.stopRepeat()
+                pad.stopScroll()
+                if pad.awaitRelease { pad.awaitRelease = pad.anyButtonDown }
             }
         })
     }
@@ -146,18 +176,24 @@ final class AppPad {
         connections.forEach(NotificationCenter.default.removeObserver)
         connections.removeAll()
         held.removeAll()
+        stopRepeat()
+        stopScroll()
         for pad in pads {
             pad.dpad.valueChangedHandler = nil
             pad.leftThumbstick.valueChangedHandler = nil
+            pad.rightThumbstick.valueChangedHandler = nil
             buttons(pad).forEach { $0.1.pressedChangedHandler = nil }
         }
     }
 
     private func attach(_ controller: GCController) {
         guard let pad = controller.extendedGamepad else { return }
-        let direction: GCControllerDirectionPadValueChangedHandler = { element, x, y in
+        let direction: GCControllerDirectionPadValueChangedHandler = { [weak controller] element, x, y in
             let source = ObjectIdentifier(element)
-            MainActor.assumeIsolated { Shell.shared?.pad.direction(source, x, y) }
+            MainActor.assumeIsolated {
+                if x != 0 || y != 0 { AppPad.operating = controller }
+                Shell.shared?.pad.direction(source, x, y)
+            }
         }
         for element in [pad.dpad, pad.leftThumbstick] {
             // Where it points already (a stick still held over from the game) is not a push.
@@ -165,9 +201,15 @@ final class AppPad {
             element.valueChangedHandler = direction
         }
         for (button, input) in buttons(pad) {
-            input.pressedChangedHandler = { _, _, pressed in
-                MainActor.assumeIsolated { Shell.shared?.pad.changed(button, pressed) }
+            input.pressedChangedHandler = { [weak controller] _, _, pressed in
+                MainActor.assumeIsolated {
+                    if pressed { AppPad.operating = controller }
+                    Shell.shared?.pad.changed(button, pressed)
+                }
             }
+        }
+        pad.rightThumbstick.valueChangedHandler = { _, _, y in
+            MainActor.assumeIsolated { Shell.shared?.pad.scroll(y) }
         }
     }
 
@@ -181,7 +223,7 @@ final class AppPad {
             awaitRelease = anyButtonDown
             return
         }
-        guard pressed else { return }
+        guard pressed, !Self.recording(shell, now) else { return }
         switch now {
         case .library: library(button, shell)
         case .settings: settings(button, shell)
@@ -190,7 +232,7 @@ final class AppPad {
             switch button {
             case .a: model.padStep(.accept, rows: GameSettingsSheet.padRows(model))
             case .b, .menu: shell.endGameSettings()
-            case .x, .y: break
+            case .x, .y, .l, .r: break
             }
         case .whoPlays:
             guard let model = shell.whoPlaysModel else { return }
@@ -198,7 +240,7 @@ final class AppPad {
             switch button {
             case .a: model.accept()
             case .b: model.cancel()
-            case .x, .y, .menu: break
+            case .x, .y, .menu, .l, .r: break
             }
         case .failure:
             if button == .a || button == .b { shell.endFailureSheet() }
@@ -213,11 +255,44 @@ final class AppPad {
             if button == .a { shell.game.forceStop() }
         case .pausedGame:
             if button == .b { shell.game.bringToFront() }
+        case .welcome:
+            // On the controller step any button may be the one that makes the pad player 1.
+            if button == .b, shell.library.welcomeStep == .controller, !shell.library.welcomePadReady { return }
+            if button == .a || button == .b { shell.library.padWelcome(forward: button == .a) }
+        case .controllers:
+            switch button {
+            case .a: shell.controllerSheets.model?.padUsePressed()
+            case .b, .menu:
+                shell.controllerSheets.end()
+                shell.settingsChanged()
+            case .x, .y, .l, .r: break
+            }
+        case .moveIn:
+            let model = shell.moveIn
+            let welcome = shell.library.welcomeStep == .moveIn
+            model.padShown = true
+            switch button {
+            case .a: model.padAccept(shell, welcome: welcome)
+            case .b, .menu:
+                // Not Now in the welcome flow, Close for the sheet.
+                if welcome { shell.library.padWelcome(forward: true) } else { shell.endMoveIn() }
+            case .x, .y, .l, .r: break
+            }
+        case .history:
+            guard let model = shell.historyModel else { return }
+            switch button {
+            case .a: _ = model.pad(.accept)
+            case .b: if !model.pad(.back) { shell.endHistory() }
+            case .y: _ = model.pad(.undo)
+            case .menu: shell.endHistory()
+            case .x, .l, .r: break
+            }
         }
     }
 
     private func library(_ button: Button, _ shell: Shell) {
         let library = shell.library
+        library.padShown = true
         switch button {
         case .a:
             if let game = Self.target(shell, orStage: true) { GameActions.play(shell, game) }
@@ -240,16 +315,25 @@ final class AppPad {
             }
         case .menu:
             shell.showSettings()
+        case .l, .r:
+            break
         }
     }
 
     private func settings(_ button: Button, _ shell: Shell) {
         guard let model = shell.settingsModel else { return }
         model.padShown = true
+        if button == .l || button == .r {
+            // The pane before or after, from the rows too (not while buttons are tried).
+            guard !model.padIsTried else { return }
+            model.padLeavesRows()
+            model.padWalksPanes(button == .l ? -1 : 1, developer: shell.preferences.showDeveloperFeatures)
+            return
+        }
         guard !model.padIsTried || button == .menu else { return }
         let rows = model.padRows(developer: shell.preferences.showDeveloperFeatures)
-        // On a row of the page shown (not one a search or another pane left behind).
-        let onRow = model.padRow.map { id in rows.contains { $0.id == id } } ?? false
+        // On a row (or a button) of the page shown (not one a search or another pane left behind).
+        let onRow = model.padRow.map { id in model.padIDs(rows).contains(id) } ?? false
         switch button {
         case .a:
             // On a pane: into its rows. On a row: change it.
@@ -266,8 +350,18 @@ final class AppPad {
             if model.runningConsole == nil {
                 model.chosenConsole = model.console == .switch2 ? .switch1 : .switch2
             }
-        case .y:
+        case .y, .l, .r:
             break
+        }
+    }
+
+    /// A binding or a hotkey chord is being recorded: its buttons and directions are its own (the
+    /// sheet's or the pane's navigation would end the recording).
+    private static func recording(_ shell: Shell, _ now: PadPlace) -> Bool {
+        switch now {
+        case .controllers: shell.controllerSheets.model?.capturing != nil
+        case .settings: shell.hotkeyCapture.name != nil
+        default: false
         }
     }
 
@@ -302,34 +396,146 @@ final class AppPad {
         let before = held[source] ?? (0, 0)
         let next = Self.pointing(x, y, was: before)
         held[source] = next
-        guard next != before, next != (0, 0), let shell = Shell.shared, let now = shell.padPlace else { return }
+        guard next != before else { return }
+        stopRepeat()
+        guard next != (0, 0), let shell = Shell.shared, let now = shell.padPlace, !Self.recording(shell, now) else { return }
         enter(now)
         let dx = next.x != before.x ? next.x : 0
         // Up on a controller is positive y; rows count downward.
         let dy = next.y != before.y ? -next.y : 0
+        guard dx != 0 || dy != 0 else { return }
+        if move(dx: dx, dy: dy, shell, now) {
+            startRepeat(source, next, dx: dx, dy: dy)
+        }
+    }
+
+    /// While the direction is held: the same step again after 0.4 s, then 12 a second.
+    private func startRepeat(_ source: ObjectIdentifier, _ pointing: (x: Int, y: Int), dx: Int, dy: Int) {
+        let first = Timer(timeInterval: 0.4, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                guard let pad = Shell.shared?.pad else { return }
+                let every = Timer(timeInterval: 1.0 / 12.0, repeats: true) { _ in
+                    MainActor.assumeIsolated { Shell.shared?.pad.repeatStep(source, pointing, dx: dx, dy: dy) }
+                }
+                RunLoop.main.add(every, forMode: .common)
+                pad.repeatTimer = every
+                pad.repeatStep(source, pointing, dx: dx, dy: dy)
+            }
+        }
+        RunLoop.main.add(first, forMode: .common)
+        repeatTimer = first
+    }
+
+    private func repeatStep(_ source: ObjectIdentifier, _ pointing: (x: Int, y: Int), dx: Int, dy: Int) {
+        // Still held, still the app's turn, still the same place.
+        guard armed, let still = held[source], still == pointing, let shell = Shell.shared,
+              let now = shell.padPlace, now == place, move(dx: dx, dy: dy, shell, now) else {
+            stopRepeat()
+            return
+        }
+    }
+
+    private func stopRepeat() {
+        repeatTimer?.invalidate()
+        repeatTimer = nil
+    }
+
+    /// One step of a direction in the place the controller is. False: holding it does not
+    /// repeat it (nothing to walk, or it went into a pane's rows).
+    @discardableResult
+    private func move(dx: Int, dy: Int, _ shell: Shell, _ now: PadPlace) -> Bool {
         let step: PadStep? = dy < 0 ? .up : dy > 0 ? .down : dx < 0 ? .left : dx > 0 ? .right : nil
-        guard let step else { return }
+        guard let step else { return false }
         switch now {
         case .library:
+            shell.library.padShown = true
             shell.library.moveSelection(dx: dx, dy: dy)
         case .settings:
-            guard let model = shell.settingsModel else { return }
+            guard let model = shell.settingsModel else { return false }
             let developer = shell.preferences.showDeveloperFeatures
             let rows = model.padRows(developer: developer)
-            if let id = model.padRow, rows.contains(where: { $0.id == id }) {
+            if let id = model.padRow, model.padIDs(rows).contains(id) {
                 model.padStep(step, rows: rows)
+                // Walking rows repeats; changing one only on a scale (a choice applies each value).
+                if step == .left || step == .right {
+                    if let row = rows.first(where: { $0.id == id }), case .slider = row.control { return true }
+                    return false
+                }
             } else if step == .up || step == .down {
                 model.padWalksPanes(step == .up ? -1 : 1, developer: developer)
-            } else if step == .right, !model.padIsTried {
+            } else if step == .right, model.padIsTried {
+                // The Input pane's buttons are being tried: right opens Customize Buttons.
+                shell.showControllers()
+                return false
+            } else if step == .right {
                 model.padStep(.down, rows: rows)
+                return false
             }
         case .gameSettings:
-            guard let model = shell.gameSettingsModel else { return }
+            guard let model = shell.gameSettingsModel else { return false }
             model.padStep(step, rows: GameSettingsSheet.padRows(model))
         case .whoPlays:
-            if dy != 0 { shell.whoPlaysModel?.move(dy) }
+            guard dy != 0 else { return false }
+            shell.whoPlaysModel?.move(dy)
+        case .controllers:
+            guard dy != 0, let model = shell.controllerSheets.model else { return false }
+            model.padMove(dy)
+        case .history:
+            guard dx != 0, let model = shell.historyModel else { return false }
+            _ = model.pad(dx < 0 ? .left : .right)
+        case .moveIn:
+            shell.moveIn.padShown = true
+            shell.moveIn.padMove(dx: dx, dy: dy, shell, welcome: shell.library.welcomeStep == .moveIn)
+        case .welcome:
+            // The picture step's preset cards, left and right.
+            return shell.library.padWelcomePreset(dx: dx)
         case .failure, .sheet, .setup, .closing, .pausedGame:
-            break
+            return false
         }
+        return true
+    }
+
+    // MARK: the right stick scrolls
+
+    private func scroll(_ y: Float) {
+        scrollPush = abs(y) > 0.2 ? y : 0
+        if scrollPush == 0 {
+            stopScroll()
+        } else if scrollTimer == nil {
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
+                MainActor.assumeIsolated { Shell.shared?.pad.scrollTick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            scrollTimer = timer
+        }
+    }
+
+    /// Scrolls the scroll view in the middle of the key window (a pushed stick: up to about
+    /// 900 points a second).
+    private func scrollTick() {
+        guard armed, scrollPush != 0, Shell.shared?.padPlace != nil, let window = NSApp.keyWindow,
+              let content = window.contentView else {
+            stopScroll()
+            return
+        }
+        let middle = NSPoint(x: content.bounds.midX, y: content.bounds.midY)
+        var view = content.hitTest(content.convert(middle, to: content.superview))
+        while let current = view, !(current is NSScrollView) { view = current.superview }
+        guard let scrollView = view as? NSScrollView, let document = scrollView.documentView else { return }
+        let clip = scrollView.contentView
+        // Pushed up: towards the top.
+        let delta = CGFloat(scrollPush) * 15 * (clip.isFlipped ? -1 : 1)
+        let limit = max(document.frame.height - clip.bounds.height, 0)
+        var origin = clip.bounds.origin
+        origin.y = min(max(origin.y + delta, 0), limit)
+        guard origin != clip.bounds.origin else { return }
+        clip.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clip)
+    }
+
+    private func stopScroll() {
+        scrollPush = 0
+        scrollTimer?.invalidate()
+        scrollTimer = nil
     }
 }

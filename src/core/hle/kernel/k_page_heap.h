@@ -47,6 +47,14 @@ public:
         return this->GetNumFreePages() * PageSize;
     }
 
+    /// Memory census: f(address, size) for every free block (unlocked read).
+    template <typename F>
+    void ForEachFreeBlock(F&& f) const {
+        for (size_t i = 0; i < m_num_blocks; ++i) {
+            m_blocks[i].ForEachFree(f);
+        }
+    }
+
     void SetInitialUsedSize(size_t reserved_size) {
         // Check that the reserved size is valid.
         const size_t free_size = this->GetNumFreePages() * PageSize;
@@ -126,6 +134,13 @@ private:
         }
         constexpr size_t GetNumFreePages() const {
             return this->GetNumFreeBlocks() * this->GetNumPages();
+        }
+
+        template <typename F>
+        void ForEachFree(F& f) const {
+            m_bitmap.ForEachSetBit([&](size_t index) {
+                f(m_heap_address + (index << m_block_shift), this->GetSize());
+            });
         }
 
         u64* Initialize(KPhysicalAddress addr, size_t size, size_t bs, size_t nbs,

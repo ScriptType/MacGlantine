@@ -173,7 +173,8 @@ final class LibraryModel {
     enum SetupTask { case keys, firmware }
 
     /// Steps of the welcome flow a fresh install starts with (WelcomeFlow.swift).
-    enum WelcomeStep: Int, CaseIterable { case hello, keys, firmware, games, controller, picture, ready }
+    /// moveIn shows only when another emulator's data was found (MoveIn.swift).
+    enum WelcomeStep: Int, CaseIterable { case hello, moveIn, keys, firmware, games, controller, picture, ready }
 
     private(set) var games: [LibraryGame] = []
     private(set) var scanning = false
@@ -269,6 +270,8 @@ final class LibraryModel {
     var launchTitleBar: CGFloat = 0
     /// Called once when the launch stage has drawn its first picture.
     @ObservationIgnored var launchShown: (() -> Void)?
+    /// Called after a refresh has applied the library's state (also a deferred one).
+    @ObservationIgnored var refreshed: (() -> Void)?
     /// The launch stage has its cover in place (the cover it started from hides).
     var launchCoverUp = false
     /// Where a game's cover is on screen now, in the Library view's space: the hero's, and the
@@ -303,6 +306,7 @@ final class LibraryModel {
         let next = LibraryBridge.games()
         if next != games {
             games = next
+            Covers.makeAutomatic(next)
         }
         let nextScanning = LibraryBridge.scanning
         if nextScanning != scanning {
@@ -316,6 +320,7 @@ final class LibraryModel {
         }
         // Decided here, on the state that was just applied (this pass may be the deferred one).
         considerWelcome(setupStatus())
+        refreshed?()
     }
 
     func refreshScanning() {
@@ -409,6 +414,90 @@ final class LibraryModel {
         if welcomeStep == nil, !welcomeDone, games.isEmpty, !status.keys {
             welcomeStep = .hello
         }
+    }
+
+    /// A controller steers the Library: its button legend is shown.
+    var padShown = false
+
+    /// The welcome flow's controller step has a player 1 whose buttons answered: the controller
+    /// may go on from it.
+    var welcomePadReady = false
+
+    /// The picture step's preset card the controller stands on (an index into
+    /// PicturePreset.all, the cards' order: Low memory, Balanced, Sharp), nil until it moves.
+    var welcomePresetFocus: Int?
+
+    /// Left or right on a controller in the picture step: to the next card that can be chosen,
+    /// starting from the chosen one.
+    func padWelcomePreset(dx: Int) -> Bool {
+        guard welcomeStep == .picture, dx != 0, let shell = Shell.shared else { return false }
+        let cards = PicturePreset.all
+        let model = shell.presetModel
+        var index = welcomePresetFocus
+            ?? cards.firstIndex { $0.id == model.currentPreset?.id } ?? (dx > 0 ? -1 : cards.count)
+        repeat {
+            index += dx > 0 ? 1 : -1
+        } while cards.indices.contains(index) && !model.available(cards[index])
+        guard cards.indices.contains(index) else {
+            // (At the end: the focus shows where it is, on the first press too.)
+            if welcomePresetFocus == nil {
+                welcomePresetFocus = cards.firstIndex { $0.id == model.currentPreset?.id }
+            }
+            return false
+        }
+        welcomePresetFocus = index
+        return true
+    }
+
+    /// A click on a preset card in the picture step: the card's own action, and the controller
+    /// no longer stands on a card (A then goes on instead of choosing the card it was on).
+    func clickWelcomePreset(_ preset: PicturePreset, in settings: SettingsModel) {
+        welcomePresetFocus = nil
+        settings.requestApply(preset)
+    }
+
+    /// A (forward) or B (back) on a controller in the welcome flow: the step's own Continue or Not
+    /// Now, or Back; the last step opens the Library. The controller step goes on only once its
+    /// player 1 answered (its first press gives the controller to player 1).
+    func padWelcome(forward: Bool) {
+        guard let step = welcomeStep else { return }
+        if forward, step == .picture, let shell = Shell.shared, let focus = welcomePresetFocus,
+           PicturePreset.all.indices.contains(focus) {
+            // A on a card the controller stands on chooses it (through its warning, as a
+            // click does); on the card that is chosen already it goes on.
+            let preset = PicturePreset.all[focus]
+            shell.presetModel.reload()
+            if shell.presetModel.currentPreset?.id != preset.id, shell.presetModel.available(preset) {
+                shell.presetModel.requestApply(preset)
+                return
+            }
+        }
+        if forward {
+            if step == .ready { return finishWelcome() }
+            if step == .controller && !welcomePadReady { return }
+            setupError = ""
+            welcomeStep = welcomeAfter(step)
+        } else if step != .hello {
+            setupError = ""
+            welcomeStep = welcomeBefore(step)
+        }
+    }
+
+    /// Steps the flow leaves out now (set by the shell): Move-in when nothing was found, keys and
+    /// firmware a move-in has just installed.
+    @ObservationIgnored var welcomeSkips: (WelcomeStep) -> Bool = { _ in false }
+
+    /// The steps between Hello and Ready the flow shows (`current` always).
+    func welcomeMiddle(_ current: WelcomeStep) -> [WelcomeStep] {
+        WelcomeStep.allCases.filter { $0 != .hello && $0 != .ready && ($0 == current || !welcomeSkips($0)) }
+    }
+
+    func welcomeAfter(_ step: WelcomeStep) -> WelcomeStep {
+        welcomeMiddle(step).first { $0.rawValue > step.rawValue } ?? .ready
+    }
+
+    func welcomeBefore(_ step: WelcomeStep) -> WelcomeStep {
+        welcomeMiddle(step).last { $0.rawValue < step.rawValue } ?? .hello
     }
 
     func finishWelcome() {

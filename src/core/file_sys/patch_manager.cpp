@@ -1155,7 +1155,10 @@ PatchManager::Metadata PatchManager::ParseControlNCA(const NCA& nca) const {
     }
 
     auto nacp = nacp_file == nullptr ? nullptr : std::make_unique<NACP>(nacp_file);
+    return {std::move(nacp), FindControlIcon(extracted)};
+}
 
+VirtualFile PatchManager::FindControlIcon(const VirtualDir& dir) {
     // Get language code from settings
     const auto language_code = Service::Set::GetLanguageCodeFromIndex(
         static_cast<u32>(Settings::values.language_index.GetValue()));
@@ -1187,13 +1190,12 @@ PatchManager::Metadata PatchManager::ParseControlNCA(const NCA& nca) const {
     // Get first matching icon
     VirtualFile icon_file;
     for (const auto& language : priority_language_names) {
-        icon_file = extracted->GetFile(std::string("icon_").append(language).append(".dat"));
+        icon_file = dir->GetFile(std::string("icon_").append(language).append(".dat"));
         if (icon_file != nullptr) {
             break;
         }
     }
-
-    return {std::move(nacp), icon_file};
+    return icon_file;
 }
 
 [[nodiscard]] PatchManager::Metadata PatchManager::GetMetadataFromBaseOrUpdate(Core::System& system, u64 application_id) noexcept {

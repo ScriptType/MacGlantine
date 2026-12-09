@@ -5,6 +5,7 @@
 // SwiftUI/AppKit shell on top of it.
 
 #import <AppKit/AppKit.h>
+#import <CoreSpotlight/CoreSpotlight.h>
 
 #include <climits>
 #include <clocale>
@@ -82,6 +83,29 @@ void QueueQuit() {
         NativeShell::Reopen();
     }
     return NO;
+}
+
+/// Right-click on the Dock icon: "Continue ‹game›" / "Resume ‹game›" (the shell's DockMenu.swift).
+- (NSMenu*)applicationDockMenu:(NSApplication*)sender {
+    if (!NativeShell::Started()) {
+        return nil;
+    }
+    return (__bridge NSMenu*)NativeShell::DockMenu();
+}
+
+/// A Spotlight result of the app was chosen (the shell's Spotlight.swift indexes the games).
+- (BOOL)application:(NSApplication*)application
+    continueUserActivity:(NSUserActivity*)activity
+      restorationHandler:(void (^)(NSArray<id<NSUserActivityRestoring>>*))restorationHandler {
+    if (![activity.activityType isEqualToString:CSSearchableItemActionType]) {
+        return NO;
+    }
+    id identifier = activity.userInfo[CSSearchableItemActivityIdentifier];
+    if (![identifier isKindOfClass:[NSString class]] || !NativeShell::Started()) {
+        return NO;
+    }
+    NativeShell::ContinueActivity([(NSString*)identifier UTF8String]);
+    return YES;
 }
 
 - (void)applicationDidBecomeActive:(NSNotification*)notification {

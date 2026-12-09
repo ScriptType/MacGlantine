@@ -151,10 +151,43 @@ enum GameActions {
         }
     }
 
-    /// Files dropped onto a game: an update or DLC attaches to it (the library sorts content by
-    /// title ID); anything else is added as a game.
+    /// Choose Cover…: an image file becomes the game's cover (Covers.swift).
+    static func chooseCover(_ shell: Shell, _ game: LibraryGame) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        panel.prompt = "Choose"
+        panel.message = "Choose a picture for \(game.displayTitle). The middle of it is used as a square cover."
+        let choose = { (response: NSApplication.ModalResponse) in
+            if response == .OK, let url = panel.url {
+                setCover(shell, game, from: url)
+            }
+        }
+        if let window = shell.libraryWindow?.window, window.isVisible {
+            panel.beginSheetModal(for: window) { response in MainActor.assumeIsolated { choose(response) } }
+        } else {
+            choose(panel.runModal())
+        }
+    }
+
+    static func setCover(_ shell: Shell, _ game: LibraryGame, from url: URL) {
+        Covers.set(game, from: url) { ok in
+            shell.state.message = ok ? "\(game.displayTitle) has a new cover."
+                                     : "\(url.lastPathComponent) could not be used as a cover."
+            if !ok { NSSound.beep() }
+        }
+    }
+
+    /// Files dropped onto a game: an image becomes its cover; an update or DLC attaches to it
+    /// (the library sorts content by title ID); anything else is added as a game.
     static func attach(_ shell: Shell, _ urls: [URL], to game: LibraryGame) {
         guard !urls.isEmpty else { return }
+        if game.hasProgramId, urls.count == 1, let url = urls.first, Covers.isImage(url) {
+            setCover(shell, game, from: url)
+            return
+        }
         LibraryBridge.add(urls.map(\.path))
         let names = urls.map(\.lastPathComponent).joined(separator: ", ")
         shell.state.message = "Added \(names). An update or DLC for \(game.displayTitle) shows up "
@@ -195,6 +228,8 @@ struct GameMenu: View {
         if game.hasProgramId {
             Button("Open Save Data") { LibraryBridge.openSaveData(game) }
                 .disabled(!game.canPlay)
+            Button("Save History…") { shell.showHistory(game) }
+                .disabled(!game.canPlay || shell.session.state.active)
             Button("Open Mod Folder") { LibraryBridge.openModFolder(game) }
         }
         Divider()
@@ -209,6 +244,17 @@ struct GameMenu: View {
         }
         if game.canRename {
             Button("Edit Display Name…") { GameActions.rename(shell, game) }
+        }
+        if game.hasProgramId {
+            Button("Choose Cover…") { GameActions.chooseCover(shell, game) }
+            if !game.lastPicture.isEmpty {
+                Button("Use Last Picture as Cover") {
+                    GameActions.setCover(shell, game, from: URL(fileURLWithPath: game.lastPicture))
+                }
+            }
+            if game.iconSource == "user" || game.iconSource == "auto" {
+                Button("Remove Custom Cover") { Covers.remove(game) }
+            }
         }
         if game.removable {
             Divider()

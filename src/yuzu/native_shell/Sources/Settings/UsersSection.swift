@@ -165,8 +165,15 @@ struct UsersSection: View {
         let state = model.state
         let locked = !state.locked.isEmpty
         SettingsSection("Users") {
-            ForEach(state.users) { user in
+            ForEach(Array(state.users.enumerated()), id: \.element.id) { index, user in
                 row(user, current: user.index == state.current, locked: locked, only: state.users.count == 1)
+                    .padAction(settings, "user.\(user.uuid)", order: 10 + index,
+                               title: user.index == state.current ? "\(user.name) is the current user"
+                                                                  : "Make \(user.name) the current user",
+                               enabled: !locked) {
+                        // By uuid now: a removal before may have moved its index.
+                        if let now = model.state.users.first(where: { $0.uuid == user.uuid }) { model.select(now) }
+                    }
             }
             if let removed = model.removed {
                 HStack(spacing: 10) {
@@ -175,6 +182,8 @@ struct UsersSection: View {
                         .font(.system(size: 12.5)).foregroundStyle(.secondary)
                     Spacer()
                     Button("Undo") { model.undoRemove() }.disabled(locked)
+                        .padAction(settings, "users.undo", order: 200, title: "Undo removing \(removed.name)",
+                                   enabled: !locked) { model.undoRemove() }
                     Button {
                         model.forgetRemoved()
                     } label: { Image(systemName: "xmark") }
@@ -201,9 +210,15 @@ struct UsersSection: View {
                     nameFocused = true
                 }
                 .disabled(locked || state.users.count >= state.max)
+                .padAction(settings, "users.add", order: 210, title: "Add a user",
+                           enabled: !locked && state.users.count < state.max) {
+                    model.add()
+                    nameFocused = true
+                }
             }
             if let ask = settings.item("ui.select_user_on_boot") {
                 SettingRow(model: settings, item: ask, gameRunning: session.state.active).id(ask.id)
+                    .padSetting(settings, ask.id, order: 220, title: ask.info.label)
             }
         }
         .animation(Motion.calm, value: state.users)

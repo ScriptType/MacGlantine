@@ -54,6 +54,14 @@ add_library(
     fiber.h
     fiber_tls.h
     nx2_frame_timeline.cpp
+    nx2_mem_census.cpp
+    memory_pressure.cpp
+    memory_pressure.h
+    nx2_host_fault.cpp
+    nx2_host_fault.h
+    nx2_mem_census.h
+    nx2_mem_profile.cpp
+    nx2_mem_profile.h
     nx2_sched_class.cpp
     nx2_sched_class.h
     nx2_direct_hook.h

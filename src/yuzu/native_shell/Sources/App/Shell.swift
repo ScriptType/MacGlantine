@@ -42,6 +42,8 @@ final class Shell: NSObject {
     let tasks = TaskSheets()
     /// "Customize Buttons": the controllers editor.
     let controllerSheets = ControllerSheets()
+    /// The welcome flow's controller step (WelcomeFlow).
+    let welcomePad = WelcomePadCheck()
     /// The game's software keyboard and error display.
     let applets = AppletSheets()
     /// Settings > Users.
@@ -54,6 +56,8 @@ final class Shell: NSObject {
     let controllers = ControllerWatch()
     /// A controller steering the app's own windows (only while no game runs).
     let pad = AppPad()
+    /// Move-in from other emulators (welcome step, Settings > Overview).
+    let moveIn = MoveInModel()
     /// Settings rows for places outside the Settings window (the welcome flow's preset step).
     private(set) lazy var presetModel = SettingsModel()
 
@@ -63,16 +67,31 @@ final class Shell: NSObject {
     private var settingsWindow: SettingsWindowController?
 
     func start() {
+        // Move-in when something was found; keys and firmware not after a move-in brought them.
+        library.welcomeSkips = { [weak self] step in
+            guard let self else { return false }
+            switch step {
+            case .moveIn: return !self.moveIn.found
+            case .keys: return self.moveIn.copied && self.setup.status.keys
+            case .firmware: return self.moveIn.copied && self.setup.status.firmware
+            default: return false
+            }
+        }
         // No window tabs (AppKit would add tab items to View and Window).
         NSWindow.allowsAutomaticWindowTabbing = false
         // An unwatched script run keeps every window out of sight.
         QuietWindows.start()
         preferences.refresh()
         setup.refresh()
+        session.libraryTitle = { [library] path in
+            library.games.first { $0.path == path || $0.otherPaths.contains(path) }?.displayTitle
+        }
         session.refresh()
         // The welcome flow is decided where the library's state is applied (refresh is
         // throttled, so a check made here could see the state before).
         library.setupStatus = { [setup] in setup.status }
+        // A Spotlight result that came before the scan found its game starts once it has.
+        library.refreshed = { [weak self] in if let self { Spotlight.drainPending(self) } }
         library.refresh()
 
         libraryWindow = LibraryWindowController(shell: self)
@@ -86,9 +105,11 @@ final class Shell: NSObject {
         if let run = AppBridge.previousRun(), run.crashed {
             // Not over a game booted from the command line: it waits for the Library.
             pendingCrashReport = run.report
+            pendingAbnormalRunOffer = true // (LowMemory.swift: after the crash notice)
             showPendingCrashNotice()
         }
         pad.start()
+        Spotlight.changed(self)
         UIScript.startIfRequested(shell: self)
     }
 
@@ -181,6 +202,7 @@ final class Shell: NSObject {
         session.refresh()
         if view == nil {
             showPendingCrashNotice()
+            showPendingLowMemoryOffer()
         }
     }
 
@@ -198,13 +220,23 @@ final class Shell: NSObject {
             // controller follows there (the game reads nothing while it is held), with back
             // leading to the game again.
             guard !state.busy, !bootPending, let key = NSApp.keyWindow else { return nil }
+            if key === controllerSheets.window { return .controllers }
             if settingsWindow?.isKey ?? false { return .settings }
+            if settingsPanelHasKeyboard(key) { return .sheet }
             return key === libraryWindow?.window && key.attachedSheet == nil ? .pausedGame : nil
         }
         guard !session.state.active, !state.busy, !bootPending, library.launching == nil,
-              library.welcomeStep == nil,
               let key = NSApp.keyWindow, let libraryWindow = libraryWindow?.window else { return nil }
+        if key === controllerSheets.window { return .controllers }
+        if let moveInSheet, key === moveInSheet { return .moveIn }
         if settingsWindow?.isKey ?? false { return .settings }
+        if settingsPanelHasKeyboard(key) { return .sheet }
+        if let step = library.welcomeStep {
+            // The welcome flow in the Library window (its file panels are the pointer's); its
+            // Move-in step has rows of its own.
+            guard key === libraryWindow && libraryWindow.attachedSheet == nil else { return nil }
+            return step == .moveIn && moveIn.found ? .moveIn : .welcome
+        }
         if key === libraryWindow {
             guard libraryWindow.attachedSheet == nil else { return nil }
             // "Add your keys" or "Add the firmware" stands in the Library's place.
@@ -213,8 +245,16 @@ final class Shell: NSObject {
         // A sheet on the Library has the keyboard.
         guard key.sheetParent === libraryWindow else { return nil }
         if key === gameSettingsSheet { return .gameSettings }
+        if key === historySheet { return .history }
         if key === whoPlaysSheet { return .whoPlays }
         return key === failureSheet ? .failure : .sheet
+    }
+
+    /// A panel or a question on Settings (a file panel a pad button opened, as a sheet or modal)
+    /// has the keyboard: B leaves it.
+    private func settingsPanelHasKeyboard(_ key: NSWindow) -> Bool {
+        guard let settings = settingsNSWindow, settings.isVisible else { return false }
+        return key.sheetParent === settings || (NSApp.modalWindow === key && key is NSSavePanel)
     }
 
     /// Menu or B in Settings: the window closes and the Library has the controller again.
@@ -231,7 +271,11 @@ final class Shell: NSObject {
     /// B while a sheet on the Library has the keyboard: the way out Escape would take, when the
     /// sheet has one.
     func padCancelsSheet() {
-        guard let sheet = libraryWindow?.window.attachedSheet else { return }
+        // The panel that has the keyboard (a sheet on either window, or a modal file panel).
+        let key = NSApp.keyWindow
+        let candidates = [key?.sheetParent != nil || NSApp.modalWindow === key ? key : nil,
+                          libraryWindow?.window.attachedSheet, settingsNSWindow?.attachedSheet]
+        guard let sheet = candidates.compactMap({ $0 }).first else { return }
         if let alert, alert.window === sheet {
             // Our own notices and questions: the second button leaves things as they are (OK,
             // Later, Cancel).
@@ -289,6 +333,7 @@ final class Shell: NSObject {
             gameSettingsModel?.refresh()
         }
         settingsWindow?.refresh()
+        Spotlight.changed(self)
     }
 
     func settingsChanged() {
@@ -301,6 +346,7 @@ final class Shell: NSObject {
             presetModel.refresh()
         }
         game.settingsChanged()
+        Spotlight.changed(self)
     }
 
     func modalChanged(_ active: Bool) {
@@ -350,6 +396,29 @@ final class Shell: NSObject {
     }
 
     var canStartGame: Bool { !state.busy && !bootPending && !session.state.active }
+
+    // MARK: Move-in sheet (Settings > Overview)
+
+    private(set) var moveInSheet: NSWindow?
+
+    /// The Move-in card as a sheet on the window the user works in. A copy or undo closes it: the
+    /// task sheet takes its place.
+    func showMoveIn() {
+        // Not over a running task's sheet (this one would wait behind it).
+        guard moveInSheet == nil, !tasks.running, let window = workWindow, window.attachedSheet == nil else { return }
+        moveIn.scan()
+        let sheet = SheetHost.window(MoveInSheet(shell: self, model: moveIn, close: { [weak self] in
+            self?.endMoveIn()
+        }))
+        moveInSheet = sheet
+        window.beginSheet(sheet)
+        Log.write("sheet: move-in")
+    }
+
+    func endMoveIn() {
+        SheetHost.end(moveInSheet)
+        moveInSheet = nil
+    }
 
     /// The open "Who is playing?" sheet.
     private var whoPlaysSheet: NSWindow?
@@ -668,6 +737,33 @@ final class Shell: NSObject {
         gameSettingsModel = nil
     }
 
+    // MARK: a game's save history (sheet on the Library)
+
+    private(set) var historySheet: NSWindow?
+    private(set) var historyModel: HistoryModel?
+
+    /// Save History: the game's kept saves, restore and undo.
+    func showHistory(_ game: LibraryGame) {
+        endHistory()
+        showLibrary()
+        let model = HistoryModel(game: game)
+        let sheet = SheetHost.window(HistorySheet(shell: self, model: model))
+        historyModel = model
+        historySheet = sheet
+        libraryWindow.window.beginSheet(sheet)
+        Log.write("sheet: save history for \(game.displayTitle)")
+    }
+
+    func endHistory() {
+        // A restore the user did not undo: said once more in the Library.
+        if let restored = historyModel?.restored, let title = historyModel?.game.displayTitle {
+            message(level: 0, text: "Restored the save of \(title) from \(restored).")
+        }
+        SheetHost.end(historySheet)
+        historySheet = nil
+        historyModel = nil
+    }
+
     /// UI scripts: what the Settings window's close button does.
     func closeSettings() {
         settingsWindow?.close()
@@ -748,6 +844,10 @@ final class Shell: NSObject {
     private var alertInformational = false
     /// Crash notice waiting until no game runs.
     private var pendingCrashReport: String?
+    /// LowMemory.swift: sheets that wait until no game runs.
+    var pendingGraphicsFault = false
+    var pendingFaultOutOfMemory = false
+    var pendingAbnormalRunOffer = false
     /// The open load-failure sheet.
     private(set) var failureSheet: NSWindow?
 
@@ -767,7 +867,7 @@ final class Shell: NSObject {
         self.alert = nil
     }
 
-    private func present(_ alert: NSAlert, on window: NSWindow?, informational: Bool = false,
+    func present(_ alert: NSAlert, on window: NSWindow?, informational: Bool = false,
                          _ done: @escaping @MainActor (NSApplication.ModalResponse, Bool) -> Void) {
         self.alert = alert
         alertInformational = informational
@@ -784,6 +884,8 @@ final class Shell: NSObject {
                         shell.alert = nil
                     }
                     done(response, suppressed)
+                    // (LowMemory.swift: an offer that waited for this sheet.)
+                    shell.showPendingLowMemoryOffer()
                 }
             }
         } else {
@@ -792,12 +894,13 @@ final class Shell: NSObject {
             let suppressed = alert.suppressionButton?.state == .on
             self.alert = nil
             done(response, suppressed)
+            showPendingLowMemoryOffer() // (as after a sheet)
         }
         Log.write("sheet: \(alert.messageText) (window \(alert.window.windowNumber))")
     }
 
     /// eg_shell_confirm: "Stop <game>? Unsaved progress will be lost." and its siblings.
-    func confirm(_ action: ConfirmAction, exitLocked: Bool) {
+    func confirm(_ action: ConfirmAction, exitLocked: Bool, byPad: Bool = false) {
         dismissAlertOnHiddenParent()
         if let alert, alertInformational {
             // A notice gives way to a question about the running game.
@@ -837,12 +940,16 @@ final class Shell: NSObject {
         if exitLocked {
             info += " The game asked not to be closed right now."
         }
-        // Stop chosen in the game bar by controller: the bar asks in its own card, which the
-        // controller answers (a system alert is not the controller's to answer).
-        if action == .stop && game.takePadStopRequest() {
-            game.askByPad(PadQuestion(title: message, info: info, verb: verb)) { yes in
+        // Stop chosen in the game bar by controller, or a controller hotkey's stop, restart or
+        // quit: the bar asks in its own card, which the controller answers (a system alert is
+        // not the controller's to answer). A bar brought up only for the question goes with it.
+        let barWasUp = game.state.padItem != nil || game.state.pausePad != nil
+        if (action == .stop && game.takePadStopRequest())
+            || (byPad && action != .relaunch && game.padTakesForQuestion()) {
+            game.askByPad(PadQuestion(title: message, info: info, verb: verb)) { [weak self] yes in
                 guard yes else {
                     Log.write("confirm \(action): cancelled")
+                    if !barWasUp { self?.game.endPad() }
                     return
                 }
                 Log.write("confirm \(action): confirmed")
@@ -954,7 +1061,7 @@ final class Shell: NSObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "MacGlantine quit unexpectedly"
-        alert.informativeText = "The last session ended without quitting normally. Export Diagnostics saves the crash report, the log, the effective settings and build info in one file you can share. Saves, keys and games are not included; the log and the crash report contain file paths and your login name."
+        alert.informativeText = "The last session ended without quitting normally. Export Diagnostics saves the crash report, the log, the effective settings and build info in one file you can share. Saves, keys and games are not included; file paths are, with your login name replaced by \"user\"."
         alert.addButton(withTitle: "Export Diagnostics…")
         alert.addButton(withTitle: "OK")
         Log.write("crash notice (report: \(report.isEmpty ? "none" : report))")

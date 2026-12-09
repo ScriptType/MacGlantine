@@ -10,9 +10,12 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -189,6 +192,25 @@ MemoryAllocator::MemoryAllocator(const Device &device_)
             buffer_image_granularity{
                     device_.GetPhysical().GetProperties().limits.bufferImageGranularity} {
 
+    // Tiles of a sparse array that show the same game memory share their host memory
+    // (TextureCache::MakeTileKey), where the driver offers sparseResidencyAliased.
+    // EDEN_NX2_SPARSE_ALIAS=0 turns it off.
+    const char* const alias_switch = std::getenv("EDEN_NX2_SPARSE_ALIAS");
+    const bool alias_wanted = alias_switch == nullptr || alias_switch[0] != '0';
+    sparse_aliasing = alias_wanted && device.IsSparseAliasedImageSupported();
+    if (sparse_aliasing) {
+        LOG_INFO(Render_Vulkan, "Sparse tile aliasing: on");
+    } else if (!alias_wanted) {
+        LOG_INFO(Render_Vulkan, "Sparse tile aliasing: off (EDEN_NX2_SPARSE_ALIAS=0)");
+    } else {
+        // (KosmicKrisp offers the feature only when its start-up probe of shared tiles
+        // passes; it names the step that failed on stderr, "sparseResidencyAliased off".)
+        LOG_WARNING(Render_Vulkan,
+                    "Sparse tile aliasing: off, the driver does not offer sparseResidencyAliased "
+                    "(sparse images {}). Each tile of a sparse array keeps memory of its own.",
+                    device.IsSparseResidencyImageSupported(VK_IMAGE_TYPE_2D) ? "used"
+                                                                             : "not used");
+    }
     const VkPhysicalDeviceSparseProperties sparse =
         device.GetPhysical().GetProperties().sparseProperties;
     LOG_INFO(Render_Vulkan,
@@ -216,7 +238,11 @@ MemoryAllocator::MemoryAllocator(const Device &device_)
     }
 }
 
-MemoryAllocator::~MemoryAllocator() = default;
+MemoryAllocator::~MemoryAllocator() {
+    if (sparse_slab_pool != VK_NULL_HANDLE) {
+        vmaDestroyPool(allocator, sparse_slab_pool);
+    }
+}
 
 vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicated) const
 {
@@ -333,7 +359,8 @@ bool MemoryAllocator::SupportsUnbackedImage(const VkImageCreateInfo &ci) const {
         return false;
     }
     const VkImageCreateFlags flags =
-        ci.flags | VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+        ci.flags | VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+        (sparse_aliasing ? VkImageCreateFlags{VK_IMAGE_CREATE_SPARSE_ALIASED_BIT} : 0);
     // The view format list MakeImage chains (the formats a mutable image is viewed as).
     const auto* format_list = static_cast<const VkImageFormatListCreateInfo*>(ci.pNext);
     const bool has_list = format_list != nullptr &&
@@ -449,6 +476,9 @@ vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci) cons
     }
     VkImageCreateInfo sparse_ci = ci;
     sparse_ci.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    if (sparse_aliasing) {
+        sparse_ci.flags |= VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+    }
     VkImage sparse{};
     if (device.GetDispatchLoader().vkCreateImage(*device.GetLogical(), &sparse_ci, nullptr,
                                                  &sparse) != VK_SUCCESS) {
@@ -471,6 +501,51 @@ VmaAllocation MemoryAllocator::AllocateSparseMemory(const VkMemoryRequirements &
         .pUserData = nullptr,
         .priority = 0.f,
     };
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    if (vmaAllocateMemory(allocator, &requirements, &alloc_ci, &allocation, &info) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    memory = info.deviceMemory;
+    offset = info.offset;
+    return allocation;
+}
+
+VmaAllocation MemoryAllocator::AllocateSparseSlab(const VkMemoryRequirements &requirements,
+                                                  VkDeviceMemory &memory,
+                                                  VkDeviceSize &offset) const {
+    const VmaAllocationCreateInfo type_ci{
+        .flags = 0,
+        .usage = VMA_MEMORY_USAGE_UNKNOWN,
+        .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        .preferredFlags = 0,
+        .memoryTypeBits = requirements.memoryTypeBits,
+        .pool = VK_NULL_HANDLE,
+        .pUserData = nullptr,
+        .priority = 0.f,
+    };
+    if (sparse_slab_pool == VK_NULL_HANDLE && !sparse_slab_pool_failed) {
+        u32 type_index = 0;
+        VmaPoolCreateInfo pool_ci{};
+        pool_ci.blockSize = requirements.size;
+        if (vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &type_ci,
+                                   &type_index) == VK_SUCCESS) {
+            pool_ci.memoryTypeIndex = type_index;
+            if (vmaCreatePool(allocator, &pool_ci, &sparse_slab_pool) == VK_SUCCESS) {
+                sparse_slab_size = requirements.size;
+            }
+        }
+        if (sparse_slab_pool == VK_NULL_HANDLE) {
+            sparse_slab_pool_failed = true;
+            LOG_WARNING(Render_Vulkan, "No pool for sparse tile slabs: they share the general "
+                                       "blocks");
+        }
+    }
+    if (sparse_slab_pool == VK_NULL_HANDLE || requirements.size != sparse_slab_size) {
+        return AllocateSparseMemory(requirements, memory, offset);
+    }
+    VmaAllocationCreateInfo alloc_ci{};
+    alloc_ci.pool = sparse_slab_pool;
     VmaAllocation allocation{};
     VmaAllocationInfo info{};
     if (vmaAllocateMemory(allocator, &requirements, &alloc_ci, &allocation, &info) != VK_SUCCESS) {
@@ -663,6 +738,44 @@ MemoryCommit MemoryAllocator::Commit(const vk::Buffer &buffer, MemoryUsage usage
     vk::Check(res);
     vk::Check(vmaBindBufferMemory2(allocator, a, 0, raw, nullptr));
     return MemoryCommit(allocator, a, info);
+}
+
+void ReadHeapBudgets(const Device& device, u64& usage, u64& budget, u64& blocks, u64& allocated,
+                     u64& heap_size) {
+    const VmaAllocator allocator = device.GetAllocator();
+    const VkPhysicalDeviceMemoryProperties* properties{};
+    vmaGetMemoryProperties(allocator, &properties);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+    vmaGetHeapBudgets(allocator, budgets.data());
+    usage = budget = blocks = allocated = heap_size = 0;
+    for (u32 heap = 0; heap < properties->memoryHeapCount; ++heap) {
+        heap_size += properties->memoryHeaps[heap].size;
+        usage += budgets[heap].usage;
+        budget += budgets[heap].budget;
+        blocks += budgets[heap].statistics.blockBytes;
+        allocated += budgets[heap].statistics.allocationBytes;
+    }
+}
+
+std::string ReadVmaTypes(const Device& device) {
+    const VmaAllocator allocator = device.GetAllocator();
+    const VkPhysicalDeviceMemoryProperties* properties{};
+    vmaGetMemoryProperties(allocator, &properties);
+    VmaTotalStatistics stats{};
+    vmaCalculateStatistics(allocator, &stats);
+    std::string out = "[";
+    for (u32 type = 0; type < properties->memoryTypeCount; ++type) {
+        const VmaStatistics& s = stats.memoryType[type].statistics;
+        if (s.blockCount == 0) {
+            continue;
+        }
+        out += fmt::format("{}[{},{},{},{},{},{},{}]", out.size() > 1 ? "," : "", type,
+                           properties->memoryTypes[type].heapIndex,
+                           static_cast<u32>(properties->memoryTypes[type].propertyFlags),
+                           s.blockBytes >> 20, s.allocationBytes >> 20, s.blockCount,
+                           s.allocationCount);
+    }
+    return out + "]";
 }
 
 void LogMemoryStatistics(const Device& device) {

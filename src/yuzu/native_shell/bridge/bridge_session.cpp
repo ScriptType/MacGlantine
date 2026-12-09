@@ -45,6 +45,23 @@ EgSessionState eg_session_state(void) {
     state.game_window = GetHost().game_window_shown;
     state.first_boot = info.phase != NativeShell::SessionInfo::Phase::Idle && GetHost().first_boot;
     state.orphaned = info.orphaned;
+    switch (info.pause_reason) {
+    case NativeShell::PauseReason::User:
+        state.pause_reason = EG_PAUSE_USER;
+        break;
+    case NativeShell::PauseReason::Background:
+        state.pause_reason = EG_PAUSE_BACKGROUND;
+        break;
+    case NativeShell::PauseReason::Sleep:
+        state.pause_reason = EG_PAUSE_SLEEP;
+        break;
+    case NativeShell::PauseReason::Controller:
+        state.pause_reason = EG_PAUSE_CONTROLLER;
+        break;
+    case NativeShell::PauseReason::Away:
+        state.pause_reason = EG_PAUSE_AWAY;
+        break;
+    }
     return state;
 }
 
@@ -91,6 +108,10 @@ void eg_session_screenshot(void) {
     Queue([] { GetHost().Screenshot(); });
 }
 
+void eg_session_capture_cover(void) {
+    Queue([] { GetHost().CaptureCover(); });
+}
+
 void eg_session_skip_precache(void) {
     if (GetHost().GameRunning()) {
         LOG_INFO(Frontend, "native shell: the first-start shader step is skipped");
@@ -108,6 +129,24 @@ void eg_session_confirmed(int32_t action) {
 
 void eg_session_force_stop(void) {
     Queue([] { GetHost().ForceStop(); });
+}
+
+bool eg_session_auto_pause(int32_t reason) {
+    NativeShell::PauseReason why;
+    switch (reason) {
+    case EG_PAUSE_SLEEP:
+        why = NativeShell::PauseReason::Sleep;
+        break;
+    case EG_PAUSE_AWAY:
+        why = NativeShell::PauseReason::Away;
+        break;
+    case EG_PAUSE_CONTROLLER:
+        why = NativeShell::PauseReason::Controller;
+        break;
+    default:
+        return false;
+    }
+    return GetHost().AutoPause(why);
 }
 
 bool eg_session_take_pads(bool taken) {

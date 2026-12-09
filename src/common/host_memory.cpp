@@ -58,6 +58,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/div_ceil.h"
+#include "common/nx2_mem_census.h"
 #include "common/free_region_manager.h"
 #include "common/host_memory.h"
 #include "common/logging.h"
@@ -814,6 +815,11 @@ void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission 
 #endif
 }
 
+void HostMemory::RegisterMemCensus() const noexcept {
+    Common::MemCensus::SetGuestBacking(backing_base, backing_size);
+    Common::MemCensus::SetGranules(granules.get(), num_granules, GranuleShift, GranuleDirty);
+}
+
 void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 fill_value) {
     if (length == 0) {
         return;
@@ -821,6 +827,7 @@ void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 f
     MarkUsed(physical_offset, length);
     if (fill_value != 0) {
         std::memset(backing_base + physical_offset, fill_value, length);
+        Common::MemCensus::Add(Common::MemCensus::Gauge::ClearBytes, length);
         MarkDirty(physical_offset, length);
         return;
     }
@@ -835,6 +842,8 @@ void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 f
         const size_t clear_end = (std::min)(granule_end, end);
         if ((granules[index].load(std::memory_order_acquire) & GranuleDirty) != 0) {
             std::memset(backing_base + offset, 0, clear_end - offset);
+            Common::MemCensus::Add(Common::MemCensus::Gauge::ClearGranules, 1);
+            Common::MemCensus::Add(Common::MemCensus::Gauge::ClearBytes, clear_end - offset);
             if (offset == granule_begin && clear_end == granule_end) {
                 granules[index].fetch_and(static_cast<u8>(~GranuleDirty), std::memory_order_release);
             }

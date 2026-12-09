@@ -6,7 +6,11 @@
 
 #pragma once
 
+#include <functional>
+#include <unordered_map>
 #include <deque>
+#include <algorithm>
+#include <array>
 #include <span>
 
 #include "video_core/texture_cache/texture_cache_base.h"
@@ -57,6 +61,10 @@ public:
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
+    /// StagingBufferPool::Reserve and Budget (the staging budget), for the texture cache.
+    bool ReserveStaging(size_t size, bool may_flush);
+    [[nodiscard]] u64 StagingBudget() const noexcept;
+
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
     void TickFrame();
@@ -78,6 +86,12 @@ public:
     /// VMA's statistics and the sparse binds since the last call (every 600 frames).
     void LogMemoryStatistics();
 
+    /// Driver usage, budget, VMA block and allocation bytes over all heaps (memory census).
+    void ReadMemCensusHeaps(u64& usage, u64& budget, u64& blocks, u64& allocated,
+                            u64& heap_size) const;
+    /// VMA per memory type (memory census detail lines).
+    [[nodiscard]] std::string ReadMemCensusVmaTypes() const;
+
     /// What Image::BindLayers did: per 600 frames (binds, fence waits) and per run (cap hits).
     struct SparseBindStats {
         u64 bind_calls{};      ///< vkQueueBindSparse calls
@@ -87,6 +101,29 @@ public:
         u64 cap_layers{};      ///< Per run: layers those left without memory
     };
     SparseBindStats sparse_bind_stats;
+
+    /// Memory profile, array and texture trim: an image at `gpu_addr` keeps all its mip levels
+    /// from now on, because it does not stand alone there or is used for more than sampling
+    /// (TextureCache::ReplaceTrimmedOverlaps, KeepJoinedUntrimmed, SamplingOnly). False when an
+    /// image of this shape there would not be trimmed anyway.
+    bool KeepUntrimmed(const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr) noexcept;
+    [[nodiscard]] bool IsKeptUntrimmed(GPUVAddr gpu_addr) const noexcept;
+    /// Memory census: why a large sampled texture keeps all its levels, as the Low profile's
+    /// rules see it (whatever the profile is): 0 none (it would be trimmed), 1 its shape (not a
+    /// 2D colour texture with mip levels), 2 a format the host decodes, 3 a resolution scale is
+    /// on, 4 it lies in a sparse region, 5 its address is kept whole (another use or image was
+    /// made over it), 6 under 4096 texels on the longer side.
+    [[nodiscard]] u8 TrimSkipReason(const VideoCommon::ImageInfo& info,
+                                    GPUVAddr gpu_addr) const noexcept;
+    std::vector<GPUVAddr> untrimmed_arrays; ///< Their guest addresses (few: one per array)
+
+    /// Sparse tile memory taken out of use by an unbind recorded in `tick`: freed once that
+    /// tick's work is done (TickFrame).
+    void RetireSparseMemory(u64 tick, VmaAllocation allocation);
+    [[gnu::noinline]] void FreeRetiredSparseMemory();
+    [[gnu::noinline]] void TestFault();
+    std::vector<std::pair<u64, VmaAllocation>> retired_sparse_memory;
+    ~TextureCacheRuntime();
 
     /// True when ASTC is re-compressed to BC3 and opaque images may use BC1 instead.
     bool UseOpaqueAstcFormat() const;
@@ -437,22 +474,110 @@ public:
     /// layers that have memory afterwards (a cap per image can leave some out).
     std::vector<u32> BindLayers(std::span<const u32> layers);
 
-    /// Device memory BindLayers has bound to the image's layers (an unbacked image has no other).
+    /// Device memory BindLayers and BindTiles have bound to the image (an unbacked image has no
+    /// other).
     u64 SparseBoundBytes() const noexcept {
         return sparse_layers.bound_bytes;
     }
 
-    /// True when BindLayers has given `layer` memory.
+    /// True when BindLayers has given `layer` memory; with memory by tile, when the layer has
+    /// any (its mip tail comes with its first tile).
     bool SparseLayerBound(u32 layer) const noexcept {
         return layer < sparse_layers.layer_memory.size() &&
                sparse_layers.layer_memory[layer] != VK_NULL_HANDLE;
     }
 
-    /// Layers BindLayers has given memory.
+    /// Layers BindLayers has given memory (with memory by tile: SparseTileLayers).
     u64 SparseBoundLayers() const noexcept {
         return sparse_layers.layer_bytes != 0 ? sparse_layers.bound_bytes / sparse_layers.layer_bytes
                                               : 0;
     }
+
+    /// SparseLayers images: memory is given by sparse tile, where the game maps memory
+    /// (EDEN_NX2_SPARSE_TILES, default on), not by whole layer.
+    bool UsesSparseTiles() const noexcept {
+        return sparse_layers.tiles != nullptr;
+    }
+
+    /// With memory by tile: true when every tile of `layer` has memory (BindLayers gave it),
+    /// and the layers that have any.
+    bool SparseLayerWhole(u32 layer) const noexcept;
+    u64 SparseTileLayers() const noexcept;
+
+    /// With memory by tile: the byte ranges written or remapped since the last upload, as
+    /// [begin, end) offsets from the image start, unsorted (TextureCache::NoteTileWrite).
+    std::vector<std::pair<u64, u64>>& TileDirtyRanges() noexcept;
+    /// What was due when the last refresh that held remaps ended (TextureCache's mark of the
+    /// dirty ranges and layers): nothing new is due while it still matches.
+    u64& SparseHeldDue() noexcept;
+
+    /// Gives the sparse tiles under `rects` (host levels) memory where they have none, and takes
+    /// the "unmapped" mark off those that have. The binds run in command order before the
+    /// uploads recorded next. False when device memory ran out (some tiles stay without).
+    bool BindTiles(std::span<const VideoCommon::ImageRect> rects);
+
+    /// Tiles share heap slots by backing (BindTilesAliased); the tile size in texels.
+    bool SparseAliased() const noexcept;
+    VideoCommon::Extent2D SparseTileSize() const noexcept {
+        return {sparse_layers.tile_width, sparse_layers.tile_height};
+    }
+    /// The backing key of a tile: what the game's memory behind it is (0: nothing shareable),
+    /// for tile (x, y) of a host level of a layer (TextureCache::TileBackingKey).
+    using TileKey = std::function<u64(u32 layer, u32 level, u32 x, u32 y)>;
+    /// BindTiles for an image whose tiles share memory: a tile takes the heap slot of its key,
+    /// which another tile may hold already (then nothing new is allocated, and the slot's
+    /// texels are those tiles' too), or a new one. A tile bound to another key's slot moves
+    /// (the game mapped other memory there). `new_tiles` gets the bytes of new slots.
+    /// With `left`: only onto slots that exist (no upload follows for these tiles); a tile
+    /// whose key has none, or that must wait (HoldTileRemaps), is put there instead.
+    bool BindTilesAliased(std::span<const VideoCommon::ImageRect> rects, const TileKey& key,
+                          u64* new_bytes = nullptr,
+                          std::vector<VideoCommon::ImageRect>* left = nullptr);
+    /// Before BindTilesAliased, once per refresh: the tiles under `rects` that are on a slot
+    /// of other memory than `key` says they show now and must stay there for the moment. A
+    /// tile's mapping is changed by a queue operation that takes effect before the command
+    /// buffer being recorded, and nothing orders it after earlier submissions still on the
+    /// GPU: draws and uploads recorded before must not meet the new mapping (an upload of the
+    /// old texels would land in the new slot, which other tiles show). So a tile moves only
+    /// in the image's first refresh of a tick, and only once the GPU has finished the tick in
+    /// which the change was first seen; until then it keeps its slot and texels, and the
+    /// caller neither uploads into it nor drops the range (one rectangle per tile returned).
+    std::vector<VideoCommon::ImageRect> HoldTileRemaps(
+        std::span<const VideoCommon::ImageRect> rects, const TileKey& key);
+    /// HoldTileRemaps held tiles in the tick being recorded: nothing about them can change
+    /// before the next one.
+    bool SparseRemapsHeld() const noexcept;
+    /// The key of the slot a tile is bound to (0: private or none), and whether it has one.
+    std::pair<u64, bool> SparseTileSlotKey(u32 layer, u32 level, u32 x, u32 y) const noexcept;
+    /// The host level from which a layer's levels are its mip tail (no tiles there).
+    u32 SparseTailLevel() const noexcept {
+        return sparse_layers.tiles != nullptr ? sparse_layers.tiles->tail_lod : 0;
+    }
+    /// For the verifier: up to `max` pairs {layer, other layer, tile x, tile y} of host level 0
+    /// tiles that are on one heap slot.
+    std::vector<std::array<u32, 4>> SparseSharedPairs(size_t max) const;
+    /// Tiles bound, and heap slots they take (fewer where tiles share); the bytes sharing saves.
+    std::pair<u64, u64> SparseTileCounts() const noexcept;
+    u64 SparseAliasSavedBytes() const noexcept;
+
+    /// Marks the bound tiles that lie wholly inside one of `rects` as unmapped: the game shows
+    /// nothing there any more. They keep their memory and texels until UnbindUnmappedTiles.
+    void MarkTilesUnmapped(std::span<const VideoCommon::ImageRect> rects);
+
+    /// Bytes of bound tiles marked unmapped.
+    u64 SparseUnmappedBytes() const noexcept;
+
+    /// Takes the memory from every tile marked unmapped (they read zero again); mip tails stay.
+    /// Not before the GPU has finished the tick of the last mark (see unmapped_tick): until
+    /// then nothing is unbound and the caller tries again later. Returns the bytes unbound.
+    u64 UnbindUnmappedTiles();
+    /// Gives back the heap slots of unbinds the GPU has finished (and a slab left empty).
+    /// Returns whether some still wait.
+    bool SettleTileSlots();
+
+    /// Of the tiles under `rects`, how many have no memory (the verifier's count: 0 expected
+    /// for mapped ranges).
+    u64 MissingTiles(std::span<const VideoCommon::ImageRect> rects) const;
 
     bool IsRescaled() const noexcept;
 
@@ -474,6 +599,115 @@ private:
 
     /// Memory bound to the layers of a SparseLayers image. Declared before the images, so it is
     /// released after them.
+    /// Memory by sparse tile (BindTiles), for the levels below the mip tail; each layer's tail
+    /// gets memory of its own with the layer's first tile (SparseLayerMemory::layer_memory).
+    /// On the heap, owned by SparseLayerMemory through a plain pointer: the image's constructor
+    /// and destructor are profiled and keep their control flow. Heap tiles come from slabs of SlabTiles
+    /// contiguous ones, so a run of tiles in a row is one bind (Metal assigns a region's heap
+    /// tiles in X then Y order).
+    /// Order: a bind or unbind is a queue operation issued by a recorded command, so it runs
+    /// after every earlier submission was handed to the queue and before the command buffer
+    /// being recorded (KosmicKrisp: kk_queue_submit issues the mapping update before the commit
+    /// of what follows, and every encoder waits for the queue's mapping updates).
+    /// Inexact on purpose: a tile keeps its memory, and the texels last uploaded, while the
+    /// game has unmapped it (wholly, or the unmapped part of a tile that is partly mapped):
+    /// sampling there gives those texels, not zero. Sparse images exist only on drivers with
+    /// strict residency (Device::IsSparseResidencyImageSupported), so unbound tiles read zero.
+    struct SparseTileMemory {
+        static constexpr u32 SlabTiles = 256;
+        static constexpr u32 Unmapped = 0x8000'0000; ///< Slot flag: bound, the game unmapped it
+        /// With Unmapped: marked in a tick after the older batch's (see unmapped_tick).
+        static constexpr u32 UnmappedNew = 0x4000'0000;
+        static constexpr u32 SlotMask = ~(Unmapped | UnmappedNew);
+        struct Slab {
+            VmaAllocation allocation{};
+            VkDeviceMemory memory{};
+            VkDeviceSize offset{};
+            std::array<u64, SlabTiles / 64> used{};
+            u32 used_count{};
+        };
+        u32 tail_lod{};    ///< Host levels from it on are the mip tail
+        u32 layer_tiles{}; ///< Tiles of one layer's levels below the tail
+        std::array<u32, 16> level_x{};    ///< Tiles across a level
+        std::array<u32, 16> level_y{};
+        std::array<u32, 16> level_base{}; ///< A level's first tile in its layer
+        std::vector<u32> slot;        ///< Per tile: heap slot + 1 (| Unmapped), 0 without memory
+        std::vector<u32> layer_bound; ///< Per layer: tiles with memory (tail aside)
+        /// The slabs, freed with the image (moves hand them over).
+        struct Slabs {
+            Slabs() = default;
+            Slabs(const Slabs&) = delete;
+            Slabs& operator=(const Slabs&) = delete;
+            Slabs(Slabs&& other) noexcept {
+                *this = std::move(other);
+            }
+            Slabs& operator=(Slabs&& other) noexcept {
+                Release();
+                allocator = std::exchange(other.allocator, nullptr);
+                list = std::move(other.list);
+                other.list.clear();
+                return *this;
+            }
+            ~Slabs() {
+                Release();
+            }
+            void Release() noexcept {
+                if (allocator != nullptr) {
+                    for (const Slab& slab : list) {
+                        allocator->FreeSparseMemory(slab.allocation);
+                    }
+                }
+                list.clear();
+            }
+            const MemoryAllocator* allocator{};
+            std::vector<Slab> list;
+        };
+        /// Heap slot = slab index * SlabTiles + tile in the slab. An emptied slab has no
+        /// allocation (TextureCacheRuntime::RetireSparseMemory has it) until its index is reused.
+        Slabs slabs;
+        u64 unmapped_tiles{}; ///< Tiles with memory marked Unmapped
+        /// Heap slots an unbind recorded in `tick` gave up: taken again only once the GPU has
+        /// finished that tick (Image::SettleTileSlots).
+        struct Freed {
+            u64 tick;
+            u32 first;
+            u32 count;
+        };
+        std::vector<Freed> freed;
+        /// Sharing by backing (Image::BindTilesAliased): per heap slot the tiles bound to it
+        /// and its key (0: private), and the slot of each key. Without sharing every slot has
+        /// one tile and these stay empty.
+        bool aliased{};
+        std::vector<u32> slot_refs;
+        std::vector<u64> slot_key;
+        std::unordered_map<u64, u32> by_key;
+        /// HoldTileRemaps: per tile the tick in which its remap was first seen (0: none; made
+        /// at the first remap), the tick of the last call and whether that was the image's
+        /// first refresh in it, and the tick in which tiles were last held.
+        std::vector<u64> remap_tick;
+        u64 refresh_tick{};
+        u64 held_tick{};
+        u64 held_due{}; ///< Image::SparseHeldDue
+        u32 remap_stalls{}; ///< Ticks in a row (first refreshes) in which tiles were held
+        bool refresh_first{};
+        u64 bound_tiles{}; ///< Tiles with a slot
+        u64 used_slots{};  ///< Slots with a tile
+        /// The scheduler tick of the last mark: draws recorded up to it (before the game
+        /// unmapped the tiles) may still sample them, so they are unbound, and their heap slots
+        /// given to other tiles, only once the GPU has finished that tick. In two batches, so
+        /// that a game that unmaps something every frame cannot hold the unbind off for ever:
+        /// the older batch takes the marks of one tick (unmapped_tick) and is unbound when
+        /// that tick is done; marks of later ticks collect in the newer batch (UnmappedNew,
+        /// unmapped_new_tick the last of them), which becomes the older one then.
+        u64 unmapped_tick{};
+        u64 unmapped_new_tick{};
+        u64 unmapped_new{}; ///< Tiles of the newer batch (counted in unmapped_tiles too)
+        /// Byte ranges written or remapped since the last upload (Image::TileDirtyRanges).
+        std::vector<std::pair<u64, u64>> dirty;
+    };
+    /// Deletes it (null: nothing). Out of line and noexcept, see SparseTileMemory.
+    [[gnu::noinline]] static void FreeSparseTiles(SparseTileMemory* tiles) noexcept;
+
     struct SparseLayerMemory {
         SparseLayerMemory() = default;
         SparseLayerMemory(const SparseLayerMemory&) = delete;
@@ -494,6 +728,7 @@ private:
             layer_bytes = other.layer_bytes;
             layer_memory = std::move(other.layer_memory);
             other.layer_memory.clear();
+            tiles = std::exchange(other.tiles, nullptr);
             tail_memory = std::exchange(other.tail_memory, VK_NULL_HANDLE);
             bound_bytes = other.bound_bytes;
             return *this;
@@ -502,6 +737,7 @@ private:
             Release();
         }
         void Release() noexcept {
+            FreeSparseTiles(std::exchange(tiles, nullptr));
             if (allocator == nullptr) {
                 return;
             }
@@ -522,11 +758,32 @@ private:
         u32 tile_width{};  ///< Sparse block, in texels
         u32 tile_height{};
         VkDeviceSize layer_bytes{}; ///< One layer's levels before the mip tail, and its own tail
-        std::vector<VmaAllocation> layer_memory; ///< Per layer, null until bound
+        /// Per layer, null until bound. With memory by tile: the layer's mip tail.
+        std::vector<VmaAllocation> layer_memory;
+        SparseTileMemory* tiles{}; ///< Memory by tile, when the image uses it (owned)
         VmaAllocation tail_memory{};             ///< The mip tail all layers share, if one
         VkDeviceSize bound_bytes{};
     };
     SparseLayerMemory sparse_layers;
+
+
+    /// After InitSparseLayers: sets sparse_layers.tiles up when the image can get memory by tile.
+    void InitSparseTiles();
+    /// A run of up to `count` free heap slots as {first, count} (from a new slab when none is
+    /// free). No slots when device memory ran out.
+    std::pair<u32, u32> TakeTileSlots(u32 count);
+    void FreeTileSlots(u32 first, u32 count);
+    /// HoldTileRemaps' test for one tile (index into SparseTileMemory::slot) whose slot is of
+    /// other memory than it shows now: true while it must stay.
+    bool HoldRemap(size_t index);
+    /// A tile leaves its heap slot: the slot is freed (FreeTileSlots) unless other tiles share
+    /// it. Returns the slots freed (0 or 1).
+    u32 ReleaseTileSlot(u32 slot);
+    /// BindLayers with memory by tile: every tile of the layers.
+    std::vector<u32> BindLayerTiles(std::span<const u32> layers);
+    /// Records the binds (after what is recorded so far, before the next submit).
+    void RecordSparseBinds(std::vector<VkSparseImageMemoryBind> image_binds,
+                           std::vector<VkSparseMemoryBind> opaque_binds);
 
     /// Reads the image's sparse requirements; false when it can't be bound by layer.
     bool InitSparseLayers();

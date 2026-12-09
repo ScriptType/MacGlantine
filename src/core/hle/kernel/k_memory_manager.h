@@ -56,6 +56,7 @@ public:
     static constexpr size_t MaxManagerCount = 10;
 
     explicit KMemoryManager(Core::System& system);
+    ~KMemoryManager();
 
     void Initialize(KVirtualAddress management_region, size_t management_region_size);
 
@@ -259,6 +260,11 @@ private:
 
         size_t GetFreeSize() const {
             return m_heap.GetFreeSize();
+        }
+
+        template <typename F>
+        void ForEachFreeBlock(F&& f) const {
+            m_heap.ForEachFreeBlock(f);
         }
 
         void DumpFreeList() const {

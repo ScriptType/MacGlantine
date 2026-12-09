@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
 #include <thread>
 
 #include <ranges>
@@ -231,6 +232,36 @@ void MasterSemaphore::Refresh() {
     }
 }
 
+bool MasterSemaphore::ReleaseWaiters() noexcept {
+    u64 last = 0;
+    {
+        std::scoped_lock lock{release_mutex};
+        released = true;
+        last = submitted_tick;
+    }
+    // Cancel is not completion: older submissions may still run on a healthy GPU (the fault
+    // was an allocation that failed, say), and the tick-based reuse and frees all over the
+    // renderer trust a reached tick. So the real completion of the last submission comes
+    // first, bounded; nothing is submitted after it.
+    constexpr auto ReleaseBound = std::chrono::seconds{2};
+    constexpr u64 SliceNs = 50'000'000;
+    bool finished = false;
+    try {
+        if (semaphore) {
+            const auto deadline = std::chrono::steady_clock::now() + ReleaseBound;
+            do {
+                finished = last == 0 || semaphore.Wait(last, SliceNs);
+            } while (!finished && std::chrono::steady_clock::now() < deadline);
+        }
+    } catch (...) {
+        finished = false; // the device is lost
+    }
+    gpu_tick.store((std::numeric_limits<u64>::max)(), std::memory_order_seq_cst);
+    gpu_tick.notify_all();
+    WakeGpuWaiters();
+    return finished;
+}
+
 void MasterSemaphore::WakeGpuWaiters() {
     // seq_cst with WaitGpu's increment before its look at the generation: either it sees the
     // raised generation, or this sees it (no lost wake).
@@ -280,7 +311,10 @@ void MasterSemaphore::Wait(u64 tick) {
     VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
     namespace Tl = Common::FrameTimeline;
     Tl::Record(Tl::Ev::HostBlockBegin, static_cast<u64>(Tl::HostBlock::VkWait), tick);
-    while (!semaphore.Wait(tick)) {
+    // In slices, looking at the known tick in between: a host graphics fault raises it
+    // (ReleaseWaiters) for work that will never be signalled.
+    constexpr u64 WaitSliceNs = 50'000'000;
+    while (!semaphore.Wait(tick, WaitSliceNs) && !IsFree(tick)) {
     }
     Tl::Record(Tl::Ev::HostBlockEnd, static_cast<u64>(Tl::HostBlock::VkWait), tick);
 
@@ -330,6 +364,13 @@ bool MasterSemaphore::WaitGpuTick(u64 tick, std::chrono::steady_clock::time_poin
 VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
                                       VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                                       u64 host_tick) {
+    // (Against ReleaseWaiters: after a host graphics fault nothing more goes to the queue, so
+    // what it waits for is all there is. The command buffers stay unsubmitted.)
+    std::scoped_lock lock{release_mutex};
+    if (released) {
+        return VK_SUCCESS;
+    }
+    submitted_tick = host_tick;
     if (semaphore) {
         return SubmitQueueTimeline(cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore,
                                    host_tick);

@@ -2,13 +2,61 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The welcome flow of a fresh install (no keys, no games), inside the Library window like every
-// setup screen: keys, firmware, games, a controller, a picture preset, done. One task per
+// setup screen: move-in from another emulator (only when one was found), keys, firmware, games,
+// a controller, a picture preset, done. One task per
 // screen; every step can be skipped, the whole flow too, and nothing gates the library (.nup
 // files and loose dumps need no keys). Each task stays reachable later: Settings > Overview.
 
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// The controller step's check: a button pressed on a controller makes it player 1, and the step
+/// is ready once player 1's buttons answer a new press (the game would see them).
+@MainActor @Observable
+final class WelcomePadCheck {
+    /// The controller player 1 has now ("" none yet).
+    private(set) var player1 = ""
+    private(set) var answered = false
+    @ObservationIgnored private var timer: Timer?
+    /// The press that gave the controller to player 1 has to come up before one counts.
+    @ObservationIgnored private var awaitRelease = false
+
+    func start() {
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { _ in
+            MainActor.assumeIsolated { Shell.shared?.welcomePad.tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func tick() {
+        guard let shell = Shell.shared, shell.library.welcomeStep == .controller,
+              !shell.session.state.active, !shell.state.busy else { return stop() }
+        // (The same controller pressing again is the check, not a new claim.)
+        let claimed = InputBridge.claimPlayerOne()
+        if !claimed.isEmpty, claimed != player1 {
+            answered = false
+            shell.library.welcomePadReady = false
+            player1 = claimed
+            awaitRelease = true
+        }
+        guard !player1.isEmpty, !answered else { return }
+        let held = !InputBridge.heldChord().isEmpty
+        if awaitRelease {
+            awaitRelease = held
+        } else if held {
+            answered = true
+            shell.library.welcomePadReady = true
+        }
+    }
+}
 
 struct WelcomeFlow: View {
     let shell: Shell
@@ -22,12 +70,13 @@ struct WelcomeFlow: View {
     var body: some View {
         VStack(spacing: 0) {
             if step != .hello && step != .ready {
-                ProgressDots(step: step).padding(.top, 18)
+                ProgressDots(step: step, steps: middleSteps).padding(.top, 18)
             }
             Spacer(minLength: 12)
             Group {
                 switch step {
                 case .hello: hello
+                case .moveIn: moveIn
                 case .keys: keys
                 case .firmware: firmware
                 case .games: games
@@ -72,11 +121,18 @@ struct WelcomeFlow: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .lineSpacing(3)
-            Button { go(.keys) } label: { Label("Get Started", systemImage: "arrow.right") }
+            Button { next() } label: { Label("Get Started", systemImage: "arrow.right") }
                 .buttonStyle(ProminentButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .padding(.top, 10)
         }
+        // Whether the Move-in step shows (a few folder listings and small files).
+        .onAppear { if !shell.moveIn.scanned { shell.moveIn.scan() } }
+    }
+
+    private var moveIn: some View {
+        // Not Now / Continue are the footer's.
+        MoveInCard(shell: shell, model: shell.moveIn, secondary: "", dismiss: {}, welcome: true)
     }
 
     private var keys: some View {
@@ -134,9 +190,10 @@ struct WelcomeFlow: View {
 
     private var controller: some View {
         let watch = shell.controllers
+        let check = shell.welcomePad
         return StepPanel(symbol: "glyph.controller", title: "Connect a controller",
-                         text: "Pair a controller with your Mac (System Settings > Bluetooth) or plug it in. Player 1 starts on the keyboard, so this step is optional.",
-                         done: !watch.pads.isEmpty && !shell.session.state.active) {
+                         text: "Pair a controller with your Mac (System Settings > Bluetooth) or plug it in, then press a button on it to make it Player 1. Without one, Player 1 plays on the keyboard.",
+                         done: check.answered && !shell.session.state.active) {
             if shell.session.state.active {
                 // Nothing moves or polls beside a running game.
                 Label("Paused while a game runs: the game has the controllers.", systemImage: "pause.circle")
@@ -151,23 +208,36 @@ struct WelcomeFlow: View {
             } else {
                 VStack(spacing: 10) {
                     ForEach(watch.pads) { pad in ControllerLine(pad: pad) }
-                    Text(watch.sawInput ? "Your Mac receives its buttons." : "Press any button to try it.")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(watch.sawInput ? Theme.leaf : Color.secondary)
-                    // Seeing the controller is not yet playing with it: a player needs it as device.
-                    VStack(spacing: 8) {
-                        Text("To play with it, give it to Player 1 and check its buttons.")
-                            .font(.system(size: 12.5)).foregroundStyle(.secondary)
-                        Button("Customize Buttons…") { shell.showControllers() }
-                            .disabled(shell.state.busy)
+                    // Seeing the controller is not yet playing with it: player 1 has to answer.
+                    Group {
+                        if check.answered {
+                            Label("\(check.player1) is Player 1, and its buttons work.", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(Theme.leaf)
+                        } else if !check.player1.isEmpty {
+                            Text("\(check.player1) is Player 1. Press a button again to check it.")
+                                .foregroundStyle(Color.secondary)
+                        } else {
+                            Text("Press a button on the controller you want to use as Player 1.")
+                                .foregroundStyle(Color.secondary)
+                        }
                     }
-                    .padding(.top, 4)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .animation(Motion.quick, value: check.answered)
+                    Button("Customize Buttons…") { shell.showControllers() }
+                        .disabled(shell.state.busy)
+                        .padding(.top, 4)
                 }
             }
         }
         // Hints only: the watch decides from the windows' state (ControllerWatch.sync).
-        .onAppear { watch.sync() }
-        .onDisappear { watch.sync() }
+        .onAppear {
+            watch.sync()
+            check.start()
+        }
+        .onDisappear {
+            watch.sync()
+            check.stop()
+        }
     }
 
     private var picture: some View {
@@ -178,17 +248,30 @@ struct WelcomeFlow: View {
             Text("Pick a starting point for all games. You can change it at any time in Settings > Overview.")
                 .font(.system(size: 14)).foregroundStyle(.secondary).multilineTextAlignment(.center)
             HStack(alignment: .top, spacing: 12) {
-                ForEach(PicturePreset.all) { preset in
-                    PresetCard(preset: preset, selected: current?.id == preset.id) { settings.apply(preset) }
+                ForEach(Array(PicturePreset.all.enumerated()), id: \.element.id) { index, preset in
+                    PresetCard(preset: preset, selected: current?.id == preset.id) {
+                        shell.library.clickWelcomePreset(preset, in: settings)
+                    }
                         .disabled(!settings.available(preset))
+                        // Where the controller is (left and right move, A chooses).
+                        .overlay {
+                            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                                .stroke(Theme.accent.opacity(shell.library.welcomePresetFocus == index ? 0.9 : 0),
+                                        lineWidth: 2)
+                                .padding(-4)
+                        }
                 }
             }
             // As tall as their text, not as the window.
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 6)
+            LowMemoryNote(active: settings.lowMemoryActive)
         }
         .frame(maxWidth: 620)
-        .onAppear { settings.reload() }
+        .onAppear {
+            settings.reload()
+            settings.preselectLowMemory()
+        }
     }
 
     private var ready: some View {
@@ -207,8 +290,9 @@ struct WelcomeFlow: View {
                 SummaryLine(ok: status.firmware, text: status.firmware ? "Firmware installed" : "Firmware: later, in Settings > Firmware")
                 SummaryLine(ok: !model.games.isEmpty,
                             text: model.games.isEmpty ? "No games yet: drag them onto the library" : "\(model.games.count) \(model.games.count == 1 ? "game" : "games") in your library")
-                SummaryLine(ok: !pads.isEmpty,
-                            text: pads.first.map { "\($0.name) connected (give it to a player in Settings > Input)" } ?? "Keyboard for now")
+                SummaryLine(ok: shell.welcomePad.answered || !pads.isEmpty,
+                            text: shell.welcomePad.answered ? "\(shell.welcomePad.player1) is Player 1"
+                                : pads.first.map { "\($0.name) connected (press a button on it to make it Player 1)" } ?? "Keyboard for now")
             }
             .padding(16)
             .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Color.primary.opacity(0.05)))
@@ -252,9 +336,11 @@ struct WelcomeFlow: View {
                     Button("Continue") { next() }
                         .buttonStyle(ProminentButtonStyle(compact: true))
                         .keyboardShortcut(.defaultAction)
+                        .padRow(moveInRing)
                 } else {
                     Button("Not Now") { next() }
                         .buttonStyle(ProminentButtonStyle(compact: true))
+                        .padRow(moveInRing)
                 }
             }
             .font(.system(size: 12.5))
@@ -264,12 +350,18 @@ struct WelcomeFlow: View {
     /// The step's task is done (the button says Continue instead of Not Now).
     private var done: Bool {
         switch step {
+        case .moveIn: shell.moveIn.copied
         case .keys: status.keys
         case .firmware: status.firmware
         case .games: !model.games.isEmpty
-        case .controller: !shell.controllers.pads.isEmpty
+        case .controller: shell.welcomePad.answered
         default: true
         }
+    }
+
+    /// The Move-in step's controller ring is on the way on (its last row).
+    private var moveInRing: Bool {
+        step == .moveIn && shell.moveIn.padShown && shell.moveIn.padItem == .next
     }
 
     private func go(_ step: LibraryModel.WelcomeStep) {
@@ -277,12 +369,16 @@ struct WelcomeFlow: View {
         model.welcomeStep = step
     }
 
+    /// The steps between Hello and Ready this flow shows (LibraryModel.welcomeSkips decides, for
+    /// the pointer and the controller alike).
+    private var middleSteps: [LibraryModel.WelcomeStep] { model.welcomeMiddle(step) }
+
     private func next() {
-        go(LibraryModel.WelcomeStep(rawValue: step.rawValue + 1) ?? .ready)
+        go(model.welcomeAfter(step))
     }
 
     private func back() {
-        go(LibraryModel.WelcomeStep(rawValue: step.rawValue - 1) ?? .hello)
+        go(model.welcomeBefore(step))
     }
 
     // MARK: tasks
@@ -442,18 +538,21 @@ struct ControllerLine: View {
 
 private struct ProgressDots: View {
     let step: LibraryModel.WelcomeStep
+    /// The steps the flow shows between Hello and Ready.
+    let steps: [LibraryModel.WelcomeStep]
 
     var body: some View {
+        let current = (steps.firstIndex(of: step) ?? 0) + 1
         HStack(spacing: 6) {
-            ForEach(1..<6, id: \.self) { index in
+            ForEach(1...max(steps.count, 1), id: \.self) { index in
                 Capsule()
-                    .fill(index <= step.rawValue ? Theme.accent : Color.primary.opacity(0.15))
-                    .frame(width: index == step.rawValue ? 26 : 8, height: 6)
+                    .fill(index <= current ? Theme.accent : Color.primary.opacity(0.15))
+                    .frame(width: index == current ? 26 : 8, height: 6)
                     .animation(Motion.quick, value: step)
             }
         }
         .animation(Motion.quick, value: step)
         .accessibilityElement()
-        .accessibilityLabel("Step \(step.rawValue) of 5")
+        .accessibilityLabel("Step \(current) of \(steps.count)")
     }
 }

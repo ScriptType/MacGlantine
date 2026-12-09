@@ -58,4 +58,7 @@ void PumpEvents();
 /// Ends a controllers editing turn without keeping it (the session or the app goes away).
 void EndInputEditing();
 
+/// Rolls back a move-in a crash interrupted (bridge_movein.cpp); before the shell starts.
+void MoveInRecover();
+
 } // namespace NativeShell::Bridge

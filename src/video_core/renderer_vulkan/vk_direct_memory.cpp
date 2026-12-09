@@ -13,6 +13,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
+#include "common/nx2_mem_census.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -1346,6 +1347,8 @@ void DirectMemory::TickFrame() {
     Perf::Add(Perf::Counter::DirectWiredMib, live_bytes >> 20);
     Perf::Add(Perf::Counter::DirectPendingRanges, pend_stamps.size());
     Perf::Add(Perf::Counter::LeasedUnionKib, armed_bytes.load(std::memory_order_relaxed) >> 10);
+    Common::MemCensus::Set(Common::MemCensus::Gauge::DirectLiveBytes, live_bytes);
+    Common::MemCensus::Set(Common::MemCensus::Gauge::DirectStickyBytes, StickyBytes());
     {
         std::scoped_lock lock{queue_mutex};
         Perf::Add(Perf::Counter::ReleaseQueue, release_queue.size());

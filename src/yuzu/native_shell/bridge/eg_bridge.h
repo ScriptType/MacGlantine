@@ -92,6 +92,15 @@ typedef enum EgSessionPhase {
     EG_SESSION_STOPPING = 3, ///< Shutdown requested, not yet torn down
 } EgSessionPhase;
 
+/// Why the game is paused (EgSessionState.pause_reason).
+typedef enum EgPauseReason {
+    EG_PAUSE_USER = 0,       ///< The player
+    EG_PAUSE_BACKGROUND = 1, ///< The app went to the background (resumes when it comes back)
+    EG_PAUSE_SLEEP = 2,      ///< The Mac or its displays slept
+    EG_PAUSE_CONTROLLER = 3, ///< A controller holding a seat went away
+    EG_PAUSE_AWAY = 4,       ///< Screen lock, screen saver or a switch to another user
+} EgPauseReason;
+
 typedef struct EgSessionState {
     int32_t phase;        ///< EgSessionPhase
     uint64_t program_id;  ///< Running program (taken at boot / program change), 0 when idle
@@ -103,6 +112,7 @@ typedef struct EgSessionState {
     bool game_window;     ///< The game window is shown (eg_shell_game_window was called)
     bool first_boot;      ///< The running game had no shader cache when it was started
     bool orphaned;        ///< A stop had to terminate emulation: no game starts until a relaunch
+    int32_t pause_reason; ///< EgPauseReason while paused (EG_PAUSE_USER otherwise)
 } EgSessionState;
 
 /// eg_shell_confirm actions and reasons.
@@ -115,6 +125,7 @@ enum {
 enum {
     EG_CONFIRM_ASK = 1,         ///< "Confirm before stopping" says to ask
     EG_CONFIRM_EXIT_LOCKED = 2, ///< The game asked not to be closed now
+    EG_CONFIRM_BY_PAD = 4,      ///< Flag: a controller hotkey asked (the controller answers)
 };
 
 EgSessionState eg_session_state(void);
@@ -136,6 +147,9 @@ void eg_session_stop(void);
 /// under way.
 void eg_session_restart(void);
 void eg_session_screenshot(void);          ///< Queued; into the screenshots folder
+/// Queued: a 720p picture of the running game for its cover (game bar "Use as Cover"); it
+/// arrives through eg_shell_cover_captured.
+void eg_session_capture_cover(void);
 /// The first-start shader step (eg_shell_loading stage 3) ends after the builds in flight; the
 /// game then starts, and the next start of the game goes on with the rest. Not queued; nothing
 /// happens when no such step runs.
@@ -154,6 +168,13 @@ void eg_session_confirmed(int32_t action);
 /// if it has to be terminated the session is orphaned and eg_shell_relaunch_needed follows.
 /// Queued.
 void eg_session_force_stop(void);
+/// Pauses a running game (or keeps a background pause) for a reason only the player ends:
+/// EG_PAUSE_SLEEP / EG_PAUSE_AWAY when ui.pause_on_sleep is on (what the Mac's sleep, lock,
+/// screen saver and user switch notifications do; for UI scripts), EG_PAUSE_CONTROLLER when
+/// ui.pause_on_controller_loss is on (GameController.pauseForLostSeat). True when the game is now
+/// held for that reason (false: off, no running game, a stop under way, or paused already).
+/// Not queued: main thread, outside modal loops.
+bool eg_session_auto_pause(int32_t reason);
 
 // Quick toggles. They write the global value (Quick Settings apply to all games) and save
 // the config; a running game with its own value for the row keeps its value. All queued; ignored
@@ -192,12 +213,18 @@ void eg_session_rearm_pads(void);
 ///  "title_source": "embedded"|"package_name"|"file_name"|"folder_name", "user_title": name the
 ///  user gave it ("" if none), "publisher", "display_version" (as stored, may be ""),
 ///  "platform": "unknown"|"switch"|"switch2", "format": "NSP"|"NUP"|"Loose dump"|...,
-///  "size": bytes, "icon": key, "icon_path": original icon bytes (JPEG/PNG; "" if none),
+///  "size": bytes, "icon": key (changes with the picture), "icon_path": the picture to show
+///  (JPEG/PNG; "" = the generated cover): the user's cover, else the game's own icon, else the
+///  automatic cover, "icon_source": "user"|"game"|"auto"|"", "cover_auto_allowed": the game may
+///  still get its automatic cover (no custom cover yet, none removed),
 ///  "status": "ok"|"needs_keys"|"unreadable"|"missing", "status_reason": English,
 ///  "addons": [{"kind": "update"|"dlc"|"mod"|"cheats", "name", "version", "enabled",
 ///              "included"}], "play_time": seconds, "last_played": unix seconds (0: never),
 ///  "launch_count", "group": game folder it was found in ("" for added games),
-///  "favorite": bool, "removable": added individually (eg_library_remove applies)}
+///  "favorite": bool, "removable": added individually (eg_library_remove applies),
+///  "last_session": end of the newest kept session copy (unix seconds, 0: none),
+///  "last_session_played": its play time in seconds, "last_picture": the newest picture of
+///  where the player stopped (JPEG path|""; "Save history")}
 char* eg_library_games_json(void);
 /// A scan runs (one deferred while a game runs does not count).
 bool eg_library_scanning(void);
@@ -215,6 +242,11 @@ void eg_library_set_favorite(const char* program_id, bool favorite); ///< Queued
 /// The name shown for the game; "" goes back to the name from the game file. Queued; a failed
 /// save comes back as eg_shell_message (level 1) and the old name.
 void eg_library_set_user_title(const char* path, const char* program_id, const char* title);
+/// Covers by title ID (<data dir>/game_library/covers): `path` is a square image the shell made
+/// (Covers.swift), read before this returns; false when it cannot be read or the game has no
+/// title ID. automatic: the first-session cover (a user cover wins over it). An empty path
+/// removes the user cover (automatic=false) or the automatic one (automatic=true; none follows).
+bool eg_library_set_cover(const char* program_id, const char* path, bool automatic);
 /// Add-on on/off by its entry in "addons" (name, version). Not while a game runs. Queued.
 void eg_library_set_addon_enabled(const char* program_id, const char* name, const char* version,
                                   bool enabled);
@@ -391,9 +423,10 @@ void eg_input_end(bool keep);
 /// Gives back the mapping the turn began with; the turn goes on.
 void eg_input_revert(void);
 /// {"editing": bool,
-///  "devices": [{"index": int, "name": str, "kind": "any"|"keyboard"|"controller"}] (0 = any),
+///  "devices": [{"index": int, "token": str (the device's name for eg_input_use_device; "" for
+///    any), "name": str, "kind": "any"|"keyboard"|"controller"}] (0 = any),
 ///  "players": [{"index": 0-7, "name": "Player 1", "connected": bool, "type": str,
-///    "types": [{"value", "label"}], "device": index into devices (0: none or several),
+///    "types": [{"value", "label"}], "device": the token of its device ("": none or several),
 ///    "vibration": bool, "vibration_strength": percent,
 ///    "buttons": [{"id": int, "name": str, "group": str, "binding": str ("" = not set),
 ///                 "element": where the bound input sits on the player's controller ("south",
@@ -408,8 +441,17 @@ void eg_input_set_connected(int32_t player, bool connected);
 /// `value` as in "types".
 void eg_input_set_type(int32_t player, const char* value);
 /// Maps every input of the player to the device (its driver's default mapping; the keyboard's
-/// default keys). Index 0 ("any") is ignored.
-void eg_input_use_device(int32_t player, int32_t device_index);
+/// default keys). `token` as in "devices" (an index would race a device coming or going).
+void eg_input_use_device(int32_t player, const char* token);
+/// The controller whose lower face button went down `milliseconds_ago` (the press the shell saw,
+/// within 0.25 s) becomes the player's device, and the player is connected. False: no
+/// controller's lower face button was pressed then.
+bool eg_input_use_pressed(int32_t player, int32_t milliseconds_ago);
+/// The welcome flow's controller step: the controller whose button went down a moment ago
+/// becomes player 1's (saved; a player that had it takes player 1's controller instead). Its
+/// name, or "" when no controller button was pressed. Free with eg_free. Not during an editing
+/// turn.
+char* eg_input_claim_player_one(void);
 /// Targets: "button:<id>", "stick:<id>:<up|down|left|right|modifier>", "motion:<id>".
 void eg_input_clear(int32_t player, const char* target);
 /// `name`: "deadzone", "range" or "modifier_scale".
@@ -433,6 +475,8 @@ void eg_input_capture_cancel(void);
 /// The buttons held right now on player 1's controller, as a controller hotkey is stored
 /// ("Home+Plus"; "" = none).
 char* eg_input_held_chord(void);
+/// While a chord is recorded (true) no controller hotkey fires. Not queued.
+void eg_input_hotkeys_suspend(bool suspended);
 
 // ---- Users ------------------------------------------------------------------------------------
 // The console's user profiles (bridge_users.cpp). Changed only while the app is idle; every
@@ -451,6 +495,31 @@ char* eg_users_set_image(const char* uuid, const char* image_path);
 char* eg_users_remove(const char* uuid);
 void eg_users_select(int32_t index);
 
+// ---- Save history ------------------------------------------------------------------------------
+// Kept copies of a game's save (bridge_history.cpp, frontend_common/save_history.h): one at each
+// clean stop when the game saved (ui.save_history), and one at a game start when the save
+// differs from every kept copy (a crash ended the last session). A restore swaps the save
+// folders atomically and keeps the save it replaces as a "before_restore" copy (the undo).
+// Program ids as in "Library". The functions that return a string return "" on success, else
+// the reason (English); free with eg_free. Not queued; restore and undo only while idle.
+// eg_shell_library_changed fires after a change.
+
+/// {"sessions": [{"id", "kind": "session"|"before_restore"|"before_move_in", "started",
+///  "ended": unix seconds, "played_seconds", "user_name", "picture": path|"", "bytes",
+///  "unclean": taken at a game start, "restorable": its user is still on this Mac}] newest
+///  first, "undo": id of the newest before_restore copy|"", "bytes": all copies, "pending": an
+///  interrupted restore of this game could not be undone (the game does not start; see
+///  eg_history_keep_as_is)}
+char* eg_history_json(const char* program_id);
+char* eg_history_restore(const char* program_id, const char* id);
+/// Restores the newest before_restore copy (which keeps its own: undo again = redo).
+char* eg_history_undo(const char* program_id);
+/// Deletes every kept copy of the game; its save is not touched.
+char* eg_history_clear(const char* program_id);
+/// After "pending": the save stays as it is on disk; the restore's journal and staged folders
+/// are moved aside (never deleted) and games start again.
+char* eg_history_keep_as_is(void);
+
 // ---- Applets ----------------------------------------------------------------------------------
 // Answers to what a game's applets asked the shell to show (eg_shell_applet). Not queued.
 
@@ -467,6 +536,40 @@ enum {
 void eg_applet_keyboard_inline(int32_t reply, const char* text, int32_t cursor);
 /// The error display was read.
 void eg_applet_error_finished(void);
+
+// ---- Move-in ----------------------------------------------------------------------------------
+// Other emulators' data on this Mac (bridge_movein.cpp, frontend_common/move_in). Their folders
+// are only read. Sources are looked for under EDEN_NX2_MOVEIN_ROOT (tests) or the home folder.
+
+/// Every source with something to bring over, JSON array of
+/// {"source": "ryujinx"|"yuzu"|"citron"|"sudachi"|"suyu"|"eden", "name", "root",
+///  "running": bool (its app is open: ask to quit it first), "keys": bool, "firmware": bool,
+///  "firmware_files": n, "firmware_version": str ("" unknown), "users": [{"id", "name"}],
+///  "last_user": id the source used last ("" unknown),
+///  "saves": [{"program_id", "title", "source_user": id ("" for a device save),
+///             "source_user_name", "device": bool, "bytes", "conflict": bool (this Mac's current
+///             user has a save of the game already)}],
+///  "play_time": [{"program_id", "title", "seconds", "last_played": unix (0 unknown)}],
+///  "game_folders": [path]}
+char* eg_movein_scan_json(void);
+/// Copies from one source: `choice_json` {"source": id, "user": source user id ("" = the one it
+/// used last), "keys", "firmware", "saves", "play_time", "game_folders": bool (default true)}.
+/// Only what is new here: keys and firmware only when none are installed; play time is added
+/// once per source; a save that exists here is replaced atomically (the save that was here is
+/// kept for Undo, and in the save history once that exists). Queued, idle only. Progress and the outcome arrive as eg_shell_task events (kind
+/// "movein"; cancel stops after the current item, what was copied stays and can be undone).
+void eg_movein_run(const char* choice_json);
+/// Undoes the newest move-in that is not undone yet (queued, idle only; eg_shell_task "movein").
+/// A save played since the move-in stays (with the earlier one kept); undo can run again after
+/// a failure or a crash.
+void eg_movein_undo(void);
+/// The move-in Undo takes (the newest not undone yet; else the newest): {"id", "source", "name", "root", "state": "running"|"done"|"cancelled"|
+/// "interrupted"|"undoing"|"undone", "started", "ended", "undoable": bool (eg_movein_undo has
+/// something to undo), "notes": [str], "actions": [{"kind": "keys"|"firmware"|"save"|"play_time"|
+/// "last_played"|"game_folder", "state": "intent"|"done"|"failed"|"undone"|"rolled_back"|"kept",
+/// ...}]};
+/// "{}" when there was none.
+char* eg_movein_state_json(void);
 
 #ifdef __cplusplus
 } // extern "C"

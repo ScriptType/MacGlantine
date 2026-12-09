@@ -60,8 +60,8 @@ struct InputPlayer: Decodable, Identifiable, Hashable {
     var connected: Bool
     var type: String
     var types: [InputOption]
-    /// Entry of `InputState.devices` the mapping uses (0: none or several).
-    var device: Int
+    /// Token of the `InputState.devices` entry the mapping uses ("": none or several).
+    var device: String
     var vibration: Bool
     var vibrationStrength: Int
     var buttons: [InputButton]
@@ -72,6 +72,8 @@ struct InputPlayer: Decodable, Identifiable, Hashable {
 
 struct InputDevice: Decodable, Identifiable, Hashable {
     var index: Int
+    /// The device's name for useDevice ("" for "any").
+    var token: String
     var name: String
     /// "any", "keyboard" or "controller".
     var kind: String
@@ -91,7 +93,11 @@ enum InputBridge {
     static func state() -> InputState { Bridge.decode(InputState.self, eg_input_state_json()) ?? InputState() }
     static func setConnected(_ player: Int, _ on: Bool) { eg_input_set_connected(Int32(player), on) }
     static func setType(_ player: Int, _ value: String) { eg_input_set_type(Int32(player), value) }
-    static func useDevice(_ player: Int, _ device: Int) { eg_input_use_device(Int32(player), Int32(device)) }
+    static func useDevice(_ player: Int, _ token: String) { eg_input_use_device(Int32(player), token) }
+    /// The controller whose lower face button went down `secondsAgo` becomes the player's.
+    static func usePressed(_ player: Int, secondsAgo: Double) -> Bool {
+        eg_input_use_pressed(Int32(player), Int32((secondsAgo * 1000).rounded()))
+    }
     static func clear(_ player: Int, _ target: String) { eg_input_clear(Int32(player), target) }
     static func setStickValue(_ player: Int, _ stick: Int, _ name: String, _ percent: Int) {
         eg_input_set_stick_value(Int32(player), Int32(stick), name, Int32(percent))
@@ -111,6 +117,9 @@ enum InputBridge {
     static func captureCancel() { eg_input_capture_cancel() }
     /// The controller buttons held right now, as a hotkey chord ("Home+Plus").
     static func heldChord() -> String { Bridge.take(eg_input_held_chord()) }
+    static func suspendHotkeys(_ suspended: Bool) { eg_input_hotkeys_suspend(suspended) }
+    /// The controller pressed a moment ago becomes player 1's: its name ("" none was pressed).
+    static func claimPlayerOne() -> String { Bridge.take(eg_input_claim_player_one()) }
 }
 
 // MARK: - Model
@@ -126,10 +135,40 @@ final class ControllersModel {
     /// The turn could not begin (the game bar or an applet has the controllers).
     private(set) var refused = false
 
+    /// A controller steers the sheet: its hint line is shown.
+    var padShown = false
+
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var monitor: Any?
 
     var current: InputPlayer? { state.players.first { $0.index == player } }
+
+    /// Up and down on a controller: the player before or after.
+    func padMove(_ delta: Int) {
+        padShown = true
+        guard let index = state.players.firstIndex(where: { $0.index == player }),
+              state.players.indices.contains(index + delta) else { return }
+        stopCapture(cancel: true)
+        player = state.players[index + delta].index
+    }
+
+    /// A on a controller: that controller becomes the shown player's (the driver has the press a
+    /// moment after the shell does).
+    func padUsePressed() {
+        padShown = true
+        let target = player
+        // The press now, as the shell saw it: the driver finds the controller that made it (by
+        // its time, not by which pad pressed last).
+        let pressed = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            MainActor.assumeIsolated {
+                guard let model = Shell.shared?.controllerSheets.model, model === self, !model.refused else { return }
+                model.edit {
+                    _ = InputBridge.usePressed(target, secondsAgo: ProcessInfo.processInfo.systemUptime - pressed)
+                }
+            }
+        }
+    }
 
     func begin() {
         refused = !InputBridge.begin()
@@ -271,6 +310,10 @@ struct ControllersSheet: View {
                     Text("Press a key or a controller button. Esc cancels.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .transition(.opacity)
+                } else if model.padShown, let current = model.current {
+                    PadHint(title: "", keys: [(.accept, "Use this controller for \(current.name)"),
+                                              (.rows, "Player"), (.back, "Done")])
+                        .transition(.opacity)
                 }
                 Button("Done") { done() }
                     .buttonStyle(ProminentButtonStyle(compact: true))
@@ -329,8 +372,8 @@ private struct PlayerList: View {
 
     private func summary(_ player: InputPlayer) -> String {
         guard player.connected else { return "Off" }
-        let device = model.state.devices.first { $0.index == player.device }
-        return player.device == 0 ? "Mixed devices" : (device?.name ?? "On")
+        let device = model.state.devices.first { !player.device.isEmpty && $0.token == player.device }
+        return player.device.isEmpty ? "Mixed devices" : (device?.name ?? "On")
     }
 }
 
@@ -339,7 +382,7 @@ private struct PlayerPage: View {
     let player: InputPlayer
 
     var body: some View {
-        let device = model.state.devices.first { $0.index == player.device }
+        let device = model.state.devices.first { !player.device.isEmpty && $0.token == player.device }
         SettingsPage {
             SettingsSection(player.name) {
                 row("Connected", detail: player.index == 0
@@ -357,10 +400,10 @@ private struct PlayerPage: View {
                     }
                 }
                 row("Input device", detail: "Choosing a device maps all of its buttons at once.") {
-                    ValueMenu(options: model.state.devices.map { (String($0.index), $0.index == 0 ? "Mixed or none" : $0.name) },
-                              selection: String(player.device), name: "Input device") { value in
-                        if let index = Int(value), index > 0 {
-                            model.edit { InputBridge.useDevice(player.index, index) }
+                    ValueMenu(options: model.state.devices.map { ($0.token, $0.index == 0 ? "Mixed or none" : $0.name) },
+                              selection: player.device, name: "Input device") { token in
+                        if !token.isEmpty {
+                            model.edit { InputBridge.useDevice(player.index, token) }
                         }
                     }
                 }
@@ -616,6 +659,8 @@ final class ControllerSheets {
     private(set) var model: ControllersModel?
 
     var isOpen: Bool { sheet != nil }
+    /// The sheet's window (the controller steers it while it has the keyboard).
+    var window: NSWindow? { sheet }
 
     func show(shell: Shell) {
         guard sheet == nil else { return }

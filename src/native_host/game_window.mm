@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -851,38 +852,32 @@ bool GameWindow::ExpectedFrame(bool docked, double* frame) {
     return true;
 }
 
-void GameWindow::CaptureScreenshot(const std::string& path) {
-    auto& renderer = impl->system.Renderer();
+namespace {
+
+/// Asks the renderer for its next frame at `layout` and writes it to `path` (PNG, or JPEG at
+/// quality 0.85) through a temporary file next to it. `done` runs on the main thread with
+/// whether the file is in place (also at once when no request could be made), unless the
+/// window is gone by then.
+void RequestCapture(Core::System& system, std::weak_ptr<bool> token,
+                    const std::string& path, const Layout::FramebufferLayout& layout, bool jpeg,
+                    std::function<void(bool)> done) {
+    auto& renderer = system.Renderer();
     if (renderer.IsScreenshotPending()) {
         LOG_WARNING(Render,
                     "A screenshot is already requested or in progress, ignoring the request");
+        done(false);
         return;
     }
-
-    const Layout::FramebufferLayout layout{[]() {
-        u32 height = ShellSettings::values.screenshot_height.GetValue();
-        if (height == 0) {
-            height = Settings::IsDockedMode() ? Layout::ScreenDocked::Height
-                                              : Layout::ScreenUndocked::Height;
-            height *= Settings::values.resolution_info.up_factor;
-        }
-        const u32 width =
-            ShellSettings::CalculateWidth(height, Settings::values.aspect_ratio.GetValue());
-        return Layout::DefaultFrameLayout(width, height);
-    }()};
-
     const u32 width = layout.width;
     const u32 height = layout.height;
     // One buffer per request, owned by its callback: the renderer's thread fills and encodes it
     // whatever happens to the window or to a later request meanwhile.
     const auto pixels_buffer =
         std::make_shared<std::vector<u8>>(static_cast<std::size_t>(width) * height * 4);
-    Impl* const self = impl.get();
-    const std::weak_ptr<bool> token{impl->alive};
     // Called on the renderer's thread with the pixels in place (BGRX, 8 bits each).
     renderer.RequestScreenshot(
         pixels_buffer->data(),
-        [self, token, pixels_buffer, path, width, height](bool invert_y) {
+        [token, pixels_buffer, path, width, height, jpeg, done](bool invert_y) {
             const std::size_t stride = static_cast<std::size_t>(width) * 4;
             if (invert_y) {
                 std::vector<u8> row(stride);
@@ -895,6 +890,7 @@ void GameWindow::CaptureScreenshot(const std::string& path) {
                     std::memcpy(lower, row.data(), stride);
                 }
             }
+            const std::string temporary = path + ".tmp";
             bool saved = false;
             @autoreleasepool {
                 CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -905,14 +901,19 @@ void GameWindow::CaptureScreenshot(const std::string& path) {
                     static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipFirst) |
                         static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little),
                     provider, nullptr, false, kCGRenderingIntentDefault);
-                NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+                NSURL* url =
+                    [NSURL fileURLWithPath:[NSString stringWithUTF8String:temporary.c_str()]];
+                CFStringRef type = (__bridge CFStringRef)(jpeg ? UTTypeJPEG : UTTypePNG).identifier;
                 CGImageDestinationRef destination =
-                    url != nil ? CGImageDestinationCreateWithURL(
-                                     (__bridge CFURLRef)url,
-                                     (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr)
+                    url != nil ? CGImageDestinationCreateWithURL((__bridge CFURLRef)url, type, 1,
+                                                                 nullptr)
                                : nullptr;
                 if (destination != nullptr && image != nullptr) {
-                    CGImageDestinationAddImage(destination, image, nullptr);
+                    NSDictionary* options =
+                        jpeg ? @{(__bridge NSString*)kCGImageDestinationLossyCompressionQuality : @0.85}
+                             : nil;
+                    CGImageDestinationAddImage(destination, image,
+                                               (__bridge CFDictionaryRef)options);
                     saved = CGImageDestinationFinalize(destination);
                 }
                 if (destination != nullptr) {
@@ -922,19 +923,53 @@ void GameWindow::CaptureScreenshot(const std::string& path) {
                 CGDataProviderRelease(provider);
                 CGColorSpaceRelease(space);
             }
+            saved = saved && std::rename(temporary.c_str(), path.c_str()) == 0;
             if (!saved) {
-                LOG_ERROR(Frontend, "Failed to save screenshot to \"{}\"", path);
-                return;
+                std::remove(temporary.c_str());
+                LOG_ERROR(Frontend, "Failed to save the frame to \"{}\"", path);
             }
-            LOG_INFO(Frontend, "Screenshot saved to \"{}\"", path);
             dispatch_async(dispatch_get_main_queue(), ^{
               const auto here = token.lock();
-              if (here && *here && self->events.screenshot_saved) {
-                  self->events.screenshot_saved(path);
+              if (here && *here) {
+                  done(saved);
               }
             });
         },
         layout);
+}
+
+} // namespace
+
+void GameWindow::CaptureScreenshot(const std::string& path) {
+    const Layout::FramebufferLayout layout{[]() {
+        u32 height = ShellSettings::values.screenshot_height.GetValue();
+        if (height == 0) {
+            height = Settings::IsDockedMode() ? Layout::ScreenDocked::Height
+                                              : Layout::ScreenUndocked::Height;
+            height *= Settings::values.resolution_info.up_factor;
+        }
+        const u32 width =
+            ShellSettings::CalculateWidth(height, Settings::values.aspect_ratio.GetValue());
+        return Layout::DefaultFrameLayout(width, height);
+    }()};
+    Impl* const self = impl.get();
+    RequestCapture(impl->system, impl->alive, path, layout, false, [self, path](bool saved) {
+        if (!saved) {
+            return;
+        }
+        LOG_INFO(Frontend, "Screenshot saved to \"{}\"", path);
+        if (self->events.screenshot_saved) {
+            self->events.screenshot_saved(path);
+        }
+    });
+}
+
+void GameWindow::CapturePicture(const std::string& path, u32 height,
+                                std::function<void(bool)> done) {
+    const u32 width =
+        ShellSettings::CalculateWidth(height, Settings::values.aspect_ratio.GetValue());
+    RequestCapture(impl->system, impl->alive, path,
+                   Layout::DefaultFrameLayout(width, height), true, std::move(done));
 }
 
 void GameWindow::UpdatePointer() {

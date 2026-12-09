@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "common/assert.h"
+#include "common/nx2_host_fault.h"
 #include "common/nx2_direct_hook.h"
 #include "common/nx2_frame_timeline.h"
 #include "common/scope_exit.h"
@@ -215,7 +216,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
     Nx2Perf::acq_forward_commands_queued = [this] {
         return state.queue.WriteIndex().load(std::memory_order_acquire) != state.queue.ReadIndex();
     };
-    thread = std::jthread([&](std::stop_token stop_token) {
+    // (The loop stays a lambda of its own, as it was profiled; the thread's entry below adds
+    // only the fault handling around it.)
+    const auto run = [&](std::stop_token stop_token) {
         Common::SetCurrentThreadName("GPU");
         Common::SpinRecursiveMutex::t_wait_class = 2; // EDEN_NX2_GPU_CENSUS: the front's lock waits
         // Records GPU work unless the split back thread does (GpuSplit::BackLoop changes it).
@@ -470,6 +473,26 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
             split.Drain();
         }
         Nx2Perf::acq_forward_commands_queued = nullptr; // it reads this thread's queue
+    };
+    thread = std::jthread([this, run](std::stop_token stop_token) {
+        try {
+            run(stop_token);
+        } catch (const std::exception& error) {
+            // A host graphics fault (device lost, out of memory) ends the session, not the
+            // process. Nothing runs commands any more: until the frontend stops the session,
+            // their fences are signalled so that nobody waits for this thread for ever.
+            if (!Common::HostFault::ReportText(error.what())) {
+                throw;
+            }
+            CommandDataContainer next;
+            while (!stop_token.stop_requested()) {
+                state.queue.PopWait(next, stop_token);
+                if (stop_token.stop_requested()) {
+                    break;
+                }
+                SignalCommand(state, next.fence, next.block);
+            }
+        }
     });
 }
 

@@ -20,12 +20,18 @@ final class HotkeyCapture {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var monitor: Any?
     @ObservationIgnored private var started = Date()
+    /// Buttons held when the recording began (the controller's A that started it) are not part of
+    /// the chord: it starts once all are up.
+    @ObservationIgnored private var awaitRelease = false
 
     func begin(_ hotkey: String) {
         cancel()
         name = hotkey
         chord = ""
         started = Date()
+        awaitRelease = true
+        // The buttons pressed for the recording must not also act.
+        InputBridge.suspendHotkeys(true)
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53 else { return event }
             MainActor.assumeIsolated { self?.cancel() }
@@ -40,6 +46,16 @@ final class HotkeyCapture {
 
     private func poll() {
         let held = InputBridge.heldChord()
+        if awaitRelease {
+            awaitRelease = !held.isEmpty
+            if !awaitRelease {
+                // The time to hold the chord starts now.
+                started = Date()
+            } else if Date().timeIntervalSince(started) > 8 {
+                cancel()
+            }
+            return
+        }
         if !held.isEmpty {
             // More buttons than before: the chord grows. Fewer: they are being let go.
             if held.split(separator: "+").count >= chord.split(separator: "+").count {
@@ -77,6 +93,9 @@ final class HotkeyCapture {
     }
 
     private func stop() {
+        if name != nil {
+            InputBridge.suspendHotkeys(false)
+        }
         timer?.invalidate()
         timer = nil
         if let monitor {
@@ -120,10 +139,19 @@ struct ControllerHotkeysSection: View {
             .sorted { Self.title($0.name).localizedStandardCompare(Self.title($1.name)) == .orderedAscending }
         let set = all.filter { !$0.controller.isEmpty || capture.name == $0.name }
         let unset = all.filter { $0.controller.isEmpty && capture.name != $0.name }
-        ForEach(set) { hotkey in
+        let chorded = model.hotkeys.filter {
+            $0.group == "Main Window" && !$0.controller.isEmpty && (Self.names[$0.name] != nil || $0.name == "Game Bar")
+        }
+        ForEach(Array(set.enumerated()), id: \.element.id) { index, hotkey in
             let waiting = capture.name == hotkey.name
             HStack(spacing: 12) {
-                Text(Self.title(hotkey.name)).font(.system(size: 13))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Self.title(hotkey.name)).font(.system(size: 13))
+                    if !waiting, let clash = Self.clash(hotkey, among: chorded) {
+                        Label(clash, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(.orange)
+                    }
+                }
                 Spacer(minLength: 12)
                 if waiting {
                     Text(capture.chord.isEmpty ? "Hold the buttons, then let go…" : Self.pretty(capture.chord))
@@ -143,6 +171,10 @@ struct ControllerHotkeysSection: View {
                         .accessibilityLabel("Remove the buttons for \(Self.title(hotkey.name))")
                 }
             }
+            .padAction(model, "hotkey.\(hotkey.name)", order: 100 + index,
+                       title: "Change the buttons for \(Self.title(hotkey.name))", enabled: capture.name == nil) {
+                capture.begin(hotkey.name)
+            }
         }
         HStack(spacing: 12) {
             Text(capture.last != nil ? "Changed \u{201C}\(Self.title(capture.last?.name ?? ""))\u{201D}."
@@ -151,6 +183,10 @@ struct ControllerHotkeysSection: View {
             Spacer(minLength: 12)
             if capture.last != nil {
                 Button("Undo") {
+                    capture.undo()
+                    model.reload()
+                }
+                .padAction(model, "hotkey.undo", order: 900, title: "Undo the last change") {
                     capture.undo()
                     model.reload()
                 }
@@ -168,6 +204,20 @@ struct ControllerHotkeysSection: View {
     }
 
     static func title(_ name: String) -> String { names[name] ?? name }
+
+    /// Another hotkey with the same buttons, or buttons that contain these or are contained in
+    /// them: holding the larger chord fires both.
+    static func clash(_ hotkey: ControllerHotkey, among all: [ControllerHotkey]) -> String? {
+        let mine = Set(hotkey.controller.split(separator: "+"))
+        guard !mine.isEmpty else { return nil }
+        for other in all where other.name != hotkey.name {
+            let theirs = Set(other.controller.split(separator: "+"))
+            let name = "\u{201C}\(title(other.name))\u{201D}"
+            if theirs == mine { return "Same buttons as \(name)" }
+            if theirs.isSubset(of: mine) || mine.isSubset(of: theirs) { return "Overlaps \(name): both can fire" }
+        }
+        return nil
+    }
 
     static func pretty(_ chord: String) -> String {
         chord.split(separator: "+").map { part in

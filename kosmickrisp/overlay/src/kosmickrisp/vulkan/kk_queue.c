@@ -524,6 +524,13 @@ kk_queue_submit_bind_sparse_memory(struct kk_device *device,
    for (uint32_t i = 0; i < submission->image_bind_count; ++i)
       kk_sparse_image_bind_memory(queue, submission->image_binds + i);
 
+   /* Unmaps of tier-1 textures take effect only with the flush below. Without
+    * its texture (it could not be made with the queue) they would be
+    * acknowledged and not happen: the bind fails instead. */
+   VkResult result = VK_SUCCESS;
+   if (queue->sparse_unmapped_texture && !queue->sparse_flush_texture)
+      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
    /* Make the unmaps take effect (see kk_queue::sparse_flush_texture) */
    if (queue->sparse_unmapped_texture && queue->sparse_flush_texture) {
       struct mtl_update_sparse_texture_mapping_operation op = {
@@ -552,7 +559,7 @@ kk_queue_submit_bind_sparse_memory(struct kk_device *device,
    queue->sparse_unmapped_texture = false;
    queue->sparse_unmapped_buffer = false;
 
-   return VK_SUCCESS;
+   return result;
 }
 
 static VkResult

@@ -98,6 +98,9 @@ public:
         return address >= virtual_base && address < virtual_base + virtual_size;
     }
 
+    /// Hands the backing and its granule states to the memory census (common/nx2_mem_census.h).
+    void RegisterMemCensus() const noexcept;
+
 private:
     size_t backing_size{};
     size_t virtual_size{};

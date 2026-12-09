@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <vector>
 
 #include "common/logging.h"
 #include "common/assert.h"
@@ -256,6 +257,42 @@ void InputEngine::ResetAnalogState() {
         for (const auto& axis : controller.second.axes) {
             SetAxis(controller.first, axis.first, 0.0f);
         }
+    }
+}
+
+void InputEngine::ResetPadState(const PadIdentifier& identifier) {
+    std::vector<int> buttons;
+    std::vector<int> hats;
+    std::vector<int> axes;
+    {
+        // Written directly: the setters keep the cache while a mapping is polled, and a pad that
+        // is gone must not stay held for it either.
+        std::scoped_lock lock{mutex};
+        const auto controller_iter = controller_list.find(identifier);
+        if (controller_iter == controller_list.end()) {
+            return;
+        }
+        for (auto& [button, value] : controller_iter->second.buttons) {
+            value = false;
+            buttons.push_back(button);
+        }
+        for (auto& [hat, value] : controller_iter->second.hat_buttons) {
+            value = 0;
+            hats.push_back(hat);
+        }
+        for (auto& [axis, value] : controller_iter->second.axes) {
+            value = 0.0f;
+            axes.push_back(axis);
+        }
+    }
+    for (const int button : buttons) {
+        TriggerOnButtonChange(identifier, button, false);
+    }
+    for (const int hat : hats) {
+        TriggerOnHatButtonChange(identifier, hat, 0);
+    }
+    for (const int axis : axes) {
+        TriggerOnAxisChange(identifier, axis, 0.0f);
     }
 }
 

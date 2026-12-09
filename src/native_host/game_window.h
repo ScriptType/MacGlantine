@@ -66,6 +66,11 @@ public:
 
     /// Asks the renderer for the next frame and writes it to `path` (PNG).
     void CaptureScreenshot(const std::string& path);
+    /// Asks the renderer for the next frame and writes it to `path` as a JPEG `height` pixels
+    /// high (width from the aspect ratio), not announced as a screenshot. `done` runs on the
+    /// main thread with whether the file is in place (at once when no request could be made;
+    /// never when the window is gone first). A paused game presents no frame: no answer.
+    void CapturePicture(const std::string& path, u32 height, std::function<void(bool)> done);
     /// The pointer settings (hide when idle, mouse as stick) or the session's state changed.
     void UpdatePointer();
     /// A point of the picture (in pixels) on the console's touch screen.

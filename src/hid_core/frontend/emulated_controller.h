@@ -634,6 +634,9 @@ private:
     ControllerMotionDevices virtual_motion_devices;
 
     mutable std::mutex callback_mutex;
+    /// Guards output_devices: ReloadInput (main thread) replaces them while the guest's HID calls
+    /// (vibration, polling mode, NFC, LEDs) use them.
+    mutable std::recursive_mutex output_mutex;
     ::Common::unordered_map<int, ControllerUpdateCallback> callback_list;
     int last_callback_key = 0;
 

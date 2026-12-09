@@ -247,6 +247,7 @@ INDIRECT_CONSUMERS = {
 # sources are not scanned.
 INDIRECT_CONSUMERS.update({
     'keep_library_open': 'src/yuzu/native_shell/Sources/Game/GameController.swift',
+    'spotlight': 'src/yuzu/native_shell/Sources/App/Spotlight.swift',
     'select_user_on_boot': 'src/yuzu/native_shell/Sources/App/Shell.swift',
     'fullscreen': 'src/yuzu/native_shell/Sources/Settings/Preferences.swift',
     'show_developer_features': 'src/yuzu/native_shell/Sources/App/MainMenu.swift',
@@ -261,6 +262,11 @@ INDIRECT_CONSUMERS.update({
     'hud_notices_position': 'src/yuzu/native_shell/Sources/Game/HUD.swift',
     'hud_size': 'src/yuzu/native_shell/Sources/Game/HUD.swift',
 })
+# Rows added ahead of their reader (registry ids): the comfort features
+# (plans/comfort-features-plan-2026-12-08.md) land every row in one commit so the lanes do not
+# conflict on the generated .inc. The check accepts them without a reader; it names an entry that
+# has one, so the entries can be removed once all lanes have merged.
+PENDING_READERS = {}
 # Where a Setting is only declared, written to or from the ini, or shown in a dialog: not a reader.
 NOT_CONSUMERS = ('src/common/settings.h', 'src/frontend_common/shell_settings.h',
                  'src/frontend_common/shell_config.cpp', 'src/frontend_common/config.cpp', 'src/tests/')
@@ -1007,6 +1013,7 @@ def cmd_check(args):
     consumers = setting_consumers()
     strings = string_settings()
     skipped = 0
+    pending = []
     for r in rows:
         if r['status'] != 'active':
             continue
@@ -1014,17 +1021,26 @@ def cmd_check(args):
             gui = [p for p in src.get(r['name'], [])
                    if not p.startswith(('src/yuzu_cmd/', 'src/shader_corpus/'))]
             if gui:
+                if r['id'] in PENDING_READERS:
+                    print(f'note: {r["id"]} has its reader now: remove it from PENDING_READERS')
                 continue
             if mesa is None and r['reader'].startswith('mesa:'):
                 skipped += 1
                 continue
-            if mesa is None or not mesa.get(r['name']):
+            if r['id'] in PENDING_READERS:
+                pending.append(r['id'])
+            elif mesa is None or not mesa.get(r['name']):
                 errors.append(f'{JSONL.name}:{r["_line"]}: {r["name"]} has no reader')
         elif (r['kind'], r['name']) not in settings:
             errors.append(f'{JSONL.name}:{r["_line"]}: {r["id"]}: no Setting<> with ini key '
                           f'{r["name"]}')
         elif not consumers.get(settings[(r['kind'], r['name'])]):
-            errors.append(f'{JSONL.name}:{r["_line"]}: {r["id"]}: nothing reads the setting')
+            if r['id'] in PENDING_READERS:
+                pending.append(r['id'])
+            else:
+                errors.append(f'{JSONL.name}:{r["_line"]}: {r["id"]}: nothing reads the setting')
+        elif r['id'] in PENDING_READERS:
+            print(f'note: {r["id"]} has its reader now: remove it from PENDING_READERS')
         elif (r['kind'] == 'setting' and settings[(r['kind'], r['name'])] in strings
               and r['apply'] == 'immediately'):
             errors.append(f'{JSONL.name}:{r["_line"]}: {r["id"]}: string settings apply at the '
@@ -1032,6 +1048,9 @@ def cmd_check(args):
     # 3. the compiled table matches the jsonl
     if not INC.exists() or INC.read_text() != generate(rows):
         errors.append(f'{INC.relative_to(ROOT)} is stale: run tools/nx2/switch_registry.py gen')
+    if pending:
+        print(f'note: {len(pending)} rows wait for their reader: ' +
+              ', '.join(f'{id_} ({PENDING_READERS[id_]})' for id_ in pending))
     if skipped:
         print(f'note: {skipped} driver rows not checked ' +
               (f'({mesa_dir} not found)' if mesa_dir else '(no KosmicKrisp tree: --mesa or KK_MESA_DIR)'))

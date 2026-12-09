@@ -22,11 +22,13 @@ add_library(frontend_common STATIC
     library_service.h library_service.cpp
     play_time_manager.cpp
     play_time_manager.h
+    save_history.h save_history.cpp save_history_paths.cpp
     settings_generator.h settings_generator.cpp
     setting_labels.h setting_labels.cpp
     shell_config.h shell_config.cpp
     shell_settings.h shell_settings.cpp
-    mod_manager.h mod_manager.cpp)
+    mod_manager.h mod_manager.cpp
+    move_in.h move_in.cpp move_in_copy.cpp)
 
 if (ENABLE_UPDATE_CHECKER)
     target_link_libraries(frontend_common PRIVATE httplib::httplib)

@@ -47,12 +47,22 @@ bool WriteStringToFile(const std::filesystem::path& path, const std::string& dat
     if (!Common::FS::CreateParentDirs(path)) {
         return false;
     }
-    std::ofstream file{path, std::ios::out | std::ios::binary | std::ios::trunc};
-    if (!file) {
-        return false;
+    // Written beside it and renamed over it: a crash leaves the old file or the new one, never a
+    // cut one (it holds every title's last launch).
+    auto temp = path;
+    temp += ".tmp";
+    {
+        // Flushed to the disk (Commit: fsync) before the rename.
+        Common::FS::IOFile file{temp, Common::FS::FileAccessMode::Write,
+                                Common::FS::FileType::BinaryFile};
+        if (!file.IsOpen() || file.WriteString(data) != data.size() || !file.Flush() ||
+            !file.Commit()) {
+            return false;
+        }
     }
-    file.write(data.data(), static_cast<std::streamsize>(data.size()));
-    return static_cast<bool>(file);
+    std::error_code ec;
+    std::filesystem::rename(temp, path, ec);
+    return !ec;
 }
 
 void Load() {
@@ -133,6 +143,17 @@ void SaveLaunchTimestamp(u64 title_id) {
     Load();
     g_cache[title_id] = NowSeconds();
     g_counts[title_id] = g_counts[title_id] + 1;
+    Save();
+}
+
+void SetLastLaunched(u64 title_id, s64 timestamp) {
+    std::scoped_lock lk{g_mutex};
+    Load();
+    if (timestamp != 0) {
+        g_cache[title_id] = timestamp;
+    } else {
+        g_cache.erase(title_id);
+    }
     Save();
 }
 

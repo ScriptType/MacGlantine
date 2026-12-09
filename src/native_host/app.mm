@@ -14,11 +14,13 @@
 #include <fmt/format.h>
 
 #include "common/fs/fs.h"
+#include "common/nx2_host_fault.h"
 #include "common/fs/path_util.h"
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nx2_switches.h"
+#include "common/param_package.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -59,6 +61,7 @@
 #include "frontend_common/harness_hooks.h"
 #include "frontend_common/library_service.h"
 #include "frontend_common/play_time_manager.h"
+#include "frontend_common/save_history.h"
 #include "frontend_common/settings_generator.h"
 #include "frontend_common/shell_config.h"
 #include "frontend_common/shell_settings.h"
@@ -77,11 +80,30 @@
 #include "yuzu/native_shell/bridge/bridge_internal.h"
 #include "yuzu/util/macos_sleep.h"
 
+/// Target of the distributed screen lock / screen saver notifications (App::WatchSystemAway):
+/// only the selector form can ask for immediate delivery.
+@interface EGAwayObserver : NSObject
+@property(nonatomic, copy) void (^handler)(void);
+- (void)away:(NSNotification*)note;
+@end
+
+@implementation EGAwayObserver
+- (void)away:(NSNotification*)note {
+    // Delivered on the posting thread of the distributed center: the main run loop's.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self.handler) {
+          self.handler();
+      }
+    });
+}
+@end
+
 namespace NativeHost {
 
 namespace {
 
 namespace Sw = Common::Nx2Switches;
+namespace SH = FrontendCommon::SaveHistory;
 using namespace Common::Literals;
 
 // KosmicKrisp is the only graphics driver; there is nothing to fall back to without it.
@@ -140,6 +162,16 @@ std::string StatsText(double fps, double frame_ms) {
     return stats;
 }
 
+/// The save history vault at the current data and NAND folders.
+SH::Vault HistoryVault() {
+    return SH::Vault{Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "sessions",
+                     Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir)};
+}
+
+s64 UnixNow() {
+    return static_cast<s64>(std::time(nullptr));
+}
+
 } // namespace
 
 void OnMain(std::function<void()> work) {
@@ -154,6 +186,11 @@ struct App::Timers {
     dispatch_source_t stats = nil;
     dispatch_source_t hooks = nil;
     u64 shutdown = 0; ///< Number of the stop timer that counts; an older one does nothing
+    /// Every save history operation runs here, one after the other (copies at a stop run in
+    /// the background; a boot, a restore and the quit wait for what is queued).
+    dispatch_queue_t history = dispatch_queue_create(
+        "app.glantine.save-history",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 };
 
@@ -237,8 +274,43 @@ App::App(bool has_broken_vulkan_, const std::string& vulkan_report)
         });
     });
 
+    // A host graphics fault (device lost, out of graphics memory): the core has latched and
+    // logged it on the thread that met it; the game is stopped here, as the exit callback stops
+    // it. Cleared in the destructor like the guest-error callback.
+    Common::HostFault::SetHandler([this](Common::HostFault::Kind kind,
+                                         const std::string& detail) {
+        const u64 seen = generation.load();
+        // Out of graphics memory: the fault's kind, or a lost device whose Metal error says so.
+        const bool out_of_memory = kind == Common::HostFault::Kind::OutOfMemory ||
+                                   detail.find("OutOfMemory") != std::string::npos ||
+                                   detail.find("Insufficient Memory") != std::string::npos ||
+                                   detail.find("out of memory") != std::string::npos;
+        OnMain([this, token = std::weak_ptr<bool>{alive}, seen, kind, out_of_memory] {
+            const auto here = token.lock();
+            if (!here || !*here) {
+                return;
+            }
+            const bool stopping = NativeShell::Started() && NativeShell::GetHost().stopping;
+            if (seen != generation.load() || !emulation_running || stopping) {
+                LOG_INFO(Frontend, "native host: graphics fault of an ended session dropped");
+                return;
+            }
+            LOG_ERROR(Frontend, "native host: stopping the game after a host graphics fault ({})",
+                      Common::HostFault::Name(kind));
+            if (NativeShell::Started()) {
+                // Its sheet, once the game is gone: 2 = out of graphics memory, 1 = the
+                // device was lost for another reason.
+                NativeShell::GraphicsFault(out_of_memory ? 2 : 1);
+            }
+            if (emu_thread != nullptr) {
+                emu_thread->ForceStop();
+            }
+            ShutdownGame();
+        });
+    });
+
     hotkeys = std::make_unique<FrontendCommon::ControllerHotkeys>(
-        system->HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1),
+        system->HIDCore(),
         [this](const std::string& name, bool pads_taken) {
             // On the input thread.
             OnMain([this, token = std::weak_ptr<bool>{alive}, name, pads_taken] {
@@ -249,6 +321,16 @@ App::App(bool has_broken_vulkan_, const std::string& vulkan_report)
         });
     hotkeys->SetWhileTaken("Continue/Pause Emulation", [this] { return paused.load(); });
     ApplyControllerHotkeys();
+
+    // Controllers coming and going: the shell keeps the seats (bridge_input.cpp).
+    input_subsystem->SetDeviceChangedCallback(
+        [this](const Common::ParamPackage& device, bool connected) {
+            OnMain([token = std::weak_ptr<bool>{alive}, device, connected] {
+                if (const auto here = token.lock(); here && *here && NativeShell::Started()) {
+                    NativeShell::DeviceChanged(device, connected);
+                }
+            });
+        });
 
     system->HIDCore().ReloadInputDevices();
 
@@ -353,6 +435,7 @@ App::~App() {
     // Nothing may reach this object afterwards: the core's guest-error callback and the shell's
     // Host both point at it.
     system->RegisterGuestErrorCallback({});
+    Common::HostFault::SetHandler({});
     if (NativeShell::Started()) {
         NativeShell::GetHost().DropPads();
     }
@@ -373,9 +456,37 @@ App::~App() {
 }
 
 void App::Start(int argc, char** argv) {
+    // Before the shell and any boot: an interrupted save restore is rolled back.
+    SH::Vault::Recovery recovery;
+    if (!HistorySync([&recovery] { recovery = HistoryVault().RecoverAtStart(); })) {
+        recovery.failed = true;
+        recovery.program_id = ~u64{0};
+    }
+    // The Library's last pictures and sessions, read in the background.
+    dispatch_async(timers->history, ^{
+      try {
+          for (const u64 title : HistoryVault().Titles()) {
+              HistoryLatestChanged(title);
+          }
+      } catch (const std::exception& e) {
+          LOG_ERROR(Frontend, "Save history: cannot read the vault ({})", e.what());
+      }
+    });
     NativeShell::Start(*this);
+    WatchSystemAway();
     if (has_broken_vulkan) {
         NativeShell::Message(2, graphics_driver_broken);
+    }
+    if (recovery.finished) {
+        NativeShell::Message(0, "Restoring a saved game was interrupted at its very end; it was "
+                                "finished now.");
+    } else if (recovery.rolled_back) {
+        NativeShell::Message(1, "Restoring a saved game was interrupted. Your save is as it was "
+                                "before.");
+    } else if (recovery.failed) {
+        NativeShell::Message(2, "Restoring a saved game was interrupted and could not be undone. "
+                                "Everything was left as it is on disk, and the game does not "
+                                "start until you decide in its Save History.");
     }
     if (argc < 2) {
         return;
@@ -450,6 +561,43 @@ void App::AllowSleep() {
     if (sleep_assertion_id != 0) {
         MacOS::AllowSleep(sleep_assertion_id);
         sleep_assertion_id = 0;
+    }
+}
+
+void App::WatchSystemAway() {
+    // The observers live as long as the process; the token drops calls after the App is gone.
+    const std::weak_ptr<bool> token{alive};
+    const auto observe = [this, token](NSNotificationCenter* center, NSString* name,
+                                       NativeShell::PauseReason reason) {
+        [center addObserverForName:name
+                            object:nil
+                             queue:NSOperationQueue.mainQueue
+                        usingBlock:^(NSNotification*) {
+                          if (!token.expired()) {
+                              AutoPause(reason);
+                          }
+                        }];
+    };
+    using NativeShell::PauseReason;
+    NSNotificationCenter* workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    observe(workspace, NSWorkspaceWillSleepNotification, PauseReason::Sleep);
+    observe(workspace, NSWorkspaceScreensDidSleepNotification, PauseReason::Sleep);
+    observe(workspace, NSWorkspaceSessionDidResignActiveNotification, PauseReason::Away);
+    // Distributed delivery is suspended while the app is inactive, which is exactly when the
+    // screen locks or the screen saver starts: these two are delivered at once.
+    static EGAwayObserver* const away = [[EGAwayObserver alloc] init];
+    away.handler = ^{
+      if (!token.expired()) {
+          AutoPause(PauseReason::Away);
+      }
+    };
+    NSDistributedNotificationCenter* distributed = NSDistributedNotificationCenter.defaultCenter;
+    for (NSString* name in @[ @"com.apple.screenIsLocked", @"com.apple.screensaver.didstart" ]) {
+        [distributed addObserver:away
+                        selector:@selector(away:)
+                            name:name
+                          object:nil
+              suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     }
 }
 
@@ -767,6 +915,16 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
         system->ApplySettings();
     }
 
+    // An interrupted restore of this game's save that could not be undone: nothing writes the
+    // save until the user has decided (Save History).
+    if (HistoryPending(title_id)) {
+        load_failure = NativeShell::LoadFailure{
+            "Restoring this game's save was interrupted and could not be undone. Open its Save "
+            "History to decide what to keep.",
+            "", "", "busy"};
+        return;
+    }
+
     Settings::LogSettings();
     Settings::LogNx2Config();
 
@@ -775,6 +933,8 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
     }
 
     system->SetShuttingDown(false);
+
+    HistoryBoot(title_id, filename);
 
     // Create and start the emulation thread
     ++generation;
@@ -902,6 +1062,9 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
     }
     // The game window shows the plain title.
     game_title = title_name;
+    if (history_source && history_source->title.empty()) {
+        history_source->title = title_name;
+    }
     LOG_INFO(Frontend, "Booting game: {:016X} | {} | {}", title_id, title_name, title_version);
     UpdateWindowTitle(title_name);
     program_id = title_id;
@@ -938,6 +1101,7 @@ void App::OnStartGame() {
 
     emu_thread->SetRunning(true);
     paused = false;
+    auto_paused = false; // Whatever held the game, it runs now
 
     play_time_manager->SetProgramId(system->GetApplicationProcessProgramID());
     play_time_manager->Start();
@@ -946,12 +1110,24 @@ void App::OnStartGame() {
     NativeShell::SessionChanged();
 }
 
-void App::OnPauseGame() {
+void App::OnPauseGame(NativeShell::PauseReason reason) {
     if (stop_begun) {
         return; // The session is on its way out.
     }
+    // A paused game presents no frame: the picture of where the player is comes first.
+    CaptureSessionPicture([this, of_session = session, reason] {
+        // !paused: a later pause landed first (it found the picture pending and went straight
+        // through); its reason stays.
+        if (of_session == session && emulation_running && !stop_begun && !paused) {
+            PauseNow(reason);
+        }
+    });
+}
+
+void App::PauseNow(NativeShell::PauseReason reason) {
     emu_thread->SetRunning(false);
     paused = true;
+    pause_reason = reason;
     play_time_manager->Stop();
     AllowSleep();
     game_window->UpdatePointer();
@@ -969,6 +1145,9 @@ void App::OnPauseContinueGame() {
 }
 
 bool App::Confirm(NativeShell::ConfirmAction action) {
+    // Asked by a controller hotkey a moment ago (through the queue): the controller answers.
+    const bool by_pad = std::chrono::steady_clock::now() < pad_confirm_until;
+    pad_confirm_until = {};
     if (confirmed || emu_thread == nullptr) {
         return true;
     }
@@ -978,12 +1157,22 @@ bool App::Confirm(NativeShell::ConfirmAction action) {
         (mode == Settings::ConfirmStop::Ask_Based_On_Game && !locked)) {
         return true;
     }
-    NativeShell::Confirm(action, locked ? NativeShell::ConfirmExitLocked : NativeShell::ConfirmAsk);
+    const int reason = (locked ? NativeShell::ConfirmExitLocked : NativeShell::ConfirmAsk) |
+                       (by_pad ? NativeShell::ConfirmByPad : 0);
+    NativeShell::Confirm(action, reason);
     return false;
 }
 
 void App::OnStopGame() {
-    if (Confirm(NativeShell::ConfirmStop)) {
+    if (!Confirm(NativeShell::ConfirmStop)) {
+        return;
+    }
+    // The picture of where the player stopped comes first: the exit request may fade the game
+    // out.
+    CaptureSessionPicture([this, of_session = session] {
+        if (of_session != session) {
+            return; // That session has ended meanwhile.
+        }
         play_time_manager->Stop();
         // The library (with the new play time) reloads once emulation has stopped
         // (OnEmulationStopped): a scan now would run while the system shuts down. The shell's
@@ -991,7 +1180,7 @@ void App::OnStopGame() {
         if (!OnShutdownBegin()) {
             OnEmulationStopped();
         }
-    }
+    });
 }
 
 void App::OnRestartGame() {
@@ -1216,6 +1405,13 @@ void App::OnEmulationStopped() {
             }
         }
         emu_thread.reset();
+    }
+
+    if (clean_stop) {
+        HistoryStop(); // The emulation thread is gone: nothing writes the save any more.
+    } else {
+        LOG_WARNING(Frontend, "Save history: the stop was not clean; no copy of the save kept");
+        history_source.reset();
     }
 
     emulation_running = false;
@@ -1456,6 +1652,22 @@ void App::OnCaptureScreenshot() {
         fmt::format("{}/{:016x}_{}-{:03}.png", dir, title_id, date, millis));
 }
 
+void App::OnCaptureCover() {
+    if (emu_thread == nullptr || !emu_thread->IsRunning()) {
+        NativeShell::CoverCaptured("");
+        return;
+    }
+    const auto path = std::filesystem::temp_directory_path() /
+                      fmt::format("glantine-cover-{:016x}-{}.jpg",
+                                  system->GetApplicationProcessProgramID(),
+                                  std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string file = Common::FS::PathToUTF8String(path);
+    // `done` runs on the main thread.
+    game_window->CapturePicture(file, 720, [file](bool saved) {
+        NativeShell::CoverCaptured(saved ? file : std::string{});
+    });
+}
+
 // ---- Controller hotkeys ----------------------------------------------------------------------------
 
 void App::ApplyControllerHotkeys() {
@@ -1488,6 +1700,15 @@ void App::OnToggleDockedMode() {
 }
 
 void App::OnHotkey(const std::string& name, bool pads_taken) {
+    // Settings is recording a chord: the buttons are for it alone.
+    if (hotkeys_suspended) {
+        return;
+    }
+    // Only for the app the user is in (SDL reports the pads in the background too). Harness
+    // runs drive the app without activating it.
+    if (![NSApp isActive] && timers->hooks == nil) {
+        return;
+    }
     // What needs a running game is ignored without one, and nothing fires into a boot or a
     // stop.
     const bool stopping = NativeShell::Started() && NativeShell::GetHost().stopping;
@@ -1521,10 +1742,12 @@ void App::OnHotkey(const std::string& name, bool pads_taken) {
         }
     } else if (name == "Stop Emulation") {
         if (in_game) {
+            pad_confirm_until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
             OnStopGame();
         }
     } else if (name == "Restart Emulation") {
         if (in_game && NativeShell::Started()) {
+            pad_confirm_until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
             NativeShell::GetHost().Restart();
         }
     } else if (name == "Capture Screenshot") {
@@ -1595,6 +1818,7 @@ void App::OnHotkey(const std::string& name, bool pads_taken) {
         }
     } else if (name == "Exit Glantine") {
         if (NativeShell::Started()) {
+            pad_confirm_until = std::chrono::steady_clock::now() + std::chrono::seconds{2};
             NativeShell::Bridge::Queue([] {
                 if (NativeShell::Started()) {
                     NativeShell::GetHost().Quit();
@@ -1626,6 +1850,7 @@ bool App::Quit(bool relaunch) {
     if (emu_thread != nullptr) {
         ShutdownGame();
     }
+    HistorySync([] {}); // The session's save copy is kept before the process ends.
 
     game_window->Hide();
     if (session_orphaned) {
@@ -1669,7 +1894,7 @@ void App::ActiveChanged(bool active) {
     if (ShellSettings::values.pause_when_in_background.GetValue()) {
         if (emu_thread->IsRunning() && !active) {
             auto_paused = true;
-            OnPauseGame();
+            OnPauseGame(NativeShell::PauseReason::Background);
         } else if (!emu_thread->IsRunning() && auto_paused && active) {
             auto_paused = false;
             OnStartGame();
@@ -1685,6 +1910,38 @@ void App::ActiveChanged(bool active) {
         }
         NativeShell::SessionChanged();
     }
+}
+
+bool App::AutoPause(NativeShell::PauseReason reason) {
+    const bool controller = reason == NativeShell::PauseReason::Controller;
+    const char* what = controller ? "controller lost"
+                       : reason == NativeShell::PauseReason::Sleep ? "sleep"
+                                                                   : "away";
+    if (!(controller ? ShellSettings::values.pause_on_controller_loss
+                     : ShellSettings::values.pause_on_sleep)
+             .GetValue()) {
+        LOG_INFO(Frontend, "Auto-pause ({}): off in the settings", what);
+        return false;
+    }
+    const bool stopping = NativeShell::Started() && NativeShell::GetHost().stopping;
+    if (!emulation_running || emu_thread == nullptr || stop_begun || stopping) {
+        return false;
+    }
+    if (emu_thread->IsRunning()) {
+        auto_paused = false; // Coming back to the app does not resume it
+        OnPauseGame(reason);
+        LOG_INFO(Frontend, "Auto-pause ({}): paused", what);
+        return true;
+    }
+    if (auto_paused) {
+        // Held while the app is in the background: now it stays held when the app comes back.
+        auto_paused = false;
+        pause_reason = reason;
+        NativeShell::SessionChanged();
+        LOG_INFO(Frontend, "Auto-pause ({}): the background pause is kept", what);
+        return true;
+    }
+    return false; // Paused already (by the player or an earlier auto-pause): it keeps its reason
 }
 
 void App::OpenFolder(u64 for_program_id, bool mods, const std::string& game_path) {
@@ -1730,9 +1987,9 @@ void App::OpenFolder(u64 for_program_id, bool mods, const std::string& game_path
                 return;
             }
         }
-        const auto save_data_path = FileSys::SaveDataFactory::GetFullPath(
-            {}, vfs_save_dir, FileSys::SaveDataSpaceId::User, FileSys::SaveDataType::Account,
-            for_program_id, has_user_save ? user.AsU128() : u128{}, 0);
+        // The path rule the save history uses too (SaveHistory::SavePaths).
+        const auto save_data_path = SH::AccountSavePath(vfs_save_dir, for_program_id,
+                                                        has_user_save ? user.AsU128() : u128{});
         path = Common::FS::ConcatPathSafe(save_dir, save_data_path);
         if (!Common::FS::CreateDirs(path)) {
             LOG_ERROR(Frontend, "Unable to create the directories for save data");
@@ -1751,6 +2008,312 @@ void App::OpenFolder(u64 for_program_id, bool mods, const std::string& game_path
     if (folder != nil) {
         [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:folder isDirectory:YES]];
     }
+}
+
+// ---- Save history ---------------------------------------------------------------------------------
+
+void App::CaptureSessionPicture(std::function<void()> then) {
+    if (!ShellSettings::values.save_history_pictures.GetValue() || !history_source ||
+        emu_thread == nullptr || !emu_thread->IsRunning() || stop_begun || picture_pending) {
+        then();
+        return;
+    }
+    const auto path = HistoryVault().PendingPicture(history_source->program_id);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    picture_pending = true;
+    // `then` runs once: when the picture is written, or after 150 ms (the frame may be slow,
+    // or not come at all), whichever is first.
+    const auto pending = std::make_shared<std::function<void()>>(std::move(then));
+    const auto asked = std::chrono::steady_clock::now();
+    const std::weak_ptr<bool> token{alive};
+    const auto finish = [this, token, pending, asked](const char* how) {
+        const auto here = token.lock();
+        if (!here || !*here || !*pending) {
+            return;
+        }
+        const auto work = std::move(*pending);
+        *pending = nullptr;
+        picture_pending = false;
+        LOG_INFO(Frontend, "Save history: picture {} after {} ms", how,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - asked)
+                     .count());
+        work();
+    };
+    game_window->CapturePicture(Common::FS::PathToUTF8String(path), 720,
+                                [finish](bool saved) { finish(saved ? "taken" : "failed"); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+                     finish("not taken in time");
+                   });
+}
+
+void App::HistoryLatestChanged(u64 for_program_id) {
+    // On the history queue: the Library's row follows on the main thread.
+    const auto latest = HistoryVault().LatestOf(for_program_id);
+    const std::weak_ptr<bool> token{alive};
+    OnMain([this, token, for_program_id, latest] {
+        const auto here = token.lock();
+        if (!here || !*here) {
+            return;
+        }
+        history_latest[for_program_id] = latest;
+        if (NativeShell::Started()) {
+            NativeShell::LibraryChanged();
+        }
+    });
+}
+
+App::HistoryLatest App::HistoryLatestOf(u64 for_program_id) const {
+    const auto it = history_latest.find(for_program_id);
+    return it == history_latest.end() ? HistoryLatest{} : it->second;
+}
+
+bool App::HistorySync(std::function<void()> work) {
+    __block bool ok = true;
+    dispatch_sync(timers->history, ^{
+      try {
+          work();
+      } catch (const std::exception& e) {
+          LOG_ERROR(Frontend, "Save history: {}", e.what());
+          ok = false;
+      }
+    });
+    return ok;
+}
+
+void App::HistoryBoot(u64 title_id, const std::string& filename) {
+    history_source.reset();
+    // Whatever happens below: a copy still being made of the last session is finished before
+    // the game can write (also with the history off or a game without a title ID).
+    HistorySync([] {});
+    if (title_id == 0) {
+        return;
+    }
+    auto& profiles = system->GetProfileManager();
+    const auto user = profiles.GetUser(static_cast<std::size_t>(
+        Settings::values.current_user.GetValue()));
+    SH::Source source;
+    source.kind = SH::Kind::Session;
+    source.program_id = title_id;
+    source.title = library->Title(filename);
+    if (user) {
+        source.user_uuid = user->FormattedString();
+        Service::Account::ProfileBase profile{};
+        if (profiles.GetProfileBase(*user, profile)) {
+            source.user_name = Common::StringFromFixedZeroTerminatedBuffer(
+                reinterpret_cast<const char*>(profile.username.data()), profile.username.size());
+        }
+    }
+    const auto save_dir = vfs->OpenDirectory(
+        Common::FS::PathToUTF8String(Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir)),
+        FileSys::OpenMode::Read);
+    source.paths = SH::SavePaths(save_dir, title_id, user ? user->AsU128() : u128{});
+    source.started = UnixNow();
+    source.app_version = Common::g_build_version;
+    history_play_id = system->GetApplicationProcessProgramID();
+    history_play_before = play_time_manager->GetPlayTime(history_play_id);
+    history_source = source;
+    if (!ShellSettings::values.save_history.GetValue()) {
+        return;
+    }
+    // The game has not run yet: a copy of contents no kept copy has (a crash or force quit
+    // ended the last session after the game saved). Waits for a copy still being made.
+    SH::Source at_boot = source;
+    at_boot.unclean = true;
+    at_boot.ended = at_boot.started;
+    if (ShellSettings::values.save_history_pictures.GetValue()) {
+        // A picture a session that then crashed left behind.
+        at_boot.picture = HistoryVault().PendingPicture(title_id);
+    }
+    HistorySync([this, vault = HistoryVault(), at_boot]() mutable {
+        if (vault.Snapshot(at_boot) == SH::SnapshotResult::Made) {
+            HistoryLatestChanged(at_boot.program_id);
+        }
+    });
+}
+
+void App::HistoryStop() {
+    const auto source = std::move(history_source);
+    history_source.reset();
+    if (!source || !ShellSettings::values.save_history.GetValue()) {
+        return;
+    }
+    SH::Source at_stop = *source;
+    at_stop.ended = UnixNow();
+    const u64 played = play_time_manager->GetPlayTime(history_play_id);
+    at_stop.played_seconds = played > history_play_before ? played - history_play_before : 0;
+    if (ShellSettings::values.save_history_pictures.GetValue()) {
+        at_stop.picture = HistoryVault().PendingPicture(at_stop.program_id);
+    }
+    // The copy is made in the background; a boot, a restore and the quit wait for it.
+    auto vault = std::make_shared<SH::Vault>(HistoryVault());
+    dispatch_async(timers->history, ^{
+      try {
+          if (vault->Snapshot(at_stop) != SH::SnapshotResult::Failed) {
+              HistoryLatestChanged(at_stop.program_id);
+          }
+      } catch (const std::exception& e) {
+          LOG_ERROR(Frontend, "Save history: no copy kept ({})", e.what());
+      }
+    });
+}
+
+std::string App::HistoryJson(u64 for_program_id) {
+    // Users of this Mac (a copy of a removed user's save is not restored).
+    std::vector<std::string> users;
+    auto& profiles = system->GetProfileManager();
+    for (const auto& uuid : profiles.FindExistingProfileUUIDs()) {
+        users.push_back(uuid.FormattedString());
+    }
+    std::vector<SH::Entry> entries;
+    u64 bytes = 0;
+    const SH::Vault vault_paths = HistoryVault();
+    HistorySync([&entries, &bytes, vault = HistoryVault(), for_program_id] {
+        entries = vault.List(for_program_id);
+        for (const auto& entry : entries) {
+            bytes += entry.meta.bytes;
+        }
+    });
+    auto list = nlohmann::json::array();
+    std::string undo;
+    for (const auto& entry : entries) {
+        const auto& meta = entry.meta;
+        if (undo.empty() && meta.kind == SH::Kind::BeforeRestore) {
+            undo = entry.id;
+        }
+        const bool user_known = meta.user_uuid.empty() ||
+                                std::find(users.begin(), users.end(), meta.user_uuid) != users.end();
+        list.push_back({{"id", entry.id},
+                        {"kind", SH::KindName(meta.kind)},
+                        {"started", meta.started},
+                        {"ended", meta.ended},
+                        {"played_seconds", meta.played_seconds},
+                        {"user_name", meta.user_name},
+                        {"picture", Common::FS::PathToUTF8String(vault_paths.PictureOf(
+                                        for_program_id, entry))},
+                        {"bytes", meta.bytes},
+                        {"unclean", meta.unclean},
+                        {"restorable", user_known}});
+    }
+    const bool pending = HistoryPending(for_program_id);
+    const nlohmann::json out{
+        {"sessions", list}, {"undo", undo}, {"bytes", bytes}, {"pending", pending}};
+    return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+std::string App::HistoryRestore(u64 for_program_id, const std::string& id) {
+    return HistoryRestoreEntry(for_program_id, id);
+}
+
+std::string App::HistoryUndo(u64 for_program_id) {
+    return HistoryRestoreEntry(for_program_id, {});
+}
+
+std::string App::HistoryBeforeMoveIn(u64 for_program_id, const std::string& title) {
+    // Always, also with the history off: Move-in never replaces a save without a copy of it.
+    auto& profiles = system->GetProfileManager();
+    const auto user = profiles.GetUser(static_cast<std::size_t>(
+        std::max(Settings::values.current_user.GetValue(), 0)));
+    SH::Source source;
+    source.kind = SH::Kind::BeforeMoveIn;
+    source.program_id = for_program_id;
+    source.title = title;
+    if (user) {
+        source.user_uuid = user->FormattedString();
+        Service::Account::ProfileBase profile{};
+        if (profiles.GetProfileBase(*user, profile)) {
+            source.user_name = Common::StringFromFixedZeroTerminatedBuffer(
+                reinterpret_cast<const char*>(profile.username.data()), profile.username.size());
+        }
+    }
+    // Every layout: restoring the copy also removes folders the move-in created.
+    source.paths = SH::AllSavePaths(for_program_id, user ? user->AsU128() : u128{});
+    source.started = source.ended = UnixNow();
+    source.app_version = Common::g_build_version;
+    SH::SnapshotResult result = SH::SnapshotResult::Failed;
+    if (!HistorySync([&result, &source, vault = HistoryVault()]() mutable {
+            result = vault.Snapshot(source);
+        })) {
+        result = SH::SnapshotResult::Failed;
+    }
+    if (NativeShell::Started()) {
+        NativeShell::LibraryChanged();
+    }
+    return result == SH::SnapshotResult::Failed ? "the save history could not copy it" : "";
+}
+
+std::string App::HistoryRestoreEntry(u64 for_program_id, const std::string& wanted) {
+    if (!NativeShell::GetHost().Idle()) {
+        return "Stop the game to restore a save.";
+    }
+    // The copy (empty `wanted`: the undo), read first: its user decides where it goes.
+    std::optional<SH::Entry> entry;
+    if (!HistorySync([&, vault = HistoryVault()] {
+            const auto entries = vault.List(for_program_id);
+            const SH::Entry* found = nullptr;
+            if (wanted.empty()) {
+                found = vault.UndoEntry(entries);
+            } else {
+                for (const auto& item : entries) {
+                    found = item.id == wanted ? &item : found;
+                }
+            }
+            if (found != nullptr) {
+                entry = *found;
+            }
+        })) {
+        return "The save history could not be read.";
+    }
+    if (!entry) {
+        return wanted.empty() ? "There is nothing to undo." : "This saved copy no longer exists.";
+    }
+    u128 user{};
+    if (!entry->meta.user_uuid.empty()) {
+        const Common::UUID uuid{entry->meta.user_uuid};
+        if (!system->GetProfileManager().UserExists(uuid)) {
+            return "The user who played is no longer on this Mac.";
+        }
+        user = uuid.AsU128();
+    }
+    const auto save_dir = vfs->OpenDirectory(
+        Common::FS::PathToUTF8String(Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir)),
+        FileSys::OpenMode::Read);
+    const auto current = SH::SavePaths(save_dir, for_program_id, user);
+    const auto layouts = SH::AllSavePaths(for_program_id, user);
+    std::string reason = "The save history could not be read.";
+    HistorySync([&, vault = HistoryVault()]() mutable {
+        reason = vault.Restore(for_program_id, entry->id, current, layouts, UnixNow(),
+                               Common::g_build_version);
+        HistoryLatestChanged(for_program_id);
+    });
+    return reason;
+}
+
+std::string App::HistoryKeepAsIs() {
+    std::string reason = "The save history could not be read.";
+    HistorySync([&, vault = HistoryVault()]() mutable { reason = vault.KeepAsIs(); });
+    if (NativeShell::Started()) {
+        NativeShell::LibraryChanged();
+    }
+    return reason;
+}
+
+bool App::HistoryPending(u64 for_program_id) {
+    // The journal on disk decides (a restore that failed in this run leaves one too).
+    u64 pending = ~u64{0};
+    HistorySync([&pending, vault = HistoryVault()] { pending = vault.Pending(); });
+    return pending != 0 && (pending == ~u64{0} || pending == for_program_id);
+}
+
+std::string App::HistoryClear(u64 for_program_id) {
+    std::string reason = "The save history could not be read.";
+    HistorySync([&, vault = HistoryVault()]() mutable {
+        reason = vault.Clear(for_program_id);
+        HistoryLatestChanged(for_program_id);
+    });
+    return reason;
 }
 
 // ---- Firmware applets ------------------------------------------------------------------------------
@@ -1933,6 +2496,24 @@ void App::InstallFirmware(const std::string& path) {
     TaskEvent(kind, installed ? "done" : "failed", 1.0,
               installed ? "Firmware installed" : "Firmware was not installed",
               FirmwareInstall::Describe(outcome, location.filename().string()));
+}
+
+std::string App::InstallFirmwareFolder(const std::string& folder,
+                                       const std::function<bool(double fraction)>& progress) {
+    if (!ContentManager::AreKeysPresent()) {
+        return "Install the keys first: firmware is encrypted with them.";
+    }
+    const std::filesystem::path source{Common::FS::ToU8String(folder)};
+    // As InstallFirmware: scans held off, the files installed, the library reread.
+    const FrontendCommon::LibraryService::Suspension suspension{*library};
+    const auto outcome = FirmwareInstall::Install(*system, vfs, *provider, source, false, progress);
+    library->Store()->Invalidate();
+    library->Populate();
+    NativeShell::SettingsChanged();
+    if (outcome.result == FirmwareInstall::Result::Success) {
+        return {};
+    }
+    return FirmwareInstall::Describe(outcome, "the copied firmware");
 }
 
 } // namespace NativeHost

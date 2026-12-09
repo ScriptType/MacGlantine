@@ -274,8 +274,13 @@ kk_sparse_image_supported(const struct kk_physical_device *pdev,
    if (type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL)
       return false;
 
-   if (flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
-                VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+   /* Aliased: nothing differs on the Metal side, a heap tile may be mapped at
+    * several texture tiles (probed, kk_physical_device_info::sparse_aliased). */
+   if ((flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT) &&
+       !pdev->info.sparse_aliased)
+      return false;
+
+   if (flags & (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
                 VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_ALIAS_BIT))
       return false;
 

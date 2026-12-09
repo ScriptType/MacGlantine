@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -22,6 +23,9 @@ namespace GameLibrary {
 class Store;
 }
 
+namespace Common {
+class ParamPackage;
+}
 namespace Core {
 class System;
 }
@@ -46,9 +50,20 @@ class InputSubsystem;
 /// that touch the event loop are defined by the host app (src/native_host/host.mm).
 namespace NativeShell {
 
+/// Why a game is paused (eg_bridge.h EG_PAUSE_*). Only the player resumes a game held for
+/// Sleep, Away or Controller; Background resumes when the app comes forward again.
+enum class PauseReason : u8 {
+    User = 0,       ///< The player (menu, hotkey, game bar)
+    Background = 1, ///< ui.pause_when_in_background
+    Sleep = 2,      ///< ui.pause_on_sleep: the Mac or its displays went to sleep
+    Controller = 3, ///< ui.pause_on_controller_loss: a pad holding a seat went away
+    Away = 4,       ///< ui.pause_on_sleep: screen lock, screen saver or another user's session
+};
+
 struct SessionInfo {
     enum class Phase : u8 { Idle, Running, Paused, Stopping };
     Phase phase{Phase::Idle};
+    PauseReason pause_reason{PauseReason::User}; ///< While Paused
     u64 program_id{};
     std::string title; ///< Without the "(64-bit)" suffix
     std::string path;
@@ -156,6 +171,8 @@ public:
     void Stop();
     void Restart();
     void Screenshot();
+    /// A picture of the running game for its cover; arrives as NativeShell::CoverCaptured.
+    void CaptureCover();
     /// The game bar takes the controllers: the game reads neutral pads, and the direction pad,
     /// the left stick and the two face buttons arrive as PadStep. Giving them back waits until
     /// every button is up, so the press that closed the bar never reaches the game. GUI thread,
@@ -172,6 +189,8 @@ public:
     void SetUncapped(bool uncapped);
     /// One controller hotkey's chord ("Home+Plus", "" = none), applied at once and saved.
     void SetControllerHotkey(const std::string& name, const std::string& buttons);
+    /// While Settings records a chord no controller hotkey fires.
+    void SuspendControllerHotkeys(bool suspended);
     void SetMuted(bool muted);
     /// `save` false: heard at once, neither saved nor announced to the shell (a value on its
     /// way; the one it ends on is set with `save`).
@@ -184,6 +203,9 @@ public:
     /// Closing sheet "Force Stop": stops the emulation thread now. If it does not stop at once it
     /// is terminated, which leaves the session orphaned (no further boot until a relaunch).
     void ForceStop();
+    /// App::AutoPause: the Mac's sleep and away notifications (UI scripts), a lost controller
+    /// seat (the Swift shell's pauseForLostSeat).
+    bool AutoPause(PauseReason reason);
 
     // Commands (menu items without their own function)
     std::span<const CommandInfo> Commands() const;
@@ -215,6 +237,22 @@ public:
     /// The store of the library's records (icons, user titles).
     std::shared_ptr<GameLibrary::Store> LibraryStore() const;
 
+    // Save history (frontend_common/save_history.h; eg_bridge.h "Save history"). Not queued.
+    std::string HistoryJson(u64 program_id);
+    /// Idle only. "" on success, else the reason (English).
+    std::string HistoryRestore(u64 program_id, const std::string& id);
+    std::string HistoryUndo(u64 program_id);
+    std::string HistoryClear(u64 program_id);
+    std::string HistoryKeepAsIs();
+    /// The game's newest session copy (unix end, play time; 0 = none) and newest picture path
+    /// ("" = none), for its Library row.
+    struct HistoryRow {
+        s64 last_session{};
+        u64 last_session_played{};
+        std::string last_picture;
+    };
+    HistoryRow LibraryHistory(u64 program_id) const;
+
     // Settings the bridge reads and writes as lists
     std::vector<GameFolder> GameFolders() const;
     /// Replaces the list (the caller saves the config and rescans).
@@ -228,6 +266,18 @@ public:
     std::string InstallKeys(const std::string& path);
     /// A firmware folder or a .zip of one. Progress and the outcome are sent as TaskEvent.
     void InstallFirmware(const std::string& path);
+    /// Move-in: installs the .nca files of `folder` as the firmware inside a task the caller runs
+    /// (no task events of its own). `progress` returns true to cancel. "" on success, else the
+    /// reason (English).
+    std::string InstallFirmwareFolder(const std::string& folder,
+                                      const std::function<bool(double fraction)>& progress);
+    /// Key or firmware files changed outside the installers (a Move-in undo): the keys are read
+    /// again, the file system factories recreated and the library reread.
+    void ContentChanged();
+    /// Move-in: the save it replaces goes into the save history first ("" ok, else the reason).
+    std::string HistoryBeforeMoveIn(u64 program_id, const std::string& title);
+    u64 PlayTime(u64 program_id) const;
+    void SetPlayTime(u64 program_id, u64 seconds);
 
     /// Shell state the Host keeps (set by main_window_native_shell.cpp).
     bool stopping{};
@@ -269,6 +319,10 @@ void SettingsChanged();
 void ModalChanged(bool active);
 /// The Dock icon was clicked (or the app activated): show a window if none is visible.
 void Reopen();
+/// The Dock icon's menu (an NSMenu*, owned by the shell; nullptr: none).
+void* DockMenu();
+/// A Spotlight result of the app was chosen: `id` is its unique identifier (program ID).
+void ContinueActivity(const std::string& id);
 /// 0 info, 1 warning, 2 error (shown by the shell as an alert).
 void Message(int level, const std::string& text);
 
@@ -280,9 +334,11 @@ enum ConfirmAction : int {
     ConfirmRelaunch = 3,
 };
 enum ConfirmReason : int { ConfirmAsk = 1, ConfirmExitLocked = 2 };
+/// Or'ed into the reason: a controller hotkey asked, so the controller answers.
+constexpr int ConfirmByPad = 4;
 /// The host app wants to stop, restart or quit and the settings say to ask: the shell shows its
 /// sheet and calls Host::Confirmed when the user agrees.
-void Confirm(ConfirmAction action, ConfirmReason reason);
+void Confirm(ConfirmAction action, int reason);
 
 /// Loading progress of the starting game (VideoCore::LoadCallbackStage as 0/1/2); stage -1: the
 /// first frame is shown.
@@ -292,6 +348,8 @@ void ShadersBuilding(int count);
 /// Values of the last stats interval for the performance HUD (only sent while it is on).
 void Stats(double fps, double frame_ms, double speed);
 void ScreenshotSaved(const std::string& path);
+/// Host::CaptureCover: the picture, a temporary JPEG ("" = not taken).
+void CoverCaptured(const std::string& path);
 
 /// A game did not start. `reason` is plain English, `code` the error code, `detail` the
 /// loader's own text (both may be ""). `kind` tells the shell which help to offer: "keys",
@@ -306,6 +364,8 @@ struct LoadFailure {
 void LoadFailed(const std::string& title, const std::string& path, const LoadFailure& failure);
 /// The guest hit a fatal error while running (core notification); the game may keep running.
 void GuestError(const std::string& text);
+/// The host stops the game after a host graphics fault (device lost, out of graphics memory).
+void GraphicsFault(int kind);
 /// Emulation had to be terminated: no game starts until MacGlantine is relaunched.
 void RelaunchNeeded(const std::string& text);
 /// A controller hotkey toggled full screen.
@@ -329,6 +389,13 @@ enum PadStepKind : int {
 void PadStep(PadStepKind step);
 /// Leave full screen (no-op when the game window is not in it or already leaving).
 void LeaveFullScreen();
+/// An SDL controller was connected or removed (InputSubsystem::SetDeviceChangedCallback, on the
+/// main thread). A removed pad that held a seat of the running game: eg_shell_seat_lost.
+void DeviceChanged(const Common::ParamPackage& device, bool connected);
+/// At start: every connected controller no player uses gets a seat (ui.auto_seat).
+void SeatControllers();
+/// The game bar gave the pads back: seats catch up with controllers that came or went.
+void SeatsReleased();
 
 /// A long task (eg_shell.h eg_shell_task). `state`: "running", "done" or "failed".
 void TaskEvent(std::string_view kind, std::string_view state, double fraction,

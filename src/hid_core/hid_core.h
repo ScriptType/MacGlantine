@@ -52,6 +52,11 @@ public:
     /// Returns the first connected npad id
     NpadIdType GetFirstNpadId() const;
 
+    /// Player 1's seat: the handheld controller while it is connected (`temporary`: the value
+    /// a controller dialog is editing), else Player 1. The one rule for hotkeys, chord recording
+    /// and player 1's settings slot.
+    EmulatedController* GetPlayerOneSeat(bool temporary = false);
+
     /// Returns the first disconnected npad id
     NpadIdType GetFirstDisconnectedNpadId() const;
 

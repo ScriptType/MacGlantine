@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include "common/container/unordered_map.h"
@@ -71,12 +73,44 @@ public:
 
     bool IsVibrationEnabled(const PadIdentifier& identifier) override;
 
+    /// Called when a controller is connected (true) or removed (false; its buttons and axes were
+    /// let go first), on the thread that pumps the events. `device` as GetInputDevices lists it,
+    /// plus "name" (the controller's name without the port).
+    void SetDeviceChangedCallback(
+        std::function<void(const Common::ParamPackage& device, bool connected)> callback);
+
+    /// The controller whose button went down last, if that was at most `age` ago (an empty
+    /// package otherwise). As DeviceChanged reports it.
+    Common::ParamPackage LastPressedDevice(std::chrono::milliseconds age) const;
+
+    /// The controller whose lower face button (the gamepad's south button) went down closest to
+    /// `when`, at most `slack` from it; an empty package when none did. Ties a press the shell
+    /// saw (GameController.framework) to the SDL device that made it.
+    Common::ParamPackage SouthPressedDevice(std::chrono::steady_clock::time_point when,
+                                            std::chrono::milliseconds slack) const;
+
 private:
+    /// The device package of a joystick for DeviceChanged.
+    Common::ParamPackage DevicePackage(const SDLJoystick& joystick) const;
+    /// The controller's serial number as SDL reports it ("" when it has none).
+    static std::string Serial(const SDLJoystick& joystick);
+
     void InitJoystick(SDL_JoystickID joystick_id);
     void CloseJoystick(SDL_Joystick* sdl_joystick);
 
     /// Needs to be called before SDL_QuitSubSystem.
     void CloseJoysticks();
+
+    std::function<void(const Common::ParamPackage&, bool)> device_changed;
+
+    /// The last button presses (newest last, at most 16).
+    struct Press {
+        Common::ParamPackage device;
+        std::chrono::steady_clock::time_point time;
+        bool south{};
+    };
+    mutable std::mutex last_pressed_mutex;
+    std::deque<Press> presses;
 
     /// Takes all vibrations from the queue and sends the command to the controller
     void SendVibrations();
