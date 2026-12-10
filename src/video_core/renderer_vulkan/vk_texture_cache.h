@@ -108,6 +108,10 @@ public:
     /// image of this shape there would not be trimmed anyway.
     bool KeepUntrimmed(const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr) noexcept;
     [[nodiscard]] bool IsKeptUntrimmed(GPUVAddr gpu_addr) const noexcept;
+    /// An image is made at `gpu_addr` for something other than sampling (a render target, a
+    /// copy's surface): a single-layer texture there is not given memory by tile, now or later
+    /// (EDEN_NX2_SPARSE_POOLS; a GPU write would bind all of it and upload it first).
+    void KeepWholePool(const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr) noexcept;
     /// Memory census: why a large sampled texture keeps all its levels, as the Low profile's
     /// rules see it (whatever the profile is): 0 none (it would be trimmed), 1 its shape (not a
     /// 2D colour texture with mip levels), 2 a format the host decodes, 3 a resolution scale is
@@ -481,10 +485,14 @@ public:
     }
 
     /// True when BindLayers has given `layer` memory; with memory by tile, when the layer has
-    /// any (its mip tail comes with its first tile).
+    /// any (its mip tail comes with its first tile; without a mip tail, a tile).
     bool SparseLayerBound(u32 layer) const noexcept {
-        return layer < sparse_layers.layer_memory.size() &&
-               sparse_layers.layer_memory[layer] != VK_NULL_HANDLE;
+        if (layer >= sparse_layers.layer_memory.size()) {
+            return false;
+        }
+        const SparseTileMemory* const tiles = sparse_layers.tiles;
+        return sparse_layers.layer_memory[layer] != VK_NULL_HANDLE ||
+               (tiles != nullptr && tiles->layer_bound[layer] != 0);
     }
 
     /// Layers BindLayers has given memory (with memory by tile: SparseTileLayers).

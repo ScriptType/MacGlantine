@@ -30,7 +30,8 @@ EventObserver::EventObserver(Core::System& system, WindowSystem& window_system)
         Common::SetCurrentThreadName("am:EventObserver");
         while (!stop_token.stop_requested()) {
             auto* signaled_holder = this->WaitSignaled(stop_token);
-            if (!signaled_holder)
+            // The stop's own wake (the session's end, cores gone): nothing more is processed.
+            if (!signaled_holder || stop_token.stop_requested())
                 break;
             this->Process(signaled_holder);
         }

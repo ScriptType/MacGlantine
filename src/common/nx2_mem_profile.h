@@ -24,12 +24,14 @@ struct Levers {
     u64 staging_budget{u64{512} << 20};
     /// The stream buffer small uploads and uniforms go through, in bytes (256 MiB, Low 64 MiB).
     u64 stream_buffer{u64{256} << 20};
-    /// Low: under memory pressure the texture cache collects as if its thresholds were under
-    /// what it uses now.
-    bool pressure_collect{};
-    /// Sparse texture arrays with memory by tile: the bytes of tiles the game unmapped that an
-    /// array may keep bound before they are unbound in one go (256 MiB, Low 64 MiB).
-    u64 sparse_tile_slack{u64{256} << 20};
+    /// Switch 2 titles: the size of all buffers from which the buffer cache collects each frame;
+    /// from twice that it collects aggressively (512 MiB, Low 384 MiB; it was 1 GiB, which
+    /// the cache reached and stayed at in long sessions). EDEN_NX2_BUFFER_CACHE_MIB sets it.
+    u64 buffer_cache_bound{u64{512} << 20};
+    /// Images with memory by tile: the bytes of tiles the game unmapped that they may keep
+    /// bound, all together, before those are unbound in one go (64 MiB).
+    /// EDEN_NX2_TILE_SLACK_MIB sets it.
+    u64 sparse_tile_slack{u64{64} << 20};
 };
 
 /// Reads the setting and the developer overrides (EDEN_NX2_MEM_PROFILE=standard|low, then one

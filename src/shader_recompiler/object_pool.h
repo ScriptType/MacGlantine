@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -29,10 +30,22 @@ public:
         }
         Chunk& root{chunks.front()};
         if (root.used_objects == root.num_objects) {
-            // Root chunk has been filled, squash allocations into it
+            // Root chunk has been filled, squash allocations into it. At most MaxRootBytes: the
+            // pools live as long as their compile thread, so the largest shader of the session
+            // would otherwise keep its peak (MKW: 65 MiB); bigger ones use extra chunks.
+            constexpr size_t MaxRootBytes = size_t{8} << 20;
+            const size_t max_objects{std::max(new_chunk_size, MaxRootBytes / sizeof(Storage))};
             const size_t total_objects{root.num_objects + new_chunk_size * (chunks.size() - 1)};
+            if (total_objects > max_objects && root.num_objects >= max_objects) {
+                // Already at the cap: keep it, drop the extra chunks.
+                root.Release();
+                chunks.resize(1);
+                chunks.shrink_to_fit();
+                node = &chunks.front();
+                return;
+            }
             chunks.clear();
-            chunks.emplace_back(total_objects);
+            chunks.emplace_back(std::min(total_objects, max_objects));
         } else {
             root.Release();
             chunks.resize(1);

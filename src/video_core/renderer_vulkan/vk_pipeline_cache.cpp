@@ -3634,6 +3634,9 @@ bool PipelineCache::RequestDriverCacheSnapshot(bool final) {
 }
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+    if (current_pipeline) {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::PipeTransitionMiss);
+    }
     auto it{graphics_cache.find(graphics_key)};
     if (it == graphics_cache.end()) {
         // A failure that repeats is permanent until programs are removed: then try again.

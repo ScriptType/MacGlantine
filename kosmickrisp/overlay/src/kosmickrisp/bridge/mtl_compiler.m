@@ -4446,25 +4446,13 @@ pso_compact_replay_run(struct pso_compact_job *job, struct pso_compact_stats *st
    if (indexed)
       pso_index_write(dir, gen_name, @[]);
 
-   /* This process looks up in the generation from now on */
-   id<MTL4Archive> fresh = [[dev newArchiveWithURL:[NSURL fileURLWithPath:path] error:nil] autorelease];
-   if (fresh) {
-      NSSet *gone = [NSSet setWithArray:[drops valueForKey:@"path"]];
-      NSMutableArray *archives = [NSMutableArray arrayWithObject:fresh];
-      NSMutableArray *paths = [NSMutableArray arrayWithObject:path];
-      pthread_mutex_lock(&cache->lock);
-      for (NSUInteger i = 0; i < cache->paths.count; i++) {
-         if (![gone containsObject:cache->paths[i]]) {
-            [archives addObject:cache->archives[i]];
-            [paths addObject:cache->paths[i]];
-         }
-      }
-      [cache->archives release];
-      cache->archives = [archives copy];
-      [cache->paths release];
-      cache->paths = [paths copy];
-      pthread_mutex_unlock(&cache->lock);
-   }
+   /* This process keeps looking up in the archives it loaded: Metal reads an
+    * archive whole into memory (MKW: a 286 MB generation next to the sources
+    * the session's pipelines keep alive). The next process loads the
+    * generation instead. Cost: a pipeline only a delta written after this
+    * process started holds is not found through the generation here (one
+    * compile more). This process compacts this cache once (compact_done);
+    * one after a non-ok result takes the generation from the directory. */
    return "ok";
 }
 

@@ -789,14 +789,28 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             }
         }
     }
+    // The size of the memory blocks images and buffers are placed in: 16 MiB. An allocation
+    // over half a block gets memory of its own, which goes back to the driver when it is freed.
+    // (It was 64 MiB: in a long session unused space collected in the blocks, as textures of
+    // all sizes came and went and a block is only returned when it is empty.)
+    // EDEN_NX2_VMA_BLOCK_MIB=<n> (8..256) sets another size.
+    VkDeviceSize block_size = 16u * 1024u * 1024u;
+    if (const char* const value = std::getenv("EDEN_NX2_VMA_BLOCK_MIB")) {
+        const u64 mib = std::strtoull(value, nullptr, 10);
+        if (mib >= 8 && mib <= 256) {
+            block_size = mib << 20;
+        }
+        LOG_INFO(Render_Vulkan, "Memory blocks of {} MiB (EDEN_NX2_VMA_BLOCK_MIB={})",
+                 block_size >> 20, value);
+    }
     const VmaAllocatorCreateInfo allocator_info{
             .flags = flags,
             .physicalDevice = physical,
             .device = *logical,
-            // 64 MiB blocks on discrete GPUs too: with 256 MiB ones, Switch 2 titles' mix of
+            // Small blocks on discrete GPUs too: with 256 MiB ones, Switch 2 titles' mix of
             // texture sizes left ~38% of the image blocks empty (2 GB of an 8 GB card in title
             // 1), which the texture cache counted as used and kept evicting textures for.
-            .preferredLargeHeapBlockSize = 64u * 1024u * 1024u,
+            .preferredLargeHeapBlockSize = block_size,
             .pAllocationCallbacks = nullptr,
             .pDeviceMemoryCallbacks = nullptr,
             .pHeapSizeLimit = heap_size_limit != 0 ? heap_size_limits.data() : nullptr,

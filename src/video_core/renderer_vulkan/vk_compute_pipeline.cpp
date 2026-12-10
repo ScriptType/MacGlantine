@@ -235,6 +235,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             if (build_log) {
                 build_log->failed = true;
             }
+            spv_module.reset();
             build_failed.store(true, std::memory_order::release);
             mark_built();
             if (shader_notify) {
@@ -253,6 +254,8 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         if (pipeline_statistics) {
             pipeline_statistics->Collect(device, *pipeline);
         }
+        // Only the build reads the module (a rebuild translates again).
+        spv_module.reset();
         mark_built();
         if (shader_notify) {
             shader_notify->MarkShaderComplete();

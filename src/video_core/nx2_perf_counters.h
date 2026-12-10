@@ -2092,6 +2092,8 @@ enum class Counter : u32 {
     // EDEN_NX2_FEEDBACK_VERIFY: cached depth feedback-loop answers checked, and of those the
     // ones that dropped a needed barrier or asked for a needless one.
     FeedbackVerify, FeedbackVerifyMissed, FeedbackVerifyNeedless,
+    PipeTransitionMiss,  ///< Graphics pipeline lookups a current pipeline's transitions missed
+    PipeTransitionEvict, ///< Transitions dropped by the 16-per-pipeline cap (AddTransition)
     Count,
 };
 
@@ -2696,6 +2698,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(Counter::Count)> co
     "cond_nis_gone", "cond_nis_invalidated", "cond_nis_nohost", "cond_nis_slots",
     "cond_nis_accumulated", "cond_nis_amend", "cond_nis_phantom", "cond_nis_unsynced",
     "feedback_verify", "feedback_verify_missed", "feedback_verify_needless",
+    "pipe_transition_miss", "pipe_transition_evict",
 };
 static_assert(static_cast<u32>(Counter::ArrayGroupEndDrawWrite) -
                   static_cast<u32>(Counter::ArrayGroupEndUpload) ==
@@ -2786,6 +2789,7 @@ inline constexpr std::array census_counters{
 inline constexpr std::array fix_census_counters{
     Counter::DirtyCollectSplit, Counter::CpuWriteRemarked, Counter::BufferScrubOther,
     Counter::DescRingGuardWaits, Counter::SwBlitFallback, Counter::SwBlitRefused,
+    Counter::PipeTransitionMiss, Counter::PipeTransitionEvict,
 };
 inline void PrintCensusLine(const char* prefix, const char* when, unsigned long long present,
                             std::span<const Counter> list) {

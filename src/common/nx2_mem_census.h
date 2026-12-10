@@ -61,6 +61,15 @@ enum class Gauge : u32 {
     TileMapPartial,
     GpuOnlyMaps,       ///< nx2:gpu 216 maps / unmaps in GPU-only regions (not the arrays' sparse regions)
     GpuOnlyUnmaps,
+    TileHeldMoves,     ///< Held tiles a whole-layer bind moved to a slot of their own (this run)
+    AliasSyncsHeld,    ///< Uses of an array with shared tiles that put its alias copies off
+    GpuWritesHeldLayers, ///< Layers with memory a direct GPU write went into while the array's
+                         ///< refresh was incomplete (tiles there may wait for other memory)
+    GcFramesNormal,      ///< Frames the texture collector ran with room left (this run) ...
+    GcFramesHigh,        ///< ... at or over "expected" (GPU-written images are written back) ...
+    GcFramesAggressive,  ///< ... at or over "critical" (three in a row: indexed from the first)
+    GcWritebacks,        ///< GPU-written images the collector copied into guest memory (this run)
+    GcWritebackBytes,    ///< Their bytes
     CensusFrame,       ///< Texture cache ticks (the census's frame count)
     Count,
 };

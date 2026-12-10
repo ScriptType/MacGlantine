@@ -524,9 +524,8 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// image must lie under tiles with memory; logs the tiles that have none.
     [[gnu::noinline]] void VerifySparseTiles() noexcept;
     /// With the 30-frame budget refresh (out of line and noexcept: TickFrame is profiled): at a
-    /// new memory pressure warning the arrays by tile give up the tiles the game has unmapped;
-    /// in the Low profile, while the pressure lasts, the thresholds just set are brought under
-    /// what is in use, so the collector takes what is not in use now.
+    /// new memory pressure warning the images by tile give up the tiles the game has unmapped.
+    /// (The collector's thresholds are not touched by pressure.)
     [[gnu::noinline]] void ApplyMemoryPressure() noexcept;
     u64 pressure_events_seen{};
     bool tile_unbind_due{}; ///< A refresh was over the tile slack and could not unbind yet
@@ -543,6 +542,9 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// PrepareImage's SynchronizeAliases, not yet for an array with shared tiles whose refresh
     /// is incomplete. Out of line for the same reason.
     [[gnu::noinline]] void SynchronizeUsedAliases(ImageId image_id);
+    /// An array with shared tiles whose refresh left work for later takes no alias copies yet.
+    /// Out of line: its callers' control flow is profiled.
+    [[gnu::noinline]] bool AliasCopiesHeld(const Image& image) const noexcept;
     u64 verify_shared{}; ///< VerifyTileContents: spans of tiles on a shared slot (per pass)
     /// The guest byte spans of an image's host tiles (util.h), and refreshes that held remaps.
     TileSpans MakeTileSpans(const Image& image);
@@ -553,10 +555,6 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// The verifier's readback of sampled spans; returns how many differ from guest memory.
     u64 VerifyTileContents(Image& image, std::span<const std::pair<u64, u64>> mapped,
                            u64& checked);
-    u64 pressure_collections{}; ///< Per run: steps the thresholds were clamped by
-    u64 pressure_limit{};       ///< The clamp while memory pressure lasts (0: none)
-    u64 pressure_step_frame{};  ///< frame_tick of the last step (0: none yet)
-    u32 pressure_steps{};       ///< Steps in the current spell of pressure
     u64 tile_uploads{};      ///< Per 600 frames: RefreshSparseTiles batches uploaded
     u64 tile_upload_bytes{}; ///< Guest bytes in them
     u64 tile_unbound_bytes{}; ///< Per run: tile memory unbound after the game unmapped it
@@ -1147,6 +1145,9 @@ private:
     /// written ones; false if it does not qualify.
     bool UploadWrittenSparse(Image& image);
 
+    /// A page table change over part of a single-layer image with memory by tile: that part is
+    /// due. False for any other image, and for a change over all of it.
+    bool NoteTileRemap(Image& image, GPUVAddr gpu_addr, size_t size);
     /// Records a GPU remap of a small part of a large 2D image for a partial re-upload instead of
     /// marking the whole image remapped (which replaces it). False if the image does not qualify.
     bool MarkPartialRemap(ImageBase& image, Tegra::MemoryManager& memory, GPUVAddr gpu_addr,

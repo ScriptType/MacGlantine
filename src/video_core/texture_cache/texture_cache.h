@@ -310,7 +310,10 @@ void TextureCache<P>::RunGarbageCollector() {
         // brought up to date from this image first, as its next prepare would have (below). An
         // unwritten sparse one has nothing to keep. Where that sync cannot be done safely (the
         // alias decodes or has no memory; a source the sync would pick is CPU-written, decoding
-        // or has no memory), this image is kept for a later pass instead.
+        // or has no memory), this image is kept for a later pass instead. (An array with memory
+        // by layer or tile counts as "no memory" here, Image's constructor: the collector never
+        // copies into one, so neither into one whose refresh is incomplete,
+        // SynchronizeUsedAliases.)
         const auto stale_alias = [&](const AliasedImage& alias) {
             const Image& survivor = slot_images[alias.id];
             return survivor.modification_tick < image.modification_tick &&
@@ -399,6 +402,9 @@ void TextureCache<P>::RunGarbageCollector() {
             const auto copies = FullDownloadCopies(first.info);
             first.DownloadMemory(map, copies);
             runtime.Finish();
+            Common::MemCensus::Add(Common::MemCensus::Gauge::GcWritebacks, 1);
+            Common::MemCensus::Add(Common::MemCensus::Gauge::GcWritebackBytes,
+                                   first.guest_size_bytes);
             Tegra::t_nx2_sparse_write_dropped = false;
             const bool written = WriteBackImage(first, copies, map.mapped_span);
             if (std::exchange(Tegra::t_nx2_sparse_write_dropped, false)) [[unlikely]] {
@@ -470,6 +476,12 @@ void TextureCache<P>::RunGarbageCollector() {
     // One walk: at "critical" the aggressive one, which takes all the other would (a second
     // walk from the head lost the cursor, and with it the way past kept images).
     Configure(total_used_memory >= critical_memory);
+    // (memcensus: the mode of this frame's walk, counted without a branch.)
+    Common::MemCensus::Add(
+        static_cast<Common::MemCensus::Gauge>(
+            static_cast<u32>(Common::MemCensus::Gauge::GcFramesNormal) +
+            static_cast<u32>(high_priority_mode) + static_cast<u32>(aggressive_mode)),
+        1);
     walk();
 }
 
@@ -625,8 +637,7 @@ void TextureCache<P>::MemCensusTick() noexcept {
                 collected, uploaded, uploaded_bytes;
             // Memory profile (windowed values are reset by the frame thread: copied here).
             u64 untrimmed_replacements, tile_uploads, tile_upload_bytes, tile_unbound_bytes,
-                staging_budget, staging_deferrals, pressure_collections, tile_remaps_held,
-                tile_shared_upload_bytes;
+                staging_budget, staging_deferrals, tile_remaps_held, tile_shared_upload_bytes;
         };
         const Counters counters{total_used_memory,
                                 expected_memory,
@@ -644,7 +655,6 @@ void TextureCache<P>::MemCensusTick() noexcept {
                                 tile_unbound_bytes,
                                 StagingBudget(),
                                 staging_deferrals,
-                                pressure_collections,
                                 tile_remaps_held,
                                 tile_shared_upload_bytes};
         // VMA is externally synchronized (vulkan_device.cpp): read it here, on the thread that
@@ -796,11 +806,19 @@ void TextureCache<P>::MemCensusTick() noexcept {
             // (tile_remaps_held: refreshes, this run, in which tiles had to wait for the slot
             // of the memory the game mapped anew. tile_upload_shared_mib: guest bytes, this
             // run, not uploaded because another tile due in the same refresh uploaded them.)
+            // (alias_syncs_held: uses of an array that put its alias copies off because its
+            // refresh was incomplete. tile_held_moves: held tiles a whole-layer bind moved to a
+            // slot of their own. gpu_writes_held_layers: layers with memory a direct GPU write
+            // went into while the array's refresh was incomplete. All this run.)
             line += fmt::format(",\"tile_tiles\":{},\"tile_slots\":{},\"tile_shared_mib\":{},"
-                                "\"tile_remaps_held\":{},\"tile_upload_shared_mib\":{}",
+                                "\"tile_remaps_held\":{},\"tile_upload_shared_mib\":{},"
+                                "\"alias_syncs_held\":{},"
+                                "\"tile_held_moves\":{},\"gpu_writes_held_layers\":{}",
                                 alias_tiles, alias_slots, mib(alias_saved),
                                 counters.tile_remaps_held,
-                                mib(counters.tile_shared_upload_bytes));
+                                mib(counters.tile_shared_upload_bytes), g(G::AliasSyncsHeld),
+                                g(G::TileHeldMoves),
+                                g(G::GpuWritesHeldLayers));
             // Staging budget (all staging the stream buffer does not serve; layer_staging_mib
             // and layer_staging_tick_peak_mib above are staging in flight and its 600-frame
             // peak).
@@ -810,10 +828,17 @@ void TextureCache<P>::MemCensusTick() noexcept {
                                 mib(counters.staging_budget), g(G::StagingWaits),
                                 g(G::StagingFlushes), g(G::StagingRetries),
                                 counters.staging_deferrals, g(G::StagingOverBudget));
-            line += fmt::format(",\"pressure_level\":{},\"pressure_events\":{},"
-                                "\"pressure_collections\":{}",
+            line += fmt::format(",\"pressure_level\":{},\"pressure_events\":{}",
                                 static_cast<u32>(Common::MemoryPressure::Current()),
-                                Common::MemoryPressure::Events(), counters.pressure_collections);
+                                Common::MemoryPressure::Events());
+            // The collector, this run: frames its walk ran with room left / at or over
+            // "expected" (GPU-written images are written back) / at or over "critical", and
+            // the GPU-written images it copied into guest memory before deleting them.
+            line += fmt::format(",\"gc_frames\":[{},{},{}],\"gc_writebacks\":{},"
+                                "\"gc_writeback_mib\":{}",
+                                g(G::GcFramesNormal), g(G::GcFramesHigh),
+                                g(G::GcFramesAggressive), g(G::GcWritebacks),
+                                mib(g(G::GcWritebackBytes)));
             // Texture histogram (backed images other than SparseLayers): "<r|s><side>_l<levels>_<bc|un>"
             // = MiB, non-zero cells only; r = GPU-written, side 512/1024/2048/4096 (= more).
             line += ",\"hist\":{";
@@ -1235,7 +1260,10 @@ void TextureCache<P>::TickFrame() {
                     const u64 stride = image->info.layer_stride;
                     std::string missing;
                     for (s32 layer = 0; layer < image->info.resources.layers; ++layer) {
+                        // (Not an image by tile: its tiles follow the game's mappings, and the
+                        // verifier counts the missing ones.)
                         if (!image->SparseLayerBound(static_cast<u32>(layer)) &&
+                            !image->UsesSparseTiles() &&
                             !Tegra::Nx2SparseUnwritten(image->gpu_addr + layer * stride, stride)) {
                             ++written_unbound_layers;
                             missing += fmt::format(" {}", layer);
@@ -2848,7 +2876,8 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
         image.flags &= ~ImageFlagBits::StaleGuest; // other memory is mapped there now
-        if (MarkPartialRemap(image, *GetFromID(as_id), gpu_addr, size)) {
+        if (NoteTileRemap(image, gpu_addr, size) ||
+            MarkPartialRemap(image, *GetFromID(as_id), gpu_addr, size)) {
             continue;
         }
         if (False(image.flags & ImageFlagBits::CpuModified)) {
@@ -3874,13 +3903,27 @@ void TextureCache<P>::SplitByMapping(const ImageBase& image, u64 begin, u64 end,
     constexpr u64 page = u64{1} << 12; // device pages
     u64 run_begin = begin;
     bool run_mapped = false;
+    // In a GPU-only region every page is mapped: to the game's memory where it mapped a tile,
+    // else to the region's own, which only the GPU writes and which counts as nothing here.
+    std::vector<std::pair<u64, u64>> game_tiles; // [begin, end) GPU addresses, sorted
+    const bool gpu_only = Tegra::Nx2InGpuOnlyRegion(image.gpu_addr, image.guest_size_bytes);
+    if (gpu_only) {
+        Tegra::Nx2GpuOnlyTilesIn(image.gpu_addr + begin, end - begin, game_tiles);
+    }
+    size_t tile = 0;
     for (u64 offset = Common::AlignDown(begin, page); offset < end; offset += page) {
         // (The page the way the uploader's read reaches it: through the GPU page table, a small
         // mapping under a reserved big page not counted, then the device page table. Not the
         // image's first device address plus an offset.)
         const std::optional<DAddr> device = gpu_memory->GpuToCpuAddressWalked(image.gpu_addr + offset);
-        const bool is_mapped =
-            device && device_memory.GetPhysicalRawAddressFromDAddr(*device) != 0;
+        bool is_mapped = device && device_memory.GetPhysicalRawAddressFromDAddr(*device) != 0;
+        if (gpu_only) {
+            const GPUVAddr address = image.gpu_addr + (std::max)(offset, begin);
+            while (tile < game_tiles.size() && game_tiles[tile].second <= address) {
+                ++tile;
+            }
+            is_mapped &= tile < game_tiles.size() && game_tiles[tile].first <= address;
+        }
         const u64 at = (std::max)(offset, begin);
         if (at == begin) {
             run_mapped = is_mapped;
@@ -4002,6 +4045,7 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
         std::function<u64(u32, u32, u32, u32)> tile_key;
         std::vector<std::pair<u64, u64>> held_ranges;
         std::vector<ImageRect> shared_tiles; // (4c: one texel each, to take their slots in 5b)
+        [[maybe_unused]] const u64 shared_upload_before = tile_shared_upload_bytes;
         if constexpr (requires { image.SparseAliased(); }) {
             if (image.SparseAliased() && !mapped.empty()) {
                 // One key per tile for the whole refresh: the hold (here), the dedup (4c) and
@@ -4187,6 +4231,7 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
         std::vector<u8> data;
         std::vector<size_t> batch_ends;
         bool uploaded = false;
+        bool put_off = false; // part of what is due was left for the next use
         for (size_t next = 0; next < pieces.size();) {
             const size_t group_first = next;
             u64 group_bytes = 0;
@@ -4215,6 +4260,7 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
                 // No room in the staging budget now (a dispatch is being set up: what is in
                 // flight can be neither submitted nor waited for). The rest is due again and
                 // comes with the image's next use; its tiles get memory then.
+                put_off = true;
                 image.flags |= ImageFlagBits::CpuModified;
                 image.dirty_layers.assign(Common::DivCeil(num_layers, 64U), 0);
                 auto& dirty = image.TileDirtyRanges();
@@ -4259,6 +4305,7 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
                     // follows it is due again; NoteTileOutOfMemory makes room meanwhile, or
                     // ends the session when that did not help.
                     NoteTileOutOfMemory(image);
+                    put_off = true;
                     image.flags |= ImageFlagBits::CpuModified;
                     image.dirty_layers.assign(Common::DivCeil(num_layers, 64U), 0);
                     auto& dirty = image.TileDirtyRanges();
@@ -4298,12 +4345,19 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
         }
         // 5b. The tiles 4c left without an upload take the slot of their key, which a tile
         //     uploaded above (or earlier) holds. Where there is none after all (its upload
-        //     was put off, or memory ran out) the tile's bytes are due again.
+        //     was put off, or memory ran out) the tile's bytes are due again. So are all of
+        //     them when any upload was put off: the tile they lean on may have got its slot
+        //     and only the first part of its texels (a staging group ends inside it), and a
+        //     slot filled in part must not show at more tiles than the one that waits for
+        //     the rest.
         if constexpr (requires { image.SparseAliased(); }) {
             if (!shared_tiles.empty()) {
                 std::vector<ImageRect> left;
                 const u64 bound_bytes = ImageMemoryBytes(image);
-                if (!image.BindTilesAliased(shared_tiles, tile_key, nullptr, &left)) {
+                if (put_off) {
+                    left = shared_tiles;
+                    tile_shared_upload_bytes = shared_upload_before; // (uploaded after all)
+                } else if (!image.BindTilesAliased(shared_tiles, tile_key, nullptr, &left)) {
                     NoteTileOutOfMemory(image); // (a layer's mip tail found no memory)
                 }
                 if (True(image.flags & ImageFlagBits::Registered)) {
@@ -4518,31 +4572,12 @@ void TextureCache<P>::ApplyMemoryPressure() noexcept {
                 }
             }
         }
-        if (Common::MemProfile::Get().pressure_collect &&
-            Pressure::Current() != Pressure::Level::Normal) {
-            // An eighth under what is in use when the warning came: the collector runs,
-            // aggressively, until that much went. While the pressure lasts the limit stays; it
-            // goes down another step only after PressureCooldown frames, PressureSteps times at
-            // most, so a warning that never ends does not empty the cache. (Env overrides,
-            // applied next, still win.)
-            constexpr u64 PressureCooldown = 600;
-            constexpr u32 PressureSteps = 3;
-            if (pressure_steps < PressureSteps &&
-                (pressure_step_frame == 0 || frame_tick - pressure_step_frame >= PressureCooldown)) {
-                pressure_limit = total_used_memory - total_used_memory / 8;
-                pressure_step_frame = (std::max<u64>)(frame_tick, 1);
-                ++pressure_steps;
-                ++pressure_collections;
-            }
-            if (pressure_limit != 0 && pressure_limit < critical_memory) {
-                critical_memory = pressure_limit;
-                expected_memory =
-                    (std::min)(expected_memory, pressure_limit - pressure_limit / 16);
-            }
-        } else {
-            pressure_limit = 0;
-            pressure_steps = 0;
-        }
+        // (Memory pressure does not move the collector's thresholds. The Low profile lowered
+        // them to under what the cache used for as long as the pressure lasted: the collector
+        // then wrote GPU-written textures back to guest memory and evicted textures after 10
+        // to 25 idle frames, which under a forced warning cost three to ten times the
+        // re-creations and uploads and gave no memory back that a run without it did not.
+        // Textures that can be loaded again go after IdleFrames in any case.)
         // NoteTileOutOfMemory's clamp, while a tile bind still waits for memory (and a while
         // after: the collector's frees take frames to arrive).
         if (tile_oom_frame != 0) {
@@ -4657,6 +4692,8 @@ u64 TextureCache<P>::VerifyTileContents(Image& image,
             }
         }
         if (samples.empty()) {
+            LOG_INFO(HW_GPU, "Sparse tiles readback: image {:#x} layers {} spans 0 bad 0 shared 0",
+                     image.gpu_addr, image.info.resources.layers);
             return 0;
         }
         runtime.Finish();
@@ -4672,6 +4709,10 @@ u64 TextureCache<P>::VerifyTileContents(Image& image,
                       True(image.flags & ImageFlagBits::GpuModified) ? " (written by the GPU)" : "",
                       differ, samples.size(), shared_taken);
         }
+        // (Per image and pass, so that a run can say which images were read back at all.)
+        LOG_INFO(HW_GPU, "Sparse tiles readback: image {:#x} layers {} spans {} bad {} shared {}",
+                 image.gpu_addr, image.info.resources.layers, samples.size(), differ,
+                 shared_taken);
         verify_shared += shared_taken;
     }
     return differ;
@@ -4900,6 +4941,20 @@ void TextureCache<P>::PrepareSparseLayersWrite(Image& image, std::span<const u32
                 std::ranges::find(fresh, layer) == fresh.end()) {
                 fresh.push_back(layer);
             }
+        }
+        // A direct GPU write into a layer that has memory, while the array's refresh is
+        // incomplete: tiles there may wait for other memory (Image::HoldTileRemaps), and the
+        // write reaches them through the slot they are about to leave, which other tiles
+        // show. No game known does this (their GPU writes into the arrays are alias copies,
+        // which wait: SynchronizeUsedAliases), so it is only counted, to know if one does.
+        if (AliasCopiesHeld(image) && !image.dirty_layers.empty()) {
+            u64 pending = 0;
+            for (const u32 layer : layers) {
+                pending += layer < static_cast<u32>(image.info.resources.layers) &&
+                           has_memory(layer) &&
+                           ((image.dirty_layers[layer / 64] >> (layer % 64)) & 1) != 0;
+            }
+            Common::MemCensus::Add(Common::MemCensus::Gauge::GpuWritesHeldLayers, pending);
         }
         if (fresh.empty()) {
             return;
@@ -8004,13 +8059,22 @@ void TextureCache<P>::SynchronizeUsedAliases(ImageId image_id) {
         // the upload that follows the move would write over what it brought. Nothing is
         // marked as synchronized (modification_tick stays), so the copies come with the use
         // after the refresh that completes.
-        const Image& image = slot_images[image_id];
-        if (True(image.flags & ImageFlagBits::SparseLayers) &&
-            True(image.flags & ImageFlagBits::CpuModified) && image.SparseAliased()) {
+        if (AliasCopiesHeld(slot_images[image_id])) {
+            Common::MemCensus::Add(Common::MemCensus::Gauge::AliasSyncsHeld, 1);
             return;
         }
     }
     SynchronizeAliases(image_id);
+}
+
+template <class P>
+bool TextureCache<P>::AliasCopiesHeld(const Image& image) const noexcept {
+    if constexpr (requires { image.SparseAliased(); }) {
+        return True(image.flags & ImageFlagBits::SparseLayers) &&
+               True(image.flags & ImageFlagBits::CpuModified) && image.SparseAliased();
+    } else {
+        return false;
+    }
 }
 
 template <class P>
@@ -8391,6 +8455,42 @@ void TextureCache<P>::KeepJoinedUntrimmed(const ImageInfo& new_info, GPUVAddr gp
             })) {
             runtime.KeepUntrimmed(new_info, gpu_addr);
         }
+    }
+    if constexpr (requires { runtime.KeepWholePool(new_info, gpu_addr); }) {
+        if (request != ImageRequest::Texture) {
+            runtime.KeepWholePool(new_info, gpu_addr);
+        }
+    }
+}
+
+template <class P>
+bool TextureCache<P>::NoteTileRemap(Image& image, GPUVAddr gpu_addr, size_t size) {
+    // A single-layer texture with memory by tile (a pool the game maps tiles into) reads guest
+    // memory through the page table, tile by tile: other memory mapped into part of it makes
+    // that part due, not all of it, and the image stays what it is. (Title 1 maps 256 KiB tiles
+    // into a 341 MiB texture in a GPU-only region this way; as a whole image it was uploaded
+    // whole each time.) Not one that waits to be replaced, and not a change over all of it.
+    if constexpr (requires { image.UsesSparseTiles(); }) {
+        if (!image.UsesSparseTiles() || image.info.resources.layers != 1 ||
+            True(image.flags & (ImageFlagBits::Remapped | ImageFlagBits::UnwrittenSparse))) {
+            return false;
+        }
+        const GPUVAddr begin = (std::max<GPUVAddr>)(gpu_addr, image.gpu_addr);
+        const GPUVAddr end =
+            (std::min<GPUVAddr>)(gpu_addr + size, image.gpu_addr + image.guest_size_bytes);
+        if (begin <= image.gpu_addr && end >= image.gpu_addr + image.guest_size_bytes) {
+            // All of it: its region goes, or the texture's memory is given up. As for any
+            // image: marked remapped, and replaced where something is made there again.
+            return false;
+        }
+        if (begin < end) {
+            // (MarkLayersWritten takes device addresses; it only uses them as offsets from the
+            // image's.)
+            MarkLayersWritten(image, image.cpu_addr + (begin - image.gpu_addr), end - begin);
+        }
+        return true;
+    } else {
+        return false;
     }
 }
 

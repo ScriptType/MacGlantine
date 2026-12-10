@@ -732,10 +732,11 @@ struct System::Impl {
         // psc's time:m) could still call into them. Not later: their handlers' destructors use sm (NFC's unmount
         // flush reads time:u) and the subsystems reset below (audio, GPU, host1x, fs).
         kernel.DestroyServices();
-        // An application AM never took is dropped while its kernel exists. A guest thread the
-        // shutdown ended inside AppletManager::SetWindowSystem anyway (AM's start took over 5 s)
-        // left the lock held and callbacks of its stack (ButtonPoller) registered: nothing of
-        // this system is used again. The manager is replaced (the frontend's calls into it must
+        // AM's loop objects are torn down here, with the cores joined and the servers freed (a
+        // stop can end AM's thread before it unwinds), and an application AM never took is
+        // dropped while its kernel exists. A guest thread the shutdown ended inside
+        // AppletManager::SetWindowSystem anyway (AM's start took over 5 s) left the lock held or
+        // its start half made: nothing of this system is used again. The manager is replaced (the frontend's calls into it must
         // not block on the dead lock; the old one is leaked) and every further boot is refused.
         if (!applet_manager->EndSession()) {
             LOG_CRITICAL(Core, "AM was ended during its start: the emulator must be restarted "

@@ -191,9 +191,35 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
 // Image::BindLayers. Only formats uploaded layer by layer: huge ASTC arrays (GPU decode) and
 // formats the host samples as they are (native ASTC and BCn too: KosmicKrisp's 8192x8192x68
 // ASTC arrays would otherwise be too big to back and stay unbacked).
+// A single-layer texture in a sparse region is treated the same way, and gets memory by tile also
+// without a mip tail (title 1 keeps nine such textures of 170 and 341 MiB, the pools its tiles
+// are mapped into: 2.7 GiB whole, of which it maps 136 MiB). EDEN_NX2_SPARSE_POOLS=0 turns
+// that off.
+// So is one in a GPU-only region the game maps its own memory into by tile (Tegra::
+// Nx2InGpuOnlyRegion; title 1 has a tenth pool there). Not at an address an image was made at
+// for anything but sampling (a render target, a copy's surface): PoolsKeptWhole.
+// The fewest layers an image has for it: 2, or 1 with the switch (Tegra::Nx2SparsePools).
+const s32 sparse_min_layers = Tegra::Nx2SparsePools() ? 1 : 2;
+
+// EDEN_NX2_SPARSE_TILES=0: memory by whole layer, as before memory by tile.
+[[nodiscard]] bool SparseTilesAllowed() {
+    static const bool allowed = [] {
+        const char* const value = std::getenv("EDEN_NX2_SPARSE_TILES");
+        return value == nullptr || value[0] != '0';
+    }();
+    return allowed;
+}
+
+/// Guest addresses of single-layer textures that stay whole (TextureCacheRuntime::KeepWholePool;
+/// few). The texture cache's thread only; emptied when a runtime is made.
+std::vector<GPUVAddr>& PoolsKeptWhole() {
+    static std::vector<GPUVAddr> addresses;
+    return addresses;
+}
+
 [[nodiscard]] bool UsesSparseLayers(const Device& device, const ImageInfo& info, GPUVAddr gpu_addr) {
     if (!device.IsSparseResidencyImageSupported(VK_IMAGE_TYPE_2D) || info.type != ImageType::e2D ||
-        info.resources.layers <= 1 || info.num_samples != 1 ||
+        info.resources.layers < sparse_min_layers || info.num_samples != 1 ||
         VideoCore::Surface::GetFormatType(info.format) != VideoCore::Surface::SurfaceType::ColorTexture) {
         return false;
     }
@@ -202,7 +228,23 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
         ((!IsPixelFormatASTC(info.format) || device.IsOptimalAstcSupported()) &&
          (!IsPixelFormatBCn(info.format) || device.IsOptimalBcnSupported()));
     const u64 size = VideoCommon::CalculateGuestSizeInBytes(info);
-    return layer_uploads && size >= (32U << 20) && Tegra::Nx2InSparseRegion(gpu_addr, size);
+    if (!layer_uploads || size < (32U << 20)) {
+        return false;
+    }
+    if (info.resources.layers > 1) {
+        return Tegra::Nx2InSparseRegion(gpu_addr, size);
+    }
+    // A single layer: only where it can have memory by tile (by layer it would get all of its
+    // memory at once, and made sparse for nothing): tiles are on, and the guest layout is one
+    // whose byte ranges ImageRowRects turns into rectangles (Image::InitSparseTiles asks the
+    // same; what the driver says of the image is known only once it is made).
+    if (!SparseTilesAllowed() ||
+        !(Tegra::Nx2InSparseRegion(gpu_addr, size) || Tegra::Nx2InGpuOnlyRegion(gpu_addr, size)) ||
+        std::ranges::find(PoolsKeptWhole(), gpu_addr) != PoolsKeptWhole().end()) {
+        return false;
+    }
+    const std::array whole{std::pair<u64, u64>{0, info.layer_stride}};
+    return !VideoCommon::ImageRowRects(info, whole).empty();
 }
 
 // EDEN_NX2_SPARSE_IMAGES=0|layers|layers:<pixel format>|unwritten: which images are made sparse
@@ -234,7 +276,9 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
 [[nodiscard]] u32 SparseArrayTrim(const TextureCacheRuntime& runtime, const ImageInfo& info,
                                   GPUVAddr gpu_addr) {
     const u32 trim = Common::MemProfile::Get().sparse_array_trim;
-    if (trim == 0 || info.resources.levels <= 1 ||
+    // (Arrays only: a single-layer texture there is a pool the game addresses by tile, whose
+    // top level is the data itself. Joined bitwise: this is profiled too.)
+    if (trim == 0 || static_cast<bool>((info.resources.levels <= 1) | (info.resources.layers <= 1)) ||
         !(IsPixelFormatASTC(info.format) || IsPixelFormatBCn(info.format)) ||
         IsHugeAstcArray(runtime.device, info) ||
         !UsesSparseLayers(runtime.device, info, gpu_addr) ||
@@ -402,7 +446,8 @@ constexpr std::array<VkFormat, 2> OpaqueAstcViewFormats{VK_FORMAT_BC1_RGBA_UNORM
         (IsPixelFormatBCn(info.format) && !runtime.device.IsOptimalBcnSupported()) ||
         Settings::values.resolution_info.active ||
         Tegra::Nx2InSparseRegion(gpu_addr, VideoCommon::CalculateGuestSizeInBytes(info)) ||
-        runtime.IsKeptUntrimmed(gpu_addr)) {
+        // (Nor a single-layer texture that gets memory by tile in a GPU-only region: a pool.)
+        UsesSparseLayers(runtime.device, info, gpu_addr) || runtime.IsKeptUntrimmed(gpu_addr)) {
         return 0;
     }
     constexpr u32 MinSide = 2048;
@@ -495,6 +540,25 @@ constexpr std::array<VkFormat, 2> OpaqueAstcViewFormats{VK_FORMAT_BC1_RGBA_UNORM
     return image_ci;
 }
 
+// EDEN_NX2_IMAGE_DEDICATED_MIB=<n> (1..4096; unset, 0 or anything else: off): an image of n MiB
+// or more (its guest size) gets device memory of its own instead of a place in a shared block,
+// so that the memory goes back to the driver when the image is deleted. For the A/B against the
+// unused space large textures leave in the blocks. (Out of line: MakeImage is profiled.)
+[[gnu::noinline]] bool WantsOwnMemory(const ImageInfo& info) {
+    static const u64 dedicated_min = [] {
+        const char* const value = std::getenv("EDEN_NX2_IMAGE_DEDICATED_MIB");
+        const u64 mib = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+        const u64 bytes = mib >= 1 && mib <= 4096 ? mib << 20 : 0;
+        if (value != nullptr) {
+            LOG_INFO(Render_Vulkan, "Images of {} MiB and more get memory of their own "
+                                    "(EDEN_NX2_IMAGE_DEDICATED_MIB={}; 0: none do)",
+                     bytes >> 20, value);
+        }
+        return bytes;
+    }();
+    return dedicated_min != 0 && VideoCommon::CalculateGuestSizeInBytes(info) >= dedicated_min;
+}
+
 [[nodiscard]] vk::Image MakeImage(const Device& device, const MemoryAllocator& allocator,
                                   const ImageInfo& info, std::span<const VkFormat> view_formats,
                                   std::optional<VkFormat> format_override = {},
@@ -531,7 +595,7 @@ constexpr std::array<VkFormat, 2> OpaqueAstcViewFormats{VK_FORMAT_BC1_RGBA_UNORM
             return image;
         }
     }
-    return allocator.CreateImage(image_ci);
+    return allocator.CreateImage(image_ci, WantsOwnMemory(info));
 }
 
 [[nodiscard]] vk::ImageView MakeStorageView(const vk::Device& device, u32 level, VkImage image,
@@ -1267,6 +1331,7 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
     : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_},
       staging_buffer_pool{staging_buffer_pool_}, blit_image_helper{blit_image_helper_},
       render_pass_cache{render_pass_cache_}, resolution{Settings::values.resolution_info} {
+    PoolsKeptWhole().clear(); // (a new session)
     // Before anything below reads astc_recompression (passes, view formats).
     UseBc3ForSwitch2OnSmallCards(device);
     // Huge ASTC arrays always decode on the GPU (IsHugeAstcArray), whatever the decode setting.
@@ -2215,6 +2280,17 @@ bool TextureCacheRuntime::KeepUntrimmed(const VideoCommon::ImageInfo& info,
     return true;
 }
 
+void TextureCacheRuntime::KeepWholePool(const VideoCommon::ImageInfo& info,
+                                        GPUVAddr gpu_addr) noexcept {
+    try {
+        // (Only where the rule would make it by tile, and once.)
+        if (info.resources.layers == 1 && UsesSparseLayers(device, info, gpu_addr)) {
+            PoolsKeptWhole().push_back(gpu_addr);
+        }
+    } catch (...) {
+    }
+}
+
 bool TextureCacheRuntime::IsKeptUntrimmed(GPUVAddr gpu_addr) const noexcept {
     return std::ranges::find(untrimmed_arrays, gpu_addr) != untrimmed_arrays.end();
 }
@@ -2235,7 +2311,9 @@ u8 TextureCacheRuntime::TrimSkipReason(const VideoCommon::ImageInfo& info,
     if (Settings::values.resolution_info.active) {
         return 3;
     }
-    if (Tegra::Nx2InSparseRegion(gpu_addr, VideoCommon::CalculateGuestSizeInBytes(info))) {
+    // (4 also for a single-layer texture by tile in a GPU-only region, as SampledTrim.)
+    if (Tegra::Nx2InSparseRegion(gpu_addr, VideoCommon::CalculateGuestSizeInBytes(info)) ||
+        UsesSparseLayers(device, info, gpu_addr)) {
         return 4;
     }
     if (IsKeptUntrimmed(gpu_addr)) {
@@ -3024,6 +3102,8 @@ bool Image::InitSparseLayers() {
              s.tile_width, s.tile_height, it->imageMipTailFirstLod, it->imageMipTailSize,
              it->imageMipTailOffset, it->imageMipTailStride,
              static_cast<u32>(it->formatProperties.flags));
+    // (A single-layer texture the driver's answers keep from memory by tile gets its memory
+    // by layer, all of it at its first upload, like an array without tiles.)
     InitSparseTiles();
     return true;
 }
@@ -3033,24 +3113,23 @@ void Image::FreeSparseTiles(SparseTileMemory* tiles) noexcept {
 }
 
 void Image::InitSparseTiles() {
-    // EDEN_NX2_SPARSE_TILES=0: memory by whole layer, as before.
-    static const bool allowed = [] {
-        const char* const value = std::getenv("EDEN_NX2_SPARSE_TILES");
-        return value == nullptr || value[0] != '0';
-    }();
+    const bool allowed = SparseTilesAllowed();
     SparseLayerMemory& s = sparse_layers;
     const u64 tile = s.requirements.alignment;
     const u32 tail_lod = (std::min)(s.sparse.imageMipTailFirstLod, s.levels);
-    // By tile only with a mip tail per layer (the layer's own allocation, which also says that
-    // the layer has memory), and with a guest layout whose byte ranges ImageRowRects turns into
+    // By tile only with a mip tail per layer (the layer's own allocation) or, for a
+    // single-layer texture (EDEN_NX2_SPARSE_POOLS), with none at all (a short mip chain: every
+    // level is tiles), and with a guest layout whose byte ranges ImageRowRects turns into
     // rectangles (one layer is asked).
     ImageInfo one_layer = info;
     one_layer.resources.layers = 1;
     const std::array whole{std::pair<u64, u64>{0, info.layer_stride}};
-    if (!allowed || tail_lod == 0 || tail_lod >= s.levels ||
+    const bool has_tail = tail_lod < s.levels;
+    if (!allowed || tail_lod == 0 || (!has_tail && info.resources.layers != 1) ||
         tail_lod > std::tuple_size_v<decltype(SparseTileMemory::level_x)> ||
         (s.sparse.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0 ||
-        s.sparse.imageMipTailSize == 0 || VideoCommon::ImageRowRects(one_layer, whole).empty()) {
+        (has_tail && s.sparse.imageMipTailSize == 0) ||
+        VideoCommon::ImageRowRects(one_layer, whole).empty()) {
         return;
     }
     auto tiles = std::make_unique<SparseTileMemory>();
@@ -3071,8 +3150,8 @@ void Image::InitSparseTiles() {
     t.aliased = s.allocator->SparseAliasing();
     s.tiles = tiles.release();
     LOG_INFO(Render_Vulkan, "Sparse layered image {:#x}: memory by tile, {} tiles of {} KiB a "
-                            "layer below the mip tail",
-             gpu_addr, base, tile >> 10);
+                            "layer {}",
+             gpu_addr, base, tile >> 10, has_tail ? "below the mip tail" : "(no mip tail)");
 }
 
 bool Image::SparseLayerWhole(u32 layer) const noexcept {
@@ -3084,10 +3163,11 @@ bool Image::SparseLayerWhole(u32 layer) const noexcept {
 }
 
 u64 Image::SparseTileLayers() const noexcept {
-    return static_cast<u64>(
-        std::ranges::count_if(sparse_layers.layer_memory, [](VmaAllocation allocation) {
-            return allocation != VK_NULL_HANDLE;
-        }));
+    u64 layers = 0;
+    for (u32 layer = 0; layer < sparse_layers.layer_memory.size(); ++layer) {
+        layers += SparseLayerBound(layer) ? 1 : 0;
+    }
+    return layers;
 }
 
 std::vector<std::pair<u64, u64>>& Image::TileDirtyRanges() noexcept {
@@ -3354,7 +3434,9 @@ bool Image::BindTilesAliased(std::span<const VideoCommon::ImageRect> rects, cons
     bool no_slots = false; // the allocator has no memory for a new slot
     u32 last_slot = 0; // of the last bind pushed, for runs
     const auto bind_tail = [&](u32 layer) {
-        if (s.layer_memory[layer] != VK_NULL_HANDLE) {
+        // (Or the image has no mip tail. Joined bitwise: the bind's control flow is profiled.)
+        if (static_cast<bool>((s.layer_memory[layer] != VK_NULL_HANDLE) |
+                              (t.tail_lod >= s.levels))) {
             return true;
         }
         const VkMemoryRequirements requirements{
@@ -3690,7 +3772,9 @@ bool Image::BindTiles(std::span<const VideoCommon::ImageRect> rects) {
     };
     // A layer's mip tail gets memory (an allocation of its own) with the layer's first tile.
     const auto bind_tail = [&](u32 layer) {
-        if (s.layer_memory[layer] != VK_NULL_HANDLE) {
+        // (Or the image has no mip tail. Joined bitwise: the bind's control flow is profiled.)
+        if (static_cast<bool>((s.layer_memory[layer] != VK_NULL_HANDLE) |
+                              (t.tail_lod >= s.levels))) {
             return true;
         }
         const VkMemoryRequirements requirements{
@@ -3754,7 +3838,15 @@ bool Image::BindTiles(std::span<const VideoCommon::ImageRect> rects) {
                     // A tile that waits for the slot of other memory (HoldTileRemaps) is still
                     // on its old slot, whose texels other tiles show. What this bind is for
                     // (a GPU copy into the layer, a whole-layer upload) must not reach them:
-                    // the tile gets a slot of its own now, or none.
+                    // the tile gets a slot of its own now, or none. Work of an earlier tick
+                    // may still read it through the old slot, and the bind is not ordered
+                    // after that: waited for where it is submitted. (What was recorded before
+                    // in the current tick reads the new slot; it cannot be submitted here.)
+                    if (const u64 used = scheduler->RecordedTick(t.remap_tick[index]);
+                        used < scheduler->CurrentTick()) {
+                        scheduler->Wait(used);
+                    }
+                    Common::MemCensus::Add(Common::MemCensus::Gauge::TileHeldMoves, 1);
                     t.remap_tick[index] = 0;
                     const auto [own, got] = TakeTileSlots(1);
                     s.bound_bytes -= ReleaseTileSlot(row[x] - 1) * tile;

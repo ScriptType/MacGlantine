@@ -350,6 +350,8 @@ static std::shared_ptr<const LoweredNativeCode> LowerNativeFile(
     code.push_back(0);
     Shader::Ampere::AppendNativeAddressMap(code, lowered.source_instruction_offsets,
                                            lowered.indirect_barred);
+    // Kept for the session (shader cache, environments): not at the push_back growth's capacity.
+    code.shrink_to_fit();
     return result;
 }
 
@@ -852,6 +854,9 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     lowered_code.push_back(0);
     Shader::Ampere::AppendNativeAddressMap(lowered_code, lowered.source_instruction_offsets,
                                            lowered.indirect_barred);
+    // Kept for the session (lowered_native, its environments): not at the push_back growth's
+    // capacity (MKW: 48 MiB of these vectors after 24 min, up to half of it unused).
+    lowered_code.shrink_to_fit();
     LOG_DEBUG(Shader, "Lowered native shader at {:#x}: {} source bytes, {} instructions",
               program_base, result->source_size, lowered.instructions.size());
     return result;

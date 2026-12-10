@@ -695,10 +695,120 @@ inline void Nx2SparseRegionDestroyed(u64 gpu_address) {
     g_nx2_sparse_state.erase(gpu_address);
 }
 
+/// Single-layer textures in sparse regions and in the GPU-only regions listed below get memory
+/// by tile (the renderer's UsesSparseLayers). EDEN_NX2_SPARSE_POOLS=0 turns it off (kept for
+/// one integration round); nx2:gpu then lists nothing. Read once.
+[[nodiscard]] inline bool Nx2SparsePools() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_SPARSE_POOLS");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
+/// GPU-only regions (nx2:gpu 214 without the sparse flag) the game maps its own memory into by
+/// tile (216), listed with their first such tile, and the ranges of them that hold game memory
+/// now. The rest of such a region is the
+/// memory 214 gave it, which only the GPU writes. nx2:gpu keeps both in GPU order
+/// (GPU::RunInOrder: a change is seen at its place in the command stream, with the page table
+/// change it belongs to); the texture cache reads them for textures it gives memory by tile.
+/// A region that shares its memory with another keeps its own and is not listed.
+inline std::mutex g_nx2_gpu_only_mutex;
+inline std::map<u64, u64> g_nx2_gpu_only_regions; ///< start -> size
+inline std::map<u64, u64> g_nx2_gpu_only_tiles;   ///< start -> size, disjoint
+inline std::atomic<u64> g_nx2_gpu_only_low{~u64{0}};
+inline std::atomic<u64> g_nx2_gpu_only_high{0};
+
+inline void Nx2GpuOnlyRegionCreated(u64 gpu_address, u64 size) {
+    std::scoped_lock lk{g_nx2_gpu_only_mutex};
+    g_nx2_gpu_only_regions[gpu_address] = size;
+    g_nx2_gpu_only_low.store((std::min)(g_nx2_gpu_only_low.load(), gpu_address));
+    g_nx2_gpu_only_high.store((std::max)(g_nx2_gpu_only_high.load(), gpu_address + size));
+}
+
+/// [gpu_address, +size) holds no game memory any more. Needs g_nx2_gpu_only_mutex.
+inline void Nx2GpuOnlyTilesDroppedLocked(u64 gpu_address, u64 size) {
+    const u64 end = gpu_address + size;
+    auto it = g_nx2_gpu_only_tiles.upper_bound(gpu_address);
+    if (it != g_nx2_gpu_only_tiles.begin() &&
+        std::prev(it)->first + std::prev(it)->second > gpu_address) {
+        --it;
+    }
+    while (it != g_nx2_gpu_only_tiles.end() && it->first < end) {
+        const u64 tile_begin = it->first;
+        const u64 tile_end = tile_begin + it->second;
+        it = g_nx2_gpu_only_tiles.erase(it);
+        if (tile_begin < gpu_address) {
+            g_nx2_gpu_only_tiles[tile_begin] = gpu_address - tile_begin;
+        }
+        if (end < tile_end) {
+            it = g_nx2_gpu_only_tiles.emplace(end, tile_end - end).first;
+        }
+    }
+}
+
+inline void Nx2GpuOnlyTilesDropped(u64 gpu_address, u64 size) {
+    std::scoped_lock lk{g_nx2_gpu_only_mutex};
+    Nx2GpuOnlyTilesDroppedLocked(gpu_address, size);
+}
+
+inline void Nx2GpuOnlyTilesMapped(u64 gpu_address, u64 size) {
+    std::scoped_lock lk{g_nx2_gpu_only_mutex};
+    Nx2GpuOnlyTilesDroppedLocked(gpu_address, size);
+    g_nx2_gpu_only_tiles[gpu_address] = size;
+}
+
+/// The region is gone, or keeps its own memory from now on.
+inline void Nx2GpuOnlyRegionDestroyed(u64 gpu_address) {
+    std::scoped_lock lk{g_nx2_gpu_only_mutex};
+    if (const auto region = g_nx2_gpu_only_regions.find(gpu_address);
+        region != g_nx2_gpu_only_regions.end()) {
+        Nx2GpuOnlyTilesDroppedLocked(region->first, region->second);
+        g_nx2_gpu_only_regions.erase(region);
+    }
+}
+
+/// True when [gpu_address, +size) lies in one listed GPU-only region.
+inline bool Nx2InGpuOnlyRegion(u64 gpu_address, u64 size) {
+    if (size == 0 || gpu_address + size <= g_nx2_gpu_only_low.load(std::memory_order_relaxed) ||
+        gpu_address >= g_nx2_gpu_only_high.load(std::memory_order_relaxed)) [[likely]] {
+        return false;
+    }
+    std::scoped_lock lk{g_nx2_gpu_only_mutex};
+    auto it = g_nx2_gpu_only_regions.upper_bound(gpu_address);
+    if (it == g_nx2_gpu_only_regions.begin()) {
+        return false;
+    }
+    --it;
+    return gpu_address + size <= it->first + it->second;
+}
+
+/// The parts of [gpu_address, +size) that hold game memory, as sorted [begin, end) addresses.
+inline void Nx2GpuOnlyTilesIn(u64 gpu_address, u64 size, std::vector<std::pair<u64, u64>>& out) {
+    const u64 end = gpu_address + size;
+    std::scoped_lock lk{g_nx2_gpu_only_mutex};
+    auto it = g_nx2_gpu_only_tiles.upper_bound(gpu_address);
+    if (it != g_nx2_gpu_only_tiles.begin() &&
+        std::prev(it)->first + std::prev(it)->second > gpu_address) {
+        --it;
+    }
+    for (; it != g_nx2_gpu_only_tiles.end() && it->first < end; ++it) {
+        out.emplace_back((std::max)(it->first, gpu_address),
+                         (std::min)(it->first + it->second, end));
+    }
+}
+
 /// A new emulation session: the previous game's regions are gone (nvdrv's Module clears them).
 inline void Nx2ClearSparseRegions() {
-    std::scoped_lock lk{g_nx2_sparse_state_mutex};
-    g_nx2_sparse_state.clear();
+    {
+        std::scoped_lock lk{g_nx2_sparse_state_mutex};
+        g_nx2_sparse_state.clear();
+    }
+    std::scoped_lock lk{g_nx2_gpu_only_mutex};
+    g_nx2_gpu_only_regions.clear();
+    g_nx2_gpu_only_tiles.clear();
+    g_nx2_gpu_only_low.store(~u64{0});
+    g_nx2_gpu_only_high.store(0);
 }
 
 inline void Nx2SparseBlockWritten(u64 region_address, u64 block) {

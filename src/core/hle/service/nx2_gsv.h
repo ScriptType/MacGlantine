@@ -863,6 +863,12 @@ private:
             if (m_gpu_only_ranges.erase(first) != 0) {
                 // The game's tiles in it are forgotten with it (the unmap below takes them).
                 DropGpuOnlyTiles(first, size, false, calls);
+                if (Tegra::Nx2SparsePools()) {
+                    calls.push_back([this, first] {
+                        system.GPU().RunInOrder(
+                            [first] { Tegra::Nx2GpuOnlyRegionDestroyed(first); });
+                    });
+                }
                 m_shared_regions.erase(first);
                 std::erase_if(m_shared_memory,
                               [first](const auto& entry) { return entry.second == first; });
@@ -895,6 +901,10 @@ private:
                 m_released_regions.push_back({std::move(region->second), done});
                 region = m_gpu_only_regions.erase(region);
             }
+        }
+        // (What the texture cache lists for the region goes before the page table does.)
+        for (auto& call : calls) {
+            call();
         }
         auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
         if (released) {
@@ -1126,6 +1136,13 @@ private:
                     if (range != m_gpu_only_ranges.end()) {
                         DropGpuOnlyTiles(shared, range->second, true, calls);
                     }
+                    // (No region of tiles for the texture cache any more.)
+                    if (Tegra::Nx2SparsePools()) {
+                        calls.push_back([this, shared] {
+                            system.GPU().RunInOrder(
+                                [shared] { Tegra::Nx2GpuOnlyRegionDestroyed(shared); });
+                        });
+                    }
                     LOG_INFO(Service, "nx2:gpu GPU-only region at {:#x} shares memory with another: "
                                       "it keeps its own",
                              shared);
@@ -1134,6 +1151,19 @@ private:
             return;
         }
         DropGpuOnlyTiles(gpu_address, size, false, calls);
+        // (What the texture cache knows of the tile changes before the page table does, both
+        // in GPU order: the cache hears of the remap with the tile listed. The region is listed
+        // with its first tile, not when 214 makes it: a region that never gets one, a render
+        // target's, is none the texture cache gives memory by tile in.)
+        if (const auto range = m_gpu_only_ranges.find(region);
+            Tegra::Nx2SparsePools() && range != m_gpu_only_ranges.end()) {
+            calls.push_back([this, region, region_size = range->second, gpu_address, size] {
+                system.GPU().RunInOrder([region, region_size, gpu_address, size] {
+                    Tegra::Nx2GpuOnlyRegionCreated(region, region_size);
+                    Tegra::Nx2GpuOnlyTilesMapped(gpu_address, size);
+                });
+            });
+        }
         calls.push_back([&registry, gpu_address, cpu = memory->second.address + request.offset, size] {
             registry.MapAt(gpu_address, cpu, size);
         });
@@ -1198,6 +1228,12 @@ private:
             // The part of the tile the request covers; its ends stay the game's.
             const u64 first = (std::max)(tile_address, gpu_address);
             const u64 last = (std::min)(tile_address + tile.size, gpu_address + size);
+            if (Tegra::Nx2SparsePools()) {
+                calls.push_back([this, first, bytes = last - first] {
+                    system.GPU().RunInOrder(
+                        [first, bytes] { Tegra::Nx2GpuOnlyTilesDropped(first, bytes); });
+                });
+            }
             if (restore) {
                 if (const auto backing = OwnBackingOf(first, last - first)) {
                     calls.push_back([&registry, first, own = *backing, bytes = last - first] {
@@ -2206,6 +2242,8 @@ inline void Nx2PerfOnPresent(u64 present) {
         static_assert(static_cast<u32>(Perf::Counter::CondNisUnsynced) + 1 ==
                       static_cast<u32>(Perf::Counter::FeedbackVerify));
         static_assert(static_cast<u32>(Perf::Counter::FeedbackVerifyNeedless) + 1 ==
+                      static_cast<u32>(Perf::Counter::PipeTransitionMiss));
+        static_assert(static_cast<u32>(Perf::Counter::PipeTransitionEvict) + 1 ==
                       static_cast<u32>(Perf::Counter::Count));
         if (!Perf::DrawPrepStats() &&
             i == static_cast<size_t>(Perf::Counter::SsboBindGfxDirectResolved)) {

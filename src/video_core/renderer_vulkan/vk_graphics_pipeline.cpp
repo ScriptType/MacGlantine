@@ -54,6 +54,15 @@
 #define LAMBDA_FORCEINLINE
 #endif
 
+// The texture cache's members are instantiated in vk_texture_cache_base.cpp. This file sees their
+// definitions (texture_cache.h) so that the per-draw ones are inlined here, and with them it gets
+// copies of its own of everything they reach. A copy can come out with another shape than the
+// one there (the inliner treats the two linkages differently), and then one function has two
+// profile hashes, of which the profile keeps one. The tile refresh is not instantiated here.
+// (Not the whole class: the per-draw members would no longer be part of this file.)
+extern template void VideoCommon::TextureCache<Vulkan::TextureCacheParams>::RefreshSparseTiles(
+    Vulkan::Image&);
+
 namespace Vulkan {
 namespace {
 using boost::container::small_vector;
@@ -309,6 +318,9 @@ GraphicsPipeline::GraphicsPipeline(
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, spv_modules{std::move(modules)},
       build_log{std::move(build_log_)} {
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        stage_mask |= (*spv_modules)[stage] ? static_cast<u8>(1U << stage) : u8{0};
+    }
     if (shader_notify) {
         shader_notify->MarkShaderBuilding();
     }
@@ -349,7 +361,7 @@ GraphicsPipeline::GraphicsPipeline(
     {
         // As MakePipeline: tessellation forces a patch list, a patch list without it draws
         // points. Its draws are counted (Nx2Diag topology_substituted_draw).
-        const bool has_tess_stages = (*spv_modules)[1] || (*spv_modules)[2];
+        const bool has_tess_stages = (stage_mask & 0b110) != 0;
         const bool patch_list = MaxwellToVK::PrimitiveTopology(device, key.state.topology) ==
                                 VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
         if (!IsMeshPipeline() && patch_list != has_tess_stages) {
@@ -489,6 +501,7 @@ GraphicsPipeline::GraphicsPipeline(
             if (build_log) {
                 build_log->failed = true;
             }
+            spv_modules.reset();
             build_failed.store(true, std::memory_order::release);
             mark_built();
             if (shader_notify) {
@@ -499,19 +512,23 @@ GraphicsPipeline::GraphicsPipeline(
         if (pipeline_statistics && pipeline) {
             pipeline_statistics->Collect(device, *pipeline);
         }
+        // The driver holds what it needs now; the module set lives on in ShaderReuseCache while
+        // pipelines may still need it (KK keeps each module's SPIR-V: 248 MiB in MKW).
+        spv_modules.reset();
 
         mark_built();
         if (shader_notify) {
             shader_notify->MarkShaderComplete();
         }
     }};
+    // Before the build is queued: the build drops the modules.
+    configure_func = ConfigureFunc(*spv_modules, stage_infos, configured_stages);
     if (worker_thread) {
         build_job = PipelineBuildJob::Queue(*worker_thread, std::move(func), build_log);
         met_job = build_job;
     } else {
         func();
     }
-    configure_func = ConfigureFunc(*spv_modules, stage_infos, configured_stages);
 }
 
 u8 GraphicsPipeline::SpecStages(const GraphicsShaderModules& modules,
@@ -539,6 +556,15 @@ bool GraphicsPipeline::WritesOnlyAttachments() const noexcept {
 }
 
 void GraphicsPipeline::AddTransition(GraphicsPipeline* transition) {
+    // The newest successors only: the lists grew without bound over a session (MKW: 2386
+    // pipelines, 42 MiB of keys after 24 min, and still growing). A dropped one is found again
+    // through the cache (CurrentGraphicsPipelineSlowPath) and comes back here.
+    constexpr size_t MaxTransitions = 16;
+    if (transition_keys.size() >= MaxTransitions) {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::PipeTransitionEvict);
+        transition_keys.erase(transition_keys.begin());
+        transitions.erase(transitions.begin());
+    }
     transition_keys.push_back(transition->key);
     transitions.push_back(transition);
 }
@@ -653,8 +679,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
             [&] { return fmt::format("{:016x}:{}", hash, topology); },
             [&] {
                 return fmt::format("guest topology {} drawn as {}", topology,
-                                   (*spv_modules)[1] || (*spv_modules)[2] ? "a patch list"
-                                                                          : "points");
+                                   (stage_mask & 0b110) != 0 ? "a patch list" : "points");
             });
     }
     if (degraded) [[unlikely]] {
@@ -1631,7 +1656,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     if (!vertex_binding_divisors.empty()) {
         vertex_input_ci.pNext = &input_divisor_ci;
     }
-    const bool has_tess_stages = (*spv_modules)[1] || (*spv_modules)[2];
+    const bool has_tess_stages = (stage_mask & 0b110) != 0;
     auto input_assembly_topology = MaxwellToVK::PrimitiveTopology(device, key.state.topology);
     if (input_assembly_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
         if (!has_tess_stages) {

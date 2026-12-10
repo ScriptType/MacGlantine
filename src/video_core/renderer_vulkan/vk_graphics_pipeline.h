@@ -357,7 +357,9 @@ private:
     std::vector<GraphicsPipelineCacheKey> transition_keys;
     std::vector<GraphicsPipeline*> transitions;
 
+    /// Until MakePipeline ran (then reset: ShaderReuseCache keeps the set for new pipelines).
     std::shared_ptr<const GraphicsShaderModules> spv_modules;
+    u8 stage_mask{}; ///< Stages with a module (bit per stage), for after the modules are gone
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
     std::array<u32, 5> enabled_uniform_buffer_masks{};

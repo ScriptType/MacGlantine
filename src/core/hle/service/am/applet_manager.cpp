@@ -4,6 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <thread>
+
 #include "common/settings.h"
 #include "common/uuid.h"
 #include "core/core.h"
@@ -11,6 +14,8 @@
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/am/button_poller.h"
+#include "core/hle/service/am/event_observer.h"
 #include "core/hle/service/am/frontend/applet_cabinet.h"
 #include "core/hle/service/am/frontend/applet_controller.h"
 #include "core/hle/service/am/frontend/applet_mii_edit_types.h"
@@ -229,15 +234,69 @@ void PushInShowSoftwareKeyboard(Core::System& system, AppletStorageChannel& chan
 } // namespace
 
 AppletManager::AppletManager(Core::System& system) : m_system(system) {}
-AppletManager::~AppletManager() = default;
-
-bool AppletManager::Started() {
-    std::unique_lock lk{m_lock, std::try_to_lock};
-    return lk.owns_lock() && m_window_system != nullptr && m_pending_process == nullptr;
+// Loop objects still here belong to a session that never ended (the process exits) or to a start
+// that was cut off: never freed here (~WindowSystem reaches this manager through the system).
+AppletManager::~AppletManager() {
+    (void)m_loop_event_observer.release();
+    (void)m_loop_button_poller.release();
+    (void)m_loop_window_system.release();
 }
 
-bool AppletManager::EndSession() {
+WindowSystem& AppletManager::CreateLoop() {
+    if (m_loop_window_system != nullptr) {
+        // EndSession did not run for the last session: its objects stay where they are.
+        LOG_ERROR(Service_AM, "AM loop objects of an earlier session are still alive");
+        (void)m_loop_event_observer.release();
+        (void)m_loop_button_poller.release();
+        (void)m_loop_window_system.release();
+    }
+    m_loop_window_system = std::make_unique<WindowSystem>(m_system);
+    m_loop_button_poller = std::make_unique<ButtonPoller>(m_system, *m_loop_window_system);
+    // Registers the window system and waits for the application (SetWindowSystem).
+    m_loop_event_observer = std::make_unique<EventObserver>(m_system, *m_loop_window_system);
+    m_loop_started = true;
+    return *m_loop_window_system;
+}
+
+bool AppletManager::Started() {
+    // Also the rest of CreateLoop: a shutdown waits until its objects are all made.
     std::unique_lock lk{m_lock, std::try_to_lock};
+    return lk.owns_lock() && m_window_system != nullptr && m_pending_process == nullptr &&
+           m_loop_started;
+}
+
+namespace {
+// The lock for a session's end. A guest thread ended inside SetWindowSystem holds it for good;
+// the frontend (RequestExit, OperationModeChanged) only briefly, so it gets a moment.
+std::unique_lock<std::mutex> LockAtEnd(std::mutex& lock) {
+    std::unique_lock lk{lock, std::try_to_lock};
+    for (int waited = 0; !lk.owns_lock() && waited < 20; ++waited) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        lk.try_lock();
+    }
+    return lk;
+}
+} // namespace
+
+bool AppletManager::EndSession() {
+    // Only a finished start is torn down: one ended inside SetWindowSystem holds the lock or
+    // left its objects half made (quarantined below).
+    if (m_loop_started.exchange(false)) {
+        // The button callbacks go first (they reach the observer through the window system),
+        // then the observer (its thread is joined). The window system clears itself from here
+        // (SetWindowSystem(nullptr) takes the lock): only with the lock free.
+        m_loop_button_poller.reset();
+        m_loop_event_observer.reset();
+        if (auto probe = LockAtEnd(m_lock); probe.owns_lock()) {
+            probe.unlock();
+            m_loop_window_system.reset();
+        }
+    } else if (m_loop_button_poller != nullptr) {
+        // A start cut off before CreateLoop finished: its objects stay (the quarantine below),
+        // but Home/Capture presses must not reach its window system any more.
+        m_loop_button_poller.reset();
+    }
+    auto lk = LockAtEnd(m_lock);
     if (!lk.owns_lock() || m_window_system != nullptr) {
         // Which condition failed tells a real occurrence apart (STATE: native stop orphan).
         LOG_ERROR(Service_AM, "Session not ended: {}{}{}",

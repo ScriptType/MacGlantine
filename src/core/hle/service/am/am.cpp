@@ -4,7 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/core.h"
 #include "core/hle/service/am/am.h"
+#include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/am/button_poller.h"
 #include "core/hle/service/am/event_observer.h"
 #include "core/hle/service/am/service/all_system_applet_proxies_service.h"
@@ -15,9 +17,9 @@
 namespace Service::AM {
 
 void LoopProcess(Core::System& system) {
-    WindowSystem window_system(system);
-    ButtonPoller button_poller(system, window_system);
-    EventObserver event_observer(system, window_system);
+    // Owned by the applet manager and torn down at the session's end (EndSession): this guest
+    // thread may be ended anywhere once its server stopped, before a local would be destroyed.
+    WindowSystem& window_system = system.GetAppletManager().CreateLoop();
 
     auto server_manager = std::make_unique<ServerManager>(system);
 

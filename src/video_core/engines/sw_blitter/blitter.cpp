@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <vector>
 
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/scratch_buffer.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/engines/sw_blitter/converter.h"
@@ -137,6 +139,7 @@ struct SoftwareBlitEngine::BlitEngineImpl {
     Common::ScratchBuffer<f32> intermediate_src;
     Common::ScratchBuffer<f32> intermediate_dst;
     ConverterFactory converter_factory;
+    std::chrono::steady_clock::time_point last_large{}; ///< Last blit that ended with > 8 MiB
 };
 
 SoftwareBlitEngine::SoftwareBlitEngine(MemoryManager& memory_manager_)
@@ -148,6 +151,36 @@ SoftwareBlitEngine::~SoftwareBlitEngine() = default;
 
 bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
                               Fermi2D::Config& config) {
+    // Scratch over 8 MiB is not kept after an occasional large blit (MKW held 2 x 64 MiB for
+    // the whole session); large blits in quick succession (every frame) keep it, so they do not
+    // allocate per blit. Declared first, so it runs after the guest memory views below wrote
+    // tmp_buffer back.
+    SCOPE_EXIT {
+        constexpr size_t KeepBytes = size_t{8} << 20;
+        const auto large = [](const auto& buffer) {
+            return buffer.capacity() * sizeof(*buffer.data()) > KeepBytes;
+        };
+        if (!large(impl->tmp_buffer) && !large(impl->src_buffer) && !large(impl->dst_buffer) &&
+            !large(impl->intermediate_src) && !large(impl->intermediate_dst)) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const bool frequent = now - impl->last_large < std::chrono::milliseconds{250};
+        impl->last_large = now;
+        if (frequent) {
+            return;
+        }
+        const auto trim = [&large](auto& buffer) {
+            if (large(buffer)) {
+                buffer.release();
+            }
+        };
+        trim(impl->tmp_buffer);
+        trim(impl->src_buffer);
+        trim(impl->dst_buffer);
+        trim(impl->intermediate_src);
+        trim(impl->intermediate_dst);
+    };
     const auto get_surface_size = [](Fermi2D::Surface& surface, u32 bytes_per_pixel) {
         if (surface.linear == Fermi2D::MemoryLayout::BlockLinear) {
             return CalculateSize(true, bytes_per_pixel, surface.width, surface.height,

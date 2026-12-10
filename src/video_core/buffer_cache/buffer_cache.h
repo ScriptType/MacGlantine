@@ -12,6 +12,7 @@
 #include "core/memory.h"
 #include "common/nx2_direct_hook.h"
 #include "common/nx2_mem_census.h"
+#include "common/nx2_mem_profile.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/nx2_direct.h"
 #include <algorithm>
@@ -313,8 +314,10 @@ void BufferCache<P>::TickFrame() {
         // ran aggressively every frame on the device-wide figure, evicting up to 64 buffers (and
         // downloading the GPU-written ones, ~5% of the GPU thread) that were recreated later.
         // Collect when the buffers themselves are large.
-        if (buffer_bytes >= 1_GiB) {
-            RunGarbageCollector(buffer_bytes >= 2_GiB);
+        // (The bound is the memory profile's: Common::MemProfile buffer_cache_bound.)
+        const u64 bound = Common::MemProfile::Get().buffer_cache_bound;
+        if (buffer_bytes >= bound) {
+            RunGarbageCollector(buffer_bytes >= 2 * bound);
         }
     } else if (total_used_memory >= minimum_memory) {
         RunGarbageCollector(total_used_memory >= critical_memory);

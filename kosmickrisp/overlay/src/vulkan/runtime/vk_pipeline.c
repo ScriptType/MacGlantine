@@ -194,8 +194,12 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
 
    const uint32_t *spirv_data;
    uint32_t spirv_size;
+   /* An inflated copy of a compressed module's SPIR-V (vk_shader_module_spirv) */
+   void *spirv_copy = NULL;
    if (module != NULL) {
-      spirv_data = (uint32_t *)module->data;
+      spirv_data = vk_shader_module_spirv(module, &spirv_copy);
+      if (spirv_data == NULL)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       spirv_size = module->size;
    } else {
       const VkShaderModuleCreateInfo *minfo =
@@ -214,8 +218,10 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
                                      spirv_options, nir_options,
                                      false /* internal */,
                                      mem_ctx);
-   if (nir == NULL)
+   if (nir == NULL) {
+      free(spirv_copy);
       return vk_errorf(device, VK_ERROR_UNKNOWN, "spirv_to_nir failed");
+   }
 
    vk_set_subgroup_size(
       nir, properties->subgroupSize, properties->minSubgroupSize,
@@ -223,6 +229,8 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
       info->pNext,
       info->flags & VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT,
       info->flags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT);
+   /* spirv_to_nir keeps nothing of the words */
+   free(spirv_copy);
 
    if (pipeline_flags & VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR)
       NIR_PASS(_, nir, nir_lower_view_index_to_device_index);
