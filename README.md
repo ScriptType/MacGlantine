@@ -11,7 +11,7 @@
 <!-- lang: en-GB -->
 
 <h1 align="center">
-  <img src="docs/readme/hero.svg" width="100%" alt="MacGlantine, a Switch 2 emulator for Apple Silicon. Built for the Mac, and much faster: 1.5 to 2.5 times upstream's frame rate in our tests on an M5 Max.">
+  <img src="docs/readme/hero.svg" width="100%" alt="MacGlantine, a Switch 2 emulator for Apple Silicon. Built for the Mac, and much faster: 1.3 to 2.5 times upstream's frame rate in our tests on an M5 Max.">
 </h1>
 
 MacGlantine plays the Switch 2 games you own on an Apple Silicon Mac. It is free and open
@@ -29,7 +29,7 @@ source, and it needs macOS 27 or newer.
 </p>
 <p align="center">
   <img src="docs/readme/shot-game.png" width="51.5%" alt="The game bar over a game that is starting.">
-  <img src="docs/readme/shot-settings.png" width="46.5%" alt="Settings, the Overview pane: keys, firmware, games and controller ready, and the picture presets.">
+  <img src="docs/readme/shot-settings.png" width="46.5%" alt="Settings, the Overview pane: keys, firmware, games and controller ready, and the picture presets Low memory, Balanced and Sharp.">
 </p>
 
 ## Made for macOS
@@ -56,9 +56,8 @@ the app.
 ## Made for smooth play
 
 All of it serves one thing: a steady picture. In [our tests](#measured-against-upstream) on an
-M5 Max, MacGlantine ran two demanding scenes at about 1.5 to 2.5 times the frame rate of Lichii,
-the emulator it is forked from, with about a quarter of the late frames or fewer, and with less
-memory. A game's shaders
+M5 Max, MacGlantine ran two demanding scenes at about 1.3 to 2.5 times the frame rate of Lichii,
+the emulator it is forked from, and with less memory. A game's shaders
 are built ahead at its first start and kept, so a place you have seen once stays smooth.
 
 ## Measured against upstream
@@ -68,11 +67,12 @@ core, and both run game code on Apple's Hypervisor. What differs is the app, the
 and the way frames reach the screen.
 
 We ran both on one Mac, in two scenes, each at its fastest settings. Every scene ran cold (empty
-shader cache, as after a fresh install) and warm (on the cache the cold run left), at the game's
-60 fps and with the frame limit off.
+shader cache, as after a fresh install) and warm (on the cache the cold run left; for MacGlantine
+in Mario Kart World after untimed runs until no shaders were built in the measured window), at the
+game's 60 fps and with the frame limit off.
 
 <p align="center">
-  <img src="docs/readme/compare.svg" width="100%" alt="Paired bars for MacGlantine and Lichii on an Apple M5 Max. Late frames at 60 fps: Mario Kart World title flyover 13% against 50% cold and 12% against 58% warm; Ocarina of Time camera turn 1.4% against 13% cold and 0.2% against 3.8% warm. Uncapped frame rate: Mario Kart World 84 against 50 fps cold and 72 against 47 fps warm; Ocarina of Time 120 against 49 fps cold and 130 against 62 fps warm.">
+  <img src="docs/readme/compare.svg" width="100%" alt="Paired bars for MacGlantine and Lichii on an Apple M5 Max. Late frames at 60 fps: Mario Kart World title flyover 2.1% against 50% cold and 0.6% against 58% warm; Ocarina of Time camera turn 1.4% against 13% cold and 0.2% against 3.8% warm. Uncapped frame rate: Mario Kart World 65 against 50 fps cold and 82 against 47 fps warm; Ocarina of Time 120 against 49 fps cold and 130 against 62 fps warm.">
 </p>
 
 **Mario Kart World, title flyover**
@@ -87,12 +87,12 @@ shader cache, as after a fresh install) and warm (on the cache the cold run left
     <tr><th>MacGlantine</th><th>Lichii</th><th>MacGlantine</th><th>Lichii</th></tr>
   </thead>
   <tbody>
-    <tr><td>Late&nbsp;frames&nbsp;at&nbsp;60&nbsp;fps&nbsp;↓</td><td align="right">13%</td><td align="right">50%</td><td align="right">12%</td><td align="right">58%</td></tr>
-    <tr><td>99th-percentile&nbsp;frame&nbsp;↓</td><td align="right">25&nbsp;ms</td><td align="right">54&nbsp;ms</td><td align="right">25&nbsp;ms</td><td align="right">54&nbsp;ms</td></tr>
-    <tr><td>Longest&nbsp;frame&nbsp;↓</td><td align="right">225&nbsp;ms</td><td align="right">338&nbsp;ms</td><td align="right">92&nbsp;ms</td><td align="right">204&nbsp;ms</td></tr>
-    <tr><td>Uncapped&nbsp;↑</td><td align="right">84&nbsp;fps</td><td align="right">50&nbsp;fps</td><td align="right">72&nbsp;fps</td><td align="right">47&nbsp;fps</td></tr>
-    <tr><td>Peak&nbsp;memory&nbsp;↓</td><td align="right">27&nbsp;GB</td><td align="right">30&nbsp;GB</td><td align="right">27&nbsp;GB</td><td align="right">30&nbsp;GB</td></tr>
-    <tr><td>GPU&nbsp;memory&nbsp;↓</td><td align="right">16&nbsp;GB</td><td align="right">22&nbsp;GB</td><td align="right">16&nbsp;GB</td><td align="right">22&nbsp;GB</td></tr>
+    <tr><td>Late&nbsp;frames&nbsp;at&nbsp;60&nbsp;fps&nbsp;↓</td><td align="right">2.1%</td><td align="right">50%</td><td align="right">0.6%</td><td align="right">58%</td></tr>
+    <tr><td>99th-percentile&nbsp;frame&nbsp;↓</td><td align="right">25&nbsp;ms</td><td align="right">54&nbsp;ms</td><td align="right">17&nbsp;ms</td><td align="right">54&nbsp;ms</td></tr>
+    <tr><td>Longest&nbsp;frame&nbsp;↓</td><td align="right">267&nbsp;ms</td><td align="right">338&nbsp;ms</td><td align="right">58&nbsp;ms</td><td align="right">204&nbsp;ms</td></tr>
+    <tr><td>Uncapped&nbsp;↑</td><td align="right">65&nbsp;fps</td><td align="right">50&nbsp;fps</td><td align="right">82&nbsp;fps</td><td align="right">47&nbsp;fps</td></tr>
+    <tr><td>Peak&nbsp;memory&nbsp;↓</td><td align="right">14&nbsp;GB</td><td align="right">30&nbsp;GB</td><td align="right">14&nbsp;GB</td><td align="right">30&nbsp;GB</td></tr>
+    <tr><td>GPU&nbsp;memory&nbsp;↓</td><td align="right">4&nbsp;GB</td><td align="right">22&nbsp;GB</td><td align="right">4&nbsp;GB</td><td align="right">22&nbsp;GB</td></tr>
   </tbody>
 </table>
 
@@ -119,25 +119,31 @@ shader cache, as after a fresh install) and warm (on the cache the cold run left
 
 ↓ lower is better, ↑ higher is better.
 
-**Tested on** an Apple M5 Max with 64 GB of memory, macOS 27.0.1 and a 4K display at 120 Hz, on
-6 December 2026. MacGlantine: the first release build, v0.1.0. Lichii: upstream's own build
-of commit `7b324b4` (branch `nx2`, 5 December 2026) with the MoltenVK it bundles.
+**Tested on** an Apple M5 Max with 64 GB of memory, macOS 27.0.1 and a 4K display at 120 Hz.
+MacGlantine: Mario Kart World with release v0.2.3 on 10 December 2026; Ocarina of Time is still
+the measurement of the first release build, v0.1.0, from 6 December 2026. Lichii: upstream's own
+build of commit `7b324b4` (branch `nx2`, 5 December 2026) with the MoltenVK it bundles, measured
+on 6 December 2026.
 
 Read it with care:
 
-- **Few runs.** Mario Kart World has two runs per cell (one for MacGlantine's 60 fps rows),
-  Ocarina of Time one; the tables show the mean. Lichii's cold late frames in Mario Kart World
-  were 34% in one run and 65% in the other. Trust the size of the gaps, not the decimals.
-- **Our home ground.** These are the scenes we tune for, on one Mac. Neither emulator holds
-  60 fps in the Mario Kart World flyover yet.
-- **A slower first start.** Before the measured window, MacGlantine built shaders ahead: 4 s for
-  Mario Kart World, about a minute for Ocarina of Time (40 s at the second start). Lichii showed
-  its first frame within 10 s every time.
+- **Few runs.** In Mario Kart World, MacGlantine has one run per 60 fps cell and four per
+  uncapped cell, Lichii two per cell; Ocarina of Time has one. The tables show the mean. Lichii's
+  cold late frames in Mario Kart World were 34% in one run and 65% in the other. The title flyover
+  shows a different track each run: uncapped fps and the longest frame depend on the track, and a
+  warm run can still meet shaders for a track it hasn't shown before. Trust the size of the gaps,
+  not the decimals.
+- **Our home ground.** These are the scenes we tune for, on one Mac.
+- **A slower first start.** MacGlantine builds a game's shaders ahead at its first start. Its
+  first frame came after about 9 s in Mario Kart World (4 s on a warm cache) and after about a
+  minute in Ocarina of Time (40 s at the second start). Lichii showed its first frame within 10 s
+  every time.
 - **Pop-in on both sides.** Both emulators leave out some drawing while a shader is still being
   built.
 - **What the words mean.** A late frame stayed on screen longer than its 60 Hz slot (more than
   20.8 ms). Peak memory is the physical footprint Activity Monitor shows, GPU memory included,
-  on a 64 GB Mac.
+  on a 64 GB Mac. For MacGlantine that figure counts part of the game's memory twice; its real
+  total in Mario Kart World, each page counted once, was about 11.5 GB.
 - **A snapshot.** Lichii changes quickly. These numbers describe the two builds named above.
 
 <details>
@@ -147,12 +153,13 @@ Read it with care:
 Both apps ran through their command-line frontends in the same sandbox (no network beyond the
 Mac itself), at 1× internal resolution (native), docked, without sound output, in the same
 scene. The measured windows are 60 s (Mario Kart World) and about 20 s (Ocarina of Time). One
-small library, loaded into both, recorded the time every frame was presented. Frame generation
-and upscalers were off. Frame limit: speed limit 100% with V-Sync on, or speed limit off with
+small library, loaded into both, recorded the time every frame was presented. In the v0.2.3
+measurement, frame captures served only to find the scene and stopped before the measured window,
+and no performance overlay ran.
+Frame generation and upscalers were off. Frame limit: speed limit 100% with V-Sync on, or speed limit off with
 V-Sync off.
 
-Beyond that, each app ran at its fastest settings. MacGlantine: its release defaults, except
-that the measured build still had reactive flushing on (the releases turn it off). Lichii: GPU
+Beyond that, each app ran at its fastest settings. MacGlantine: its release defaults. Lichii: GPU
 accuracy Low, asynchronous shaders and asynchronous presentation on, anti-aliasing off,
 nearest-neighbour scaling, shader precache "Always" with all cached shaders built, render thread
 on, native async draws "Skip", unbuilt mesh draws skipped, GPU threads pinned, and the two
@@ -192,12 +199,10 @@ on in **Settings > Graphics > Display > HDR**, in Quick Settings (⌘J) or with 
 in the game bar. **Auto** uses HDR while the screen showing the game has HDR turned on. For an
 external screen, turn on **High Dynamic Range** for it in **System Settings > Displays** first.
 
-**Low memory mode.** Big games need more memory than a Mac with 16 GB can spare. Low memory mode
-keeps them running at lower picture quality: textures are blurrier and details can appear late.
-On a 16 GB Mac the welcome flow selects it for you. On any Mac you can switch it on or off with
-the **Low memory** card in **Settings > Overview**; it applies to all games from the next game
-start. If a game still runs out of graphics memory, MacGlantine stops it and says so instead of
-crashing, and offers to turn the mode on.
+**Low memory mode.** For Macs with little memory: Low memory mode keeps big games running at
+lower picture quality, so textures are softer and details can appear late. Turn it on in
+**Settings > Overview** on any Mac; it applies to all games from the next game start. If a game
+runs out of graphics memory, MacGlantine stops it, tells you why and offers to turn the mode on.
 
 **Mods.** Right-click a game and choose **Open Mod Folder**; each mod goes into a folder of its
 own there. Mods also work for games you added as `.nup` files.

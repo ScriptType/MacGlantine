@@ -23,9 +23,13 @@ for line in Path(a.results).read_text().splitlines():
     if not m or (a.since and m.group(5) != a.since): continue
     cells[(m.group(1), m.group(2), m.group(6), m.group(3))].append(r)
 
+def valid(x):   # scored runs only: scene reached, window marks present, frames, no display stall, not disturbed
+    r = x.get('r', {})
+    return bool(x.get('ok') and r.get('frames') and not r.get('no_window') and not r.get('display_stall')
+                and not str(r.get('env', '')).startswith('DISTURBED'))
+
 def agg(runs, key, fmt='{:.1f}'):
-    vals = [x['r'][key] for x in runs if x.get('ok') and x['r'].get('frames') and key in x['r']
-            and not x['r'].get('display_stall') and not str(x['r'].get('env', '')).startswith('DISTURBED')]
+    vals = [x['r'][key] for x in runs if valid(x) and key in x['r']]
     if not vals: return 'did not run' if runs else '–'
     mean = sum(vals) / len(vals); s = fmt.format(mean)
     return s if len(vals) == 1 else f'{s} ({fmt.format(min(vals))}–{fmt.format(max(vals))})'
@@ -40,7 +44,8 @@ for sc in ('mkw', 'oot'):
             o, u = cells.get((sc, arm, cw, 'o'), []), cells.get((sc, arm, cw, 'u'), [])
             if not o and not u: continue
             mem = o + u
-            n = f'{len(o)}' if len(o) == len(u) else f'{len(o)}/{len(u)}'
+            no, nu = sum(map(valid, o)), sum(map(valid, u))   # counts of scored runs only
+            n = f'{no}' if no == nu else f'{no}/{nu}'
             out.append(f'| {SCENE[sc]} | {cname} | {ARM[arm]} | {agg(o, "late_per_k")} | {agg(o, "p99_ms")} | '
                        f'{agg(o, "max_ms", "{:.0f}")} | {agg(u, "fps")} | {agg(mem, "footprint_peak_mb", "{:.0f}")} | '
                        f'{agg(mem, "gpu_peak_mb", "{:.0f}")} | {n} |')
@@ -48,7 +53,7 @@ print('\n'.join(out))
 
 if a.chart:   # paired bars: MKW warm uncapped fps and MKW warm original-fps late/1k, per emulator (plain SVG, no deps)
     def val(arm, mode, key):
-        rs = [x['r'][key] for x in cells.get(('mkw', arm, 'w', mode), []) if x.get('ok') and key in x['r']]
+        rs = [x['r'][key] for x in cells.get(('mkw', arm, 'w', mode), []) if valid(x) and key in x['r']]
         return sum(rs) / len(rs) if rs else None
     arms = [x for x in ('m', 'l') if val(x, 'u', 'fps') is not None or val(x, 'o', 'late_per_k') is not None]
     colors = {'m': '#2a6fdb', 'l': '#9aa3ad'}

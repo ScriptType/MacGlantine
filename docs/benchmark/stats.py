@@ -98,6 +98,7 @@ frames = hud if src == 'hud' else probe
 res = dict(run=D.name, source=src, hud_redacted=redacted or None)
 if launch and frames: res['boot_s'] = round(frames[0][0] - frames[0][1] / 1000.0 - launch, 1)
 s, e = win.get('start'), win.get('end')
+if s is None or e is None: res['no_window'] = 1   # no measuring window marks: the run is not scored (table.py)
 w = [iv for t, iv in frames if (s is None or t >= s) and (e is None or t <= e)]
 if w:
     ws = sorted(w); n = len(w)

@@ -78,11 +78,11 @@ def hero(t):
                   extra=' letter-spacing="2.4"'))
     b.append(text(60, 198, 'MacGlantine', 92, t['fg'], DISPLAY, 600, extra=' letter-spacing="-1"'))
     b.append(text(64, 264, 'Built for the Mac, and much faster.', 36, t['fg'], DISPLAY, 600))
-    b.append(text(64, 310, "1.5 to 2.5× upstream's frame rate in our tests on an M5 Max.", 22, t['muted']))
+    b.append(text(64, 310, "1.3 to 2.5× upstream's frame rate in our tests on an M5 Max.", 22, t['muted']))
     b.append('</g>')
     return svg(t, w, h, 'MacGlantine',
                'MacGlantine, a Switch 2 emulator for Apple Silicon. Built for the Mac, and much faster: '
-               "1.5 to 2.5 times upstream's frame rate in our tests on an M5 Max. Beside the name, the "
+               "1.3 to 2.5 times upstream's frame rate in our tests on an M5 Max. Beside the name, the "
                "app's five-loop rose mark.", b)
 
 
@@ -142,8 +142,8 @@ def stack(t):
 
 # (game, scene and cache, late frames per 1,000 at 60 fps [ours, upstream], uncapped fps [ours, upstream])
 COMPARE = [
-    ('Mario Kart World', 'title flyover, cold', (126.8, 496.2), (83.7, 49.7)),
-    ('Mario Kart World', 'title flyover, warm', (118.7, 579.3), (72.0, 47.0)),
+    ('Mario Kart World', 'title flyover, cold', (21.4, 496.2), (64.8, 49.7)),
+    ('Mario Kart World', 'title flyover, warm', (6.4, 579.3), (81.9, 47.0)),
     ('Ocarina of Time', 'camera turn, cold', (14.3, 132.4), (119.7, 48.8)),
     ('Ocarina of Time', 'camera turn, warm', (2.4, 37.5), (130.2, 62.4)),
 ]
@@ -202,7 +202,7 @@ def compare(t):
                           extra=' font-variant-numeric="tabular-nums"'))
     fy = bottom + 54
     notes = ['Apple M5 Max, 64 GB, macOS 27.0.1. 1× internal resolution (native), docked, both apps. Each at its fastest settings.',
-             'One or two runs per bar, shown as their mean. Every run is in docs/benchmark.']
+             'One to four runs per bar, shown as their mean. Every run is in docs/benchmark.']
     for k, n in enumerate(notes):
         b.append(text(56, fy + k * 26, n, 18, t['muted']))
     rows = '; '.join(f'{g}, {s}: {pct(l[0])} against {pct(l[1])} late frames, {f[0]:.0f} against {f[1]:.0f} fps uncapped'

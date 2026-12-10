@@ -1,5 +1,5 @@
 {
- "date": "2026-12-06",
+ "date": "2026-12-10 (Mario Kart World, MacGlantine); 2026-12-06 (Ocarina of Time, and all Lichii rows)",
  "machine": {
   "chip": "Apple M5 Max (40-core GPU)",
   "memory_gb": 64,
@@ -8,11 +8,11 @@
  },
  "apps": {
   "MacGlantine": {
-   "version": "v0.1.0 (first release build)",
+   "version": "v0.2.3 (release build) for Mario Kart World; v0.1.0 (first release build, 2026-12-06 measurement) for Ocarina of Time",
    "gpu_driver": "bundled KosmicKrisp (Mesa Vulkan-on-Metal)",
    "cpu_backend": "Hypervisor.framework",
-   "frontend": "bundled eden-cli",
-   "settings": "release defaults of the release candidate (use_reactive_flushing still on; v0.1.0 turns it off)"
+   "frontend": "bundled glantine-cli",
+   "settings": "release defaults (no setting or environment overrides)"
   },
   "Lichii": {
    "version": "nx2 7b324b43433bd9d4fb8d23b24f05e97c68c495a4 (upstream CI build, release-binaries run 503)",
@@ -20,7 +20,8 @@
    "gpu_driver": "bundled MoltenVK 1.4.1-ryujinx with SPIRV-Cross 95fe5ad4 (its pinned build)",
    "cpu_backend": "Hypervisor.framework",
    "frontend": "bundled eden-cli",
-   "settings": "mkini.py LICHII_PERF (accuracy Low, async shaders, async presentation, shader precache, draw skipping, render thread, no AA/filter) + its shipped nx2_switches.txt (EDEN_NX2_SPLIT=2, EDEN_NX2_FENCE_BATCH=1)"
+   "settings": "mkini.py LICHII_PERF (accuracy Low, async shaders, async presentation, shader precache, draw skipping, render thread, no AA/filter) + its shipped nx2_switches.txt (EDEN_NX2_SPLIT=2, EDEN_NX2_FENCE_BATCH=1)",
+   "note": "rows unchanged from the 2026-12-06 measurement"
   }
  },
  "both": {
@@ -37,7 +38,11 @@
   "oot_camera_turn": "Ocarina of Time, standing in a house, one round of camera turns (about 20 s of wall-clock key holds)"
  },
  "cold": "empty emulator cache + new bundle identifier (empty OS Metal shader cache); MacGlantine also a new MESA_KK_NONCE; no shipped shader seed",
- "warm": "the second run on the cache the cold run left",
- "measurement": "presentprobe.dylib presentedTime (on-screen frame intervals), cross-checked with the Metal HUD frame counter; memory: footprint at the window end (kernel peak), ps RSS, MTLDevice.currentAllocatedSize",
- "background_load": "checked in every measuring window: other processes used at most 1.47 CPU cores and 0.1 % GPU time"
+ "warm": "MacGlantine MKW: after untimed priming runs on the same app copy, cache and nonce (KosmicKrisp pipeline-archive misses in the window <= 20, or no further drop; at most 4); otherwise the second run on the cold run's cache (2026-12-06)",
+ "measurement": "presentprobe.dylib presentedTime (on-screen frame intervals); no Metal Performance HUD; frame captures only to find the scene, stopped before the measuring window; memory: footprint at the window end (kernel peak), ps RSS, MTLDevice.currentAllocatedSize (the 2026-12-10 MKW runs; the 2026-12-06 rows used the kit as it was then)",
+ "background_load": "checked in every measuring window: other processes used at most 1.47 CPU cores and 0.1 % GPU time",
+ "runs": {
+  "MacGlantine": "MKW original fps 1, uncapped 4 (v0.2.3); OoT 1 each (v0.1.0, 2026-12-06)",
+  "Lichii": "as published 2026-12-06"
+ }
 }
