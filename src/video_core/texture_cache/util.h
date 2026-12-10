@@ -88,6 +88,11 @@ struct OverlapResult {
 [[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
     std::span<const std::pair<u64, u64>> dirty_ranges, std::vector<u8>& output);
+/// The same into a scratch buffer (appended at its size()), for the texture cache's reused
+/// upload buffer.
+[[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
+    Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+    std::span<const std::pair<u64, u64>> dirty_ranges, Common::ScratchBuffer<u8>& output);
 
 /// The block-linear layout of one level, as ImageRowRects and UnswizzleImageRows see it: the
 /// level's bytes start at `offset` in a layer and are bands of `band_bytes`, each `band_px`

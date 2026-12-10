@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 #include <vector>
 
 #include "common/logging.h"
@@ -139,47 +140,74 @@ struct SoftwareBlitEngine::BlitEngineImpl {
     Common::ScratchBuffer<f32> intermediate_src;
     Common::ScratchBuffer<f32> intermediate_dst;
     ConverterFactory converter_factory;
-    std::chrono::steady_clock::time_point last_large{}; ///< Last blit that ended with > 8 MiB
+    std::chrono::steady_clock::time_point last_large{}; ///< Last blit that used > 8 MiB
+    std::mutex scratch_mutex; ///< Blit vs TickFrame (frame end), which may be another thread
 };
+
+namespace {
+constexpr size_t BlitKeepBytes = size_t{8} << 20;
+std::mutex engines_mutex;
+std::vector<SoftwareBlitEngine*> engines; ///< Live engines, for TickFrame
+} // namespace
 
 SoftwareBlitEngine::SoftwareBlitEngine(MemoryManager& memory_manager_)
     : memory_manager{memory_manager_} {
     impl = std::make_unique<BlitEngineImpl>();
+    std::scoped_lock lock{engines_mutex};
+    engines.push_back(this);
 }
 
-SoftwareBlitEngine::~SoftwareBlitEngine() = default;
+SoftwareBlitEngine::~SoftwareBlitEngine() {
+    std::scoped_lock lock{engines_mutex};
+    std::erase(engines, this);
+}
 
-bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
-                              Fermi2D::Config& config) {
-    // Scratch over 8 MiB is not kept after an occasional large blit (MKW held 2 x 64 MiB for
-    // the whole session); large blits in quick succession (every frame) keep it, so they do not
-    // allocate per blit. Declared first, so it runs after the guest memory views below wrote
-    // tmp_buffer back.
-    SCOPE_EXIT {
-        constexpr size_t KeepBytes = size_t{8} << 20;
-        const auto large = [](const auto& buffer) {
-            return buffer.capacity() * sizeof(*buffer.data()) > KeepBytes;
-        };
-        if (!large(impl->tmp_buffer) && !large(impl->src_buffer) && !large(impl->dst_buffer) &&
-            !large(impl->intermediate_src) && !large(impl->intermediate_dst)) {
-            return;
+void SoftwareBlitEngine::TickFrame() {
+    // Scratch over 8 MiB is kept while blits that large come less than a second apart, so they
+    // do not map it again per blit, and freed a second after the last one (MKW held 2 x 64 MiB
+    // for the whole session). An engine blitting right now is left for the next frame.
+    const auto now = std::chrono::steady_clock::now();
+    std::scoped_lock lock{engines_mutex};
+    for (SoftwareBlitEngine* const engine : engines) {
+        BlitEngineImpl& impl = *engine->impl;
+        std::unique_lock scratch_lock{impl.scratch_mutex, std::try_to_lock};
+        if (!scratch_lock || now - impl.last_large < std::chrono::seconds{1}) {
+            continue;
         }
-        const auto now = std::chrono::steady_clock::now();
-        const bool frequent = now - impl->last_large < std::chrono::milliseconds{250};
-        impl->last_large = now;
-        if (frequent) {
-            return;
-        }
-        const auto trim = [&large](auto& buffer) {
-            if (large(buffer)) {
+        const auto trim = [](auto& buffer) {
+            if (buffer.capacity() * sizeof(*buffer.data()) > BlitKeepBytes) {
                 buffer.release();
             }
         };
-        trim(impl->tmp_buffer);
-        trim(impl->src_buffer);
-        trim(impl->dst_buffer);
-        trim(impl->intermediate_src);
-        trim(impl->intermediate_dst);
+        trim(impl.tmp_buffer);
+        trim(impl.src_buffer);
+        trim(impl.dst_buffer);
+        trim(impl.intermediate_src);
+        trim(impl.intermediate_dst);
+    }
+}
+
+bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
+                              Fermi2D::Config& config) {
+    // A blit that used scratch over 8 MiB stamps last_large; TickFrame frees that scratch a
+    // second after the last such blit. Each blit resizes what it uses, so the sizes are reset
+    // here: they show only the next blit's use. Declared after the lock and before the guest
+    // memory views below, so it runs after they wrote tmp_buffer back, still under the lock.
+    std::scoped_lock scratch_lock{impl->scratch_mutex};
+    SCOPE_EXIT {
+        bool used_large = false;
+        const auto note = [&used_large](auto& buffer) {
+            used_large |= buffer.size() * sizeof(*buffer.data()) > BlitKeepBytes;
+            buffer.resize_destructive(0);
+        };
+        note(impl->tmp_buffer);
+        note(impl->src_buffer);
+        note(impl->dst_buffer);
+        note(impl->intermediate_src);
+        note(impl->intermediate_dst);
+        if (used_large) {
+            impl->last_large = std::chrono::steady_clock::now();
+        }
     };
     const auto get_surface_size = [](Fermi2D::Surface& surface, u32 bytes_per_pixel) {
         if (surface.linear == Fermi2D::MemoryLayout::BlockLinear) {

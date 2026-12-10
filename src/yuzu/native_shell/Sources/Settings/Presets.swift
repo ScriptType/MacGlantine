@@ -16,7 +16,7 @@ struct PicturePreset: Identifiable {
     var points: [String]
     /// Row id -> value (Settings enum number); rows not named go back to their default.
     var options: [String: String]
-    /// A line over the name (LowMemory.swift: "Recommended for this Mac").
+    /// A line over the name (none of the built-in presets sets one).
     var badge: String? = nil
 
     /// The rows a preset owns.

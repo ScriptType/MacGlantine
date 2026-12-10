@@ -1437,13 +1437,18 @@ kk_library_binary_on_disk(void *ctx, const uint8_t *key)
 {
    struct kk_device *dev = ctx;
    struct kk_library_cache *cache = &dev->library_cache;
-   if (cache->disk_cache == NULL)
+   if (cache->disk_cache == NULL && cache->binary_dir == NULL)
       return false;
 
    struct kk_library_key lib_key;
    memcpy(lib_key.blake3, key, sizeof(lib_key.blake3));
    struct kk_library_binary_ref binary;
    kk_library_binary_ref(dev, &lib_key, &binary);
+   /* Without a disk cache the binaries are files (kk_library_binary_ref) */
+   if (cache->disk_cache == NULL) {
+      struct stat st;
+      return stat(binary.path, &st) == 0 && st.st_size > 0;
+   }
    /* A multi-file cache: its file, without reading it. The AIR cache is a
     * database cache (disk_cache_create_custom): its index, without reading
     * the entry (disk_cache_has_key is only an in-memory hint the writes do
@@ -1693,10 +1698,13 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->gpu_capture_active = true;
    }
 
-   /* After the archives were loaded and the precompiled shaders built */
-   kk_compact_pso_cache(dev, false);
-   if (dev->pso_cache)
+   /* The binary check first: the compaction's preflight asks it which
+    * library binaries exist. After the archives were loaded and the
+    * precompiled shaders built. */
+   if (dev->pso_cache &&
+       (dev->library_cache.disk_cache || dev->library_cache.binary_dir))
       mtl_pso_cache_set_binary_check(kk_library_binary_on_disk, dev);
+   kk_compact_pso_cache(dev, false);
 
    *pDevice = kk_device_to_handle(dev);
 

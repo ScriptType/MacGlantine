@@ -161,6 +161,17 @@ kk_deps = [
   idep_libkk_shaders_h,
 ]
 
+# The shader and pipeline cache identity (kk_physical_device.c): the sources that shape the
+# generated code, not the driver build. A generated header with a depfile, so editing any of them
+# regenerates it (and recompiles only its includer).
+kk_codegen_hash_h = custom_target(
+  'kk_codegen_hash.h',
+  input : files('kk_codegen_hash.py'),
+  output : 'kk_codegen_hash.h',
+  depfile : 'kk_codegen_hash.h.d',
+  command : [prog_python, '@INPUT@', meson.current_source_dir() / '..', '@OUTPUT@', '@DEPFILE@'],
+)
+
 libkk = static_library(
   'kk',
   [
@@ -168,6 +179,7 @@ libkk = static_library(
     kk_entrypoints,
     kk_drirc,
     sha1_h,
+    kk_codegen_hash_h,
   ],
   include_directories : [
     inc_include,

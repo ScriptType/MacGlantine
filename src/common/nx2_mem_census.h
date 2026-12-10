@@ -35,7 +35,7 @@ enum class Gauge : u32 {
     StagingBigPeak,    ///< Most big staging buffers alive at once (this run)
     GraphicsPipelines, ///< Live graphics pipelines
     ComputePipelines,
-    PipelineInfoBytes, ///< Their Shader::Info copies (5 per graphics pipeline, 1 per compute)
+    PipelineInfoBytes, ///< Their own Shader::Info copies (1 per compute pipeline; graphics pipelines share the shader reuse cache's, which this does not count)
     ClearGranules,     ///< Dirty 64 KiB guest granules HostMemory::ClearBackingRegion zeroed
     ClearBytes,        ///< Bytes it zeroed (memset)
     VectorDecommits,   ///< SparseLargeVector pages decommitted (MADV_FREE + memset)

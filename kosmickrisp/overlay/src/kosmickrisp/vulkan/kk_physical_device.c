@@ -13,6 +13,7 @@
 #include "kk_entrypoints.h"
 #include "kk_image.h"
 #include "kk_instance.h"
+#include "kk_codegen_hash.h"
 #include "kk_nir_lower_vbo.h"
 #include "kk_shader.h"
 #include "kk_sync.h"
@@ -1033,6 +1034,11 @@ kk_get_device_properties(
             "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 }
 
+/* The cache identity's manual part (KK_CODEGEN_HASH covers the codegen
+ * sources): bump it when a change elsewhere alters what a cached shader or
+ * pipeline state means (a runtime ABI the generated code relies on). */
+#define KK_CACHE_VERSION "1"
+
 static void
 kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
 {
@@ -1041,8 +1047,13 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    blake3_hasher blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
 
-   _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
-                       sizeof(instance->driver_build_sha));
+   /* Not the driver build: every KK update made every cached shader and
+    * pipeline state miss (MKW: ~590 PSO archive misses, +6.7 s to the start
+    * view, same codegen). The sources that shape the generated code
+    * (KK_CODEGEN_HASH, kk_codegen_hash.py) and a manual version for
+    * runtime changes that alter cached shaders' meaning. */
+   static const char codegen_id[] = KK_CODEGEN_HASH "/" KK_CACHE_VERSION;
+   _mesa_blake3_update(&blake3_ctx, codegen_id, sizeof(codegen_id));
    /* HMMA's MSL form and its layout forwarding: MESA_KK_DEBUG=nohmmahw /
     * nohmmafwd and the HMMA self-test (kk_hmma_probe_init) */
    const bool no_hmma_hw = !pdev->hmma_hw;
@@ -1088,8 +1099,7 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
     * that another Mac or an OS update (a new Metal compiler) recompiles.
     */
    _mesa_blake3_init(&blake3_ctx);
-   _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
-                       sizeof(instance->driver_build_sha));
+   _mesa_blake3_update(&blake3_ctx, codegen_id, sizeof(codegen_id));
    _mesa_blake3_update(&blake3_ctx, &pdev->info.gpu_apple_family,
                        sizeof(pdev->info.gpu_apple_family));
    _mesa_blake3_update(&blake3_ctx, &pdev->info.msl_version,

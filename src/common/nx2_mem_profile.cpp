@@ -29,6 +29,11 @@ void Resolve() {
     if (const char* const trim = std::getenv("EDEN_NX2_LOWMEM_TEXTURE_TRIM")) {
         next.sampled_trim = static_cast<u32>(std::clamp(std::atoi(trim), 0, 2));
     }
+    // (Low: textures from 1024 texels a side lose their top level, not only those from 4096.)
+    next.sampled_trim_min_side = next.low ? 512U : 2048U;
+    if (const char* const side = std::getenv("EDEN_NX2_LOWMEM_TRIM_MIN_SIDE")) {
+        next.sampled_trim_min_side = static_cast<u32>(std::clamp(std::atoi(side), 256, 8192));
+    }
     next.staging_budget = u64{next.low ? 128U : 512U} << 20;
     // (64 MiB in both profiles: at 256 MiB in Standard, title 1's pool textures kept 250 MiB
     // of tiles the game had unmapped through a 25-minute session and never reached the bound.)
@@ -48,9 +53,11 @@ void Resolve() {
         next.staging_budget = u64{static_cast<u32>(std::clamp(std::atoi(budget), 16, 65536))} << 20;
     }
     levers = next;
-    LOG_INFO(Common, "Memory profile: {} (sparse array trim {}, texture trim {}, staging budget "
-                     "{} MiB, stream buffer {} MiB, tile slack {} MiB, buffer cache bound {} MiB)",
-             Name(), levers.sparse_array_trim, levers.sampled_trim, levers.staging_budget >> 20,
+    LOG_INFO(Common, "Memory profile: {} (sparse array trim {}, texture trim {} down to {}, "
+                     "staging budget {} MiB, stream buffer {} MiB, tile slack {} MiB, buffer cache "
+                     "bound {} MiB)",
+             Name(), levers.sparse_array_trim, levers.sampled_trim, levers.sampled_trim_min_side,
+             levers.staging_budget >> 20,
              levers.stream_buffer >> 20, levers.sparse_tile_slack >> 20,
              levers.buffer_cache_bound >> 20);
 }

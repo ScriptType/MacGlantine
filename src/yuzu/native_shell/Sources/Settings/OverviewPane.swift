@@ -181,7 +181,6 @@ private struct PresetSection: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 16)
             .fixedSize(horizontal: false, vertical: true)
-            LowMemoryNote(active: model.lowMemoryActive)
         }
     }
 }

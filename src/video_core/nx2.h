@@ -695,17 +695,6 @@ inline void Nx2SparseRegionDestroyed(u64 gpu_address) {
     g_nx2_sparse_state.erase(gpu_address);
 }
 
-/// Single-layer textures in sparse regions and in the GPU-only regions listed below get memory
-/// by tile (the renderer's UsesSparseLayers). EDEN_NX2_SPARSE_POOLS=0 turns it off (kept for
-/// one integration round); nx2:gpu then lists nothing. Read once.
-[[nodiscard]] inline bool Nx2SparsePools() {
-    static const bool on = [] {
-        const char* const value = std::getenv("EDEN_NX2_SPARSE_POOLS");
-        return value == nullptr || value[0] != '0';
-    }();
-    return on;
-}
-
 /// GPU-only regions (nx2:gpu 214 without the sparse flag) the game maps its own memory into by
 /// tile (216), listed with their first such tile, and the ranges of them that hold game memory
 /// now. The rest of such a region is the

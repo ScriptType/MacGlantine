@@ -517,8 +517,7 @@ enum UIScript {
             for preset in PicturePreset.all {
                 Log.write("ui-script: card \(preset.id) name=\(preset.name) badge=\(preset.badge ?? "-") points=\(preset.points) available=\(target.available(preset)) selected=\(current?.id == preset.id)")
             }
-            let note = LowMemory.recommended && !target.lowMemoryActive
-            Log.write("ui-script: presets current=\(current?.id ?? "custom") lowMemoryActive=\(target.lowMemoryActive) hostGiB=\(LowMemory.hostGiB) recommended=\(LowMemory.recommended) note=\(note)")
+            Log.write("ui-script: presets current=\(current?.id ?? "custom") lowMemoryActive=\(target.lowMemoryActive) hostGiB=\(LowMemory.hostGiB)")
         case "graphicsfault":
             // As the host's notice when it stops a game after a graphics fault ("lost": the
             // device was lost without a sign of memory running out).

@@ -1729,6 +1729,7 @@ public:
         texture_descriptors[index].is_multisample |= desc.is_multisample;
         texture_descriptors[index].is_integer |= desc.is_integer;
         texture_descriptors[index].is_descriptor_array |= desc.is_descriptor_array;
+        texture_descriptors[index].is_fetched |= desc.is_fetched;
         return index;
     }
 
@@ -2135,6 +2136,8 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .handle_program = cbuf.handle_program,
                     .is_descriptor_array = g_light_tables && cbuf.count > 1,
                     .handle_is_pointer_word = texture_inst.pointer_word,
+                    .is_fetched = inst->GetOpcode() == IR::Opcode::ImageFetch ||
+                                  inst->GetOpcode() == IR::Opcode::ImageQueryDimensions,
                 });
                 if (texture_inst.pointer_word &&
                     std::ranges::none_of(program.info.storage_buffers_descriptors,

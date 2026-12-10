@@ -265,12 +265,10 @@ struct WelcomeFlow: View {
             // As tall as their text, not as the window.
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 6)
-            LowMemoryNote(active: settings.lowMemoryActive)
         }
         .frame(maxWidth: 620)
         .onAppear {
             settings.reload()
-            settings.preselectLowMemory()
         }
     }
 

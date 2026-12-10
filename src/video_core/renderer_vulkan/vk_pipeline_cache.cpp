@@ -94,14 +94,13 @@
 namespace Vulkan {
 
 namespace {
-/// Memory census: live pipelines and their Shader::Info copies (5 per graphics pipeline, one per
-/// compute pipeline).
+/// Memory census: live pipelines and their own Shader::Info copies (one per compute pipeline;
+/// graphics pipelines share their shaders' infos, ReusableShaders::infos).
 void PublishPipelineCensus(size_t graphics, size_t compute) noexcept {
     namespace MC = Common::MemCensus;
     MC::Set(MC::Gauge::GraphicsPipelines, graphics);
     MC::Set(MC::Gauge::ComputePipelines, compute);
-    MC::Set(MC::Gauge::PipelineInfoBytes,
-            (graphics * Tegra::Engines::Maxwell3D::Regs::MaxShaderStage + compute) * sizeof(Shader::Info));
+    MC::Set(MC::Gauge::PipelineInfoBytes, compute * sizeof(Shader::Info));
 }
 
 /// Nx2Diag: a draw dropped because its graphics pipeline's environments could not be built.
@@ -3497,7 +3496,7 @@ void PipelineCache::PrecacheMeshState(const VideoCommon::ShaderPrecache::GamePro
                                             render_pass_cache,
                                             key,
                                             shaders->modules,
-                                            shaders->InfoPointers()};
+                                            shaders->infos};
             driver = Clock::now() - driver_begin;
             if (pipeline.IsBuilt() && !pipeline.BuildFailed()) {
                 return Outcome::Built;
@@ -3790,7 +3789,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     auto pipeline = std::make_unique<GraphicsPipeline>(
         scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, &shader_notify, device,
         descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring, thread_worker, statistics,
-        render_pass_cache, key, shaders->modules, shaders->InfoPointers(), std::move(build_log));
+        render_pass_cache, key, shaders->modules, shaders->infos, std::move(build_log));
     // BuildAdmission: async shader building may drop the native draws that meet this pipeline
     // unbuilt, so meeting it promotes nothing (boot loads come before the engine: as before).
     if (BuildAdmission() && maxwell3d != nullptr &&
@@ -4030,11 +4029,14 @@ std::shared_ptr<ReusableShaders> PipelineCache::BuildGraphicsShaders(
     auto shaders{std::make_shared<ReusableShaders>()};
     shaders->modules = std::move(modules);
     shaders->spirv_words = spirv_words;
+    auto stage_infos{std::make_shared<ReusableShaders::StageInfos>()};
+    // (Only stages with a module, as the pipelines took them: InfoPointers.)
     for (size_t stage = 0; stage < infos.size(); ++stage) {
-        if (infos[stage]) {
-            shaders->infos[stage] = *infos[stage];
+        if (infos[stage] && (*shaders->modules)[stage]) {
+            (*stage_infos)[stage] = *infos[stage];
         }
     }
+    shaders->infos = std::move(stage_infos);
     for (RecordingEnvironment& recorder : recorders) {
         shaders->reads.push_back(recorder.TakeReads());
     }

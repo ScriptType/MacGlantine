@@ -622,7 +622,8 @@ void TextureCache<P>::MemCensusTick() noexcept {
                 item.side = (std::max)(image->info.size.width, image->info.size.height);
                 item.skip = 0xff;
                 if constexpr (requires { runtime.TrimSkipReason(image->info, image->gpu_addr); }) {
-                    if (!item.trimmed && !item.written && item.side > 2048) {
+                    if (!item.trimmed && !item.written &&
+                        item.side > Common::MemProfile::Get().sampled_trim_min_side) {
                         item.skip = runtime.TrimSkipReason(image->info, image->gpu_addr);
                     }
                 }
@@ -636,7 +637,7 @@ void TextureCache<P>::MemCensusTick() noexcept {
             u64 tc_used, expected, critical, layer_staging, layer_staging_peak, created, deleted,
                 collected, uploaded, uploaded_bytes;
             // Memory profile (windowed values are reset by the frame thread: copied here).
-            u64 untrimmed_replacements, tile_uploads, tile_upload_bytes, tile_unbound_bytes,
+            u64 untrimmed_replacements, untrimmed_texture_replacements, tile_uploads, tile_upload_bytes, tile_unbound_bytes,
                 staging_budget, staging_deferrals, tile_remaps_held, tile_shared_upload_bytes;
         };
         const Counters counters{total_used_memory,
@@ -650,6 +651,7 @@ void TextureCache<P>::MemCensusTick() noexcept {
                                 images_uploaded,
                                 uploaded_bytes,
                                 untrimmed_replacements,
+                                untrimmed_texture_replacements,
                                 tile_uploads,
                                 tile_upload_bytes,
                                 tile_unbound_bytes,
@@ -687,6 +689,8 @@ void TextureCache<P>::MemCensusTick() noexcept {
             u64 arrays_trimmed = 0, arrays_by_tile = 0, arrays_unmapped = 0;
             u64 alias_tiles = 0, alias_slots = 0, alias_saved = 0;
             u64 textures_trimmed = 0, textures_trimmed_saved = 0;
+            // Of them, those of 2048 texels a side or less (trimmed only with a lower floor)
+            u64 textures_trimmed_small = 0, textures_trimmed_small_saved = 0;
             std::array<u64, 7> big_whole{}; // by TrimSkipReason
             std::array<u64, 4> age_bytes{};
             // Backed images other than SparseLayers: [gpu-written][max side <=512,1024,2048,
@@ -709,6 +713,10 @@ void TextureCache<P>::MemCensusTick() noexcept {
                 } else {
                     textures_trimmed += item.trimmed ? 1 : 0;
                     textures_trimmed_saved += item.saved;
+                    if (item.trimmed && item.side <= 2048) {
+                        ++textures_trimmed_small;
+                        textures_trimmed_small_saved += item.saved;
+                    }
                     if (item.skip < big_whole.size()) {
                         big_whole[item.skip] += item.bytes;
                     }
@@ -774,11 +782,17 @@ void TextureCache<P>::MemCensusTick() noexcept {
             // trimmed images replaced whole so far (a use other than sampling).
             line += fmt::format(",\"array_trim\":{},\"arrays_trimmed\":{},"
                                 "\"untrimmed_replacements\":{},\"texture_trim\":{},"
-                                "\"textures_trimmed\":{},\"textures_trimmed_saved_mib\":{}",
+                                "\"textures_trimmed\":{},\"textures_trimmed_saved_mib\":{},"
+                                "\"trim_min_side\":{},\"texture_replacements\":{},"
+                                "\"textures_trimmed_small\":{},"
+                                "\"textures_trimmed_small_saved_mib\":{}",
                                 Common::MemProfile::Get().sparse_array_trim, arrays_trimmed,
                                 counters.untrimmed_replacements,
                                 Common::MemProfile::Get().sampled_trim, textures_trimmed,
-                                mib(textures_trimmed_saved));
+                                mib(textures_trimmed_saved),
+                                Common::MemProfile::Get().sampled_trim_min_side,
+                                counters.untrimmed_texture_replacements, textures_trimmed_small,
+                                mib(textures_trimmed_small_saved));
             // Sampled textures over 2048 texels a side that keep all their levels, by the rule
             // that keeps them whole (TrimSkipReason; "eligible": none, the Low profile would
             // trim them).
@@ -1140,10 +1154,25 @@ void TextureCache<P>::MemCensusTiles(u64 frame) noexcept {
 template <class P>
 void TextureCache<P>::TickFrame() {
     // Upload buffers grown for one huge image (title 1's 341 MiB terrain layer pools) are freed
-    // rather than kept for the rest of the session.
-    for (auto* const scratch : {&swizzle_data_buffer, &unswizzle_data_buffer}) {
-        if (scratch->capacity() > LargeScratchCapacity) {
-            scratch->release();
+    // at once. Smaller large ones (16-48 MiB row uploads) are kept while uploads that large keep
+    // coming and released after about a second without one, rather than kept for the session or
+    // mapped again every frame. Their users all resize before use, so the size is reset here: it
+    // shows only the next frame's (last) use; the rows buffer's largest use is noted by its lease.
+    const std::array scratches{&swizzle_data_buffer, &unswizzle_data_buffer, &rows_buffer};
+    const std::array used{swizzle_data_buffer.size(), unswizzle_data_buffer.size(),
+                          (std::max)(rows_buffer_peak, rows_buffer.size())};
+    rows_buffer_peak = 0;
+    for (size_t i = 0; i < scratches.size(); ++i) {
+        Common::ScratchBuffer<u8>& scratch = *scratches[i];
+        if (used[i] > ScratchKeepBytes) {
+            scratch_large_tick[i] = frame_tick;
+        }
+        if (scratch.capacity() > LargeScratchCapacity ||
+            (scratch.capacity() > ScratchKeepBytes &&
+             frame_tick - scratch_large_tick[i] > ScratchIdleFrames)) {
+            scratch.release();
+        } else {
+            scratch.resize_destructive(0);
         }
     }
     if constexpr (HAS_DEVICE_MEMORY_INFO) {
@@ -1540,7 +1569,7 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
         for (ImageViewInOut& view : views) {
             if (view.table) [[unlikely]] {
                 if (previous != nullptr && previous_index == view.index &&
-                    previous->blacklist == view.blacklist &&
+                    previous->blacklist == view.blacklist && previous->fetched == view.fetched &&
                     previous->table_type == view.table_type &&
                     previous->table_depth == view.table_depth && !has_deleted_images) {
                     view.index = previous->index;
@@ -1706,6 +1735,24 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                 if (view.blacklist) {
                     ReplaceTrimmedStorage(image_id); // (first: the control flow stays as profiled)
                     ReplaceUnwrittenSparse(image_id, view.written);
+                }
+                // Read by texel or its size asked: a trimmed sampled texture goes whole (not a
+                // sparse array, whose kept levels may hold GPU writes guest memory lacks).
+                if (view.fetched) [[unlikely]] {
+                    if (False(image.flags & ImageFlagBits::SparseLayers)) {
+                        ReplaceTrimmedStorage(image_id);
+                    } else if (True(image.flags & ImageFlagBits::TrimmedLevels)) {
+                        // (Left trimmed: counted, the first ones logged.)
+                        static u64 fetched_trimmed_arrays = 0;
+                        if (++fetched_trimmed_arrays <= 32) {
+                            LOG_WARNING(HW_GPU, "Trimmed sparse array {:#x} ({}x{}x{} format {}) is "
+                                                "read by texel: left trimmed ({} so far)",
+                                        image.gpu_addr, image.info.size.width,
+                                        image.info.size.height, image.info.resources.layers,
+                                        static_cast<u32>(image.info.format),
+                                        fetched_trimmed_arrays);
+                        }
+                    }
                 }
                 if (True(image.flags & ImageFlagBits::UnwrittenSparse) &&
                     True(image.flags & ImageFlagBits::Remapped)) {
@@ -4228,7 +4275,8 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
             }
             mapped_bytes += end - begin;
         }
-        std::vector<u8> data;
+        RowsLease rows{*this};
+        Common::ScratchBuffer<u8>& data = *rows;
         std::vector<size_t> batch_ends;
         bool uploaded = false;
         bool put_off = false; // part of what is due was left for the next use
@@ -4325,7 +4373,7 @@ void TextureCache<P>::RefreshSparseTiles(Image& image) {
             }
             size_t first = group_first;
             for (const size_t end : batch_ends) {
-                data.clear();
+                rows.Reset();
                 auto copies =
                     UnswizzleImageRows(*gpu_memory, image.gpu_addr, image.info,
                                        std::span{pieces}.subspan(first, end - first), data);
@@ -7571,7 +7619,8 @@ bool TextureCache<P>::UploadWrittenSparse(Image& image) {
     if (written_bytes > image.guest_size_bytes / 2) {
         return false;
     }
-    std::vector<u8> data;
+    RowsLease rows{*this};
+    Common::ScratchBuffer<u8>& data = *rows;
     size_t next = 0;
     const auto unswizzle_batch = [&] {
         const size_t first = next;
@@ -7581,7 +7630,7 @@ bool TextureCache<P>::UploadWrittenSparse(Image& image) {
             bytes += pieces[next].second - pieces[next].first;
             ++next;
         }
-        data.clear();
+        rows.Reset();
         return UnswizzleImageRows(*gpu_memory, image.gpu_addr, image.info,
                                   std::span{pieces}.subspan(first, next - first), data);
     };
@@ -7624,11 +7673,12 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
         MapSizeBytes(image) < min_size) {
         return false;
     }
-    std::vector<u8> data;
+    RowsLease rows{*this};
+    Common::ScratchBuffer<u8>& data = *rows;
     for (u64 offset = 0; offset < image.guest_size_bytes; offset += chunk_size) {
         const std::array range{
             std::pair<u64, u64>{offset, std::min<u64>(offset + chunk_size, image.guest_size_bytes)}};
-        data.clear();
+        rows.Reset();
         const auto copies = UnswizzleImageRows(*gpu_memory, image.gpu_addr, image.info, range, data);
         if (copies.empty()) {
             if (offset == 0) {
@@ -7735,7 +7785,8 @@ bool TextureCache<P>::RefreshPartialContents(Image& image, std::span<const u32> 
         }
         ranges = std::move(merged);
     }
-    std::vector<u8> data;
+    RowsLease rows{*this};
+    Common::ScratchBuffer<u8>& data = *rows;
     auto copies = UnswizzleImageRows(*gpu_memory, image.gpu_addr, image.info, ranges, data);
     if (copies.empty()) {
         return false;
@@ -8210,7 +8261,9 @@ void TextureCache<P>::ReplaceTrimmedOverlaps(DAddr cpu_addr, size_t size, const 
                 return;
             }
             // Only an image trimmed for the memory profile (its guest format on the host);
-            // other trimmed images (GPU-decoded ASTC) stay.
+            // other trimmed images (GPU-decoded ASTC) stay. Its address stays whole from now on,
+            // whatever is made over it: two live textures over each other (bound by one draw)
+            // would otherwise replace each other on every lookup retry.
             if (True(image.flags & ImageFlagBits::TrimmedLevels) &&
                 False(image.flags & (ImageFlagBits::AcceleratedUpload | ImageFlagBits::Remapped)) &&
                 runtime.KeepUntrimmed(image.info, image.gpu_addr)) {
@@ -8220,6 +8273,7 @@ void TextureCache<P>::ReplaceTrimmedOverlaps(DAddr cpu_addr, size_t size, const 
         for (const ImageId image_id : found) {
             Image& image = slot_images[image_id];
             ++untrimmed_replacements;
+            untrimmed_texture_replacements += False(image.flags & ImageFlagBits::SparseLayers);
             // (What is made over it: the request, -1 for a lookup that is not for sampling, and
             // the new image's shape.)
             LOG_WARNING(HW_GPU, "Trimmed image {:#x} ({}x{}x{} format {} levels {}): another image "
@@ -8408,8 +8462,9 @@ void TextureCache<P>::ReplaceTrimmedStorage(ImageId image_id) noexcept {
         if (False(image.flags & ImageFlagBits::Remapped)) {
             runtime.KeepUntrimmed(image.info, image.gpu_addr);
             ++untrimmed_replacements;
+            untrimmed_texture_replacements += False(image.flags & ImageFlagBits::SparseLayers);
             LOG_WARNING(HW_GPU, "Trimmed image {:#x} ({}x{}x{} format {}) is used through a storage "
-                                "image binding: a whole one replaces it",
+                                "image binding or read by texel: a whole one replaces it",
                         image.gpu_addr, image.info.size.width, image.info.size.height,
                         image.info.resources.layers, static_cast<u32>(image.info.format));
         }

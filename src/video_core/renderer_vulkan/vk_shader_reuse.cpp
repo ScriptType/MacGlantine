@@ -217,7 +217,7 @@ std::array<const Shader::Info*, Maxwell::MaxShaderStage> ReusableShaders::InfoPo
     std::array<const Shader::Info*, Maxwell::MaxShaderStage> result{};
     for (size_t stage = 0; stage < result.size(); ++stage) {
         if ((*modules)[stage]) {
-            result[stage] = &infos[stage];
+            result[stage] = &(*infos)[stage];
         }
     }
     return result;

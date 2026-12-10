@@ -271,7 +271,8 @@ struct mtl_pso_compact_info {
  * stops it, and compacts within that budget when there are more than 8
  * archives and no compaction committed yet. MESA_KK_COMPACT=0: never,
  * force: always (in the background right away), force-shared: always, and
- * through the shared compiler as on macOS 26. */
+ * through the shared compiler as on macOS 26, exit: only with exiting
+ * (nothing while the application runs). */
 void mtl_pso_cache_compact(const struct mtl_pso_compact_info *info,
                            bool exiting);
 

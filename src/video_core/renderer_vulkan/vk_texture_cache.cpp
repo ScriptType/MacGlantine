@@ -193,13 +193,10 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
 // ASTC arrays would otherwise be too big to back and stay unbacked).
 // A single-layer texture in a sparse region is treated the same way, and gets memory by tile also
 // without a mip tail (title 1 keeps nine such textures of 170 and 341 MiB, the pools its tiles
-// are mapped into: 2.7 GiB whole, of which it maps 136 MiB). EDEN_NX2_SPARSE_POOLS=0 turns
-// that off.
+// are mapped into: 2.7 GiB whole, of which it maps 136 MiB).
 // So is one in a GPU-only region the game maps its own memory into by tile (Tegra::
 // Nx2InGpuOnlyRegion; title 1 has a tenth pool there). Not at an address an image was made at
 // for anything but sampling (a render target, a copy's surface): PoolsKeptWhole.
-// The fewest layers an image has for it: 2, or 1 with the switch (Tegra::Nx2SparsePools).
-const s32 sparse_min_layers = Tegra::Nx2SparsePools() ? 1 : 2;
 
 // EDEN_NX2_SPARSE_TILES=0: memory by whole layer, as before memory by tile.
 [[nodiscard]] bool SparseTilesAllowed() {
@@ -219,7 +216,7 @@ std::vector<GPUVAddr>& PoolsKeptWhole() {
 
 [[nodiscard]] bool UsesSparseLayers(const Device& device, const ImageInfo& info, GPUVAddr gpu_addr) {
     if (!device.IsSparseResidencyImageSupported(VK_IMAGE_TYPE_2D) || info.type != ImageType::e2D ||
-        info.resources.layers < sparse_min_layers || info.num_samples != 1 ||
+        info.num_samples != 1 ||
         VideoCore::Surface::GetFormatType(info.format) != VideoCore::Surface::SurfaceType::ColorTexture) {
         return false;
     }
@@ -432,7 +429,8 @@ constexpr std::array<VkFormat, 2> OpaqueAstcViewFormats{VK_FORMAT_BC1_RGBA_UNORM
 // Memory profile, texture trim (Common::MemProfile sampled_trim; Low memory): the same for the
 // other large sampled textures (title 1 holds 3.2 GiB of uncompressed textures over 2048 texels a
 // side with their mip chains). Colour formats the host samples as they are, outside the sparse
-// regions, at native resolution, down to 2048 texels on the longer side at most. The texture
+// regions, at native resolution, down to sampled_trim_min_side texels on the longer side at most
+// (2048, Low 512). The texture
 // cache keeps everything that is not made for sampling whole (KeepUntrimmed) and gives a trimmed
 // image to sampling only.
 [[nodiscard]] u32 SampledTrim(const TextureCacheRuntime& runtime, const ImageInfo& info,
@@ -450,10 +448,10 @@ constexpr std::array<VkFormat, 2> OpaqueAstcViewFormats{VK_FORMAT_BC1_RGBA_UNORM
         UsesSparseLayers(runtime.device, info, gpu_addr) || runtime.IsKeptUntrimmed(gpu_addr)) {
         return 0;
     }
-    constexpr u32 MinSide = 2048;
+    const u32 min_side = Common::MemProfile::Get().sampled_trim_min_side;
     const u32 side = (std::max)(info.size.width, info.size.height);
     u32 depth = (std::min)(trim, static_cast<u32>(info.resources.levels) - 1);
-    while (depth != 0 && (side >> depth) < MinSide) {
+    while (depth != 0 && (side >> depth) < min_side) {
         --depth;
     }
     return depth;
@@ -2276,7 +2274,11 @@ bool TextureCacheRuntime::KeepUntrimmed(const VideoCommon::ImageInfo& info,
     if (ProfileTrim(*this, info, gpu_addr) == 0) {
         return false;
     }
-    untrimmed_arrays.push_back(gpu_addr);
+    try {
+        untrimmed_arrays.insert(gpu_addr);
+    } catch (...) {
+        return false; // (not recorded: the trimmed image stays rather than come back trimmed)
+    }
     return true;
 }
 
@@ -2292,7 +2294,7 @@ void TextureCacheRuntime::KeepWholePool(const VideoCommon::ImageInfo& info,
 }
 
 bool TextureCacheRuntime::IsKeptUntrimmed(GPUVAddr gpu_addr) const noexcept {
-    return std::ranges::find(untrimmed_arrays, gpu_addr) != untrimmed_arrays.end();
+    return untrimmed_arrays.contains(gpu_addr);
 }
 
 u8 TextureCacheRuntime::TrimSkipReason(const VideoCommon::ImageInfo& info,
@@ -2319,7 +2321,10 @@ u8 TextureCacheRuntime::TrimSkipReason(const VideoCommon::ImageInfo& info,
     if (IsKeptUntrimmed(gpu_addr)) {
         return 5;
     }
-    return ((std::max)(info.size.width, info.size.height) >> 1) < 2048 ? 6 : 0;
+    return ((std::max)(info.size.width, info.size.height) >> 1) <
+                   Common::MemProfile::Get().sampled_trim_min_side
+               ? 6
+               : 0;
 }
 
 bool TextureCacheRuntime::CanDownloadMsaa(const VideoCommon::ImageInfo& info) const {
@@ -3118,7 +3123,7 @@ void Image::InitSparseTiles() {
     const u64 tile = s.requirements.alignment;
     const u32 tail_lod = (std::min)(s.sparse.imageMipTailFirstLod, s.levels);
     // By tile only with a mip tail per layer (the layer's own allocation) or, for a
-    // single-layer texture (EDEN_NX2_SPARSE_POOLS), with none at all (a short mip chain: every
+    // single-layer texture (a pool), with none at all (a short mip chain: every
     // level is tiles), and with a guest layout whose byte ranges ImageRowRects turns into
     // rectangles (one layer is asked).
     ImageInfo one_layer = info;

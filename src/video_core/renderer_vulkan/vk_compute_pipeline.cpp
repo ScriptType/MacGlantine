@@ -409,7 +409,10 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                 handle.second = Tegra::Texture::TextureHeaderIndex(
                     handle.second, kepler_compute.regs.tic.limit, true);
             }
-            views.push_back({handle.first});
+            // (Read by texel or its size asked: a trimmed image is replaced whole.)
+            views.push_back(
+                {.index = handle.first,
+                 .fetched = static_cast<bool>(desc.is_fetched & texture_cache.fetch_whole)});
 
             VideoCommon::SamplerId sampler = texture_cache.GetSamplerId(handle.second, true);
             samplers.push_back(sampler);

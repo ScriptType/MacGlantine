@@ -16,9 +16,12 @@ struct Levers {
     /// EDEN_NX2_LOWMEM_ARRAY_TRIM sets it in either profile.
     u32 sparse_array_trim{};
     /// Top guest mip levels the host image of another large sampled texture does not keep (Low:
-    /// 1; never below 2048 texels on the longer side). EDEN_NX2_LOWMEM_TEXTURE_TRIM sets it in
-    /// either profile.
+    /// 1; never below sampled_trim_min_side texels on the longer side).
+    /// EDEN_NX2_LOWMEM_TEXTURE_TRIM sets it in either profile.
     u32 sampled_trim{};
+    /// The sampled trim's floor: no trimmed level below this many texels on the longer side
+    /// (2048, Low 512). EDEN_NX2_LOWMEM_TRIM_MIN_SIDE sets it.
+    u32 sampled_trim_min_side{2048};
     /// Staging memory the GPU may still read at one time, in bytes (512 MiB, Low 128 MiB): over
     /// it the staging pool waits for submitted work. EDEN_NX2_STAGING_BUDGET_MIB sets it.
     u64 staging_budget{u64{512} << 20};

@@ -563,6 +563,22 @@ struct System::Impl {
         // own. Set before the GPU (and the Vulkan device) is created below; overwritten when the
         // frontend loads another game in the same process.
         setenv("MESA_KK_PSO_NAMESPACE", fmt::format("{:016X}", params.program_id).c_str(), 1);
+        // Low memory profile: KosmicKrisp compacts its PSO archives only when the game ends (no
+        // replay, serializer or verification load while it runs: 0.2-0.5 GB). Not over a value
+        // set by hand; taken back for a later Standard game in the same process.
+        {
+            static bool kk_compact_set = false;
+            const char* const kk_compact = std::getenv("MESA_KK_COMPACT");
+            if (Common::MemProfile::Get().low) {
+                if (kk_compact == nullptr) {
+                    setenv("MESA_KK_COMPACT", "exit", 1);
+                    kk_compact_set = true;
+                }
+            } else if (kk_compact_set) {
+                unsetenv("MESA_KK_COMPACT");
+                kk_compact_set = false;
+            }
+        }
 #endif
 
         // Track launch time for frontend launches

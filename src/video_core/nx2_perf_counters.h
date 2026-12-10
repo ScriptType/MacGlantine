@@ -25,6 +25,7 @@
 #include "common/fiber_tls.h"
 #include "common/logging.h"
 #include "common/nx2_frame_timeline.h"
+#include "common/scratch_buffer.h"
 #include "common/spin_recursive_mutex.h"
 
 // Per-frame renderer counters for the EDEN_NX2_PERF_TRIGGER measurement window. They only count
@@ -2094,6 +2095,8 @@ enum class Counter : u32 {
     FeedbackVerify, FeedbackVerifyMissed, FeedbackVerifyNeedless,
     PipeTransitionMiss,  ///< Graphics pipeline lookups a current pipeline's transitions missed
     PipeTransitionEvict, ///< Transitions dropped by the 16-per-pipeline cap (AddTransition)
+    ScratchMaps,         ///< ScratchBuffers mapped (>= 8 MiB; copied from Common at the census)
+    ScratchMaps64m,      ///< ... of those over 64 MiB
     Count,
 };
 
@@ -2698,7 +2701,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(Counter::Count)> co
     "cond_nis_gone", "cond_nis_invalidated", "cond_nis_nohost", "cond_nis_slots",
     "cond_nis_accumulated", "cond_nis_amend", "cond_nis_phantom", "cond_nis_unsynced",
     "feedback_verify", "feedback_verify_missed", "feedback_verify_needless",
-    "pipe_transition_miss", "pipe_transition_evict",
+    "pipe_transition_miss", "pipe_transition_evict", "scratch_maps", "scratch_maps_64m",
 };
 static_assert(static_cast<u32>(Counter::ArrayGroupEndDrawWrite) -
                   static_cast<u32>(Counter::ArrayGroupEndUpload) ==
@@ -2790,6 +2793,7 @@ inline constexpr std::array fix_census_counters{
     Counter::DirtyCollectSplit, Counter::CpuWriteRemarked, Counter::BufferScrubOther,
     Counter::DescRingGuardWaits, Counter::SwBlitFallback, Counter::SwBlitRefused,
     Counter::PipeTransitionMiss, Counter::PipeTransitionEvict,
+    Counter::ScratchMaps, Counter::ScratchMaps64m,
 };
 inline void PrintCensusLine(const char* prefix, const char* when, unsigned long long present,
                             std::span<const Counter> list) {
@@ -2816,6 +2820,11 @@ inline void PrintCensus(const char* when, unsigned long long present) {
         return;
     }
     PrintCensusLine("nx2census", when, present, census_counters);
+    counters.values[static_cast<size_t>(Counter::ScratchMaps)].store(
+        Common::ScratchDetail::maps.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    counters.values[static_cast<size_t>(Counter::ScratchMaps64m)].store(
+        Common::ScratchDetail::maps_over_64m.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
     PrintCensusLine("nx2census_fix", when, present, fix_census_counters);
 }
 struct CensusAtExit {

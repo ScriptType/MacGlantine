@@ -941,9 +941,26 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
     return copies;
 }
 
-boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
+namespace {
+// Room for `size` bytes, the earlier ones kept: a vector grows geometrically on its own, a
+// scratch buffer's resize allocates exactly, so its capacity is doubled here (an upload appends
+// thousands of runs).
+void GrowRows(std::vector<u8>& output, size_t size) {
+    output.resize(size);
+}
+void GrowRows(Common::ScratchBuffer<u8>& output, size_t size) {
+    if (size > output.capacity()) {
+        const size_t kept = output.size();
+        output.resize((std::max)(size, output.capacity() * 2));
+        output.resize(kept);
+    }
+    output.resize(size);
+}
+
+template <class Output>
+boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRowsInto(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
-    std::span<const std::pair<u64, u64>> dirty_ranges, std::vector<u8>& output) {
+    std::span<const std::pair<u64, u64>> dirty_ranges, Output& output) {
     const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexLayoutNs, Nx2Perf::enabled}; // copycensus
     boost::container::small_vector<BufferImageCopy, 16> copies;
     if (info.type != ImageType::e2D || info.size.depth != 1 || info.block.depth != 0 ||
@@ -1030,8 +1047,8 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
                                                run.data(), guest_bytes);
                     const size_t host_offset = output.size();
                     const size_t host_bytes = (size_t{tile_rows} * run_tiles) << bpp_log2;
-                    output.resize(host_offset + host_bytes);
-                    Tegra::Texture::UnswizzleTexture(std::span<u8>{output}.subspan(host_offset, host_bytes),
+                    GrowRows(output, host_offset + host_bytes);
+                    Tegra::Texture::UnswizzleTexture(std::span<u8>{output.data(), output.size()}.subspan(host_offset, host_bytes),
                                                      run, 1U << bpp_log2, run_tiles, tile_rows, 1,
                                                      block.height, block.depth, run_alignment,
                                                      gpu_memory.UsesNativeTiling());
@@ -1059,6 +1076,19 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
         level_offset += level_sizes[level];
     }
     return copies;
+}
+} // namespace
+
+boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
+    Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+    std::span<const std::pair<u64, u64>> dirty_ranges, std::vector<u8>& output) {
+    return UnswizzleImageRowsInto(gpu_memory, gpu_addr, info, dirty_ranges, output);
+}
+
+boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
+    Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+    std::span<const std::pair<u64, u64>> dirty_ranges, Common::ScratchBuffer<u8>& output) {
+    return UnswizzleImageRowsInto(gpu_memory, gpu_addr, info, dirty_ranges, output);
 }
 
 std::vector<LevelBands> ImageRowBands(const ImageInfo& info) {

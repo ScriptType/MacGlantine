@@ -6,11 +6,30 @@
 
 #pragma once
 
+#include <atomic>
 #include <iterator>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <type_traits>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace Common {
+
+namespace ScratchDetail {
+/// Buffers of at least this size are mapped from the system and unmapped when freed: a freed
+/// heap block of this size stays in the allocator's large cache, dirty, and memory pressure does
+/// not return it (MKW: 0.45-0.75 GB of freed blit and unswizzle scratch).
+inline constexpr size_t MapBytes = size_t{8} << 20;
+/// Buffers mapped since boot (census: each one faults its pages in afresh), and of those the
+/// ones over 64 MiB.
+inline std::atomic<unsigned long long> maps{0};
+inline std::atomic<unsigned long long> maps_over_64m{0};
+
+} // namespace ScratchDetail
 
 /**
  * ScratchBuffer class
@@ -20,6 +39,46 @@ namespace Common {
  */
 template <typename T>
 class ScratchBuffer {
+    /// Frees what Allocate made: unmaps a mapped buffer (mapped_bytes != 0), else delete[].
+    struct Deleter {
+        size_t mapped_bytes{};
+        void operator()(T* pointer) const noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+            if (mapped_bytes != 0) {
+                munmap(pointer, mapped_bytes);
+                return;
+            }
+#endif
+            delete[] pointer;
+        }
+    };
+    using Storage = std::unique_ptr<T[], Deleter>;
+
+    /// Default-initialized storage for `count` elements, as make_unique_for_overwrite gives.
+    static Storage Allocate(size_t count) {
+#if defined(__APPLE__) || defined(__linux__)
+        if constexpr (std::is_trivially_default_constructible_v<T> &&
+                      std::is_trivially_destructible_v<T>) {
+            if (count * sizeof(T) >= ScratchDetail::MapBytes) {
+                // (The system rounds both calls to whole pages.)
+                const size_t length = count * sizeof(T);
+                void* const mapped = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (mapped != MAP_FAILED) {
+                    ScratchDetail::maps.fetch_add(1, std::memory_order_relaxed);
+                    if (length > (size_t{64} << 20)) {
+                        ScratchDetail::maps_over_64m.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // Starts the array's lifetime; default-initialization of a trivial type
+                    // writes nothing, so the pages stay untouched until used.
+                    return Storage{::new (mapped) T[count], Deleter{length}};
+                }
+            }
+        }
+#endif
+        return Storage{new T[count], Deleter{}};
+    }
+
 public:
     using element_type = T;
     using value_type = T;
@@ -39,7 +98,7 @@ public:
     explicit ScratchBuffer(size_type initial_capacity)
         : last_requested_size{initial_capacity}
         , buffer_capacity{initial_capacity}
-        , buffer{std::make_unique_for_overwrite<T[]>(initial_capacity)} {}
+        , buffer{Allocate(initial_capacity)} {}
 
     ~ScratchBuffer() = default;
     ScratchBuffer(const ScratchBuffer&) = delete;
@@ -64,8 +123,10 @@ public:
     /// The previously held data will remain intact.
     void resize(size_type size) {
         if (size > buffer_capacity) {
-            auto new_buffer = std::make_unique_for_overwrite<T[]>(size);
-            std::memcpy(new_buffer.get(), buffer.get(), buffer_capacity * sizeof(T));
+            Storage new_buffer = Allocate(size);
+            if (buffer_capacity != 0) {
+                std::memcpy(new_buffer.get(), buffer.get(), buffer_capacity * sizeof(T));
+            }
             buffer = std::move(new_buffer);
             buffer_capacity = size;
         }
@@ -77,7 +138,7 @@ public:
     void resize_destructive(size_type size) {
         if (size > buffer_capacity) {
             buffer_capacity = size;
-            buffer = std::make_unique_for_overwrite<T[]>(buffer_capacity);
+            buffer = Allocate(buffer_capacity);
         }
         last_requested_size = size;
     }
@@ -138,7 +199,7 @@ public:
 private:
     size_type last_requested_size{};
     size_type buffer_capacity{};
-    std::unique_ptr<T[]> buffer{};
+    Storage buffer{};
 };
 
 } // namespace Common

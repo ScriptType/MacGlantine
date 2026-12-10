@@ -114,7 +114,7 @@ public:
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
         const GraphicsPipelineCacheKey& key,
         std::shared_ptr<const GraphicsShaderModules> modules,
-        const std::array<const Shader::Info*, NUM_STAGES>& infos,
+        std::shared_ptr<const std::array<Shader::Info, NUM_STAGES>> infos,
         std::shared_ptr<VideoCommon::PipelineLog::Build> build_log = {});
 
     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
@@ -361,7 +361,10 @@ private:
     std::shared_ptr<const GraphicsShaderModules> spv_modules;
     u8 stage_mask{}; ///< Stages with a module (bit per stage), for after the modules are gone
 
-    std::array<Shader::Info, NUM_STAGES> stage_infos;
+    /// The shaders' infos, shared with their ReusableShaders (immutable): stages without a
+    /// module hold a default Info.
+    std::shared_ptr<const std::array<Shader::Info, NUM_STAGES>> stage_infos_owner;
+    const std::array<Shader::Info, NUM_STAGES>& stage_infos;
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     /// A stage stores or does atomics through pointers the storage pass left untracked (Nx2Diag).

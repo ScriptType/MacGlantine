@@ -311,12 +311,13 @@ GraphicsPipeline::GraphicsPipeline(
     Common::ThreadWorker* worker_thread,
     PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
     const GraphicsPipelineCacheKey& key_, std::shared_ptr<const GraphicsShaderModules> modules,
-    const std::array<const Shader::Info*, NUM_STAGES>& infos,
+    std::shared_ptr<const std::array<Shader::Info, NUM_STAGES>> infos,
     std::shared_ptr<VideoCommon::PipelineLog::Build> build_log_)
     : key{key_}, device{device_}, texture_cache{texture_cache_}, buffer_cache{buffer_cache_},
       pipeline_cache(pipeline_cache_), scheduler{scheduler_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, spv_modules{std::move(modules)},
+      stage_infos_owner{std::move(infos)}, stage_infos{*stage_infos_owner},
       build_log{std::move(build_log_)} {
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
         stage_mask |= (*spv_modules)[stage] ? static_cast<u8>(1U << stage) : u8{0};
@@ -325,11 +326,10 @@ GraphicsPipeline::GraphicsPipeline(
         shader_notify->MarkShaderBuilding();
     }
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
-        const Shader::Info* const info{infos[stage]};
-        if (!info) {
+        if (!(*spv_modules)[stage]) {
             continue;
         }
-        stage_infos[stage] = *info;
+        const Shader::Info* const info{&stage_infos[stage]};
         degraded |= info->degraded != 0;
         if (info->untracked_global_stores != 0) {
             untracked_global_stores = true;
@@ -374,7 +374,7 @@ GraphicsPipeline::GraphicsPipeline(
             build_log->thread = "worker";
         }
     }
-    if (infos[NUM_STAGES - 1]) {
+    if ((*spv_modules)[NUM_STAGES - 1]) {
         const Shader::Info& fs_info{stage_infos[NUM_STAGES - 1]};
         for (size_t index = 0; index < fs_info.interpolation.size(); ++index) {
             if (fs_info.loads.Generic(index) &&
@@ -840,6 +840,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                                 handle.second, regs.tex_header.limit, true);
                         }
                         views.push_back({.index = handle.first,
+                                         .fetched = static_cast<bool>(
+                                             desc.is_fetched & texture_cache.fetch_whole),
                                          .table = true,
                                          .table_depth = desc.is_depth,
                                          .table_type = desc.type});
@@ -873,7 +875,11 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                     handle.second = Tegra::Texture::TextureHeaderIndex(
                         handle.second, regs.tex_header.limit, true);
                 }
-                views.push_back({handle.first});
+                // (Read by texel or its size asked: a trimmed image is replaced whole, as
+                // for a storage binding.)
+                views.push_back(
+                    {.index = handle.first,
+                     .fetched = static_cast<bool>(desc.is_fetched & texture_cache.fetch_whole)});
 
                 VideoCommon::SamplerId sampler{texture_cache.GetSamplerId(handle.second, false)};
                 samplers.push_back(sampler);

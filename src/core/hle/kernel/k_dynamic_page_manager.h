@@ -6,7 +6,9 @@
 
 #pragma once
 
-#include <vector>
+#include <cstring>
+
+#include <sys/mman.h>
 
 #include "common/alignment.h"
 #include "core/hle/kernel/k_page_bitmap.h"
@@ -27,21 +29,33 @@ public:
 
 public:
     KDynamicPageManager() = default;
+    ~KDynamicPageManager() {
+        ReleaseBacking();
+    }
+    KDynamicPageManager(const KDynamicPageManager&) = delete;
+    KDynamicPageManager& operator=(const KDynamicPageManager&) = delete;
 
     template <typename T>
     T* GetPointer(KVirtualAddress addr) {
-        return reinterpret_cast<T*>(m_backing_memory.data() + (addr - m_address));
+        return reinterpret_cast<T*>(m_backing_memory + (addr - m_address));
     }
 
     template <typename T>
     const T* GetPointer(KVirtualAddress addr) const {
-        return reinterpret_cast<T*>(m_backing_memory.data() + (addr - m_address));
+        return reinterpret_cast<T*>(m_backing_memory + (addr - m_address));
     }
 
     Result Initialize(KVirtualAddress memory, size_t size, size_t align) {
         // We need to have positive size.
         R_UNLESS(size > 0, ResultOutOfMemory);
-        m_backing_memory.resize(size);
+        // Anonymous mapping: pages stay demand-zero until a slab first touches them. The
+        // process system resource is ~100 MiB of which the game uses a few MiB.
+        ReleaseBacking();
+        void* const backing =
+            mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        R_UNLESS(backing != MAP_FAILED, ResultOutOfMemory);
+        m_backing_memory = static_cast<u8*>(backing);
+        m_backing_size = size;
 
         // Set addresses.
         m_address = memory;
@@ -69,17 +83,18 @@ public:
 
         m_page_bitmap.Initialize(management_ptr, allocatable_region_size / sizeof(PageBuffer));
 
-        // Free the pages to the bitmap.
+        // Free the pages to the bitmap. They are already all-zero (fresh anonymous mapping).
         for (size_t i = 0; i < m_count; i++) {
-            // Ensure the freed page is all-zero.
-            std::memset(GetPointer<PageBuffer>(m_address) + i, 0, PageSize);
-
             // Set the bit for the free page.
             m_page_bitmap.SetBit((m_address + (i * sizeof(PageBuffer)) - m_aligned_address) /
                                  sizeof(PageBuffer));
         }
 
         R_SUCCEED();
+    }
+
+    void Finalize() {
+        ReleaseBacking();
     }
 
     KVirtualAddress GetAddress() const {
@@ -103,8 +118,9 @@ public:
         // TODO(bunnei): We should disable interrupts here via KScopedInterruptDisable.
         KScopedSpinLock lk(m_lock);
 
-        // Find a random free block.
-        s64 soffset = m_page_bitmap.FindFreeBlock(true);
+        // Find the lowest free block: packs slab pages into few host pages, so the
+        // untouched rest of the backing stays demand-zero.
+        s64 soffset = m_page_bitmap.FindFreeBlock(false);
         if (soffset < 0) [[unlikely]] {
             return nullptr;
         }
@@ -166,8 +182,17 @@ private:
     KVirtualAddress m_aligned_address{};
     size_t m_size{};
 
+    void ReleaseBacking() {
+        if (m_backing_memory != nullptr) {
+            munmap(m_backing_memory, m_backing_size);
+            m_backing_memory = nullptr;
+            m_backing_size = 0;
+        }
+    }
+
     // TODO(bunnei): Back by host memory until we emulate kernel virtual address space.
-    std::vector<u8> m_backing_memory;
+    u8* m_backing_memory{};
+    size_t m_backing_size{};
 };
 
 } // namespace Kernel

@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <deque>
 #include <algorithm>
 #include <array>
@@ -110,7 +111,7 @@ public:
     [[nodiscard]] bool IsKeptUntrimmed(GPUVAddr gpu_addr) const noexcept;
     /// An image is made at `gpu_addr` for something other than sampling (a render target, a
     /// copy's surface): a single-layer texture there is not given memory by tile, now or later
-    /// (EDEN_NX2_SPARSE_POOLS; a GPU write would bind all of it and upload it first).
+    /// (a GPU write would bind all of it and upload it first).
     void KeepWholePool(const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr) noexcept;
     /// Memory census: why a large sampled texture keeps all its levels, as the Low profile's
     /// rules see it (whatever the profile is): 0 none (it would be trimmed), 1 its shape (not a
@@ -119,7 +120,9 @@ public:
     /// made over it), 6 under 4096 texels on the longer side.
     [[nodiscard]] u8 TrimSkipReason(const VideoCommon::ImageInfo& info,
                                     GPUVAddr gpu_addr) const noexcept;
-    std::vector<GPUVAddr> untrimmed_arrays; ///< Their guest addresses (few: one per array)
+    /// Their guest addresses (MKW's streamed textures: hundreds in a session, looked up at
+    /// every image creation)
+    std::unordered_set<GPUVAddr> untrimmed_arrays;
 
     /// Sparse tile memory taken out of use by an unbind recorded in `tick`: freed once that
     /// tick's work is done (TickFrame).

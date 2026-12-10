@@ -197,14 +197,18 @@ private:
 
 /// The shaders of a graphics pipeline, as built for the first key that needed them.
 struct ReusableShaders {
+    using StageInfos = std::array<Shader::Info, Maxwell::MaxShaderStage>;
+
     std::shared_ptr<const GraphicsShaderModules> modules;
-    std::array<Shader::Info, Maxwell::MaxShaderStage> infos;
+    /// Shared with the pipelines made of these shaders (immutable once built): one copy instead
+    /// of one per pipeline (~8.6 KiB a stage, MKW: ~85 MiB over its 2000 pipelines).
+    std::shared_ptr<const StageInfos> infos;
     /// What translation asked each program's environment, in the order the environments come.
     boost::container::static_vector<TranslationReads, Maxwell::MaxShaderProgram> reads;
     /// Words of each stage's SPIR-V (0 for stages without a module).
     std::array<u32, Maxwell::MaxShaderStage> spirv_words{};
 
-    /// The stage infos as GraphicsPipeline takes them: null for stages without a module.
+    /// The stage infos of the stages with a module (null for the others).
     [[nodiscard]] std::array<const Shader::Info*, Maxwell::MaxShaderStage> InfoPointers() const;
 
     /// Whether a pipeline with these environments would have been translated to these shaders.

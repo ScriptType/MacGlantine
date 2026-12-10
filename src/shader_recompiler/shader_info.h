@@ -326,6 +326,10 @@ struct TextureDescriptor {
     /// a pointer, never a texture handle, which binds no texture (see HandleIsStoragePointer).
     /// Only set with handle table arrays on.
     bool handle_is_pointer_word{};
+    /// The shader reads it by texel (fetch) or asks its size: it addresses the guest's levels
+    /// and extent, which an image with trimmed top levels does not have (the memory profile
+    /// binds such a texture whole).
+    bool is_fetched{};
 
     auto operator<=>(const TextureDescriptor&) const = default;
 };

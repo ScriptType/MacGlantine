@@ -241,6 +241,10 @@ struct ImageViewInOut {
     /// The shader writes it (what `blacklist` alone used to say): no rescaling, and an
     /// unwritten sparse image gets memory.
     bool written{};
+    /// A texture binding the shader reads by texel or asks the size of, where the memory
+    /// profile trims (TextureCache::fetch_whole): a trimmed sampled texture is replaced whole
+    /// for it (not a trimmed sparse array: its GPU-written levels would be lost).
+    bool fetched{};
     /// A handle table element (light tables): FillImageViews reuses the view of a table
     /// element before it with the same index.
     bool table{};
@@ -338,6 +342,7 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     u64 unnotified_unwritten{};     ///< UnwrittenSparse images found written that way
     u64 gpu_write_sparse_layers{};  ///< Layers given memory for a GPU write (copy, render)
     u64 untrimmed_replacements{};   ///< Trimmed arrays replaced whole (another image over them)
+    u64 untrimmed_texture_replacements{}; ///< Of them, sampled textures (not sparse arrays)
     bool native_thresholds_applied{};
     u64 native_critical_memory{};
     u64 native_expected_memory{};
@@ -493,6 +498,10 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     using BufferType = typename P::BufferType;
 
     static constexpr u32 LayerUploadMinSize = 64U << 20;
+    /// Upload scratch above ScratchKeepBytes is released after ScratchIdleFrames without a use
+    /// that large; above LargeScratchCapacity at the end of each frame.
+    static constexpr size_t ScratchKeepBytes = Common::ScratchDetail::MapBytes;
+    static constexpr u64 ScratchIdleFrames = 60;
     static constexpr size_t LargeScratchCapacity = 64U << 20;
 
     /// Large layered images whose refresh can decode only the layers written since the last one.
@@ -590,6 +599,9 @@ public:
     /// those only read (ImageViewInOut::blacklist).
     const bool storage_read = Common::MemProfile::Get().sparse_array_trim != 0 ||
                               Common::MemProfile::Get().sampled_trim != 0;
+    /// The texture bindings the shader reads by texel or asks the size of
+    /// (TextureDescriptor::is_fetched) are flagged (ImageViewInOut::fetched).
+    const bool fetch_whole = storage_read;
 
 private:
 
@@ -1378,6 +1390,52 @@ private:
 
     Common::ScratchBuffer<u8> swizzle_data_buffer;
     Common::ScratchBuffer<u8> unswizzle_data_buffer;
+    /// UnswizzleImageRows' output of the uploads, reused from one to the next (RowsLease).
+    Common::ScratchBuffer<u8> rows_buffer;
+    bool rows_buffer_busy = false;
+    size_t rows_buffer_peak = 0; ///< Largest rows_buffer use since the last TickFrame
+    /// frame_tick of the last use above ScratchKeepBytes: swizzle, unswizzle, rows buffer.
+    std::array<u64, 3> scratch_large_tick{};
+
+    /// The rows buffer for one upload, emptied: the cache's rows_buffer, or a buffer of its own
+    /// for an upload made while another one holds it.
+    class RowsLease {
+    public:
+        explicit RowsLease(TextureCache& cache) noexcept
+            : owner{cache.rows_buffer_busy ? nullptr : &cache} {
+            if (owner != nullptr) {
+                owner->rows_buffer_busy = true;
+                owner->rows_buffer.resize_destructive(0);
+            }
+        }
+        ~RowsLease() {
+            if (owner != nullptr) {
+                NotePeak();
+                owner->rows_buffer_busy = false;
+            }
+        }
+        /// Empties the buffer for the next batch.
+        void Reset() {
+            NotePeak();
+            (**this).resize_destructive(0);
+        }
+        RowsLease(const RowsLease&) = delete;
+        RowsLease& operator=(const RowsLease&) = delete;
+        [[nodiscard]] Common::ScratchBuffer<u8>& operator*() noexcept {
+            return owner != nullptr ? owner->rows_buffer : own;
+        }
+
+    private:
+        void NotePeak() noexcept {
+            if (owner != nullptr) {
+                owner->rows_buffer_peak = (std::max)(owner->rows_buffer_peak,
+                                                     owner->rows_buffer.size());
+            }
+        }
+
+        TextureCache* owner;
+        Common::ScratchBuffer<u8> own;
+    };
 
     u64 modification_tick = 0;
     u64 frame_tick = 0;

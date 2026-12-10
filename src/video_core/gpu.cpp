@@ -35,6 +35,7 @@
 #include "video_core/engines/kepler_memory.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
+#include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_thread.h"
@@ -189,6 +190,7 @@ struct GPU::Impl {
 
     void RendererFrameEndNotify() {
         UpCensus::OnPresent();
+        Engines::Blitter::SoftwareBlitEngine::TickFrame();
         if (nx2_timestamps_ns) {
             ampere_anchor.store(
                 AmpereAnchor::At(static_cast<u64>(system.CoreTiming().GetGlobalTimeNs().count()),

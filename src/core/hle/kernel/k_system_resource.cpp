@@ -46,8 +46,8 @@ Result KSecureSystemResource::Initialize(KernelCore& kernel, size_t size, KResou
         kernel.System().DeviceMemory().GetPointer<KPageTableManager::RefCount>(resource_paddr);
 
     // Initialize slab heaps.
-    m_dynamic_page_manager.Initialize(m_resource_address + rc_size, m_resource_size - rc_size,
-                                      PageSize);
+    R_TRY(m_dynamic_page_manager.Initialize(m_resource_address + rc_size,
+                                            m_resource_size - rc_size, PageSize));
     m_page_table_heap.Initialize(std::addressof(m_dynamic_page_manager), 0, resource);
     m_memory_block_heap.Initialize(std::addressof(m_dynamic_page_manager), 0);
     m_block_info_heap.Initialize(std::addressof(m_dynamic_page_manager), 0);
@@ -84,6 +84,9 @@ void KSecureSystemResource::Finalize(KernelCore& kernel) {
     // Free our secure memory.
     KSystemControl::FreeSecureMemory(kernel, m_resource_address, m_resource_size,
                                      static_cast<u32>(m_resource_pool));
+
+    // Unmap the host backing: slab objects are freed without running destructors.
+    m_dynamic_page_manager.Finalize();
 
     // Release the memory reservation.
     m_resource_limit->Release(kernel, Svc::LimitableResource::PhysicalMemoryMax,

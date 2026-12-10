@@ -2350,6 +2350,7 @@ pso_archive_new_path(NSString *dir, uint32_t entries)
 }
 
 static NSString *pso_rejected_path(NSString *archive_path);
+static bool pso_dir_has_unres(NSString *dir);
 static int pso_compact_lock(NSString *dir, bool wait);
 static void pso_compact_unlock(int fd);
 
@@ -2944,12 +2945,13 @@ pso_archive_paths(NSString *dir, bool *vanished, NSArray **retry, bool *wanted)
    }
    [files removeObjectsInArray:unknown];
    [files sortUsingDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:@"size" ascending:NO] ]];
-   *wanted = files.count > PSO_ARCHIVE_COMPACT_FILES;
+   *wanted = files.count > PSO_ARCHIVE_COMPACT_FILES || pso_dir_has_unres(dir);
    pso_compaction_wanted = *wanted;
 
    for (NSDictionary *file in dropped) {
       unlink([file[@"path"] fileSystemRepresentation]);
       unlink(pso_recipes_path(file[@"path"]).fileSystemRepresentation);
+      unlink([[file[@"path"] stringByAppendingString:@".unres"] fileSystemRepresentation]);
    }
    if (unlikely(kk_pipe_log_enabled)) {
       const uint64_t now = kk_stats_mono_ns();
@@ -3906,6 +3908,8 @@ mtl_pso_cache_new_render(id<MTL4Compiler> comp, MTL4PipelineDescriptor *desc, NS
  * would replace no archive (its recipes name libraries no longer found) and
  * one that crashed the process (compact.failed is written before it starts). */
 #define PSO_COMPACT_BACKOFF_S 3600
+/* Compactions that find an archive unresolvable before it is salvaged */
+#define PSO_SALVAGE_ATTEMPTS 3
 #define PSO_COMPACT_EXIT_MS   2000
 /* The serializer writes about 30 MB/s (M5, macOS 27: 5 MB in 170 ms); an
  * exit-time compaction whose write would not fit its budget does not start */
@@ -3921,6 +3925,10 @@ mtl_pso_cache_new_render(id<MTL4Compiler> comp, MTL4PipelineDescriptor *desc, NS
 struct pso_compact_stats {
    unsigned files, sources, pinned, recipes, replayed, verified, missing, unresolved, children, failed, normal,
       dropped, budget_streak, partial;
+   /* Archives left out before the replay: a recipe names a library no
+    * cache holds (pso_recipes_resolvable); and those that take part with
+    * their resolvable recipes only (salvage) */
+   unsigned unresolved_sources, salvaged;
    uint64_t dropped_bytes, gen_bytes;
 };
 
@@ -4037,6 +4045,27 @@ pso_lookup(id<MTL4Archive> archive, MTL4PipelineDescriptor *desc)
                ? (id)[archive newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)desc error:nil]
                : (id)[archive newRenderPipelineStateWithDescriptor:desc error:nil];
    return [pso autorelease];
+}
+
+/* An archive a compaction found unresolvable (<archive>.unres): compactions
+ * run for it whatever the archive count, so it is salvaged
+ * (PSO_SALVAGE_ATTEMPTS) even in a directory of few archives */
+static bool
+pso_dir_has_unres(NSString *dir)
+{
+   bool any = false;
+   for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
+      if (![name hasSuffix:@".unres"])
+         continue;
+      /* One whose archive is gone (evicted, dropped by an index cleanup)
+       * asks for nothing any more */
+      NSString *marker = [dir stringByAppendingPathComponent:name];
+      if (access([marker stringByDeletingPathExtension].fileSystemRepresentation, F_OK) == 0)
+         any = true;
+      else
+         unlink(marker.fileSystemRepresentation);
+   }
+   return any;
 }
 
 static unsigned
@@ -4438,6 +4467,7 @@ pso_compact_replay_run(struct pso_compact_job *job, struct pso_compact_stats *st
    for (NSDictionary *src in indexed ? drops : @[]) {
       unlink([src[@"path"] fileSystemRepresentation]);
       unlink(pso_recipes_path(src[@"path"]).fileSystemRepresentation);
+      unlink([[src[@"path"] stringByAppendingString:@".unres"] fileSystemRepresentation]);
       st->dropped++;
       st->dropped_bytes += [src[@"size"] unsignedLongLongValue];
    }
@@ -4479,6 +4509,59 @@ pso_compact_replay(struct pso_compact_job *job, struct pso_compact_stats *st, id
 }
 
 /* With compact.lock held */
+/* False when a recipe of list names a library key known() does not find
+ * (*missing: such key fields). Reads only the 'f' fields' keys (no
+ * descriptor, no library load); a malformed recipe counts as resolvable,
+ * the replay rejects it. resolvable (optional) gets the recipes without an
+ * unknown key, children included. */
+static bool
+pso_recipes_resolvable(NSArray *list, bool (^known)(NSData *key), unsigned *missing,
+                       NSMutableArray *resolvable)
+{
+   *missing = 0;
+   for (NSData *recipe in list) {
+      const int kind = pso_recipe_kind(recipe);
+      if (kind == 0 || kind == PSO_RECIPE_CHILD) {
+         [resolvable addObject:recipe];
+         continue;
+      }
+      const unsigned missing_before = *missing;
+      const uint8_t *p = (const uint8_t *)recipe.bytes + 4, *end = (const uint8_t *)recipe.bytes + recipe.length;
+      while (end - p >= 2) {
+         const char type = p[0];
+         const size_t name_len = p[1];
+         if ((size_t)(end - p) < 2 + name_len)
+            break;
+         p += 2 + name_len;
+         size_t skip;
+         if (type == 'n') {
+            skip = 8;
+         } else if (type == 's') {
+            skip = 24;
+         } else if (type == 'f' || type == 'b') {
+            const size_t at = type == 'f' ? 32 : 0;
+            if ((size_t)(end - p) < at + 2)
+               break;
+            uint16_t len;
+            memcpy(&len, p + at, 2);
+            skip = at + 2 + len;
+            if ((size_t)(end - p) < skip)
+               break;
+            if (type == 'f' && !known([NSData dataWithBytesNoCopy:(void *)p length:32 freeWhenDone:NO]))
+               (*missing)++;
+         } else {
+            break;
+         }
+         if ((size_t)(end - p) < skip)
+            break;
+         p += skip;
+      }
+      if (*missing == missing_before)
+         [resolvable addObject:recipe];
+   }
+   return *missing == 0;
+}
+
 static const char *
 pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
 {
@@ -4499,8 +4582,40 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
                        F_OK) == 0;
    }
    st->files = names.count;
-   if (!job->force && names.count - marked <= PSO_ARCHIVE_COMPACT_FILES)
+   /* Too few archives to merge: here only for a pending .unres */
+   const bool unres_only = !job->force && names.count - marked <= PSO_ARCHIVE_COMPACT_FILES;
+   if (unres_only && !pso_dir_has_unres(dir))
       return "none";
+
+   /* Whether the replay can find a library key, without reading or loading
+    * anything: its lib-<key>.msl (a stat) or its binary in the library
+    * binary cache (the check the MSL confirmation uses: an index lookup or a
+    * stat). Unknown counts as unresolvable. An archive with a recipe whose
+    * library is in neither is never covered, so never dropped: left out
+    * here instead of after a replay, serialize and verification of
+    * everything (MKW: 348 such recipes, 19 s and a 192 MB Metal write per
+    * boot, for "nogain"). A library only this process holds (its binary
+    * still queued) leaves its archive for the next compaction. */
+   NSMutableDictionary *key_known = [NSMutableDictionary dictionary];
+   bool (^known)(NSData *) = ^bool(NSData *key) {
+      NSNumber *k = key_known[key];
+      if (k)
+         return k.boolValue;
+      NSData *copy = [NSData dataWithBytes:key.bytes length:key.length];
+      bool ok = access(pso_msl_path(dir, copy).fileSystemRepresentation, F_OK) == 0;
+      if (!ok) {
+         /* No check (no library binary cache, MESA_KK_BINCACHE=0): nothing
+          * is known missing, nothing is left out or salvaged */
+         pthread_mutex_lock(&pso_binary_check_lock);
+         ok = !pso_binary_check || pso_binary_check(pso_binary_check_ctx, copy.bytes);
+         pthread_mutex_unlock(&pso_binary_check_lock);
+      }
+      key_known[copy] = @(ok);
+      return ok;
+   };
+
+   if (pso_compact_stopped(job))
+      return pso_compact_stop_reason(job);
 
    /* Snapshot */
    NSArray *loaded_paths = nil;
@@ -4510,8 +4625,55 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
    for (NSString *name in names) {
       NSString *path = [dir stringByAppendingPathComponent:name];
       NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+      if (pso_compact_stopped(job))
+         return pso_compact_stop_reason(job);
       uint32_t flags = 0;
       NSArray *list = attrs ? pso_recipes_read(pso_recipes_path(path), &flags) : nil;
+      unsigned missing_keys = 0;
+      bool salvaged = false;
+      NSMutableArray *resolvable = [NSMutableArray array];
+      /* How many compactions found this archive unresolvable (<archive>.unres) */
+      NSString *unres_path = [path stringByAppendingString:@".unres"];
+      if (list && !pso_recipes_resolvable(list, known, &missing_keys, resolvable)) {
+         /* Salvage: a key still unknown after PSO_SALVAGE_ATTEMPTS
+          * compactions names a library no session created since (every
+          * library a session creates stores its binary), so the pipeline
+          * states that need it were not served either. The archive then
+          * takes part with its other recipes only and is dropped like any
+          * source once those are in the generation: its live entries move
+          * there, the dead ones go with it (one compile should they ever
+          * come back). */
+         NSString *seen_text = [NSString stringWithContentsOfFile:unres_path
+                                                         encoding:NSUTF8StringEncoding
+                                                            error:nil];
+         /* One count per process (a session may compact at load, in a quiet
+          * period and at the exit); compact.lock is held */
+         static NSMutableSet *counted;
+         if (counted == nil)
+            counted = [NSMutableSet new];
+         const bool count = ![counted containsObject:path];
+         [counted addObject:path];
+         const unsigned seen = (unsigned)seen_text.intValue + (count ? 1 : 0);
+         if (count)
+            [[NSString stringWithFormat:@"%u\n", seen] writeToFile:unres_path
+                                                        atomically:YES
+                                                          encoding:NSUTF8StringEncoding
+                                                             error:nil];
+         const bool salvage = seen >= PSO_SALVAGE_ATTEMPTS;
+         if (unlikely(kk_pipe_log_enabled))
+            fprintf(stderr,
+                    "kkarchive event=%s mono_ns=%llu archive=%s recipes=%u resolvable=%u keys=%u seen=%u\n",
+                    salvage ? "compact_salvage" : "compact_unresolved", (unsigned long long)kk_stats_mono_ns(),
+                    name.UTF8String, (unsigned)list.count, (unsigned)resolvable.count, missing_keys, seen);
+         if (!salvage) {
+            st->unresolved_sources++;
+            continue;
+         }
+         salvaged = true;
+         list = resolvable;
+      } else if (list && access(unres_path.fileSystemRepresentation, F_OK) == 0) {
+         unlink(unres_path.fileSystemRepresentation);
+      }
       id<MTL4Archive> archive = nil;
       if (list) {
          const NSUInteger i = [loaded_paths indexOfObject:path];
@@ -4534,9 +4696,16 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
          @"list" : list,
          @"flags" : @(flags),
          @"archive" : archive,
+         @"salvage" : @(salvaged),
       }];
       candidate_bytes += attrs.fileSize;
+      st->salvaged += salvaged;
    }
+   /* Here only to count the unresolvable archives (the preflight did): no
+    * replay or serialize until one is salvaged (a counting boot rewrote a
+    * 256 MB generation for nothing) */
+   if (unres_only && st->salvaged == 0 && candidates.count <= PSO_ARCHIVE_COMPACT_FILES)
+      return st->unresolved_sources ? "unresolved" : "none";
 
    /* A compaction with a deadline (the exit) may spend half the time left
     * on the archive write: the replay and verification take the rest, else
@@ -4566,6 +4735,11 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
       }];
       NSMutableArray *picked = [NSMutableArray array];
       NSMutableSet *alone = [NSMutableSet set];
+      /* A salvage candidate is worth a generation alone: kept as a
+       * singleton */
+      bool (^lone_salvage)(NSArray *) = ^bool(NSArray *list) {
+         return list.count == 1 && [list[0][@"salvage"] boolValue];
+      };
       do {
          /* One that fits only alone (no other one fits with it): without it */
          if (picked.count == 1)
@@ -4582,15 +4756,15 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
             bytes += size;
             [picked addObject:c];
          }
-      } while (picked.count == 1);
+      } while (picked.count == 1 && !lone_salvage(picked));
       st->partial = (unsigned)(candidates.count - picked.count);
       /* No time left (deadline only): budget; archives to merge, but
        * fewer than two fit: stuck, counted like a budget result (none:
        * fewer than two archives at all) */
       if (fit == 0)
          return "budget";
-      if (picked.count < 2)
-         return candidates.count >= 2 ? "stuck" : "none";
+      if (picked.count < 2 && !lone_salvage(picked))
+         return candidates.count >= 2 ? "stuck" : st->unresolved_sources ? "unresolved" : "none";
       candidates = picked;
    }
 
@@ -4624,8 +4798,13 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
    }
    st->sources = sources.count;
    st->recipes = recipes.count;
-   if (sources.count == 0 || (!job->force && sources.count < 2))
-      return "none";
+   /* (A salvaged archive is worth a generation on its own: its live entries
+    * without the dead ones) */
+   bool salvage_source = false;
+   for (NSDictionary *c in candidates)
+      salvage_source |= [c[@"salvage"] boolValue];
+   if (sources.count == 0 || (!job->force && sources.count < 2 && !salvage_source))
+      return st->unresolved_sources ? "unresolved" : "none";
    /* The serializer holds the whole generation until it writes it: peak
     * about twice the sources (176 MB of sources -> +370 MB) */
    if (job->max_peak_bytes && 2 * source_bytes > job->max_peak_bytes)
@@ -4685,7 +4864,8 @@ pso_compact_run(struct pso_compact_job *job, struct pso_compact_stats *st)
    close(open(failed.fileSystemRepresentation, O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
    utimes(failed.fileSystemRepresentation, NULL);
    const char *result = pso_compact_locked(job, st);
-   static const char *const clean[] = {"ok", "none", "disk", "cancel", "budget", "memory", "yield", "stuck"};
+   static const char *const clean[] = {"ok",    "none", "disk",  "cancel",
+                                       "budget", "memory", "yield", "stuck", "unresolved"};
    for (unsigned i = 0; i < ARRAY_SIZE(clean); i++) {
       if (strcmp(result, clean[i]) == 0)
          unlink(failed.fileSystemRepresentation);
@@ -4725,11 +4905,13 @@ pso_compact_log(const struct pso_compact_job *job, const struct pso_compact_stat
    fprintf(stderr,
            "kkarchive event=compact mono_ns=%llu result=%s mode=%s compiler=%s files=%u sources=%u pinned=%u "
            "recipes=%u replayed=%u verified=%u missing=%u unresolved=%u children=%u failed=%u normal=%u "
-           "dropped=%u dropped_bytes=%llu gen_bytes=%llu budget_streak=%u partial=%u ms=%.1f\n",
+           "dropped=%u dropped_bytes=%llu gen_bytes=%llu budget_streak=%u partial=%u unresolved_sources=%u salvaged=%u "
+           "ms=%.1f\n",
            (unsigned long long)kk_stats_mono_ns(), result, job->mode, job->shared ? "shared" : "own", st->files,
            st->sources, st->pinned, st->recipes, st->replayed, st->verified, st->missing, st->unresolved,
            st->children, st->failed, st->normal, st->dropped, (unsigned long long)st->dropped_bytes,
-           (unsigned long long)st->gen_bytes, st->budget_streak, st->partial, (os_time_get_nano() - t0) / 1e6);
+           (unsigned long long)st->gen_bytes, st->budget_streak, st->partial, st->unresolved_sources,
+           st->salvaged, (os_time_get_nano() - t0) / 1e6);
 }
 
 static void
@@ -4894,11 +5076,14 @@ pso_memsize(void)
 
 /* MESA_KK_COMPACT: 0 never, force / force-shared (through the shared
  * compiler, as on macOS 26) right away, quiet / quiet-shared only in a
- * quiet period or at the exit (as with <= 16 GB); false when disabled */
+ * quiet period or at the exit (as with <= 16 GB), exit only at the exit
+ * (no replay, serializer or verification while the application runs:
+ * Eden's Low memory profile); false when disabled */
 static bool
-pso_compact_env(bool *force, bool *force_shared, bool *quiet)
+pso_compact_env(bool *force, bool *force_shared, bool *quiet, bool *exit_only)
 {
    const char *env = os_get_option("MESA_KK_COMPACT");
+   *exit_only = env && strcmp(env, "exit") == 0;
    if (env && strcmp(env, "0") == 0)
       return false;
    const bool shared = env && (strcmp(env, "force-shared") == 0 || strcmp(env, "quiet-shared") == 0);
@@ -4978,11 +5163,10 @@ pso_compact_quiet_check(KKPsoCache *cache)
     * only at the exit) */
    const bool shared = cache->quiet_info.shared_compiler;
    pthread_mutex_unlock(&pso_compact.lock);
-   if (!candidate || shared || pso_archive_count(cache->dir) <= PSO_ARCHIVE_COMPACT_FILES)
-      return;
-
-   bool force, force_shared, quiet;
-   if (!pso_compact_env(&force, &force_shared, &quiet) || force_shared)
+   bool force, force_shared, quiet, exit_only;
+   if (!candidate || shared || !pso_compact_env(&force, &force_shared, &quiet, &exit_only) ||
+       force_shared || exit_only ||
+       (pso_archive_count(cache->dir) <= PSO_ARCHIVE_COMPACT_FILES && !pso_dir_has_unres(cache->dir)))
       return;
    const uint64_t mem = pso_memsize();
    const uint64_t max_peak = mem == 0 ? (512ull << 20) : mem <= (8ull << 30) ? mem / 32 : mem / 16;
@@ -4999,8 +5183,8 @@ pso_compact_quiet_check(KKPsoCache *cache)
 void
 mtl_pso_cache_compact(const struct mtl_pso_compact_info *info, bool exiting)
 {
-   bool force, force_shared, quiet;
-   if (!pso_compact_env(&force, &force_shared, &quiet))
+   bool force, force_shared, quiet, exit_only;
+   if (!pso_compact_env(&force, &force_shared, &quiet, &exit_only))
       return;
    const bool shared = info->shared_compiler || force_shared;
    const unsigned budget_ms = MAX2(debug_get_num_option("MESA_KK_COMPACT_EXIT_MS", PSO_COMPACT_EXIT_MS), 0);
@@ -5039,7 +5223,8 @@ mtl_pso_cache_compact(const struct mtl_pso_compact_info *info, bool exiting)
 
    bool wanted;
    if (exiting) {
-      wanted = force || pso_archive_count(cache->dir) > PSO_ARCHIVE_COMPACT_FILES;
+      wanted = force || pso_archive_count(cache->dir) > PSO_ARCHIVE_COMPACT_FILES ||
+               pso_dir_has_unres(cache->dir);
    } else {
       wanted = force || cache->compaction_wanted;
       /* Through the shared compiler the archive write holds off compiles,
@@ -5048,7 +5233,7 @@ mtl_pso_cache_compact(const struct mtl_pso_compact_info *info, bool exiting)
        * both wait for a quiet period or the exit */
       const uint64_t mem = pso_memsize();
       const bool small = mem <= (16ull << 30);
-      if (wanted && (shared || small || quiet) && !force) {
+      if (wanted && (shared || small || quiet || exit_only) && !force) {
          if (unlikely(kk_pipe_log_enabled))
             fprintf(stderr,
                     "kkarchive event=compact mono_ns=%llu result=deferred mode=bg compiler=%s memsize=%llu\n",
