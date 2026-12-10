@@ -72,7 +72,7 @@ in Mario Kart World after untimed runs until no shaders were built in the measur
 game's 60 fps and with the frame limit off.
 
 <p align="center">
-  <img src="docs/readme/compare.svg" width="100%" alt="Paired bars for MacGlantine and Lichii on an Apple M5 Max. Late frames at 60 fps: Mario Kart World title flyover 2.1% against 50% cold and 0.6% against 58% warm; Ocarina of Time camera turn 1.4% against 13% cold and 0.2% against 3.8% warm. Uncapped frame rate: Mario Kart World 65 against 50 fps cold and 82 against 47 fps warm; Ocarina of Time 120 against 49 fps cold and 130 against 62 fps warm.">
+  <img src="docs/readme/compare.svg" width="100%" alt="Paired bars for MacGlantine and Lichii on an Apple M5 Max. Late frames at 60 fps: Mario Kart World title flyover 2.1% against 50% cold and 0.6% against 58% warm; Ocarina of Time camera turn 1.4% against 13% cold and 0.2% against 3.8% warm. Uncapped frame rate: Mario Kart World 65 against 50 fps cold and 82 against 47 fps warm; Ocarina of Time 120 against 49 fps cold and 130 against 62 fps warm. Peak memory as Activity Monitor shows it: Mario Kart World 14 against 30 GB cold and warm; Ocarina of Time 17 against 28 GB cold and 18 against 24 GB warm.">
 </p>
 
 **Mario Kart World, title flyover**

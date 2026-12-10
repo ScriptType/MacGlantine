@@ -140,12 +140,13 @@ def stack(t):
 
 # ---------------------------------------------------------------- comparison chart
 
-# (game, scene and cache, late frames per 1,000 at 60 fps [ours, upstream], uncapped fps [ours, upstream])
+# (game, scene and cache, late frames per 1,000 at 60 fps [ours, upstream], uncapped fps [ours, upstream],
+#  peak memory in GB as Activity Monitor shows it [ours, upstream]; the README tables' values)
 COMPARE = [
-    ('Mario Kart World', 'title flyover, cold', (21.4, 496.2), (64.8, 49.7)),
-    ('Mario Kart World', 'title flyover, warm', (6.4, 579.3), (81.9, 47.0)),
-    ('Ocarina of Time', 'camera turn, cold', (14.3, 132.4), (119.7, 48.8)),
-    ('Ocarina of Time', 'camera turn, warm', (2.4, 37.5), (130.2, 62.4)),
+    ('Mario Kart World', 'title flyover, cold', (21.4, 496.2), (64.8, 49.7), (14, 30)),
+    ('Mario Kart World', 'title flyover, warm', (6.4, 579.3), (81.9, 47.0), (14, 30)),
+    ('Ocarina of Time', 'camera turn, cold', (14.3, 132.4), (119.7, 48.8), (17, 28)),
+    ('Ocarina of Time', 'camera turn, warm', (2.4, 37.5), (130.2, 62.4), (18, 24)),
 ]
 
 
@@ -164,8 +165,8 @@ def pct(per_k):
 
 def compare(t):
     w, h = 1200, 690
-    xa, xb, span = 322, 792, 290          # panel baselines, bar length at the scale's end
-    late_max, fps_max = 60.0, 140.0       # percent, fps
+    xa, xb, xc, span = 322, 600, 878, 196  # panel baselines, bar length at the scale's end
+    late_max, fps_max, mem_max = 60.0, 140.0, 32.0   # percent, fps, GB
     b = [text(56, 70, 'MacGlantine and Lichii on the same Mac', 30, t['fg'], DISPLAY, 600)]
     b.append(text(56, 104, 'Two scenes, each with an empty shader cache (cold) and a filled one (warm).', 20, t['muted']))
     # legend
@@ -174,24 +175,25 @@ def compare(t):
     b.append(f'<rect x="236" y="134" width="22" height="14" rx="3" fill="{t["grey"]}"/>')
     b.append(text(268, 148, 'Lichii (upstream)', 20, t['fg']))
     # panel heads
-    for x, head, sub in ((xa, 'Late frames at 60 fps', 'lower is better'), (xb, 'Uncapped frame rate', 'higher is better')):
+    for x, head, sub in ((xa, 'Late frames at 60 fps ↓', 'lower is better'), (xb, 'Uncapped frame rate ↑', 'higher is better'),
+                         (xc, 'Peak memory ↓', 'as Activity Monitor shows')):
         b.append(text(x, 204, head, 22, t['fg'], BODY, 600))
         b.append(text(x, 230, sub, 18, t['muted']))
     top, row = 252, 88
     bottom = top + row * len(COMPARE)
     # baselines and the 60 fps mark of the right panel
-    for x in (xa, xb):
+    for x in (xa, xb, xc):
         b.append(f'<path d="M{x} {top}V{bottom - 8}" stroke="{t["fg"]}" stroke-opacity="{t["line"]}" stroke-width="1"/>')
     x60 = xb + span * 60 / fps_max
     b.append(f'<path d="M{x60:.1f} {top}V{bottom - 8}" stroke="{t["fg"]}" stroke-opacity="{t["line"]}" stroke-width="1"/>')
     b.append(text(f'{x60:.1f}', bottom + 14, '60 fps', 18, t['muted'], anchor='middle'))
-    for i, (game, scene, late, fps) in enumerate(COMPARE):
+    for i, (game, scene, late, fps, mem) in enumerate(COMPARE):
         y = top + i * row
         if i:
             b.append(f'<path d="M56 {y - 6}H1144" stroke="{t["fg"]}" stroke-opacity="{t["line"]}" stroke-width="1"/>')
         b.append(text(56, y + 30, game, 21, t['fg'], BODY, 500))
         b.append(text(56, y + 56, scene, 18, t['muted']))
-        for j, (fill, lv, fv) in enumerate(((t['fg'], late[0], fps[0]), (t['grey'], late[1], fps[1]))):
+        for j, (fill, lv, fv, mv) in enumerate(((t['fg'], late[0], fps[0], mem[0]), (t['grey'], late[1], fps[1], mem[1]))):
             by = y + 14 + j * 24
             lw = span * (lv / 10) / late_max
             b.append(bar(xa, by, lw, fill))
@@ -200,13 +202,18 @@ def compare(t):
             b.append(bar(xb, by, fw, fill))
             b.append(text(f'{xb + fw + 10:.1f}', by + 15, f'{fv:.0f}', 20, t['fg'],
                           extra=' font-variant-numeric="tabular-nums"'))
+            mw = span * mv / mem_max
+            b.append(bar(xc, by, mw, fill))
+            b.append(text(f'{xc + mw + 10:.1f}', by + 15, f'{mv:.0f} GB', 20, t['fg'],
+                          extra=' font-variant-numeric="tabular-nums"'))
     fy = bottom + 54
     notes = ['Apple M5 Max, 64 GB, macOS 27.0.1. 1× internal resolution (native), docked, both apps. Each at its fastest settings.',
              'One to four runs per bar, shown as their mean. Every run is in docs/benchmark.']
     for k, n in enumerate(notes):
         b.append(text(56, fy + k * 26, n, 18, t['muted']))
-    rows = '; '.join(f'{g}, {s}: {pct(l[0])} against {pct(l[1])} late frames, {f[0]:.0f} against {f[1]:.0f} fps uncapped'
-                     for g, s, l, f in COMPARE)
+    rows = '; '.join(f'{g}, {s}: {pct(l[0])} against {pct(l[1])} late frames, {f[0]:.0f} against {f[1]:.0f} fps uncapped, '
+                     f'{m[0]:.0f} against {m[1]:.0f} GB peak memory'
+                     for g, s, l, f, m in COMPARE)
     return svg(t, w, h, 'MacGlantine and Lichii on the same Mac',
                'Paired bars for MacGlantine and its upstream Lichii, measured on an Apple M5 Max. '
                'MacGlantine first in each pair. ' + rows + '.', b)
