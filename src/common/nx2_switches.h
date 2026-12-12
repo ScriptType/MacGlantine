@@ -162,6 +162,12 @@ bool SetUserFlag(std::string_view id, bool on, std::string* error = nullptr);
 /// Marks that the app should start again once it has shut down normally; main() takes the
 /// request after the event loop (ConsumeRelaunchRequest, one-shot) and calls RelaunchNow.
 void RequestRelaunch(bool relaunch = true);
+/// The in-app updater starts the new version itself once this process has ended: from now on
+/// ConsumeRelaunchRequest returns false (a pending settings relaunch would start the old image
+/// again and keep the installer waiting).
+void SuppressRelaunch();
+/// The update was not installed after all (Sparkle's session aborted): relaunch requests count again.
+void AllowRelaunch();
 [[nodiscard]] bool ConsumeRelaunchRequest();
 /// Re-executes the app (same pid) with the real environment of the first start only: the
 /// variables the switch files set, the re-exec marker and variables the app set itself while

@@ -76,6 +76,8 @@ std::mutex pending_mutex;
 std::vector<std::pair<std::string, std::string>> pending; ///< (id, value), in change order
 Settings::Linkage* ui_linkage{};
 bool relaunch_requested{};
+/// The updater relaunches the app itself (SuppressRelaunch): no second start.
+bool relaunch_suppressed{};
 
 using Merged = std::map<std::string, std::pair<std::string, Source>, std::less<>>;
 
@@ -692,8 +694,16 @@ void RequestRelaunch(bool relaunch) {
     relaunch_requested = relaunch;
 }
 
+void SuppressRelaunch() {
+    relaunch_suppressed = true;
+}
+
+void AllowRelaunch() {
+    relaunch_suppressed = false;
+}
+
 bool ConsumeRelaunchRequest() {
-    return std::exchange(relaunch_requested, false);
+    return std::exchange(relaunch_requested, false) && !relaunch_suppressed;
 }
 
 bool RelaunchNow() {

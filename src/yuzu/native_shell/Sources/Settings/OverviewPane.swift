@@ -57,6 +57,10 @@ struct OverviewPane: View {
 
             PresetSection(model: model, session: session)
 
+            if let updates = shell.updates {
+                UpdatesSection(updates: updates, settings: model)
+            }
+
             SettingsSection("Help") {
                 HStack(spacing: 12) {
                     GlyphTile(SettingsPane.help.symbol, side: 30)
@@ -79,6 +83,39 @@ struct OverviewPane: View {
         guard let about = model.about else { return "" }
         let variant = about.variant.isEmpty ? "" : " \(about.variant)"
         return "Version \(about.version)\(variant) · \(about.machine) · \(about.os)"
+    }
+}
+
+/// In-app updates (official builds): the daily check and a check now. Installing always asks.
+private struct UpdatesSection: View {
+    @Bindable var updates: Updates
+    let settings: SettingsModel
+
+    var body: some View {
+        SettingsSection("Updates") {
+            HStack(spacing: 12) {
+                GlyphTile("arrow.down.circle", side: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Check for updates automatically").font(.system(size: 13.5, weight: .medium))
+                    Text("Once a day. A new version is installed only when you say so.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Toggle("", isOn: $updates.automaticChecks)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel("Check for updates automatically")
+                    .padAction(settings, "ov.autoupdate", order: 38, title: "Check for updates automatically") {
+                        updates.automaticChecks.toggle()
+                    }
+                Button("Check for Updates\u{2026}") { updates.check() }
+                    .disabled(!updates.canCheck)
+                    .padAction(settings, "ov.checkupdates", order: 39, title: "Check for updates",
+                               enabled: updates.canCheck) { updates.check() }
+            }
+        }
     }
 }
 

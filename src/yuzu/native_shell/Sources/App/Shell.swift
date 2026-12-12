@@ -61,6 +61,8 @@ final class Shell: NSObject {
     /// Settings rows for places outside the Settings window (the welcome flow's preset step).
     private(set) lazy var presetModel = SettingsModel()
 
+    /// In-app updates (official builds only; nil otherwise, see Updates.swift).
+    private(set) var updates: Updates?
     private(set) var libraryWindow: LibraryWindowController!
     private var mainMenu: MainMenu!
     private var about: AboutWindowController?
@@ -95,6 +97,10 @@ final class Shell: NSObject {
         library.refresh()
 
         libraryWindow = LibraryWindowController(shell: self)
+        updates = Updates.make { [weak self] in
+            guard let self else { return false }
+            return self.canStartGame && !self.tasks.running
+        }
         mainMenu = MainMenu(shell: self)
         NSApp.mainMenu = mainMenu.menu
         showLibrary()
@@ -323,6 +329,7 @@ final class Shell: NSObject {
         pad.sync()
         library.refreshScanning()
         game.sessionChanged(session.state)
+        updates?.resumeDeferred()
     }
 
     func libraryChanged() {
@@ -363,6 +370,7 @@ final class Shell: NSObject {
         if !active {
             // Keys or firmware may have been installed by the work that just ended.
             setup.refresh()
+            updates?.resumeDeferred()
         }
     }
 

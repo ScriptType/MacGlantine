@@ -7,6 +7,13 @@
 #   KK_DIR                       the KosmicKrisp build to bundle (required)
 #   VULKAN_LOADER                the Vulkan loader to bundle (default: Homebrew's)
 #   VERSION                      the version for the bundle's Info.plist (e.g. 1.0.2)
+#   PACKAGE_BUNDLE_ID            another bundle identifier (default: the build's, app.glantine)
+#   SPARKLE_FEED_URL             official releases (a build with GLANTINE_UPDATER): the update
+#                                feed (HTTPS appcast URL) written to the Info.plist; needs VERSION,
+#                                SPARKLE_PUBLIC_KEY and SPARKLE_AUTO_CHECKS
+#   SPARKLE_PUBLIC_KEY           the feed's EdDSA public key (base64, generate_keys -p)
+#   SPARKLE_AUTO_CHECKS          on: daily update checks from the first start; ask: Sparkle asks
+#                                at the second start
 #   BOTTLE_CACHE                 where downloaded Homebrew bottles are kept
 #                                (default: BUILD_DIR/bottles)
 #   PACKAGE_SKIP_LAUNCH_CHECKS   1: nothing of the package is started
@@ -31,6 +38,26 @@ trap 'rm -rf "$stage"' EXIT HUP INT TERM
 # keep the build's names.
 app="$stage/MacGlantine.app"
 ditto "$build_dir/bin/glantine.app" "$app"
+# Sparkle (official builds): the app is not sandboxed, so the XPC services are not needed; headers
+# and modules are build inputs only.
+sparkle="$app/Contents/Frameworks/Sparkle.framework"
+# The app has the updater when its executable links Sparkle; the framework must be there exactly
+# then (a build folder can keep a stale copy).
+updater=no
+if otool -L "$app/Contents/MacOS/glantine" | grep -q '@rpath/Sparkle.framework/'; then
+    updater=yes
+fi
+case $updater:$(test -e "$sparkle" && echo framework) in
+    yes:framework | no:) ;;
+    yes:*) echo "glantine links Sparkle, but the app has no Sparkle.framework" >&2; exit 1 ;;
+    *) echo "Sparkle.framework in the app, but glantine does not link it (stale build folder?)" >&2; exit 1 ;;
+esac
+if [ $updater = yes ]; then
+    for part in XPCServices Headers PrivateHeaders Modules; do
+        rm -rf "$sparkle/Versions/B/$part"
+        rm -f "$sparkle/$part"
+    done
+fi
 rm -f "$app/Contents/MacOS/nx2_switches.txt"
 cp -f "$build_dir/bin/glantine-cli" "$app/Contents/MacOS/glantine-cli"
 mkdir -p "$app/Contents/Frameworks" "$app/Contents/Resources/vulkan/icd.d"
@@ -61,6 +88,34 @@ fi
 if [ -n "${VERSION:-}" ]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" \
         -c "Set :CFBundleVersion $VERSION" "$app/Contents/Info.plist"
+fi
+if [ -n "${PACKAGE_BUNDLE_ID:-}" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $PACKAGE_BUNDLE_ID" "$app/Contents/Info.plist"
+fi
+# In-app updates: Sparkle compares CFBundleVersion, so it must be a plain dotted number. Installs
+# always ask (SUAllowsAutomaticUpdates false); archive and feed must both carry a valid signature.
+if [ -n "${SPARKLE_FEED_URL:-}" ]; then
+    echo "${VERSION:-}" | grep -Eq '^[0-9]+(\.[0-9]+){1,3}$' || {
+        echo "SPARKLE_FEED_URL needs VERSION as a dotted number (got '${VERSION:-}')" >&2; exit 1; }
+    test -n "${SPARKLE_PUBLIC_KEY:-}" || { echo "SPARKLE_FEED_URL needs SPARKLE_PUBLIC_KEY" >&2; exit 1; }
+    test $updater = yes || {
+        echo "SPARKLE_FEED_URL needs a build with GLANTINE_UPDATER=ON (glantine does not link Sparkle)" >&2
+        exit 1
+    }
+    plist="$app/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $SPARKLE_FEED_URL" \
+        -c "Add :SUPublicEDKey string $SPARKLE_PUBLIC_KEY" \
+        -c "Add :SUVerifyUpdateBeforeExtraction bool true" \
+        -c "Add :SURequireSignedFeed bool true" \
+        -c "Add :SUSignedFeedFailureExpirationInterval integer 0" \
+        -c "Add :SUAllowsAutomaticUpdates bool false" "$plist"
+    case ${SPARKLE_AUTO_CHECKS:-} in
+        on) /usr/libexec/PlistBuddy -c "Add :SUEnableAutomaticChecks bool true" "$plist" ;;
+        ask) ;;
+        *) echo "SPARKLE_AUTO_CHECKS must be on or ask (got '${SPARKLE_AUTO_CHECKS:-}')" >&2; exit 1 ;;
+    esac
+elif [ $updater = yes ]; then
+    echo "note: Sparkle without SPARKLE_FEED_URL: the app has no updater" >&2
 fi
 min_os=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")
 
@@ -103,6 +158,8 @@ while todo:
             continue
         name = Path(dep).name
         bundled = frameworks / name
+        if dep.startswith("@rpath/") and ".framework/" in dep and (frameworks / dep[7:]).exists():
+            continue  # a bundled framework (Sparkle), found through @loader_path/../Frameworks
         if not bundled.exists():
             if dep.startswith("@"):
                 raise SystemExit(f"{binary.name}: {dep} is not in the bundle")
@@ -146,6 +203,16 @@ test -s "$app/Contents/Resources/vulkan/icd.d/kosmickrisp_icd.json"
 test -s "$app/Contents/Resources/Licenses/THIRD_PARTY_NOTICES.txt"
 test -s "$app/Contents/Resources/Licenses/MacGlantine/LICENSE.txt"
 test -s "$app/Contents/Frameworks/libvulkan_kosmickrisp.dylib"
+sparkle="$app/Contents/Frameworks/Sparkle.framework"
+if [ $updater = yes ]; then
+    # The zip kept the framework's symlinks and modes; no XPC services.
+    for link in Versions/Current Sparkle Resources Autoupdate Updater.app; do
+        test -L "$sparkle/$link" || { echo "Sparkle.framework/$link is not a symlink" >&2; exit 1; }
+    done
+    test -x "$sparkle/Versions/B/Autoupdate"
+    test -x "$sparkle/Versions/B/Updater.app/Contents/MacOS/Updater"
+    test ! -e "$sparkle/Versions/B/XPCServices" || { echo "Sparkle XPC services left" >&2; exit 1; }
+fi
 codesign --verify --deep --strict --verbose=2 "$app"
 python3 "$source_dir/tools/macos/distcheck.py" "$app" --min-os "$min_os"
 
@@ -200,6 +267,8 @@ for name in ("DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH"):
 home = stage / "home"
 home.mkdir(parents=True, exist_ok=True)
 env["HOME"] = str(home)
+# No update check from a packaging run.
+env["GLANTINE_NO_UPDATER"] = "1"
 
 cli = subprocess.run([str(app / "Contents/MacOS/glantine-cli")],
                      capture_output=True, text=True, timeout=30, env=env)

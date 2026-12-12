@@ -22,7 +22,7 @@ class Sink;
 
 namespace Service::Audio {
 
-/// EDEN_NX2_SYSMIX=0|1 (unset: off): the Switch 2 system mixer. On, audsmx:u and auddmg:u get
+/// EDEN_NX2_SYSMIX=0|1 (unset: on): the Switch 2 system mixer. On, audsmx:u and auddmg:u get
 /// the stream services of nx2_sysmix_services.h (guest PCM rings played through the host sink;
 /// capture streams hear silence), and aud:u hands out the registered audin:u/audout:u/audren:u
 /// managers. Off, audsmx:u stays unregistered and auddmg:u is the device manager without
@@ -30,7 +30,7 @@ namespace Service::Audio {
 inline bool Nx2SysmixEnabled() {
     static const bool on = [] {
         const char* const value = std::getenv("EDEN_NX2_SYSMIX");
-        const bool result = value != nullptr && value[0] == '1';
+        const bool result = value == nullptr || value[0] == '1';
         LOG_INFO(Service_Audio, "Switch 2 system mixer (EDEN_NX2_SYSMIX): {}", result ? "on" : "off");
         return result;
     }();

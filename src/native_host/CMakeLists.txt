@@ -62,6 +62,27 @@ target_link_libraries(glantine_native PRIVATE
     "-framework UniformTypeIdentifiers" "-framework IOKit" "-framework CoreGraphics"
     "-framework CoreSpotlight")
 
+# Official builds: Sparkle.framework goes into Contents/Frameworks (package.sh drops its headers
+# and XPC services, sign.sh signs its helpers).
+if (GLANTINE_UPDATER)
+    target_link_options(glantine_native PRIVATE "-F${Sparkle_SOURCE_DIR}"
+        "-Wl,-rpath,@loader_path/../Frameworks")
+    target_link_libraries(glantine_native PRIVATE "-framework Sparkle")
+    add_custom_command(TARGET glantine_native POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                $<TARGET_BUNDLE_CONTENT_DIR:glantine_native>/Frameworks
+        COMMAND ${CMAKE_COMMAND} -E rm -rf
+                $<TARGET_BUNDLE_CONTENT_DIR:glantine_native>/Frameworks/Sparkle.framework
+        COMMAND ditto ${Sparkle_SOURCE_DIR}/Sparkle.framework
+                $<TARGET_BUNDLE_CONTENT_DIR:glantine_native>/Frameworks/Sparkle.framework
+        COMMENT "Copying Sparkle.framework into the app")
+else()
+    # A build folder that had the option on keeps no framework the executable no longer links.
+    add_custom_command(TARGET glantine_native POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rm -rf
+                $<TARGET_BUNDLE_CONTENT_DIR:glantine_native>/Frameworks/Sparkle.framework)
+endif()
+
 target_compile_definitions(glantine_native PRIVATE
     GLANTINE_SOURCE_URL="${GLANTINE_SOURCE_URL}")
 

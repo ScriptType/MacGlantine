@@ -77,6 +77,10 @@ enum AppBridge {
     /// The single termination path (queued; the user may still decline it).
     static func quit() { eg_app_quit() }
     static func relaunch() { eg_app_relaunch() }
+    /// The updater starts the new version itself: no settings relaunch after this quit.
+    static func updateRelaunch() { eg_app_update_relaunch() }
+    /// The update session aborted: settings relaunches work again.
+    static func updateRelaunchCancelled() { eg_app_update_relaunch_cancelled() }
     static var modalActive: Bool { eg_app_modal_active() }
     static var glassAtStart: Bool { eg_app_glass_at_start() }
     /// EDEN_NX2_NATIVE_SHELL_BAR=1: the game bar is always shown (frame-time A/B runs).

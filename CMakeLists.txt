@@ -91,6 +91,9 @@ if (NETBSD)
 endif()
 
 option(ENABLE_UPDATE_CHECKER "Enable update checker" OFF)
+# Official MacGlantine releases only: in-app updates through Sparkle (the app's feed and key are
+# written by tools/macos/package.sh). Forks leave it off or ship their own feed and key.
+option(GLANTINE_UPDATER "Official builds: in-app updates (Sparkle)" OFF)
 
 option(ENABLE_DEBUG_TOOLS "Enable debugging tools (maxwell disassembler, SPIRV translator, etc)" OFF)
 option(ENABLE_WERROR "Enable -Werror diagnostics" ON)
@@ -522,6 +525,17 @@ endif()
 
 if (ENABLE_UPDATE_CHECKER)
     find_package(cpp-jwt)
+endif()
+
+if (GLANTINE_UPDATER)
+    if (NOT APPLE)
+        message(FATAL_ERROR "GLANTINE_UPDATER is macOS only")
+    endif()
+    # The prebuilt framework (Sparkle.framework at the top of the release tarball).
+    AddJsonPackage(NAME sparkle DOWNLOAD_ONLY)
+    if (NOT IS_SYMLINK "${Sparkle_SOURCE_DIR}/Sparkle.framework/Versions/Current")
+        message(FATAL_ERROR "Sparkle: no framework with intact symlinks in ${Sparkle_SOURCE_DIR}")
+    endif()
 endif()
 
 if (ARCHITECTURE_arm64 OR DYNARMIC_TESTS)

@@ -77,6 +77,35 @@ Packages are ad-hoc signed (`tools/macos/sign.sh`: inside out, the hypervisor en
 the app and the command-line frontend), not Developer ID signed or notarized: Gatekeeper asks for
 approval in **System Settings > Privacy & Security** at the first start.
 
+### In-app updates (official releases)
+
+Official releases update themselves with [Sparkle](https://sparkle-project.org) 2.10.1 (the
+release's prebuilt framework, pinned in `cpmfile.json`). `build-release.sh --updater` (CMake
+option `GLANTINE_UPDATER`) links it and copies `Sparkle.framework` into the app; the package then
+needs the feed and its key:
+
+```sh
+KK_DIR=build-kk/out VERSION=1.0.1 SPARKLE_FEED_URL=https://example.org/appcast.xml \
+    SPARKLE_PUBLIC_KEY=<generate_keys -p> SPARKLE_AUTO_CHECKS=on \
+    sh tools/macos/package.sh build-release MacGlantine-macos-arm64.zip
+SPARKLE_BIN=<Sparkle release>/bin sh tools/macos/appcast.sh MacGlantine-macos-arm64.zip \
+    notes.md out --account <keychain account>
+```
+
+`package.sh` writes the feed, the EdDSA public key and the policy into the Info.plist: archive and
+feed must both be signed with that key, and an update is installed only after the user confirms
+it. `SPARKLE_AUTO_CHECKS=on` checks daily from the first start, `ask` lets Sparkle ask at the
+second start. `VERSION` must be a plain dotted number (Sparkle compares `CFBundleVersion`).
+`distcheck.py --expect-id app.glantine --expect-feed URL --expect-key KEY` checks a release
+package. `appcast.sh` writes `appcast.xml` with exactly the given zip, its notes and the release's
+download address (`DOWNLOAD_URL_PREFIX`, default the GitHub release of the version's tag); it signs
+only with the app's own key (`SUPublicEDKey`) and verifies the enclosure's signature against it.
+
+Forks and builds from source leave the option off, or use their own feed and key: the official
+feed only accepts archives signed with the official key. The app has no updater without a feed in
+its Info.plist, in scripted runs (`EDEN_NX2_UI_SCRIPT`), and when `GLANTINE_NO_UPDATER` is set;
+the app must be in a folder the user can write to (Applications) to update itself.
+
 ## Tests
 
 The build also gives `build/bin/tests` (Catch2); `-DYUZU_TESTS=OFF` leaves the tests out.

@@ -6,7 +6,8 @@
 # Ad-hoc signs a MacGlantine .app from the inside out and checks the result. No Developer ID, no
 # hardened runtime, no notarization: a downloaded copy needs Gatekeeper's "Open Anyway" once.
 # The app and the command-line frontend carry the hypervisor entitlement (the CPU backend runs
-# on Hypervisor.framework); every other piece of code gets a plain ad-hoc signature.
+# on Hypervisor.framework); every other piece of code gets a plain ad-hoc signature. Sparkle
+# (official builds) is signed as a unit: its helpers, then the framework, without hardened runtime.
 
 set -eu
 
@@ -27,6 +28,7 @@ trap 'rm -f "$list"' EXIT HUP INT TERM
 find "$app/Contents" -type f | awk -F/ '{print NF "\t" $0}' | sort -rn | cut -f2- > "$list"
 signed=0
 while IFS= read -r binary; do
+    case $binary in */Sparkle.framework/*) continue ;; esac
     if [ "$binary" = "$main" ] || [ "$binary" = "$cli" ] || \
             ! file -b "$binary" | grep -q 'Mach-O'; then
         continue
@@ -34,6 +36,19 @@ while IFS= read -r binary; do
     codesign --force --sign - --timestamp=none "$binary"
     signed=$((signed + 1))
 done < "$list"
+sparkle="$app/Contents/Frameworks/Sparkle.framework"
+if [ -d "$sparkle" ]; then
+    for piece in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" "$sparkle"; do
+        codesign --force --sign - --timestamp=none "$piece"
+        signed=$((signed + 1))
+    done
+    for piece in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" "$sparkle"; do
+        if codesign --display --verbose=2 "$piece" 2>&1 | grep -q '^CodeDirectory.*flags=.*runtime'; then
+            echo "hardened runtime left on $piece" >&2
+            exit 1
+        fi
+    done
+fi
 if [ -e "$cli" ]; then
     codesign --force --sign - --timestamp=none --identifier "$bundle_id.cli" \
         --entitlements "$entitlements" "$cli"

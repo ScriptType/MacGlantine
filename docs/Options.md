@@ -20,6 +20,8 @@ upstream for other platforms; the ones below matter on macOS.
 - `ENABLE_LSFG` (ON) Frame generation
 - `ENABLE_RESHADE` (ON) ReShade FX post-processing effects
 - `ENABLE_UPDATE_CHECKER` (OFF) Leave off: there is no update service
+- `GLANTINE_UPDATER` (OFF) Official releases only: in-app updates with Sparkle, see
+  [In-app updates](Build.md#in-app-updates-official-releases)
 - `ENABLE_WIFI_SCAN` (OFF) WiFi scanning - experimental
 
 ## Dependencies

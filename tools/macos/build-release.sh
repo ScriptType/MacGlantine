@@ -6,11 +6,13 @@
 # runs on every Apple Silicon Mac, macOS 27.0 as the minimum, and no call of an API newer than
 # that without an availability check. Package the result with tools/macos/package.sh.
 #
-# usage: tools/macos/build-release.sh [--build-dir DIR] [--version vX.Y.Z]
+# usage: tools/macos/build-release.sh [--build-dir DIR] [--version vX.Y.Z] [--updater]
 #                                      [--no-pgo | --pgo FILE.profdata | --pgo-generate]
 #   --build-dir DIR     default build-release (build-pgo-generate with --pgo-generate)
 #   --version V         the version the app shows (About, Settings, log), exactly as given;
 #                       without it the build shows <commit>-<branch>
+#   --updater           official releases: in-app updates (Sparkle; GLANTINE_UPDATER=ON). The
+#                       package needs SPARKLE_FEED_URL and SPARKLE_PUBLIC_KEY (package.sh)
 #   --no-pgo            no profile (the default)
 #   --pgo FILE          optimise with this profile (clang IR profile, see below)
 #   --pgo-generate      build the instrumented app that writes such a profile
@@ -30,10 +32,12 @@ build_dir=
 pgo=off
 profile=
 version=
+updater=OFF
 while [ $# -gt 0 ]; do
     case $1 in
         --build-dir) build_dir=$2; shift ;;
         --version) version=$2; shift ;;
+        --updater) updater=ON ;;
         --no-pgo) pgo=off; profile= ;;
         --pgo) pgo=use; profile=$2; shift ;;
         --pgo-generate) pgo=generate ;;
@@ -75,6 +79,7 @@ cmake -S "$source_dir" -B "$build_dir" -G Ninja \
     -DENABLE_LTO=ON \
     -DENABLE_WERROR=OFF \
     -DENABLE_UPDATE_CHECKER=OFF \
+    -DGLANTINE_UPDATER=$updater \
     -DVulkanHeaders_FORCE_BUNDLED=ON \
     -DVulkanUtilityLibraries_FORCE_BUNDLED=ON
 

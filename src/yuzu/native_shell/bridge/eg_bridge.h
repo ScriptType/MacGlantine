@@ -38,6 +38,11 @@ void eg_app_quit(void);
 /// Quits like eg_app_quit and starts the app again with the edited switch files (env rows apply
 /// after a relaunch). Queued; refused while a modal dialog runs or a boot or stop is under way.
 void eg_app_relaunch(void);
+/// The in-app updater (Sparkle) relaunches the app after installing: a pending settings relaunch
+/// is dropped so the app starts once, as the new version. Not queued (called right before quit).
+void eg_app_update_relaunch(void);
+/// The updater's session aborted (no install): settings relaunches work again.
+void eg_app_update_relaunch_cancelled(void);
 /// A modal question of the host app runs (nested event loop): native actions must stay
 /// disabled meanwhile.
 bool eg_app_modal_active(void);

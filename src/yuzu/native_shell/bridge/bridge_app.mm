@@ -24,6 +24,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nx2_switches.h"
 #include "common/scm_rev.h"
 #include "yuzu/native_shell/bridge/bridge_internal.h"
 #include "yuzu/native_shell/bridge/eg_bridge.h"
@@ -593,6 +594,15 @@ void eg_app_relaunch(void) {
         }
         GetHost().Relaunch();
     });
+}
+
+void eg_app_update_relaunch(void) {
+    LOG_INFO(Frontend, "native shell: the updater relaunches the app");
+    Common::Nx2Switches::SuppressRelaunch();
+}
+
+void eg_app_update_relaunch_cancelled(void) {
+    Common::Nx2Switches::AllowRelaunch();
 }
 
 bool eg_app_modal_active(void) {

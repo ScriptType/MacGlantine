@@ -19,6 +19,7 @@ add_library(glantine_native_shell STATIC
     Sources/App/MainMenu.swift
     Sources/App/Shell.swift
     Sources/App/Spotlight.swift
+    Sources/App/Updates.swift
     Sources/Common/AppPad.swift
     Sources/Common/Bridge.swift
     Sources/Common/ControllerWatch.swift
@@ -75,6 +76,11 @@ target_compile_options(glantine_native_shell PRIVATE
     "SHELL:-file-prefix-map ${CMAKE_SOURCE_DIR}/="
     "SHELL:-target ${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${CMAKE_OSX_DEPLOYMENT_TARGET}")
 target_include_directories(glantine_native_shell PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/bridge")
+# Official builds (GLANTINE_UPDATER): Sparkle for "Check for Updates…" (Sources/App/Updates.swift).
+if (GLANTINE_UPDATER)
+    target_compile_definitions(glantine_native_shell PRIVATE GLANTINE_UPDATER)
+    target_compile_options(glantine_native_shell PRIVATE "SHELL:-F ${Sparkle_SOURCE_DIR}")
+endif()
 
 # The executable links with clang++ (see src/yuzu/CMakeLists.txt), so the Swift runtime libraries the
 # object autolinks (-lswiftCore, ...) are looked up in the SDK (.tbd stubs for /usr/lib/swift) and the

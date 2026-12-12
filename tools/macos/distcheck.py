@@ -5,10 +5,12 @@
 developer tools: every Mach-O is arm64 (not arm64e), minos <= MIN_OS, loads only bundle or system
 libraries, own code uses no ISA beyond M1, no build-host paths, KosmicKrisp ICD bundled with a
 relative library_path, valid signature with the hypervisor entitlement, LSMinimumSystemVersion = MIN_OS.
+With Sparkle (official builds): the framework's layout and the updater keys of the Info.plist.
 
-usage: distcheck.py <app> [--min-os 27.0] [--no-isa]     exit 1 if any check FAILs
+usage: distcheck.py <app> [--min-os 27.0] [--no-isa] [--expect-id ID] [--expect-feed URL] [--expect-key KEY]
+       exit 1 if any check FAILs
 """
-import argparse, json, plistlib, re, subprocess, sys
+import argparse, base64, json, plistlib, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -16,6 +18,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument('app')
 ap.add_argument('--min-os', default='27.0')
 ap.add_argument('--no-isa', action='store_true', help='skip the disassembly scan (slow on big binaries)')
+ap.add_argument('--expect-id', help='CFBundleIdentifier must be exactly this (official release: app.glantine)')
+ap.add_argument('--expect-feed', help='official release: SUFeedURL must be exactly this')
+ap.add_argument('--expect-key', help='official release: SUPublicEDKey must be exactly this')
 a = ap.parse_args()
 app = Path(a.app).resolve()
 C = app / 'Contents'
@@ -223,6 +228,48 @@ team = re.search(r'TeamIdentifier=(\S+)', dv)
 res('INFO', 'signing', ('ad-hoc' if adhoc else f'team {team.group(1) if team else "?"}')
     + (', hardened runtime' if runtime else '') + '; not notarized: Gatekeeper blocks a downloaded copy'
     ' (System Settings > Privacy & Security > Open Anyway, or xattr -dr com.apple.quarantine)')
+
+if a.expect_id:
+    bid = pl.get('CFBundleIdentifier')
+    res('PASS' if bid == a.expect_id else 'FAIL', f'CFBundleIdentifier = {a.expect_id}', str(bid))
+
+# --- in-app updates (Sparkle) -------------------------------------------------------------------
+# The updater is there when the executable links Sparkle; the framework must be there exactly then.
+sp = C / 'Frameworks/Sparkle.framework'
+linked = any('Sparkle.framework/' in dep for dep, _ in infos.get(main_exe, {'deps': []})['deps'])
+if linked != sp.exists():
+    res('FAIL', 'Sparkle linked = Sparkle.framework bundled',
+        'the executable links Sparkle, no framework' if linked else 'stale framework, the executable does not link it')
+if linked or sp.exists() or a.expect_feed or a.expect_key or 'SUFeedURL' in pl:
+    links = ['Versions/Current', 'Sparkle', 'Resources', 'Autoupdate', 'Updater.app']
+    broken = [x for x in links if not (sp / x).is_symlink() or not (sp / x).exists()]
+    broken += [x for x in ('Versions/B/Autoupdate', 'Versions/B/Updater.app/Contents/MacOS/Updater')
+               if not (sp / x).is_file() or not (sp / x).stat().st_mode & 0o111]
+    broken += [f'{x} present' for x in ('Versions/B/XPCServices', 'XPCServices') if (sp / x).exists() or (sp / x).is_symlink()]
+    res('FAIL' if broken else 'PASS', 'Sparkle.framework layout', '; '.join(broken) or 'symlinks, helpers, no XPC services')
+    feed, key = pl.get('SUFeedURL', ''), pl.get('SUPublicEDKey', '')
+    want = {'SUVerifyUpdateBeforeExtraction': True, 'SURequireSignedFeed': True,
+            'SUSignedFeedFailureExpirationInterval': 0, 'SUAllowsAutomaticUpdates': False}
+    wrong = [f'{k}={pl.get(k)!r}' for k, v in want.items() if pl.get(k) != v or type(pl.get(k)) is not type(v)]
+    if not feed.startswith('https://'):
+        wrong.append(f'SUFeedURL={feed!r}')
+    try:
+        if len(base64.b64decode(key, validate=True)) != 32:
+            wrong.append('SUPublicEDKey is not 32 bytes')
+    except ValueError:
+        wrong.append(f'SUPublicEDKey={key!r}')
+    if pl.get('SUEnableAutomaticChecks', True) is not True:
+        wrong.append(f'SUEnableAutomaticChecks={pl.get("SUEnableAutomaticChecks")!r}')
+    if a.expect_feed and feed != a.expect_feed:
+        wrong.append(f'SUFeedURL {feed!r} != expected')
+    if a.expect_key and key != a.expect_key:
+        wrong.append(f'SUPublicEDKey {key!r} != expected')
+    res('FAIL' if wrong else 'PASS', 'Sparkle Info.plist keys', '; '.join(wrong) or feed)
+    short, build = pl.get('CFBundleShortVersionString'), pl.get('CFBundleVersion')
+    res('PASS' if short and short == build else 'FAIL', 'CFBundleVersion = CFBundleShortVersionString',
+        f'{build} / {short}')
+    res('INFO', 'update checks', 'daily from the first start (SUEnableAutomaticChecks)'
+        if 'SUEnableAutomaticChecks' in pl else 'Sparkle asks at the second start')
 
 # --- report -------------------------------------------------------------------------------------
 w = max(len(r[1]) for r in rows)

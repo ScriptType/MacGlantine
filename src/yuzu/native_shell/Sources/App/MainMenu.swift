@@ -99,8 +99,13 @@ final class MainMenu: NSObject, NSMenuItemValidation, NSMenuDelegate {
         let playing = { shell.session.state.active && shell.session.state.phase != .stopping }
         let library = shell.library
 
+        // "Check for Updates…" only in official builds (Updates.swift).
+        let updateItems = shell.updates.map { updates in
+            [item("Check for Updates\u{2026}", enabled: { updates.canCheck }) { updates.check() }]
+        } ?? []
         menu.addItem(submenu("MacGlantine", [
             item("About MacGlantine") { shell.showAbout() },
+        ] + updateItems + [
             .separator(),
             item("Settings…", ",") { shell.showSettings() },
             .separator(),

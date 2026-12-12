@@ -245,6 +245,14 @@
         "repo": "eden-emulator/sirit",
         "version": "v1.0.7"
     },
+    "sparkle": {
+        "artifact": "Sparkle-%VERSION%.tar.xz",
+        "bundled": true,
+        "hash": "7a4cc3966a976b851e14900e71424d79d179cec5653cb81f8c0d437586cb53617cbead50a7a48a30848f2a8ea7041e13ec1ac8a42fe0dec0eda228312593d424",
+        "package": "Sparkle",
+        "repo": "sparkle-project/Sparkle",
+        "version": "2.10.1"
+    },
     "spirv-headers": {
         "hash": "d624371dd455c66a300344c89812598ffe11b5eedba555779f789e85c29dc67317741858c60e0744a1e6755cc0d2759b8659f0674f4cc31479c4cb6fc25ed23b",
         "options": [
