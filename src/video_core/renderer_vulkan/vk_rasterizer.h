@@ -351,6 +351,12 @@ private:
     void ProvRecordDispatch(const ComputePipeline* pipeline, std::string_view why, bool dispatched,
                             bool split);
     void ProvPollArgs();
+
+    /// EDEN_NX2_CLEAR_ALIAS (default on): a zero colour clear of an image a storage binding
+    /// is based in is also recorded as a fill of the buffer cache copy of the image's guest
+    /// bytes (the clear itself reaches only the texture cache's image). Out of line and called
+    /// unconditionally: Clear keeps its PGO profile.
+    [[gnu::noinline]] void ClearAlias(u32 layer_count) noexcept;
     u64 prov_draw_seq{};
     u32 prov_draw_instances{};
     const GraphicsPipeline* prov_draw_pipeline{};

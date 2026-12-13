@@ -812,6 +812,20 @@ public:
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
 
+    /// EDEN_NX2_CLEAR_ALIAS: the guest backing and shape of the image whose GPU address is
+    /// gpu_addr (the most recently modified one when several start there). Caller holds `mutex`.
+    struct GuestImageFacts {
+        bool found{};
+        DAddr cpu_addr{};
+        u64 guest_size{};
+        u32 width{}, height{}, levels{}, layers{};
+        ImageType type{};
+        PixelFormat format{};
+        ImageFlagBits flags{};
+        const ImageInfo* info{}; ///< the image's info (valid while `mutex` is held)
+    };
+    [[nodiscard]] GuestImageFacts GuestImageAt(GPUVAddr gpu_addr);
+
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
 
     /// Remove images in a region

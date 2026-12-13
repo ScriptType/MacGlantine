@@ -51,15 +51,6 @@
 
 namespace Tegra {
 
-namespace {
-/// EDEN_NX2_GPU_TS=ns: Switch 2 titles get report timestamps in nanoseconds (upstream
-/// 2940d9fab0). Unset or ticks: GPU ticks for every title, as before.
-const bool nx2_timestamps_ns = [] {
-    const char* const value = std::getenv("EDEN_NX2_GPU_TS");
-    return value != nullptr && std::string_view{value} == "ns";
-}();
-} // Anonymous namespace
-
 struct GPU::Impl {
     explicit Impl(Core::System& system_, bool is_async_, bool use_nvdec_)
         : system{system_}
@@ -183,20 +174,25 @@ struct GPU::Impl {
 
     [[nodiscard]] u64 GetTicks() const {
         UpCensus::Add(UpCensus::C::TsReads);
-        const bool ampere = nx2_timestamps_ns && g_nx2_ampere.load(std::memory_order_relaxed);
-        return ReadGpuTimestamp(system.CoreTiming(), ampere, Settings::values.gpu_clock.GetValue(),
-                                ampere_anchor.load(std::memory_order_relaxed));
+        const bool ns =
+            ts_ns.load(std::memory_order_relaxed) && g_nx2_ampere.load(std::memory_order_relaxed);
+        return ReadGpuTimestamp(system.CoreTiming(), ns, gpu_clock);
+    }
+
+    /// GetGpuTime: under GPU clock Auto, a Switch 2 title that reads the GPU clock gets report
+    /// timestamps on that clock (exact ns) for the rest of the session.
+    void NoteGpuClockRead() {
+        if (!auto_clock || !g_nx2_ampere.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (!ts_ns.exchange(true, std::memory_order_relaxed)) {
+            LOG_INFO(HW_GPU, "GPU report timestamps: ns from here (the title read the GPU clock)");
+        }
     }
 
     void RendererFrameEndNotify() {
         UpCensus::OnPresent();
         Engines::Blitter::SoftwareBlitEngine::TickFrame();
-        if (nx2_timestamps_ns) {
-            ampere_anchor.store(
-                AmpereAnchor::At(static_cast<u64>(system.CoreTiming().GetGlobalTimeNs().count()),
-                                 Settings::values.gpu_clock.GetValue()),
-                std::memory_order_relaxed);
-        }
         system.GetPerfStats().EndGameFrame();
     }
 
@@ -205,6 +201,18 @@ struct GPU::Impl {
     /// core timing events.
     void Start() {
         Settings::UpdateGPUAccuracy();
+        // The GPU clock setting is latched for the session (it applies at the next game start).
+        // Under Auto the timestamp unit switches once, from ticks to ns, at the title's first
+        // GetGpuTime (NoteGpuClockRead); otherwise it never changes mid-game.
+        // Auto runs as Boost until a Switch 2 title reads the GPU clock (NoteGpuClockRead).
+        const Settings::GpuClock setting = Settings::values.gpu_clock.GetValue();
+        auto_clock = setting == Settings::GpuClock::Auto;
+        gpu_clock = auto_clock ? Settings::GpuClock::Boost : setting;
+        ts_ns.store(gpu_clock == Settings::GpuClock::Normal, std::memory_order_relaxed);
+        LOG_INFO(HW_GPU, "GPU report timestamps: {} (GPU clock {})",
+                 gpu_clock == Settings::GpuClock::Normal ? "ns on Switch 2 titles, ticks on Switch 1"
+                                                         : "ticks",
+                 Settings::CanonicalizeEnum(setting));
         gpu_thread.StartThread(*renderer, renderer->Context(), scheduler);
     }
 
@@ -436,7 +444,13 @@ struct GPU::Impl {
 
     std::list<std::function<void()>> sync_requests;
     std::atomic<u64> current_sync_fence{};
-    std::atomic<AmpereAnchor> ampere_anchor{}; ///< EDEN_NX2_GPU_TS=ns: the last present
+    /// Latched once in Start(), before the GPU thread starts and the guest cores are released
+    /// (OnGpuReady): every later reader sees it without synchronization, and it never changes.
+    Settings::GpuClock gpu_clock{Settings::GpuClock::Boost};
+    bool auto_clock{}; ///< GPU clock Auto (gpu_clock is then Boost); latched as gpu_clock
+    /// Report timestamps in exact ns on Switch 2 titles: Normal, or Auto after the title read
+    /// the GPU clock (set once, by a guest thread, while the GPU threads read it).
+    std::atomic<bool> ts_ns{};
     u64 last_sync_fence{};
     std::mutex sync_request_mutex;
     std::condition_variable sync_request_cv;
@@ -598,6 +612,10 @@ std::vector<u8> GPU::GetAppletCaptureBuffer() {
 
 u64 GPU::GetTicks() const {
     return impl->GetTicks();
+}
+
+void GPU::NoteGpuClockRead() {
+    impl->NoteGpuClockRead();
 }
 
 bool GPU::IsAsync() const {

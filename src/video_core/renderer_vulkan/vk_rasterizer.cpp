@@ -1784,6 +1784,7 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     if (!use_color && !use_depth && !use_stencil) {
         return;
     }
+    ClearAlias(layer_count); // before the texture mutex: it takes both cache mutexes
 
     std::scoped_lock lock{texture_cache.mutex};
     texture_cache.UpdateRenderTargets(true);
@@ -5025,6 +5026,187 @@ void RasterizerVulkan::ProvRecordDispatch(const ComputePipeline* pipeline, std::
                         banks, Prov::TakeSsbos(), Prov::TakeImages(),
                         kepler_compute->current_dma_segment, origin.sub, origin.pbe, origin.mac);
     Prov::WriteReserved(seq, "dsp", body);
+}
+
+void RasterizerVulkan::ClearAlias(u32 layer_count) noexcept {
+    // A game can clear memory it uses as a storage buffer through a render target over the same
+    // guest bytes (Star Fox zero-clears its upscaler network's tensor arena as a 1536x1408
+    // RGBA16F target before each frame's network). The clear reaches the texture cache's image
+    // only; the buffer cache copy the dispatches bind keeps the previous frame's bytes. Mirrored
+    // here, in command order (recorded before the clear), as a fill of the buffer copy of the
+    // image's guest bytes:
+    // - the active colour target (index below the target count, a format, an address) and its
+    //   image: the layout the target's registers describe now (format, size, block, tile width
+    //   spacing, layer stride, samples, guest size; the fill covers that guest size), contiguous
+    //   in GPU and device space, not sparse, remapped, unbacked or discontiguous;
+    // - all four channels, every clear value +0.0 and a format whose zero is all-zero bytes
+    //   (float, unorm, uint; not snorm, sint or the one-filled O* formats);
+    // - not predicated, layer 0 of a single-level single-layer 2D image, the game's rect (surface
+    //   clip, the scissor when enabled, the target extent) covering the image;
+    // - a storage binding based in the image's guest bytes in the last 8 presents, one buffer
+    //   holding them, a 4-byte aligned range, no direct pages.
+    // Not mirrored but counted (clear_alias_* on the frame line) for images a recent storage
+    // binding is based in: partial rects, other values, direct pages, no buffer yet, the rest.
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_CLEAR_ALIAS");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!enabled) {
+        return;
+    }
+    using VideoCommon::Nx2Perf::Counter;
+    try {
+        static constexpr u32 MaxAge = 8;
+        const auto& regs = maxwell3d->regs;
+        const bool use_color = regs.clear_surface.R || regs.clear_surface.G ||
+                               regs.clear_surface.B || regs.clear_surface.A;
+        const u32 slot = regs.clear_surface.RT;
+        if (!use_color || slot >= regs.rt_control.count || slot >= Maxwell::NumRenderTargets) {
+            return;
+        }
+        const auto& rt = regs.rt[slot];
+        if (rt.format == Tegra::RenderTargetFormat::NONE || rt.Address() == 0) {
+            return;
+        }
+        const auto format = VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(rt.format);
+        const bool zero_bytes = [&] {
+            switch (rt.format) {
+            case Tegra::RenderTargetFormat::R32G32B32A32_SINT:
+            case Tegra::RenderTargetFormat::R32G32B32X32_SINT:
+            case Tegra::RenderTargetFormat::R16G16B16A16_SNORM:
+            case Tegra::RenderTargetFormat::R16G16B16A16_SINT:
+            case Tegra::RenderTargetFormat::R32G32_SINT:
+            case Tegra::RenderTargetFormat::A8B8G8R8_SNORM:
+            case Tegra::RenderTargetFormat::A8B8G8R8_SINT:
+            case Tegra::RenderTargetFormat::R16G16_SNORM:
+            case Tegra::RenderTargetFormat::R16G16_SINT:
+            case Tegra::RenderTargetFormat::R32_SINT:
+            case Tegra::RenderTargetFormat::R8G8_SNORM:
+            case Tegra::RenderTargetFormat::R8G8_SINT:
+            case Tegra::RenderTargetFormat::R16_SNORM:
+            case Tegra::RenderTargetFormat::R16_SINT:
+            case Tegra::RenderTargetFormat::R8_SNORM:
+            case Tegra::RenderTargetFormat::R8_SINT:
+                return false;
+            default:
+                // The one-filled O1R5G5B5 (0xFC) and O8R8G8B8 (0xFE): not in the enum, the
+                // latter decoded as A8B8G8R8_UNORM (TryPixelFormatFromRenderTargetFormat).
+                if (const u32 raw = static_cast<u32>(rt.format); raw == 0xFC || raw == 0xFE) {
+                    return false;
+                }
+                break;
+            }
+            // Bitwise +0.0 (Clear turns the floats into the format's values; -0.0 is not 0).
+            for (const f32 value : regs.clear_color) {
+                if (std::bit_cast<u32>(value) != 0) {
+                    return false;
+                }
+            }
+            return regs.clear_surface.R && regs.clear_surface.G && regs.clear_surface.B &&
+                   regs.clear_surface.A;
+        }();
+        std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
+        const auto image = texture_cache.GuestImageAt(rt.Address());
+        if (!image.found ||
+            !buffer_cache.RecentStorageBaseIn(image.cpu_addr, image.guest_size, MaxAge)) {
+            return;
+        }
+        if (!zero_bytes) {
+            VideoCommon::Nx2Perf::Add(Counter::ClearAliasValue);
+            return;
+        }
+        using VideoCommon::ImageFlagBits;
+        constexpr ImageFlagBits unusable = ImageFlagBits::Sparse | ImageFlagBits::NonContiguous |
+                                           ImageFlagBits::Remapped | ImageFlagBits::Unbacked |
+                                           ImageFlagBits::UnwrittenSparse |
+                                           ImageFlagBits::SparseLayers;
+        // The image must have the layout the target's registers describe now: the same address
+        // with the same format and size but another block height or layer stride covers other
+        // guest bytes.
+        const VideoCommon::ImageInfo live(rt, regs.anti_alias_samples_mode);
+        const VideoCommon::ImageInfo& held = *image.info;
+        const u64 live_size = VideoCommon::CalculateGuestSizeInBytes(live);
+        if (query_cache_runtime.HostConditionalRenderingSet() || regs.clear_surface.layer != 0 ||
+            layer_count == 0 || image.type != VideoCommon::ImageType::e2D || image.levels != 1 ||
+            image.layers != 1 || !format || image.format != *format ||
+            image.width != rt.width || image.height != rt.height ||
+            True(image.flags & unusable) || live.type != held.type ||
+            live.format != held.format || live.size.width != held.size.width ||
+            live.size.height != held.size.height || live.size.depth != held.size.depth ||
+            live.block.width != held.block.width || live.block.height != held.block.height ||
+            live.block.depth != held.block.depth ||
+            live.tile_width_spacing != held.tile_width_spacing ||
+            live.layer_stride != held.layer_stride || live.num_samples != held.num_samples ||
+            live.resources.layers != held.resources.layers || live_size != image.guest_size) {
+            VideoCommon::Nx2Perf::Add(Counter::ClearAliasOther);
+            return;
+        }
+        // The game's rect: surface clip, the scissor when enabled and used, the target extent
+        // (not the host render area, which shrinks to the smallest attachment).
+        s64 x0 = regs.surface_clip.x, y0 = regs.surface_clip.y;
+        s64 x1 = x0 + regs.surface_clip.width, y1 = y0 + regs.surface_clip.height;
+        if (regs.clear_control.use_scissor && regs.scissor_test[0].enable) {
+            const VkRect2D scissor = GetScissorState(regs, 0);
+            x0 = (std::max<s64>)(x0, scissor.offset.x);
+            y0 = (std::max<s64>)(y0, scissor.offset.y);
+            x1 = (std::min<s64>)(x1, s64{scissor.offset.x} + scissor.extent.width);
+            y1 = (std::min<s64>)(y1, s64{scissor.offset.y} + scissor.extent.height);
+        }
+        x1 = (std::min<s64>)(x1, rt.width);
+        y1 = (std::min<s64>)(y1, rt.height);
+        if (x0 > 0 || y0 > 0 || x1 < s64{image.width} || y1 < s64{image.height}) {
+            VideoCommon::Nx2Perf::Add(Counter::ClearAliasPartial);
+            return;
+        }
+        // The image's GPU range maps contiguously onto its device range, which one 4-byte
+        // aligned fill can cover.
+        if (image.guest_size > (std::numeric_limits<u32>::max)() ||
+            ((image.cpu_addr | image.guest_size) & 3) != 0 ||
+            gpu_memory->GpuToCpuAddress(rt.Address()) != std::optional<DAddr>{image.cpu_addr} ||
+            !gpu_memory->IsContinuousRange(rt.Address(), image.guest_size)) {
+            VideoCommon::Nx2Perf::Add(Counter::ClearAliasOther);
+            return;
+        }
+        if (VideoCommon::Nx2Direct::Pages::AnyIn(image.cpu_addr, image.guest_size)) {
+            VideoCommon::Nx2Perf::Add(Counter::ClearAliasDirect);
+            return;
+        }
+        if (!buffer_cache.HasBufferOver(image.cpu_addr, image.guest_size)) {
+            VideoCommon::Nx2Perf::Add(Counter::ClearAliasNoBuffer);
+            return;
+        }
+        const u32 size = static_cast<u32>(live_size); // == the image's guest size (checked above)
+        // The buffer is marked written before the fill is recorded, which may submit.
+        SCOPE_EXIT {
+            scheduler.SubmitIfRequested(); // after the window closes, the fill recorded
+        };
+        scheduler.OpenRecordWindow();
+        SCOPE_EXIT {
+            scheduler.CloseRecordWindow();
+        };
+        const auto [buffer, offset] = buffer_cache.ObtainCPUBuffer(
+            image.cpu_addr, size, VideoCommon::ObtainBufferSynchronize::FullSynchronize,
+            VideoCommon::ObtainBufferOperation::MarkAsWritten);
+        buffer_cache_runtime.ClearBuffer(buffer->Handle(), offset, size, 0,
+                                         VideoCommon::Nx2Perf::BreakReason::Clear);
+        VideoCommon::Nx2Perf::Add(Counter::ClearAliasFills);
+        VideoCommon::Nx2Perf::Add(Counter::ClearAliasBytes, size);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_INFO(Render_Vulkan,
+                     "Clear of render target {:#x} ({}x{}) mirrored into the storage buffer over "
+                     "its {:#x} guest bytes (EDEN_NX2_CLEAR_ALIAS)",
+                     rt.Address(), image.width, image.height, size);
+        }
+    } catch (...) {
+        VideoCommon::Nx2Perf::Add(Counter::ClearAliasOther);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_ERROR(Render_Vulkan, "EDEN_NX2_CLEAR_ALIAS: exception; this clear is not mirrored");
+        }
+    }
 }
 
 void RasterizerVulkan::ProvPollArgs() {

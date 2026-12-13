@@ -312,6 +312,7 @@ const EnumLabelMap& Enumerations() {
                               PAIR(GpuClock, Normal, "Normal"),
                               PAIR(GpuClock, Boost, "Boost"),
                               PAIR(GpuClock, Overclock, "Overclock"),
+                              PAIR(GpuClock, Auto, "Automatic"),
                           }});
     table.insert({Settings::EnumMetadata<Settings::GpuUnswizzleSize>::Index(),
                           {

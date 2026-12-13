@@ -2097,6 +2097,15 @@ enum class Counter : u32 {
     PipeTransitionEvict, ///< Transitions dropped by the 16-per-pipeline cap (AddTransition)
     ScratchMaps,         ///< ScratchBuffers mapped (>= 8 MiB; copied from Common at the census)
     ScratchMaps64m,      ///< ... of those over 64 MiB
+    // EDEN_NX2_CLEAR_ALIAS (RasterizerVulkan::ClearAlias): zero colour clears mirrored into the
+    // buffer cache copy of their image (fills, bytes), and the colour clears of images a recent
+    // storage binding is based in that are not mirrored: a partial rect, a value that is not
+    // all-zero bytes (nonzero, -0.0, a channel subset, a signed or one-filled format), direct
+    // pages in range, no single buffer over the range yet, other (predicated, a layer, not a
+    // single-level single-layer 2D image, an image that is not the render target's, a
+    // discontiguous mapping, an unaligned range, an exception).
+    ClearAliasFills, ClearAliasBytes, ClearAliasPartial, ClearAliasValue, ClearAliasDirect,
+    ClearAliasNoBuffer, ClearAliasOther,
     Count,
 };
 
@@ -2702,6 +2711,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(Counter::Count)> co
     "cond_nis_accumulated", "cond_nis_amend", "cond_nis_phantom", "cond_nis_unsynced",
     "feedback_verify", "feedback_verify_missed", "feedback_verify_needless",
     "pipe_transition_miss", "pipe_transition_evict", "scratch_maps", "scratch_maps_64m",
+    "clear_alias_fills", "clear_alias_bytes", "clear_alias_partial", "clear_alias_value",
+    "clear_alias_direct", "clear_alias_no_buffer", "clear_alias_other",
 };
 static_assert(static_cast<u32>(Counter::ArrayGroupEndDrawWrite) -
                   static_cast<u32>(Counter::ArrayGroupEndUpload) ==

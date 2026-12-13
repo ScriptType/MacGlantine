@@ -14,6 +14,7 @@
 #include "core/hle/service/nvdrv/devices/ioctl_serialization.h"
 #include "core/hle/service/nvdrv/devices/nvhost_ctrl_gpu.h"
 #include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
+#include "video_core/gpu.h"
 #include "video_core/nx2.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
 
@@ -522,6 +523,7 @@ NvResult nvhost_ctrl_gpu::FlushL2(IoctlFlushL2& params) {
 NvResult nvhost_ctrl_gpu::GetGpuTime(IoctlGetGpuTime& params) {
     LOG_DEBUG(Service_NVDRV, "called");
     params.gpu_time = static_cast<u64_le>(system.CoreTiming().GetGlobalTimeNs().count());
+    system.GPU().NoteGpuClockRead();
     return NvResult::Success;
 }
 

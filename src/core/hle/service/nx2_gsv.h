@@ -2245,6 +2245,8 @@ inline void Nx2PerfOnPresent(u64 present) {
         static_assert(static_cast<u32>(Perf::Counter::FeedbackVerifyNeedless) + 1 ==
                       static_cast<u32>(Perf::Counter::PipeTransitionMiss));
         static_assert(static_cast<u32>(Perf::Counter::ScratchMaps64m) + 1 ==
+                      static_cast<u32>(Perf::Counter::ClearAliasFills));
+        static_assert(static_cast<u32>(Perf::Counter::ClearAliasOther) + 1 ==
                       static_cast<u32>(Perf::Counter::Count));
         if (!Perf::DrawPrepStats() &&
             i == static_cast<size_t>(Perf::Counter::SsboBindGfxDirectResolved)) {

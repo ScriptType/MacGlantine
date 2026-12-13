@@ -225,6 +225,10 @@ public:
 
     [[nodiscard]] u64 GetTicks() const;
 
+    /// The guest read the GPU clock (nvhost-ctrl-gpu GetGpuTime): under GPU clock Auto, report
+    /// timestamps of a Switch 2 title switch to exact ns for the rest of the session.
+    void NoteGpuClockRead();
+
     [[nodiscard]] bool IsAsync() const;
 
     [[nodiscard]] bool UseNvdec() const;

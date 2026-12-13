@@ -1581,6 +1581,9 @@ bool BufferCache<P>::BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, 
                             .cbuf_offset = cbuf_offset,
                             .static_size = static_size}
             : ReadBoundSite{};
+    // EDEN_NX2_CLEAR_ALIAS: the base page was bound this present (a plain store).
+    storage_base_present[(binding.device_addr >> 16) & STORAGE_BASE_MASK] =
+        static_cast<u32>(Core::g_nx2_present_count.load(std::memory_order_relaxed));
     if (Prov::On()) {
         Prov::NoteSsbo(static_cast<u32>(stage), binding.gpu_addr, binding.device_addr, binding.size,
                        is_written);
@@ -1718,6 +1721,9 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
                                             .cbuf_offset = cbuf_offset};
         compute_write_bound_any = true;
     }
+    // EDEN_NX2_CLEAR_ALIAS: the base page was bound this present (a plain store).
+    storage_base_present[(binding.device_addr >> 16) & STORAGE_BASE_MASK] =
+        static_cast<u32>(Core::g_nx2_present_count.load(std::memory_order_relaxed));
     if (Prov::On()) {
         Prov::NoteSsbo(5, binding.gpu_addr, binding.device_addr, binding.size, is_written);
     }

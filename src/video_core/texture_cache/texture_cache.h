@@ -2856,6 +2856,35 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
 }
 
 template <class P>
+typename TextureCache<P>::GuestImageFacts TextureCache<P>::GuestImageAt(GPUVAddr gpu_addr) {
+    ImageId best{};
+    ForEachImageInRegionGPU(channel_state->gpu_memory.GetID(), gpu_addr, 1,
+                            [&](ImageId id, Image& image) {
+        if (image.gpu_addr == gpu_addr &&
+            (!best || image.modification_tick > slot_images[best].modification_tick)) {
+            best = id;
+        }
+    });
+    if (!best) {
+        return {};
+    }
+    const Image& image = slot_images[best];
+    return GuestImageFacts{
+        .found = true,
+        .cpu_addr = image.cpu_addr,
+        .guest_size = image.guest_size_bytes,
+        .width = image.info.size.width,
+        .height = image.info.size.height,
+        .levels = static_cast<u32>(image.info.resources.levels),
+        .layers = static_cast<u32>(image.info.resources.layers),
+        .type = image.info.type,
+        .format = image.info.format,
+        .flags = image.flags,
+        .info = &image.info,
+    };
+}
+
+template <class P>
 std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(DAddr cpu_addr,
                                                                                u64 size) {
     std::optional<VideoCore::RasterizerDownloadArea> area{};

@@ -652,7 +652,7 @@ struct Values {
 
     // Renderer Hacks //
     SwitchableSetting<GpuClock> gpu_clock{linkage,
-                                          GpuClock::Boost,
+                                          GpuClock::Auto,
                                           "fast_gpu_time",
                                           Category::System,
                                           Specialization::Default,

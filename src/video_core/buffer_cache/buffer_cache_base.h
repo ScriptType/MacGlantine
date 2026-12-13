@@ -624,6 +624,33 @@ public:
                                                        ObtainBufferSynchronize sync_info,
                                                        ObtainBufferOperation post_op);
 
+    /// EDEN_NX2_CLEAR_ALIAS: whether a storage binding based in [begin, begin + size) was made
+    /// in the last `max_age` presents. Only the 64 KiB device pages wholly inside the range
+    /// count: a base on a boundary page may lie outside it.
+    [[nodiscard]] bool RecentStorageBaseIn(DAddr begin, u64 size, u32 max_age) const noexcept {
+        const u32 present =
+            static_cast<u32>(Core::g_nx2_present_count.load(std::memory_order_relaxed));
+        const u64 first = (begin + 0xffff) >> 16;
+        const u64 end = (begin + size) >> 16;
+        for (u64 page = first; page < end; ++page) {
+            const u32 bound = storage_base_present[page & STORAGE_BASE_MASK];
+            if (bound != 0 && present - bound <= max_age) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// EDEN_NX2_CLEAR_ALIAS: one existing buffer holds all of [device_addr, device_addr + size).
+    [[nodiscard]] bool HasBufferOver(DAddr device_addr, u64 size) const noexcept {
+        const u64 page = device_addr >> CACHING_PAGEBITS;
+        if (device_addr == 0 || page >= page_table.size()) {
+            return false;
+        }
+        const BufferId id = page_table[page];
+        return id && slot_buffers[id].IsInBounds(device_addr, size);
+    }
+
     /// `may_write`: the caller's GPU use may write the range (false: it only reads it).
     [[nodiscard]] std::pair<Buffer*, u32> ObtainCPUBuffer(DAddr gpu_addr, u32 size,
                                                           ObtainBufferSynchronize sync_info,
@@ -1724,6 +1751,12 @@ private:
 
     // Covers the device address space (MaxwellDeviceTraits::device_virtual_bits).
     std::array<BufferId, ((1ULL << 36) >> CACHING_PAGEBITS)> page_table;
+
+    /// EDEN_NX2_CLEAR_ALIAS: the present count at the last storage binding based in each 64 KiB
+    /// device page (0: never, or in present 0), a plain store at every binding (the index wraps
+    /// at 2^36). RasterizerVulkan::ClearAlias reads it.
+    static constexpr u64 STORAGE_BASE_MASK = (1ULL << 20) - 1;
+    std::vector<u32> storage_base_present = std::vector<u32>(STORAGE_BASE_MASK + 1);
     Common::ScratchBuffer<u8> tmp_buffer;
 
     /// EDEN_NX2_DRAWPREP_STATS: the last uniform buffer copy of each stage and slot.
