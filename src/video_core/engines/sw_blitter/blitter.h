@@ -16,7 +16,9 @@ public:
     explicit SoftwareBlitEngine(MemoryManager& memory_manager_);
     ~SoftwareBlitEngine();
 
-    bool Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst, Fermi2D::Config& copy_config);
+    /// `rasterizer` (optional): asks the texture cache for the order of live images (Coh::Ingress).
+    bool Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst, Fermi2D::Config& copy_config,
+              VideoCore::RasterizerInterface* rasterizer = nullptr);
 
     /// At a frame end: frees every engine's scratch over 8 MiB that no blit used for a second.
     static void TickFrame();

@@ -91,9 +91,12 @@ public:
     static std::size_t BlockLinearSize(const Registers& regs);
 
     /// Writes `read_buffer` as the block-linear upload `regs` describe into guest memory.
+    /// `maxwell`: every live image over the destination is in Maxwell order (MaxwellOrderAt).
     static void WriteBlockLinear(MemoryManager& memory_manager, const Registers& regs,
                                  std::span<const u8> read_buffer,
-                                 Common::ScratchBuffer<u8>& tmp_buffer);
+                                 Common::ScratchBuffer<u8>& tmp_buffer, bool maxwell = false);
+    /// Coh::Ingress order query for a block-linear upload (texture cache, its own lock).
+    static bool MaxwellOrderAt(VideoCore::RasterizerInterface& rasterizer, const Registers& regs);
 
 private:
     void ProcessData(std::span<const u8> read_buffer);

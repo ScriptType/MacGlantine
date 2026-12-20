@@ -356,6 +356,9 @@ COH_SINK void ImageDead(u64 handle) noexcept COH_END
 /// handle are the same image's. Whichever of the two is registered names it. The scale blits
 /// between the two are no guest operation (WorkerCopy drops a copy of an image onto itself).
 COH_SINK void ImageAlias(u64 handle, u64 other) noexcept COH_END
+/// The image's guest bytes are now in this GOB order (Coh::Ingress re-decision): the padding
+/// mask of its payload is recomputed from the new layout.
+COH_SINK void ImageOrder(u64 handle, bool native_tiling) noexcept COH_END
 
 /// The guest CPU (or an inline write) stored into [device_addr, device_addr + size).
 COH_SINK void NoteCpuStore(u64 device_addr, u64 size, u8 kind) noexcept COH_END

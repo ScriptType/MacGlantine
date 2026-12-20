@@ -64,7 +64,8 @@ namespace
         int ret = inflate(&stream, Z_FINISH);
         inflateEnd(&stream);
 
-        if (ret != Z_STREAM_END && ret != Z_OK) {
+        // Only a complete stream: Z_OK means the output was too small or the input cut short.
+        if (ret != Z_STREAM_END) {
             return false;
         }
 
@@ -74,26 +75,40 @@ namespace
     }
 } // namespace
 
+// The fields are fixed-size and need not end in a NUL: bound the views explicitly (a bare .data()
+// would be read as a C string, past the field).
 std::string LanguageEntry::GetApplicationName() const {
-    return Common::StringFromFixedZeroTerminatedBuffer(application_name.data(), application_name.size());
+    return Common::StringFromFixedZeroTerminatedBuffer(
+        std::string_view{application_name.data(), application_name.size()}, application_name.size());
 }
 
 std::string LanguageEntry::GetDeveloperName() const {
-    return Common::StringFromFixedZeroTerminatedBuffer(developer_name.data(), developer_name.size());
+    return Common::StringFromFixedZeroTerminatedBuffer(
+        std::string_view{developer_name.data(), developer_name.size()}, developer_name.size());
 }
 
 NACP::NACP() = default;
 
 NACP::NACP(VirtualFile file)
 {
-    file->ReadObject(&raw);
+    // An incomplete control (a short loose file) is not one: nothing of it is used, not even its
+    // language mask.
+    if (file->ReadObject(&raw) != sizeof(raw)) {
+        raw = {};
+        return;
+    }
     if (raw.titles_data_format == TitleDataFormat::Compressed) {
-        const u16 compressed_size = raw.language_entries.compressed_data.buffer_size;
-        std::span<const u8> compressed_payload{raw.language_entries.compressed_data.buffer,
-                                               compressed_size};
+        // Authored control data (NUP) is read as stored: a size past the buffer or a stream that
+        // is not whole LanguageEntry records leaves the names empty.
+        const auto& data = raw.language_entries.compressed_data;
+        if (data.buffer_size > sizeof(data.buffer)) {
+            return;
+        }
+        const std::span<const u8> compressed_payload{data.buffer, data.buffer_size};
 
         std::vector<u8> decompressed;
-        if (InflateRawDeflate(compressed_payload, decompressed)) {
+        if (InflateRawDeflate(compressed_payload, decompressed) && !decompressed.empty() &&
+            decompressed.size() % sizeof(LanguageEntry) == 0) {
             const size_t entry_count = decompressed.size() / sizeof(LanguageEntry);
             language_entries.resize(entry_count);
             std::memcpy(language_entries.data(), decompressed.data(), decompressed.size());
@@ -182,8 +197,9 @@ u64 NACP::GetDLCBaseTitleId() const {
 }
 
 std::string NACP::GetVersionString() const {
-    return Common::StringFromFixedZeroTerminatedBuffer(raw.version_string.data(),
-                                                       raw.version_string.size());
+    return Common::StringFromFixedZeroTerminatedBuffer(
+        std::string_view{raw.version_string.data(), raw.version_string.size()},
+        raw.version_string.size());
 }
 
 u64 NACP::GetDefaultNormalSaveSize() const {

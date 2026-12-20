@@ -32,6 +32,8 @@ struct Snapshot {
     bool has_buffer = false;
     std::vector<StoreRange> adopted;
     bool invalid = false;
+    // Its bytes are in Maxwell GOB order (an image decided Maxwell, Coh::Ingress): no mark.
+    bool maxwell = false;
 };
 
 Ticket::Ticket() noexcept = default;
@@ -752,6 +754,10 @@ u64 LandInline(Tegra::MemoryManager& memory, u64 gpu, u64 size, const u8* data) 
     return total;
 }
 
+void MarkTicketMaxwell(const Ticket& ticket) noexcept {
+    if (ticket) ticket->maxwell = true;
+}
+
 void LandMirror(u64 begin, u64 size) noexcept {
     if (on) {
         LandGuest(CaptureTicket(Path::Mirror, 0, begin, begin + size), begin, begin + size);
@@ -1123,6 +1129,15 @@ static u64 LandSnapshot(Snapshot* ticket, u64 begin, u64 end, bool locked, const
         if (settle && !locked && data &&
             !Common::Nx2Direct::BeforeGuestWrite(begin, end - begin)) [[unlikely]] {
             return 0;
+        }
+        // Image bytes the emulator swizzled land below, including the entry-free shortcut:
+        // mark their physical pages first (one fence, mxw-ord C4). Inline and transfer bytes
+        // are the game's; a mirror is a raw copy (its caller inherits the source evidence);
+        // buffer landings carry raw GPU bytes, covered by the raw page bits set when the
+        // write was accepted (BufferSide) and moved to the backing on unmap or replace.
+        if ((ImagePath(ticket->path) || ticket->path == Path::Dma) && Coh::Ingress::active &&
+            !ticket->maxwell && !selftest_running) [[unlikely]] {
+            Coh::Ingress::MarkDevice(begin, end - begin);
         }
         for (u64 at = begin; at < end;) {
             const u64 page = at & ~u64{4095};

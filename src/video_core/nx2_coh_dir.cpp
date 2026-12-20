@@ -27,6 +27,7 @@
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_coh_dir.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_coh_hold.h"
 #include "video_core/nx2_coh_measure.h"
 #include "video_core/texture_cache/nx2_preserve.h"
@@ -4413,6 +4414,11 @@ void ProdUnmap(u64 device_addr, u64 size) noexcept {
 
 void ProdBufferBorn(u64 handle, u64 device_addr, u64 size, bool host_only) noexcept {
     if (on && size != 0 && !host_only) {
+        // Every buffer-copy write (BufferSide) lies inside a born guest-backed buffer: its
+        // pages carry raw GPU order evidence from birth (Coh::Ingress, per 4 KiB page).
+        if (Coh::Ingress::active && !selftest_running) [[unlikely]] {
+            Coh::Ingress::Raw(device_addr, size);
+        }
         FeedBufferBorn(handle, device_addr, device_addr + size);
     }
 }
@@ -5909,3 +5915,5 @@ void SelfTest() noexcept {
 }
 
 } // namespace VideoCommon::CohDir
+
+#include "video_core/nx2_coh_ingress.inc"

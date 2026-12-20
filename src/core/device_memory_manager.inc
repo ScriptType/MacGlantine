@@ -34,6 +34,7 @@
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/cache_types.h"
 #include "video_core/nx2_coh.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_coh_measure.h"
 #include "video_core/nx2_coh_hold.h"
 #include "video_core/nx2_perf_counters.h"
@@ -417,6 +418,10 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
         lk.lock();
         --retiring_mappings;
     }
+    // A replaced mapping's raw GPU evidence moves to its old backing pages (Coh::Ingress).
+    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
+        VideoCommon::Coh::Ingress::Release(address, size);
+    }
     mapping_generation.fetch_add(1, std::memory_order_acq_rel);
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages);
@@ -514,6 +519,10 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     VideoCommon::Coh::Retire(address, size);
     std::unique_lock lk(mapping_guard);
     --retiring_mappings; // the lock itself covers the rest of the rewrite
+    // Raw GPU evidence of the leaving mapping moves to its backing pages (Coh::Ingress).
+    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
+        VideoCommon::Coh::Ingress::Release(address, size);
+    }
     mapping_generation.fetch_add(1, std::memory_order_acq_rel); // odd: rewriting
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages); // should already be committed, but just in case

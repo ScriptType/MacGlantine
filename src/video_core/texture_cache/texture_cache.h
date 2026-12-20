@@ -3695,7 +3695,8 @@ bool TextureCache<P>::GatherPreserves(const Preserve::Change& change,
         }
         Preserve::Image key{image.coh_birth, image.coh_stamp,
                             scattered ? reinterpret_cast<u64>(image.Handle()) : 0,
-                            {0, image.guest_size_bytes}, owner->UsesNativeTiling(), {}};
+                            {0, image.guest_size_bytes},
+                            owner->UsesNativeTiling() && !image.info.maxwell_order, {}};
         // NoteTileRemap keeps this image alive. Only the displaced tile belongs
         // to the old publication; a DAddr unmap or deletion loses the whole owner.
         if constexpr (requires { image.UsesSparseTiles(); }) {
@@ -3844,6 +3845,9 @@ bool TextureCache<P>::LandPreserve(Image& image, const PreservedDownload& downlo
     // Never call WriteBackMemory here. The GVA can already name another image.
     std::vector<u8> guest(image.guest_size_bytes), mask(guest.size());
     std::vector<u8> texels(image.unswizzled_size_bytes, 1);
+    if (!key.native) { // swizzled in the order the key froze
+        for (const auto& ticket : download.tickets) CohDir::MarkTicketMaxwell(ticket);
+    }
     SwizzleImageToSpan(image.info, copies, data, guest, key.native);
     SwizzleImageToSpan(image.info, copies, texels, mask, key.native);
     bool complete = true;
@@ -4494,7 +4498,8 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         image.info.resources.levels == 1 &&
         image.info.resources.layers == 1 &&
         MapSizeBytes(image) >= gpu_unswizzle_maxsize &&
-        False(image.flags & ImageFlagBits::GpuModified)) {
+        False(image.flags & ImageFlagBits::GpuModified) &&
+        !(image.hinted && Coh::Ingress::active)) {
 
         QueueAsyncUnswizzle(image, image_id);
         return;
@@ -4520,8 +4525,9 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                 return;
             }
             // Partly written (title 1's ASTC and BC6H terrain arrays: 1.4-1.7 GB, 9-24% of it
-            // written at boot): cleared, then only the written blocks uploaded.
-            if (UploadWrittenSparse(image)) {
+            // written at boot): cleared, then only the written blocks uploaded. A hinted image
+            // decides its order on a whole read instead.
+            if (!(image.hinted && Coh::Ingress::active) && UploadWrittenSparse(image)) {
                 return;
             }
         }
@@ -5914,6 +5920,56 @@ size_t TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers, 
 }
 
 template <class P>
+bool TextureCache<P>::MaxwellOrderAt(GPUVAddr gpu_addr, size_t size) {
+    bool any = false, all = true, covered = false;
+    ForEachImageInRegionGPU(channel_state->gpu_memory.GetID(), gpu_addr, size,
+                            [&](ImageId, Image& image) {
+        any = true;
+        all &= image.info.maxwell_order;
+        covered |= image.gpu_addr <= gpu_addr &&
+                   gpu_addr + size <= image.gpu_addr + image.guest_size_bytes;
+    });
+    return any && all && covered;
+}
+
+template <class P>
+void TextureCache<P>::OrderChanged([[maybe_unused]] Image& image) noexcept {
+#ifdef NX2_COH_DIAG
+    if (CohCensus::on) [[unlikely]] {
+        CohCensus::ImageOrder(reinterpret_cast<u64>(image.Handle()),
+                              gpu_memory->UsesNativeTiling() && !image.info.maxwell_order);
+    }
+#endif
+}
+
+template <class P>
+void TextureCache<P>::DecideOrder(Image& image, std::span<const u8> guest) {
+    // Paths that read in pieces or elsewhere are not admitted (design-5 section 10).
+    constexpr ImageFlagBits excluded =
+        ImageFlagBits::AcceleratedUpload | ImageFlagBits::AsynchronousDecode |
+        ImageFlagBits::Sparse | ImageFlagBits::SparseLayers | ImageFlagBits::UnwrittenSparse |
+        ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels | ImageFlagBits::NonContiguous;
+    const auto refused = True(image.flags & excluded) || image.host_level_offset != 0
+                             ? Coh::Ingress::Reason::Shape
+                             : Coh::Ingress::Refusal(image.info);
+    const bool was_maxwell = image.info.maxwell_order;
+    if (refused != Coh::Ingress::Reason::None) {
+#ifdef NX2_COH_DIAG
+        Coh::Ingress::NoteRefused(refused);
+#endif
+        image.info.maxwell_order = false;
+    } else {
+        Coh::Ingress::Reason reason{};
+        image.info.maxwell_order = Coh::Ingress::Decide(*gpu_memory, image.gpu_addr,
+                                                        image.guest_size_bytes, image.info, guest,
+                                                        reason, image.order_decisions++);
+    }
+    if (was_maxwell != image.info.maxwell_order) {
+        OrderChanged(image);
+    }
+}
+
+template <class P>
 template <typename StagingBuffer>
 void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) {
 #ifdef NX2_COH_DIAG
@@ -5952,6 +6008,24 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
         return;
     }
 
+    if (image.hinted && Coh::Ingress::active) [[unlikely]] {
+        // mxw-ord: read (a copy: a guest span is live memory, not a read), then Decide fences
+        // and walks the evidence, then the copy is unswizzled.
+        swizzle_data_buffer.resize_destructive(image.guest_size_bytes);
+        gpu_memory->ReadBlockUnsafe(gpu_addr, swizzle_data_buffer.data(), image.guest_size_bytes);
+        const std::span<const u8> bytes{swizzle_data_buffer.data(), image.guest_size_bytes};
+        DecideOrder(image, bytes);
+        if (True(image.flags & ImageFlagBits::Converted)) {
+            unswizzle_data_buffer.resize_destructive(image.unswizzled_size_bytes);
+            auto copies = UnswizzleImage(*gpu_memory, gpu_addr, image.info, bytes, unswizzle_data_buffer);
+            ConvertImage(unswizzle_data_buffer, image.info, mapped_span, copies);
+            image.UploadMemory(staging, copies);
+        } else {
+            const auto copies = UnswizzleImage(*gpu_memory, gpu_addr, image.info, bytes, mapped_span);
+            image.UploadMemory(staging, copies);
+        }
+        return;
+    }
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(
         *gpu_memory, gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
     if (True(image.flags & ImageFlagBits::Converted)) {
@@ -5989,9 +6063,21 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config) {
     if (census_use) [[unlikely]] {
         census_request_use = static_cast<u8>(GpuCensus::ImageUse::Texture);
     }
+    // Unhinted descriptors pay one bit test here (Coh::Ingress order decision).
+    const bool hinted = raw_config.load_store_hint && Coh::Ingress::active &&
+                        raw_config.IsBlockLinear();
+    if (hinted) [[unlikely]] {
+        creating_hinted = true;
+    }
     const ImageId image_id =
         FindOrInsertImage(info, image_gpu_addr, RelaxedOptions{}, ImageRequest::Texture);
     census_request_use = 0;
+    if (hinted) [[unlikely]] {
+        creating_hinted = false;
+        if (image_id) {
+            slot_images[image_id].hinted = true; // decided at its next whole upload
+        }
+    }
     if (!image_id) {
         return NULL_IMAGE_VIEW_ID;
     }
@@ -6807,7 +6893,7 @@ void TextureCache<P>::CohImageBorn(ImageId image_id) noexcept {
 #ifdef NX2_COH_DIAG
         .block_height = image.info.type == ImageType::e2D ? image.info.block.height : 0,
         .block_depth = image.info.type == ImageType::e2D ? image.info.block.depth : 0,
-        .tile_spacing = image.info.tile_width_spacing, .samples = image.info.num_samples, .native_tiling = gpu_memory->UsesNativeTiling(),
+        .tile_spacing = image.info.tile_width_spacing, .samples = image.info.num_samples, .native_tiling = gpu_memory->UsesNativeTiling() && !image.info.maxwell_order,
 #endif
     });
 }
@@ -7263,6 +7349,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     Image& new_image = slot_images[new_image_id];
     // EDEN_NX2_GPU_CENSUS: the request that makes it, for its join copies' `use=`.
     new_image.census_use = census_request_use;
+    new_image.hinted = creating_hinted && request == ImageRequest::Texture;
 
     new_image.allocation_tick = frame_tick;
     NoteTrimmedImage(new_image);
@@ -8542,7 +8629,8 @@ void TextureCache<P>::CohCaptureDiscard(Image& image) {
                 using Diagnostic = typename BufferDownload::Diagnostic;
                 BufferDownload witness{image.gpu_addr, image.unswizzled_size_bytes};
                 witness.discarded = std::make_unique<Diagnostic>(Diagnostic{
-                    image.info, gpu_memory->UsesNativeTiling(), std::move(sample)});
+                    image.info, gpu_memory->UsesNativeTiling() && !image.info.maxwell_order,
+                    std::move(sample)});
                 auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, true);
                 image.DownloadMemory(map, FullDownloadCopies(image.info));
                 const auto slot = slot_buffer_downloads.insert(std::move(witness));
@@ -8858,7 +8946,7 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                                        ImageFlagBits::AcceleratedUpload | ImageFlagBits::Unbacked |
                                        ImageFlagBits::TrimmedLevels;
     if (True(image.flags & excluded) || image.info.type != ImageType::e2D ||
-        MapSizeBytes(image) < min_size) {
+        MapSizeBytes(image) < min_size || (image.hinted && Coh::Ingress::active)) {
         return false;
     }
     RowsLease rows{*this};
@@ -8963,6 +9051,18 @@ bool TextureCache<P>::RefreshPartialContents(Image& image, std::span<const u32> 
     auto copies = UnswizzleImageRows(*gpu_memory, image.gpu_addr, image.info, ranges, data);
     if (copies.empty()) {
         return false;
+    }
+    if (image.hinted && Coh::Ingress::active) [[unlikely]] {
+        // The stored order holds only over unmarked pages (mxw-prov MxwPartial); the rows are
+        // read, so this walk follows them. Evidence: whole upload and a new decision.
+        for (const auto& [begin, end] : ranges) {
+            if (Coh::Ingress::Evidence(*gpu_memory, image.gpu_addr + begin, end - begin)) {
+#ifdef NX2_COH_DIAG
+                Coh::Ingress::NotePartial();
+#endif
+                return false;
+            }
+        }
     }
     auto staging = UploadStaging(data.size());
 #ifdef NX2_COH_DIAG
@@ -9232,6 +9332,12 @@ ImageId TextureCache<P>::TakeParked(const ImageInfo& info, GPUVAddr gpu_addr, DA
     image.coh_slot = nullptr;
     image.coh_stamp = 0; // EDEN_NX2_COH: another range's image now, never written there
     image.dirty_layers.clear();
+    image.hinted = false; // Coh::Ingress: its new view decides again (JoinImages)
+    if (image.info.maxwell_order) {
+        image.info.maxwell_order = false;
+        OrderChanged(image);
+    }
+    image.order_decisions = 0;
     ++images_relocated;
     return image_id;
 }

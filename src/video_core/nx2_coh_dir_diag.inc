@@ -332,6 +332,8 @@ void Seen(Flow flow, u64 begin, u64 end, bool fabric_only) noexcept {
 }
 
 void Dropped(Drop reason) noexcept {
+    // An interrupted registration or batch scan cannot prove writer coverage.
+    if (reason == Drop::Exception && Coh::Ingress::active) Coh::Ingress::Revoke();
     Tally(Nx2Perf::Counter::CohDirFeedDropped);
     drops[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 }

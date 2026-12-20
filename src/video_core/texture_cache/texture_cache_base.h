@@ -42,6 +42,7 @@
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/nx2_coh.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_coh_dir.h"
 #include "video_core/nx2_inval_skip.h"
@@ -931,6 +932,10 @@ public:
     /// Pop asynchronous downloads
     void PopAsyncFlushes();
 
+    /// Coh::Ingress, software block-linear writers: every live image over the range is in
+    /// Maxwell order and one covers it whole (mxw-prov MxwPartial).
+    [[nodiscard]] bool MaxwellOrderAt(GPUVAddr gpu_addr, size_t size);
+
     [[nodiscard]] ImageId DmaImageId(const Tegra::DMA::ImageOperand& operand, bool is_upload);
 
     [[nodiscard]] std::pair<Image*, BufferImageCopy> DmaBufferImageCopy(
@@ -1031,6 +1036,11 @@ private:
     /// Upload data from guest to an image
     template <typename StagingBuffer>
     void UploadImageContents(Image& image, StagingBuffer& staging_buffer);
+
+    /// Coh::Ingress: GOB order of a hinted image's whole upload from `guest` (already read).
+    void DecideOrder(Image& image, std::span<const u8> guest);
+    /// The order of `image` changed: the census descriptor follows (DIAG layout of its bytes).
+    void OrderChanged(Image& image) noexcept;
 
     /// Create a new image view from a guest descriptor
     [[nodiscard]] ImageViewId CreateImageView(const TICEntry& config);
@@ -1598,6 +1608,8 @@ private:
     /// EDEN_NX2_GPU_CENSUS: the request (GpuCensus::ImageUse) of the lookup under way, which an
     /// image it makes takes before its join copies.
     u8 census_request_use = 0;
+    /// The TIC creating the image carries load_store_hint (Coh::Ingress order decision).
+    bool creating_hinted = false;
     /// EDEN_NX2_GPU_CENSUS (step 7c): JoinImages' upload of the image it creates is under way,
     /// with that many joined overlaps, at an address where an image of 4 MiB or more was
     /// already created in the frame (census_pair); the frame's such addresses.

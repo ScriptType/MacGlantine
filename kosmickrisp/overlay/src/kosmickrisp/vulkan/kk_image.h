@@ -49,6 +49,7 @@ struct kk_image_plane {
       struct mtl_size tile_px;
       /* First level in the per-layer mip tail; == levels if none */
       uint32_t first_tail_level;
+      bool unmap_needs_flush;
       /* Opaque layout (in tiles): per layer, the levels below the tail,
        * each row-major; then per layer one tail of tail_tiles. */
       uint32_t level_tiles_x[KK_MAX_MIP_LEVELS];

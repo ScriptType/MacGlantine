@@ -11,8 +11,11 @@
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/file_sys/common_funcs.h"
+#include "core/file_sys/content_archive.h"
 #include "core/file_sys/nup_container.h"
 #include "core/file_sys/control_metadata.h"
+#include "core/file_sys/nca_metadata.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/vfs/vfs_vector.h"
@@ -78,6 +81,29 @@ std::unique_ptr<FileSys::NACP> BuildNacp(const NupContainer::PackageInfo& base,
     return nacp;
 }
 
+bool DlcEnabledFor(u64 id) {
+    const auto& disabled = Settings::values.disabled_addons;
+    const auto it = disabled.find(id);
+    return it == disabled.end() || std::ranges::find(it->second, "DLC") == it->second.end();
+}
+
+/// The version of an installed add-on: from its provider, else from its content meta.
+std::optional<u32> InstalledVersion(const FileSys::ContentProvider& provider, u64 id) {
+    if (const auto version = provider.GetEntryVersion(id)) {
+        return version;
+    }
+    const auto meta = provider.GetEntry(id, FileSys::ContentRecordType::Meta);
+    if (meta == nullptr || meta->GetSubdirectories().empty()) {
+        return std::nullopt;
+    }
+    for (const auto& file : meta->GetSubdirectories()[0]->GetFiles()) {
+        if (file->GetExtension() == "cnmt") {
+            return FileSys::CNMT(file).GetTitleVersion();
+        }
+    }
+    return std::nullopt;
+}
+
 std::string DecodeVersion(u32 version) {
     if (version == 0) {
         return {};
@@ -112,7 +138,28 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
         display_version = program.display_version.empty() ? DecodeVersion(program.version)
                                                           : program.display_version;
     }
-    nacp_file = BuildNacp(program, display_version);
+    // The authored control of the program that runs: its own package's; for an update without one,
+    // that of the base it patches. A data-only overlay of another program never supplies it. Only
+    // without one is the control synthesized from the package metadata.
+    const auto& packages = nup->GetPackages();
+    const std::vector<u8>* control = nullptr;
+    if (const auto run = selected->executable) {
+        const auto& base = selected->base;
+        if (!packages[*run].nacp.empty()) {
+            control = &packages[*run].nacp;
+        } else if (run == selected->update && base && !packages[*base].nacp.empty() &&
+                   FileSys::GetProgramFromPatchId(packages[*run].title_id) == packages[*base].title_id) {
+            control = &packages[*base].nacp;
+        }
+    }
+    nacp_file = control != nullptr
+                    ? std::make_unique<FileSys::NACP>(
+                          std::make_shared<FileSys::VectorVfsFile>(*control, "control.nacp"))
+                    : BuildNacp(program, display_version);
+    // The library and window title: the package's (with its localized names), as without a control.
+    if (control != nullptr) {
+        title_nacp = BuildNacp(program, display_version);
+    }
     if (nacp_file != nullptr && !program.icon.empty()) {
         icon_file = std::make_shared<FileSys::VectorVfsFile>(program.icon, "icon.dat");
     } else if (nacp_file != nullptr) {
@@ -151,6 +198,9 @@ AppLoader::LoadResult AppLoader_NUP::Load(Kernel::KProcess& process, Core::Syste
         return result;
     }
 
+    // Before the services start: aoc:u lists these and fsp opens them by their data ID.
+    ReadAddOnContent(system.GetContentProvider(), add_on_content);
+
     system.GetFileSystemController().RegisterProcess(
         process.GetProcessId(), HasEditionAlias() ? selected->program_id : base_title_id,
         std::make_shared<FileSys::RomFSFactory>(*this, system.GetContentProvider(),
@@ -172,16 +222,7 @@ ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
     if (!selected) {
         return ResultStatus::ErrorNotInitialized;
     }
-    const auto enabled = [](u64 id) {
-        const auto& disabled = Settings::values.disabled_addons;
-        const auto it = disabled.find(id);
-        return it == disabled.end() || std::ranges::find(it->second, "DLC") == it->second.end();
-    };
-    const auto id = selected->program_id;
-    const bool allow_upgrade = enabled(base_title_id) && enabled(id) &&
-                               enabled(FileSys::GetBaseTitleID(id)) &&
-                               enabled(FileSys::GetBaseTitleID(FileSys::GetSwitch1ApplicationID(id)));
-    const auto merged = nup->GetProgramRomFS(*selected, allow_upgrade);
+    const auto merged = nup->GetProgramRomFS(*selected, DlcEnabled());
     if (merged == nullptr) {
         return ResultStatus::ErrorNoRomFS;
     }
@@ -247,6 +288,67 @@ void AppLoader_NUP::ReadSiblingRomFS(std::unordered_map<u64, FileSys::VirtualFil
     }
 }
 
+bool AppLoader_NUP::DlcEnabled() const {
+    if (!selected) {
+        return DlcEnabledFor(base_title_id);
+    }
+    const auto id = selected->program_id;
+    return DlcEnabledFor(base_title_id) && DlcEnabledFor(id) &&
+           DlcEnabledFor(FileSys::GetBaseTitleID(id)) &&
+           DlcEnabledFor(FileSys::GetBaseTitleID(FileSys::GetSwitch1ApplicationID(id)));
+}
+
+void AppLoader_NUP::ReadAddOnContent(const FileSys::ContentProvider& installed,
+                                     std::map<u64, FileSys::VirtualFile>& files) {
+    if (!selected || !DlcEnabled()) {
+        return;
+    }
+    const auto& packages = nup->GetPackages();
+    const u64 own = FileSys::GetBaseTitleID(selected->program_id);
+    const u64 original = FileSys::GetSwitch1ApplicationID(own);
+    std::map<u64, std::size_t> newest;
+    for (std::size_t i = 0; i < packages.size(); ++i) {
+        const auto& package = packages[i];
+        const u64 application = FileSys::GetBaseTitleID(package.title_id);
+        if (package.kind != NupContainer::PackageKind::Addon ||
+            (application != own && application != original)) {
+            continue;
+        }
+        const auto [it, inserted] = newest.try_emplace(package.title_id, i);
+        if (!inserted && package.version > packages[it->second].version) {
+            it->second = i;
+        }
+    }
+    for (const auto& [id, index] : newest) {
+        // The newest version wins; on a tie, or when the installed version is unknown, the
+        // packed copy does.
+        const u32 version = packages[index].version;
+        // Only an installed copy that opens defers the packed one.
+        const auto nca = installed.GetEntry(id, FileSys::ContentRecordType::Data);
+        if (nca != nullptr && nca->GetStatus() == ResultStatus::Success && nca->GetRomFS() != nullptr) {
+            if (const auto other = InstalledVersion(installed, id); other && *other > version) {
+                LOG_INFO(Loader, "NUP add-on {:016X} v{} is installed in v{}, using that", id,
+                         version, *other);
+                continue;
+            }
+        }
+        const auto dir = nup->GetRomFSDir(index);
+        auto romfs = dir != nullptr ? FileSys::CreateRomFS(dir) : nullptr;
+        if (romfs == nullptr) {
+            LOG_WARNING(Loader, "NUP add-on {:016X} has no usable RomFS", id);
+            continue;
+        }
+        files.insert_or_assign(id, std::move(romfs));
+    }
+    if (!files.empty()) {
+        std::string ids;
+        for (const auto& [id, romfs] : files) {
+            ids += fmt::format(" {:016X}", id);
+        }
+        LOG_INFO(Loader, "NUP add-on content for {:016X}:{}", selected->program_id, ids);
+    }
+}
+
 bool AppLoader_NUP::IsRomFSUpdatable() const {
     // The update is already merged into the exposed RomFS.
     return false;
@@ -280,11 +382,28 @@ ResultStatus AppLoader_NUP::ReadTitle(std::string& title) {
     if (nacp_file == nullptr) {
         return ResultStatus::ErrorNoControl;
     }
-    title = nacp_file->GetApplicationName();
+    // The package's title first (as ReadDisplayVersion prefers its version); the control's name
+    // only when the package has none. The caller's string may hold a placeholder: start empty.
+    title.clear();
+    if (title_nacp != nullptr) {
+        title = title_nacp->GetApplicationName();
+    }
+    if (title.empty()) {
+        title = nacp_file->GetApplicationName();
+    }
     if (title.empty()) {
         return ResultStatus::ErrorNoControl;
     }
     return ResultStatus::Success;
+}
+
+ResultStatus AppLoader_NUP::ReadDisplayVersion(std::string& version) {
+    // The package's version (its update's), also over an authored control's version string.
+    if (!display_version.empty()) {
+        version = display_version;
+        return ResultStatus::Success;
+    }
+    return AppLoader::ReadDisplayVersion(version);
 }
 
 ResultStatus AppLoader_NUP::ReadControlData(FileSys::NACP& control) {
@@ -300,6 +419,15 @@ ResultStatus AppLoader_NUP::ReadNSOModules(Modules& modules) {
         return ResultStatus::ErrorNotInitialized;
     }
     return secondary_loader->ReadNSOModules(modules);
+}
+
+bool AddOnContentEnabled(const AppLoader& loader, u64 program_id) {
+    if (loader.GetFileType() == FileType::NUP &&
+        !static_cast<const AppLoader_NUP&>(loader).DlcEnabled()) {
+        return false;
+    }
+    return DlcEnabledFor(program_id) && DlcEnabledFor(FileSys::GetBaseTitleID(program_id)) &&
+           DlcEnabledFor(FileSys::GetBaseTitleID(FileSys::GetSwitch1ApplicationID(program_id)));
 }
 
 } // namespace Loader

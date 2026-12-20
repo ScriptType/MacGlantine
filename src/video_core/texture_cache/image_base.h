@@ -179,6 +179,11 @@ struct ImageBase {
     // Queue membership follows the image when it is retained across slot recycling.
     bool coh_open_download = false;
     u32 coh_download_batches = 0;
+    /// A hinted (load_store_hint) block-linear TIC named it: its whole uploads decide the GOB
+    /// order (Coh::Ingress, info.maxwell_order). Never cleared.
+    bool hinted = false;
+    /// Whole order decisions so far (Coh::Ingress DIAG: first vs later decision of an image).
+    u32 order_decisions = 0;
 #ifdef NX2_COH_DIAG
     u64 diag_download_stamp{}; // Last committed batch (FIFO), not the bind that queued it.
 #endif

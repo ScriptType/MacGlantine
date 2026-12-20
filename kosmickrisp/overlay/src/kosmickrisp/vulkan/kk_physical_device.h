@@ -55,6 +55,8 @@ struct kk_device_info {
    /* One heap tile may back several tiles of sparse images
     * (sparseResidencyAliased, VK_IMAGE_CREATE_SPARSE_ALIASED_BIT). */
    bool sparse_aliased;
+   /* The unflushed tier 2 unmap probe read zero and dropped writes. */
+   bool tier2_unmaps;
 };
 
 struct kk_env_settings {

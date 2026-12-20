@@ -201,6 +201,8 @@ struct Res {
     std::vector<Seg> segs;
     ImageDesc image;
     mutable std::optional<Payload> payload;
+    std::atomic<u8> order{0};          ///< 0: as born; 1 native, 2 Maxwell (ImageOrder, any thread)
+    mutable u8 payload_order = 0;      ///< worker only: the order `payload` was computed for
     // Worker only
     u32 index = 0;        ///< image index (from 1) once the oracle saw it
     bool gone = false;    ///< its death was processed
@@ -2132,10 +2134,14 @@ void DirCompare(u64 begin, const Cell& cell, u32 v, u32 site, bool proven) {
     const Payload* payload = &strict;
     if (dir_ctx.image && s.bridge[v] == BridgeCopy && device != ~u64{0}) {
         auto& cached = dir_ctx.image->payload;
-        if (!cached) {
+        const u8 order = dir_ctx.image->order.load(std::memory_order_acquire);
+        if (!cached || dir_ctx.image->payload_order != order) {
             cached.emplace(); // allocation failure also keeps whole-range judgment
+            dir_ctx.image->payload_order = order;
             try {
-                *cached = ReadPayload(dir_ctx.image->image);
+                ImageDesc desc = dir_ctx.image->image;
+                if (order) desc.native_tiling = order == 1;
+                *cached = ReadPayload(desc);
             } catch (const std::bad_alloc&) {
                 ++payload_stats.fallback;
             }
@@ -3821,6 +3827,16 @@ void ImageBorn(const ImageDesc& desc) noexcept {
         registry[desc.handle] = std::move(res);
         registry_epoch.fetch_add(1, std::memory_order_release);
     } catch (...) {
+    }
+}
+
+void ImageOrder(u64 handle, bool native_tiling) noexcept {
+    if (!on) {
+        return;
+    }
+    std::scoped_lock lock{registry_mutex};
+    if (const auto it = registry.find(handle); it != registry.end()) {
+        it->second->order.store(native_tiling ? 1 : 2, std::memory_order_release);
     }
 }
 

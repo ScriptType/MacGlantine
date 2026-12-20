@@ -983,6 +983,9 @@ struct Values {
     // Per-game overrides
     bool use_squashed_iterated_blend;
 
+    Setting<HintedTextureLayout, true> hinted_texture_layout{
+        linkage, HintedTextureLayout::Auto, "hinted_texture_layout", Category::RendererAdvanced};
+
 };
 
 extern Values values;

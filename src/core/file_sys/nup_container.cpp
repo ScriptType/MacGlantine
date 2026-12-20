@@ -30,6 +30,7 @@
 #include "common/string_util.h"
 #include "common/swap.h"
 #include "core/file_sys/common_funcs.h"
+#include "core/file_sys/control_metadata.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/program_metadata.h"
 #include "core/file_sys/vfs/vfs_offset.h"
@@ -150,6 +151,7 @@ static_assert(sizeof(TlvHeader) == TlvHeaderSize);
 
 enum MetaType : u16 {
     MetaNpdm = 0x0001,
+    MetaNacp = 0x0002,
     MetaIcon = 0x0003,
     MetaDisplayVersion = 0x0004,
     MetaTitleName = 0x0005,
@@ -684,6 +686,12 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
         case MetaNpdm:
             package.npdm.assign(payload, payload + header.size);
             break;
+        case MetaNacp:
+            // The authored control.nacp; any other size is not one.
+            if (header.size == sizeof(RawNACP)) {
+                package.nacp.assign(payload, payload + header.size);
+            }
+            break;
         case MetaIcon:
             package.icon.assign(payload, payload + header.size);
             break;
@@ -898,7 +906,7 @@ std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram() {
             return std::nullopt;
         }
         return ProgramSelection{*identity, base, update, base_dir, base_id,
-                                base_meta.IsSwitch2(), {}, legacy_base};
+                                base_meta.IsSwitch2(), {}, legacy_base, base};
     };
     if (!update) {
         return select_base();
@@ -929,7 +937,7 @@ std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram() {
                                        ? std::nullopt
                                        : FindDirectory(*update, fmt::format("{}/romfs", root));
                 return ProgramSelection{*identity, base, update, dir, expected, true, romfs,
-                                        legacy_base};
+                                        legacy_base, update};
             }
         }
     }
@@ -951,7 +959,7 @@ std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram() {
         return std::nullopt;
     }
     return ProgramSelection{*identity, base, update, update_dir, id,
-                            metadata.IsSwitch2(), {}, legacy_base};
+                            metadata.IsSwitch2(), {}, legacy_base, update};
 }
 
 std::optional<std::size_t> NupContainer::FindUpgradePack(u64 program_id) const {

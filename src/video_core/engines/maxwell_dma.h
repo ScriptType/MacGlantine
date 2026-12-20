@@ -106,6 +106,13 @@ public:
 
     /// CPU conversion reads require completion of direct GPU writes (Vulkan only).
     [[nodiscard]] virtual bool WaitForRead(DAddr, u64) { return true; }
+
+    /// Software block-linear writers (Coh::Ingress): true only if every live image over
+    /// [address, +size) is in Maxwell order and one of them covers it whole.
+    [[nodiscard]] virtual bool MaxwellOrderAt([[maybe_unused]] GPUVAddr address,
+                                              [[maybe_unused]] u64 size) {
+        return false;
+    }
 };
 
 /**
@@ -275,6 +282,19 @@ private:
 
     [[nodiscard]] bool AdmitRead(GPUVAddr address, u64 size);
 
+    /// Coh::Ingress order of a software block-linear write to [address, +size); marks if native.
+    /// `late`: a destination page had no memory yet; mark again after the write.
+    [[nodiscard]] bool WriterOrder(GPUVAddr address, u64 size, bool& late);
+    [[nodiscard]] bool MarkGobs(GPUVAddr address, u64 size);
+    /// Coh::Ingress source order: every live image over it is Maxwell (texture cache query).
+    [[nodiscard]] bool SourceOrder(GPUVAddr address, u64 size);
+    /// Read, fence, walk for a Maxwell source decode: a copy of `bytes`, or `bytes` if native.
+    struct SourceShape {
+        u32 bytes_per_pixel, width, height, depth, block_height, block_depth;
+    };
+    [[nodiscard]] std::span<const u8> OrderedSource(GPUVAddr address, std::span<const u8> bytes,
+                                                    bool& maxwell, const SourceShape& shape);
+
     [[nodiscard]] bool CopyBlockLinearToPitch();
 
     [[nodiscard]] bool CopyPitchToBlockLinear();
@@ -293,6 +313,7 @@ private:
     Common::ScratchBuffer<u8> read_buffer;
     Common::ScratchBuffer<u8> write_buffer;
     Common::ScratchBuffer<u8> intermediate_buffer;
+    std::vector<u8> order_buffer; ///< Coh::Ingress: a Maxwell source's bytes, read before its walk
 
     static constexpr std::size_t NUM_REGS = 0x800;
     struct Regs {

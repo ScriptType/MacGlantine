@@ -638,6 +638,8 @@ void Filled(u64 begin, u64 end, u32 pattern) noexcept;
 /// Runs are clipped to the actual destination (no pitch padding).
 /// The transfer and buffer paths already hold the stripe. Others acquire it here.
 // Returns bytes actually landed in live mode. With the switch off callers still do the write.
+/// The ticket's bytes are in Maxwell GOB order (Coh::Ingress): its landing marks nothing.
+void MarkTicketMaxwell(const Ticket& ticket) noexcept;
 u64 LandGuest(const Ticket& ticket, u64 begin, u64 end, bool locked = false,
               const u8* data = nullptr) noexcept;
 // Only exact later CPU/GPU writes can discharge missing preservation bytes.

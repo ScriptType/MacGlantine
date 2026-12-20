@@ -71,6 +71,11 @@ const EnumLabelMap& Enumerations() {
                               PAIR(MemoryProfile, Standard, "Standard"),
                               PAIR(MemoryProfile, Low, "Low memory"),
                           }});
+    table.insert({Settings::EnumMetadata<Settings::HintedTextureLayout>::Index(),
+                  {
+                      PAIR(HintedTextureLayout, Auto, "Auto"),
+                      PAIR(HintedTextureLayout, Native, "Native"),
+                  }});
     table.insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {
                               PAIR(GpuAccuracy, Low, "Fast"),

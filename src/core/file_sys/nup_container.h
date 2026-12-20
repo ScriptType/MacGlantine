@@ -64,7 +64,7 @@ struct NupDecompressCache {
  *   Table of Contents (packages, dir/file nodes, children array, string pool)
  *   Blob region (per-file extents, raw or zstd codec, 16-byte aligned)
  *
- * Per-package meta TLVs carry NPDM bytes, title names (default + localized),
+ * Per-package meta TLVs carry NPDM and NACP bytes, title names (default + localized),
  * icons and a display version. All integers little-endian.
  */
 class NupContainer {
@@ -96,6 +96,7 @@ public:
         std::vector<std::pair<std::string, std::vector<u8>>> localized_icons;
         std::string display_version;
         std::string package_name; ///< Packer-chosen name (record 0x0008), may be a short name
+        std::vector<u8> nacp; ///< The authored control.nacp (record 0x0002), empty unless whole
     };
 
     /// Quick magic check without a full parse.
@@ -130,6 +131,7 @@ public:
         std::optional<bool> switch2;
         std::optional<u32> embedded_romfs;
         bool legacy_base; // A program-0 record may be labelled 04 despite its legacy NPDM.
+        std::optional<std::size_t> executable{}; // The package whose ExeFS runs (base or update).
     };
     std::optional<ProgramSelection> SelectProgram();
     bool IsLegacyBase(std::size_t index, u64 guest_id);

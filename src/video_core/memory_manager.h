@@ -477,6 +477,7 @@ private:
     /// Small-page entries, 2 bits a page: 64 MiB for a 40-bit Switch 2 GMMU. calloc'd, so the
     /// pages nothing maps stay untouched zero pages (a zeroing resize committed all of it).
     std::unique_ptr<u64[], FreeDeleter> entries;
+    Common::ScratchBuffer<u8> ingress_copy; ///< CopyBlock's captured source (Coh::Ingress active)
     std::vector<u64> big_entries;
 
     GPUVAddr PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr, size_t size, PTEKind kind, EntryType entry_type);

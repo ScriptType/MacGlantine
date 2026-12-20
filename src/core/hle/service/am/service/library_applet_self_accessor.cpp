@@ -12,6 +12,7 @@
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/am/frontend/applets.h"
+#include "core/hle/service/am/service/application_functions.h"
 #include "core/hle/service/am/service/library_applet_self_accessor.h"
 #include "core/hle/service/am/service/storage.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -241,37 +242,17 @@ Result ILibraryAppletSelfAccessor::UnpopInData(SharedPointer<IStorage> storage) 
 
 Result ILibraryAppletSelfAccessor::GetMainAppletApplicationDesiredLanguage(
     Out<u64> out_desired_language) {
-    // FIXME: this is copied from IApplicationFunctions::GetDesiredLanguage
-    // FIXME: all of this stuff belongs to ns
-    auto identity = GetCallerIdentity(*m_applet);
-
-    // TODO(bunnei): This should be configurable
     LOG_DEBUG(Service_AM, "called");
 
-    // Get supported languages from NACP, if possible
-    // Default to 0 (all languages supported)
-    u32 supported_languages = 0;
-
-    const auto res = FileSys::PatchManager::GetMetadataFromBaseOrUpdate(system, identity.application_id);
-
-    if (res.first != nullptr) {
-        supported_languages = res.first->GetSupportedLanguages();
-    }
-
-    // Call IApplicationManagerInterface implementation.
-    auto& service_manager = system.ServiceManager();
-    auto ns_am2 = service_manager.GetService<NS::IServiceGetterInterface>("ns:am2");
-
-    std::shared_ptr<NS::IApplicationManagerInterface> app_man;
-    R_TRY(ns_am2->GetApplicationManagerInterface(&app_man));
-
-    // Get desired application language
-    NS::ApplicationLanguage desired_language{};
-    R_TRY(app_man->GetApplicationDesiredLanguage(&desired_language, supported_languages));
-
-    // Convert to settings language code.
+    // The same resolution as IApplicationFunctions::GetDesiredLanguage, for the calling application.
+    const auto identity = GetCallerIdentity(*m_applet);
+    const auto caller = m_applet->caller_applet.lock();
+    const auto process_program_id = caller && caller->process
+                                        ? std::optional<u64>{caller->process->GetProgramId()}
+                                        : std::nullopt;
     u64 language_code{};
-    R_TRY(app_man->ConvertApplicationLanguageToLanguageCode(&language_code, desired_language));
+    R_TRY(GetApplicationDesiredLanguageCode(system, identity.application_id, process_program_id,
+                                            &language_code));
 
     LOG_DEBUG(Service_AM, "got desired_language={:016X}", language_code);
 

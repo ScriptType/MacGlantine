@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,6 +13,7 @@
 #include "core/loader/loader.h"
 
 namespace FileSys {
+class ContentProvider;
 class NACP;
 class NupContainer;
 } // namespace FileSys
@@ -49,6 +51,7 @@ public:
     ResultStatus ReadIcon(std::vector<u8>& buffer) override;
     ResultStatus ReadTitle(std::string& title) override;
     ResultStatus ReadControlData(FileSys::NACP& control) override;
+    ResultStatus ReadDisplayVersion(std::string& version) override;
     ResultStatus ReadNSOModules(Modules& modules) override;
 
     const std::optional<FileSys::NupContainer::ProgramSelection>& GetProgram() const {
@@ -57,6 +60,17 @@ public:
     bool HasEditionAlias() const;
     bool IsEditionProgram() const;
     void ReadSiblingRomFS(std::unordered_map<u64, FileSys::VirtualFile>& files);
+    /// The packed add-on content of this application (or, for a Switch 2 Edition, of its
+    /// original application): the newest package per add-on ID with a usable RomFS. An add-on
+    /// installed in a newer version is left to the content provider; none when DLC is disabled.
+    void ReadAddOnContent(const FileSys::ContentProvider& installed,
+                          std::map<u64, FileSys::VirtualFile>& files);
+    /// Whether "DLC" is enabled on every ID this program's add-ons are keyed by.
+    bool DlcEnabled() const;
+    /// The add-on content read when the program was loaded, by full add-on title ID.
+    const std::map<u64, FileSys::VirtualFile>& GetAddOnContent() const {
+        return add_on_content;
+    }
 
     /// The parsed container, for the game library (package names and versions as stored).
     const FileSys::NupContainer& GetContainer() const {
@@ -72,6 +86,12 @@ private:
     u64 base_title_id{};
     std::string display_version;
     std::optional<FileSys::NupContainer::ProgramSelection> selected;
+    std::map<u64, FileSys::VirtualFile> add_on_content;
+    std::unique_ptr<FileSys::NACP> title_nacp; ///< The package's names, beside an authored control
 };
+
+/// Whether a program may use add-on content, installed or packed: "DLC" is not disabled on the
+/// program, its application, its original (Switch 1) application or the NUP it was started from.
+bool AddOnContentEnabled(const AppLoader& loader, u64 program_id);
 
 } // namespace Loader

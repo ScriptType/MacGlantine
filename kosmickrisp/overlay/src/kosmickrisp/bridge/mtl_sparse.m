@@ -155,13 +155,14 @@ mtl_command_queue_update_texture_mappings(
 
 bool
 mtl_device_probe_sparse_textures(mtl_device *device, bool *strict,
-                                 bool *aliased, char *reason,
-                                 size_t reason_size, char *alias_reason,
-                                 size_t alias_reason_size)
+                                 bool *aliased, bool *tier2_unmaps,
+                                 char *reason, size_t reason_size,
+                                 char *alias_reason, size_t alias_reason_size)
 {
    bool ok = false;
    *strict = false;
    *aliased = false;
+   *tier2_unmaps = false;
    alias_reason[0] = '\0';
    @autoreleasepool {
       id<MTLDevice> dev = (id<MTLDevice>)device;
@@ -783,6 +784,60 @@ mtl_device_probe_sparse_textures(mtl_device *device, bool *strict,
       }
       alias_in_flight = false;
       *aliased = alias_ok;
+
+      /* The last ShaderRead-only array has just read 0xC3 from block
+       * (1,1) of slice 0 on heap tile 3. Unmap it without an intervening
+       * scratch mapping. A read must now give zero, and a write must not
+       * change any byte of the former backing. Tier 2 alone promises
+       * neither. Failure here leaves the existing workarounds in place. */
+      @try {
+         if (alias_ok && ctex[1].sparseTextureTier == MTLTextureSparseTier2) {
+            const uint32_t blk = cblock[1];
+            memcpy(rp, hp + 3 * tile_B, tile_B);
+            memset(rp + tile_B, 0xEE, 32);
+            MTL4UpdateSparseTextureMappingOperation unmap = {
+               .mode = MTLSparseTextureMappingModeUnmap,
+               .textureRegion = MTLRegionMake3D(0, 0, 0, 1, 1, 1),
+            };
+            [q updateTextureMappings:ctex[1] heap:nil operations:&unmap count:1];
+            [alloc reset];
+            [cb beginCommandBufferWithAllocator:alloc];
+            e = [cb computeCommandEncoder];
+            [e barrierAfterQueueStages:MTLStageResourceState
+                          beforeStages:MTLStageAll
+                     visibilityOptions:MTL4VisibilityOptionResourceAlias];
+            [e copyFromTexture:ctex[1] sourceSlice:0 sourceLevel:0
+                          sourceOrigin:MTLOriginMake(blk, blk, 0)
+                            sourceSize:MTLSizeMake(blk, blk, 1)
+                              toBuffer:rb
+                     destinationOffset:tile_B
+                destinationBytesPerRow:16
+              destinationBytesPerImage:16];
+            [e barrierAfterEncoderStages:MTLStageBlit
+                     beforeEncoderStages:MTLStageBlit
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+            [e copyFromBuffer:rb sourceOffset:tile_B + 16
+                 sourceBytesPerRow:16
+               sourceBytesPerImage:16
+                        sourceSize:MTLSizeMake(blk, blk, 1)
+                         toTexture:ctex[1]
+                  destinationSlice:0
+                  destinationLevel:0
+                 destinationOrigin:MTLOriginMake(blk, blk, 0)];
+            [e endEncoding];
+            [cb endCommandBuffer];
+            [q commit:&cb count:1];
+            [q signalEvent:ev value:15];
+            if (![ev waitUntilSignaledValue:15 timeoutMS:1000])
+               return ok; /* As above, retain objects the GPU may still use. */
+            const uint8_t zero[16] = {0};
+            *tier2_unmaps = memcmp(rp + tile_B, zero, sizeof(zero)) == 0 &&
+                            memcmp(rp, hp + 3 * tile_B, tile_B) == 0;
+         }
+      } @catch (NSException *ex) {
+         /* Preserve the completed checks and keep in-flight objects alive. */
+         return ok;
+      }
 
    out:
       if (in_flight) {

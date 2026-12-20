@@ -27,6 +27,8 @@
 #include "core/hle/service/filesystem/save_data_controller.h"
 #include "core/hle/service/glue/glue_manager.h"
 #include "core/hle/service/ns/application_manager_interface.h"
+#include "core/hle/service/ns/ns_results.h"
+#include "core/hle/service/ns/read_only_application_control_data_interface.h"
 #include "core/hle/service/ns/service_getter_interface.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/loader/loader.h"
@@ -177,33 +179,36 @@ Result IApplicationFunctions::EnsureSaveData(Out<u64> out_size, Common::UUID use
     R_SUCCEED();
 }
 
+Result GetApplicationDesiredLanguageCode(Core::System& system, u64 program_id,
+                                         std::optional<u64> process_program_id,
+                                         u64* out_language_code) {
+    // Installed control data first; else the program's own control as registered with ARP, which
+    // is keyed by the process's program ID (a package can run as its patch ID); else 0 (all).
+    const auto res = GetApplicationMetadata(system, program_id);
+    const auto registered = res.first == nullptr && process_program_id
+                                ? system.GetARPManager().GetSupportedLanguages(*process_program_id)
+                                : std::nullopt;
+    const u32 supported_languages =
+        res.first != nullptr ? res.first->GetSupportedLanguages() : registered.value_or(0);
+
+    // Only the program's own control may name a language outside the locale priority list.
+    NS::ApplicationLanguage desired_language{};
+    R_TRY(NS::ResolveApplicationDesiredLanguage(&desired_language, supported_languages,
+                                                registered.has_value()));
+
+    const auto language_code = NS::ConvertToLanguageCode(desired_language);
+    R_UNLESS(language_code.has_value(), NS::ResultApplicationLanguageNotFound);
+    *out_language_code = static_cast<u64>(*language_code);
+    R_SUCCEED();
+}
+
 Result IApplicationFunctions::GetDesiredLanguage(Out<u64> out_language_code) {
-    // FIXME: all of this stuff belongs to ns
-    // TODO(bunnei): This should be configurable
     LOG_DEBUG(Service_AM, "called");
 
-    // Get supported languages from NACP, if possible
-    // Default to 0 (all languages supported)
-    u32 supported_languages = 0;
-
-    const auto res = GetApplicationMetadata(system, m_applet->program_id);
-    if (res.first != nullptr) {
-        supported_languages = res.first->GetSupportedLanguages();
-    }
-
-    // Call IApplicationManagerInterface implementation.
-    auto& service_manager = system.ServiceManager();
-    auto ns_am2 = service_manager.GetService<NS::IServiceGetterInterface>("ns:am2");
-
-    std::shared_ptr<NS::IApplicationManagerInterface> app_man;
-    R_TRY(ns_am2->GetApplicationManagerInterface(&app_man));
-
-    // Get desired application language
-    NS::ApplicationLanguage desired_language{};
-    R_TRY(app_man->GetApplicationDesiredLanguage(&desired_language, supported_languages));
-
-    // Convert to settings language code.
-    R_TRY(app_man->ConvertApplicationLanguageToLanguageCode(out_language_code, desired_language));
+    const auto process_program_id =
+        m_applet->process ? std::optional<u64>{m_applet->process->GetProgramId()} : std::nullopt;
+    R_TRY(GetApplicationDesiredLanguageCode(system, m_applet->program_id, process_program_id,
+                                            out_language_code.Get()));
 
     LOG_DEBUG(Service_AM, "got desired_language={:016X}", *out_language_code);
     R_SUCCEED();

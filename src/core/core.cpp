@@ -91,6 +91,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/draw_prep.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_env.h"
 #include "video_core/renderer_base.h"
@@ -394,6 +395,7 @@ struct System::Impl {
 
     SystemResultStatus SetupForApplicationProcess(System& system, Frontend::EmuWindow& emu_window) {
         host1x_core.emplace(system);
+        VideoCommon::Coh::Ingress::Bind(host1x_core->MemoryManager());
         VideoCore::CreateGPU(gpu_core, emu_window, system);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
@@ -607,6 +609,14 @@ struct System::Impl {
                 return OpenPrecacheGameFiles(process_id);
             });
 
+        // Armed per game, before any producer, independent of container or Edition. Start
+        // resets the evidence: a new process's guest pages are cleared by its kernel, so no
+        // emulator-written bytes of an earlier game survive into its memory.
+        const bool ingress = switch2_program &&
+            Settings::values.hinted_texture_layout.GetValue() == Settings::HintedTextureLayout::Auto &&
+            Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan;
+        VideoCommon::Coh::Ingress::Start(ingress);
+
         // Set up the rest of the system.
         SystemResultStatus init_result{SetupForApplicationProcess(system, emu_window)};
         if (init_result != SystemResultStatus::Success) {
@@ -787,6 +797,7 @@ struct System::Impl {
         save_program_id = 0;
         audio_core.reset();
         gpu_core.reset();
+        VideoCommon::Coh::Ingress::Stop();
         host1x_core.reset();
         perf_stats.reset();
         debugger.reset();

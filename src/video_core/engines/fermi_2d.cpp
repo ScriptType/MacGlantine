@@ -160,7 +160,7 @@ void Fermi2D::Blit() {
     memory_manager.FlushCaching();
     if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config)) {
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SwBlitFallback);
-        sw_blitter->Blit(src, regs.dst, config); // false: refused (sw_blit_refused, logged there)
+        sw_blitter->Blit(src, regs.dst, config, rasterizer); // false: refused (sw_blit_refused, logged there)
     }
 }
 

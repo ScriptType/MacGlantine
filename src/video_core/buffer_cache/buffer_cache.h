@@ -14,6 +14,7 @@
 #include "common/nx2_mem_census.h"
 #include "common/nx2_mem_profile.h"
 #include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_direct.h"
 #include <algorithm>
 #include <chrono>
@@ -1586,6 +1587,11 @@ Tegra::DMA::CopyResult BufferCache<P>::DMACopy(GPUVAddr src_address, GPUVAddr de
     };
     if (!cpu_src_address || !cpu_dest_address) {
         return fallback();
+    }
+    // Every route below (direct window copy, buffer copy, mirror) copies raw bytes: the
+    // destination inherits the source's order evidence, from boot (Coh::Ingress, mxw-prov).
+    if (Coh::Ingress::active) [[unlikely]] {
+        Coh::Ingress::CopyDevice(*cpu_dest_address, *cpu_src_address, amount);
     }
     if (dest_device != nullptr) {
         *dest_device = *cpu_dest_address;

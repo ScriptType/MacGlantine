@@ -1244,8 +1244,8 @@ get_metal_limits(struct kk_physical_device *pdev)
    } else {
       pdev->info.sparse_image = mtl_device_probe_sparse_textures(
          pdev->mtl_dev_handle, &pdev->info.sparse_strict,
-         &pdev->info.sparse_aliased, why, sizeof(why), alias_why,
-         sizeof(alias_why));
+         &pdev->info.sparse_aliased, &pdev->info.tier2_unmaps,
+         why, sizeof(why), alias_why, sizeof(alias_why));
    }
    if (pdev->info.sparse_image && !pdev->info.sparse_aliased)
       mesa_logi("kk: sparseResidencyAliased off: the alias probe failed: %s",

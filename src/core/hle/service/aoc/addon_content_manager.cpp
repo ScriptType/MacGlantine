@@ -25,6 +25,7 @@
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/am/am_results.h"
 #include "core/loader/loader.h"
+#include "core/loader/nup.h"
 
 namespace Service::AOC {
 
@@ -32,8 +33,17 @@ static bool CheckAOCTitleIDMatchesBase(u64 title_id, u64 base) {
     return FileSys::GetBaseTitleID(title_id) == base;
 }
 
-static u64 GetCallerBaseTitleID(Core::System& system, const ClientProcessId& process_id) {
-    return FileSys::GetBaseTitleID(system.ResolveCallerProgramId(*process_id));
+// The application whose add-ons a program sees: its own, else (a Switch 2 Edition) its original
+// application's, when only those exist.
+static u64 GetAddOnApplicationID(u64 program_id, const std::vector<u64>& add_on_content) {
+    const u64 own = FileSys::GetBaseTitleID(program_id);
+    const u64 original = FileSys::GetSwitch1ApplicationID(own);
+    const auto has_add_ons = [&add_on_content](u64 base) {
+        return std::ranges::any_of(add_on_content, [base](u64 tid) {
+            return CheckAOCTitleIDMatchesBase(tid, base);
+        });
+    };
+    return original != own && !has_add_ons(own) && has_add_ons(original) ? original : own;
 }
 
 static std::vector<u64> AccumulateAOCTitleIDs(Core::System& system) {
@@ -47,10 +57,19 @@ static std::vector<u64> AccumulateAOCTitleIDs(Core::System& system) {
         std::remove_if(
             add_on_content.begin(), add_on_content.end(),
             [&rcu](u64 tid) {
-                return rcu.GetEntry(tid, FileSys::ContentRecordType::Data)->GetStatus() !=
-                       Loader::ResultStatus::Success;
+                const auto nca = rcu.GetEntry(tid, FileSys::ContentRecordType::Data);
+                return nca == nullptr || nca->GetStatus() != Loader::ResultStatus::Success;
             }),
         add_on_content.end());
+    // Add-ons packed with a NUP program; one installed as well is listed once.
+    if (const auto& loader = system.GetAppLoader(); loader.GetFileType() == Loader::FileType::NUP) {
+        for (const auto& [tid, romfs] :
+             static_cast<const Loader::AppLoader_NUP&>(loader).GetAddOnContent()) {
+            if (std::ranges::find(add_on_content, tid) == add_on_content.end()) {
+                add_on_content.push_back(tid);
+            }
+        }
+    }
     return add_on_content;
 }
 
@@ -96,17 +115,16 @@ IAddOnContentManager::~IAddOnContentManager() {
 Result IAddOnContentManager::CountAddOnContent(Out<u32> out_count, ClientProcessId process_id) {
     LOG_DEBUG(Service_AOC, "called. process_id={}", process_id.pid);
 
-    const auto current = GetCallerBaseTitleID(system, process_id);
-
-    const auto& disabled = Settings::values.disabled_addons[current];
-    if (std::find(disabled.begin(), disabled.end(), "DLC") != disabled.end()) {
+    const auto program_id = system.ResolveCallerProgramId(*process_id);
+    if (!Loader::AddOnContentEnabled(system.GetAppLoader(), program_id)) {
         *out_count = 0;
         R_SUCCEED();
     }
 
-    *out_count = static_cast<u32>(
-        std::count_if(add_on_content.begin(), add_on_content.end(),
-                      [current](u64 tid) { return CheckAOCTitleIDMatchesBase(tid, current); }));
+    const auto application = GetAddOnApplicationID(program_id, add_on_content);
+    *out_count = static_cast<u32>(std::count_if(
+        add_on_content.begin(), add_on_content.end(),
+        [application](u64 tid) { return CheckAOCTitleIDMatchesBase(tid, application); }));
 
     R_SUCCEED();
 }
@@ -117,13 +135,13 @@ Result IAddOnContentManager::ListAddOnContent(Out<u32> out_count,
     LOG_DEBUG(Service_AOC, "called with offset={}, count={}, process_id={}", offset, count,
               process_id.pid);
 
-    const auto current = GetCallerBaseTitleID(system, process_id);
+    const auto program_id = system.ResolveCallerProgramId(*process_id);
 
     std::vector<u32> out;
-    const auto& disabled = Settings::values.disabled_addons[current];
-    if (std::find(disabled.begin(), disabled.end(), "DLC") == disabled.end()) {
+    if (Loader::AddOnContentEnabled(system.GetAppLoader(), program_id)) {
+        const auto application = GetAddOnApplicationID(program_id, add_on_content);
         for (u64 content_id : add_on_content) {
-            if (FileSys::GetBaseTitleID(content_id) != current) {
+            if (FileSys::GetBaseTitleID(content_id) != application) {
                 continue;
             }
 
@@ -150,8 +168,11 @@ Result IAddOnContentManager::GetAddOnContentBaseId(Out<u64> out_title_id,
                                    system.GetContentProvider()};
 
     const auto res = pm.GetControlMetadata();
-    if (res.first == nullptr) {
-        *out_title_id = FileSys::GetAOCBaseTitleID(title_id);
+    if (res.first == nullptr || res.first->GetDLCBaseTitleId() == 0) {
+        // Disabled add-ons do not steer the choice towards the original application.
+        const bool enabled = Loader::AddOnContentEnabled(system.GetAppLoader(), title_id);
+        *out_title_id = FileSys::GetAOCBaseTitleID(
+            GetAddOnApplicationID(title_id, enabled ? add_on_content : std::vector<u64>{}));
         R_SUCCEED();
     }
 

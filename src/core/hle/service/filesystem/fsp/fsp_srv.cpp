@@ -18,6 +18,7 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fs_directory.h"
@@ -43,6 +44,7 @@
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/loader/loader.h"
+#include "core/loader/nup.h"
 #include "core/reporter.h"
 
 namespace Service::FileSystem {
@@ -512,6 +514,29 @@ Result FSP_SRV::OpenDataStorageByDataId(OutInterface<IStorage> out_interface,
                                         FileSys::StorageId storage_id, u32 unknown, u64 title_id) {
     LOG_DEBUG(Service_FS, "called with storage_id={:02X}, unknown={:08X}, title_id={:016X}",
               storage_id, unknown, title_id);
+
+    // The program's own add-on content (its application's or its original application's) is
+    // unavailable while its DLC is disabled, packed or installed.
+    const u64 application = FileSys::GetBaseTitleID(title_id);
+    const bool add_on =
+        (title_id & ~FileSys::AOC_TITLE_ID_MASK) == FileSys::GetAOCBaseTitleID(application) &&
+        (application == FileSys::GetBaseTitleID(program_id) ||
+         application == FileSys::GetBaseTitleID(FileSys::GetSwitch1ApplicationID(program_id)));
+    if (add_on && !Loader::AddOnContentEnabled(system.GetAppLoader(), program_id)) {
+        LOG_INFO(Service_FS, "Add-on content {:016X} is disabled", title_id);
+        R_RETURN(ResultUnknown);
+    }
+
+    // Add-on content packed with a NUP program, by its exact data ID.
+    if (const auto& loader = system.GetAppLoader(); loader.GetFileType() == Loader::FileType::NUP) {
+        const auto& add_ons = static_cast<const Loader::AppLoader_NUP&>(loader).GetAddOnContent();
+        if (const auto it = add_ons.find(title_id); it != add_ons.end()) {
+            const FileSys::PatchManager pm{title_id, fsc, content_provider};
+            *out_interface = std::make_shared<IStorage>(
+                system, pm.PatchLayeredFSOnly(it->second, FileSys::ContentRecordType::Data));
+            R_SUCCEED();
+        }
+    }
 
     auto data = romfs_controller->OpenRomFS(title_id, storage_id, FileSys::ContentRecordType::Data);
 

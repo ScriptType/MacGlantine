@@ -50,11 +50,12 @@ struct mtl_update_sparse_texture_mapping_operation {
  * for textures and buffers.
  * *aliased says whether one heap tile mapped at two tiles of a texture (two
  * slices) reads the same through both, a write through one included; when
- * not, `alias_reason` names the first step of that check that failed. */
+ * not, `alias_reason` names the first step of that check that failed.
+ * *tier2_unmaps says the tier 2 texture passed without the flush mapping. */
 bool mtl_device_probe_sparse_textures(mtl_device *device, bool *strict,
-                                      bool *aliased, char *reason,
-                                      size_t reason_size, char *alias_reason,
-                                      size_t alias_reason_size);
+                                      bool *aliased, bool *tier2_unmaps,
+                                      char *reason, size_t reason_size,
+                                      char *alias_reason, size_t alias_reason_size);
 
 struct mtl_size mtl_sparse_texture_tile_size(mtl_device *device,
                                              enum mtl_texture_type type,

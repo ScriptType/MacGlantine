@@ -49,6 +49,9 @@ struct ImageInfo {
     u32 num_samples = 1;
     u32 tile_width_spacing = 0;
     bool native_tiling = false;
+    /// Guest bytes are in Maxwell GOB order (a hinted texture's decision, Coh::Ingress);
+    /// native_tiling stays the platform identity.
+    bool maxwell_order = false;
     bool rescaleable = false;
     bool downscaleable = false;
     bool forced_flushed = false;

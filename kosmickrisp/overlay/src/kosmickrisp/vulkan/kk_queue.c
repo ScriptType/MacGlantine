@@ -325,7 +325,7 @@ kk_sparse_buffer_bind_memory(struct kk_queue *queue,
  * Metal takes one heap per update. */
 struct kk_sparse_image_ops {
    struct kk_queue *queue;
-   mtl_texture *texture;
+   const struct kk_image_plane *plane;
    mtl_heap *heap;
    struct util_dynarray ops;
 };
@@ -336,8 +336,12 @@ kk_sparse_image_ops_flush(struct kk_sparse_image_ops *b)
    uint32_t count = util_dynarray_num_elements(
       &b->ops, struct mtl_update_sparse_texture_mapping_operation);
    if (count > 0) {
+      /* Interposing a tier 1 scratch mapping between immediate tier 2
+       * unmaps can break the next mapping on AGX. Keep any earlier request. */
+      if (!b->heap && b->plane->sparse_layout.unmap_needs_flush)
+         b->queue->sparse_unmapped_texture = true;
       mtl_command_queue_update_texture_mappings(
-         b->queue->mtl_handle, b->texture, b->heap,
+         b->queue->mtl_handle, b->plane->mtl_handle, b->heap,
          util_dynarray_begin(&b->ops), count);
       util_dynarray_clear(&b->ops);
    }
@@ -360,8 +364,6 @@ kk_sparse_image_ops_add(struct kk_sparse_image_ops *b, VkDeviceMemory memory,
    if (heap != b->heap)
       kk_sparse_image_ops_flush(b);
    b->heap = heap;
-   if (!heap)
-      b->queue->sparse_unmapped_texture = true;
 
    struct mtl_update_sparse_texture_mapping_operation op = {
       .mode = heap ? MTL_SPARSE_TEXTURE_MAPPING_MODE_MAP
@@ -384,7 +386,7 @@ kk_sparse_image_ops_begin(struct kk_sparse_image_ops *b,
    assert(plane->sparse);
    *b = (struct kk_sparse_image_ops){
       .queue = queue,
-      .texture = plane->mtl_handle,
+      .plane = plane,
       .ops = UTIL_DYNARRAY_INIT,
    };
    return plane;

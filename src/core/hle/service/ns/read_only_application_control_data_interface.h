@@ -13,6 +13,12 @@
 
 namespace Service::NS {
 
+/// The application language for the system language and a control's supported-language mask
+/// (0: unrestricted). With allow_unlisted_language, a mask the locale priority list does not
+/// cover yields its first supported language instead of ResultApplicationLanguageNotFound.
+Result ResolveApplicationDesiredLanguage(Out<ApplicationLanguage> out_desired_language,
+                                         u32 supported_languages, bool allow_unlisted_language);
+
 class IReadOnlyApplicationControlDataInterface final
     : public ServiceFramework<IReadOnlyApplicationControlDataInterface> {
 public:

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/memory.h"
+#include "common/scope_exit.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/fiber_tls.h"
@@ -33,6 +34,7 @@
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_coh_dir.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/invalidation_accumulator.h"
@@ -1567,6 +1569,20 @@ void MemoryManager::InvalidateRegion(GPUVAddr gpu_addr, size_t size,
 
 void MemoryManager::CopyBlock(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std::size_t size,
                               VideoCommon::CacheType which) {
+    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
+        // A raw copy (Coh::Ingress): capture the source (a flushed private copy: a span is live
+        // memory), then the fenced inheritance walk, then the destination write of the captured
+        // bytes, in the scoped copy's order; again after the write for pages it gave memory.
+        ingress_copy.resize_destructive(size);
+        ReadBlock(gpu_src_addr, ingress_copy.data(), size);
+        const bool late = VideoCommon::Coh::Ingress::CopyGpu(*this, gpu_dest_addr, gpu_src_addr, size);
+        FlushRegion(gpu_dest_addr, size, which);
+        WriteBlock(gpu_dest_addr, ingress_copy.data(), size);
+        if (late) [[unlikely]] {
+            (void)VideoCommon::Coh::Ingress::CopyGpu(*this, gpu_dest_addr, gpu_src_addr, size);
+        }
+        return;
+    }
     Tegra::Memory::GpuGuestMemoryScoped<u8, GuestMemoryFlags::SafeReadWrite> data(
         *this, gpu_src_addr, size);
     data.SetAddressAndSize(gpu_dest_addr, size);

@@ -5671,8 +5671,9 @@ void PrepChannel::UploadBlockLinear(const Tegra::Engines::Upload::Registers& reg
     next_origin = static_cast<u8>(Origin::Dma);
     Emit(Kind::Other,
          [this, regs](std::span<const u8> stored) {
-             Tegra::Engines::Upload::State::WriteBlockLinear(memory_manager, regs, stored,
-                                                             sent->upload_scratch);
+             Tegra::Engines::Upload::State::WriteBlockLinear(
+                 memory_manager, regs, stored, sent->upload_scratch,
+                 Tegra::Engines::Upload::State::MaxwellOrderAt(real, regs));
          },
          data, &footprint);
 }

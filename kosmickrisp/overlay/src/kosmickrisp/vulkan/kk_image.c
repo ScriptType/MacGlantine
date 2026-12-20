@@ -686,6 +686,8 @@ kk_image_plane_init_sparse(struct kk_device *dev, struct kk_image *image,
    }
    s->tile_px = info.tile_px;
    s->first_tail_level = MIN2(info.first_mip_in_tail, layout->levels);
+   s->unmap_needs_flush =
+      info.tier != 2 || !kk_device_physical(dev)->info.tier2_unmaps;
 
    uint64_t tiles = 0;
    for (uint32_t l = 0; l < s->first_tail_level; l++) {

@@ -66,6 +66,7 @@
 #include "core/frontend/framebuffer_layout.h"
 #include "core/perf_stats.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_pipeline_log.h"
 #include "video_core/nx2_lc_census.h"
 #include "video_core/framebuffer_config.h"
@@ -4333,6 +4334,23 @@ private:
             Tegra::Texture::SwizzleSubrect(tiled_bytes, bytes, 4, layout.width, layout.height, 1,
                                            0, 0, width, height, layout.gob_height_log2, 0,
                                            static_cast<u32>(layout.pitch), true);
+            if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
+                // Native order: mark the backing (through the device mapping the GPU samples,
+                // as the invalidation below), fenced, before the bytes (Coh::Ingress C4).
+                if (const auto device =
+                        Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
+                    VideoCommon::Coh::Ingress::MarkDevice(*device, tiled_bytes.size());
+                } else {
+                    // No device mapping yet: mark the backing pages through the process view.
+                    for (u64 at = address & ~u64{0xfff}; at < address + tiled_bytes.size();
+                         at += 0x1000) {
+                        if (const u8* host = memory.GetPointer(at)) {
+                            VideoCommon::Coh::Ingress::MarkHost(host, 1);
+                        }
+                    }
+                    VideoCommon::Coh::Ingress::Fence();
+                }
+            }
             memory.WriteBlock(address, tiled_bytes.data(), tiled_bytes.size());
             invalidate();
             return {width, height};

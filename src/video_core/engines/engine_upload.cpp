@@ -9,10 +9,13 @@
 #include "common/algorithm.h"
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/scope_exit.h"
 #include "video_core/draw_prep.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_coh_ingress.h"
+#include "video_core/engines/maxwell_dma.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/textures/decoders.h"
 #ifdef NX2_COH_DIAG
@@ -137,7 +140,8 @@ void State::ProcessData(std::span<const u8> read_buffer) {
         // Draw prep: the back writes it at its place in the order.
         prep->UploadBlockLinear(regs, read_buffer);
     } else {
-        WriteBlockLinear(memory_manager, regs, read_buffer, tmp_buffer);
+        WriteBlockLinear(memory_manager, regs, read_buffer, tmp_buffer,
+                         MaxwellOrderAt(*rasterizer, regs));
     }
 }
 
@@ -150,6 +154,12 @@ u32 BlockLinearBppShift(const Registers& regs) {
 }
 } // Anonymous namespace
 
+bool State::MaxwellOrderAt(VideoCore::RasterizerInterface& rasterizer, const Registers& regs) {
+    return VideoCommon::Coh::Ingress::active &&
+           VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
+           rasterizer.AccessAccelerateDMA().MaxwellOrderAt(regs.dest.Address(), BlockLinearSize(regs));
+}
+
 std::size_t State::BlockLinearSize(const Registers& regs) {
     const u32 bpp_shift = BlockLinearBppShift(regs);
     return Tegra::Texture::CalculateSize(true, 1U << bpp_shift, regs.dest.width >> bpp_shift,
@@ -159,7 +169,7 @@ std::size_t State::BlockLinearSize(const Registers& regs) {
 
 void State::WriteBlockLinear(MemoryManager& memory_manager, const Registers& regs,
                              std::span<const u8> read_buffer,
-                             Common::ScratchBuffer<u8>& tmp_buffer) {
+                             Common::ScratchBuffer<u8>& tmp_buffer, bool maxwell) {
     const GPUVAddr address{regs.dest.Address()};
     u32 width = regs.dest.width;
     u32 x_elements = regs.line_length_in;
@@ -170,6 +180,15 @@ void State::WriteBlockLinear(MemoryManager& memory_manager, const Registers& reg
     x_offset >>= bpp_shift;
     const u32 bytes_per_pixel = 1U << bpp_shift;
     const std::size_t dst_size = BlockLinearSize(regs);
+    // Coh::Ingress: Maxwell when every live image over the destination is (the caller asked
+    // the texture cache); a native write marks its destination before the bytes.
+    bool late = false;
+    SCOPE_EXIT { // after `tmp` wrote: pages the write gave memory (Nx2BackSparseWrite)
+        if (late) [[unlikely]] (void)VideoCommon::Coh::Ingress::MarkGpu(memory_manager, address, dst_size);
+    };
+    if (VideoCommon::Coh::Ingress::active && !maxwell) [[unlikely]] {
+        late = VideoCommon::Coh::Ingress::MarkGpu(memory_manager, address, dst_size);
+    }
 
     Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
         tmp(memory_manager, address, dst_size, &tmp_buffer);
@@ -177,7 +196,7 @@ void State::WriteBlockLinear(MemoryManager& memory_manager, const Registers& reg
     Tegra::Texture::SwizzleSubrect(tmp, read_buffer, bytes_per_pixel, width, regs.dest.height,
                                    regs.dest.depth, x_offset, regs.dest.y, x_elements,
                                    regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(),
-                                   regs.line_length_in, memory_manager.UsesNativeTiling());
+                                   regs.line_length_in, memory_manager.UsesNativeTiling() && !maxwell);
 }
 
 } // namespace Tegra::Engines::Upload

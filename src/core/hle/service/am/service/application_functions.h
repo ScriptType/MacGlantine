@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "common/uuid.h"
 #include "core/hle/service/am/am_types.h"
 #include "core/hle/service/cmif_types.h"
@@ -20,6 +22,14 @@ class KReadableEvent;
 }
 
 namespace Service::AM {
+
+/// The desired language code of an application: the supported languages of its installed control
+/// data; without it (a NUP or a dump), of its own control as ARP registered it for its process's
+/// program ID (process_program_id); else all languages. Shared by IApplicationFunctions (21) and
+/// ILibraryAppletSelfAccessor (60).
+Result GetApplicationDesiredLanguageCode(Core::System& system, u64 program_id,
+                                         std::optional<u64> process_program_id,
+                                         u64* out_language_code);
 
 struct Applet;
 class IStorage;

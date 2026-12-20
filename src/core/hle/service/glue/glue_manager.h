@@ -7,6 +7,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <vector>
 #include "common/common_types.h"
 #include "core/file_sys/romfs_factory.h"
@@ -41,6 +42,9 @@ public:
     // the provided title ID if it was previously registered, otherwise ResultProcessIdNotRegistered
     // if it was never registered or ResultInvalidProcessId if the title ID is 0.
     Result GetControlProperty(std::vector<u8>* out_control_property, u64 title_id) const;
+
+    // The supported-language mask of the registered control (NACP), if it is a whole one.
+    std::optional<u32> GetSupportedLanguages(u64 title_id) const;
 
     // Adds a new entry to the internal database with the provided parameters, returning
     // ResultProcessIdNotRegistered if attempting to re-register a title ID without an intermediate

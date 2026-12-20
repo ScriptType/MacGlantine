@@ -21,6 +21,7 @@
 #include "core/core.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/rasterizer_interface.h"
@@ -775,6 +776,11 @@ DirectMemory::Window* DirectMemory::CreateWindow(u64 begin, u64 size, Fallback& 
     Window* const window = ImportHost(backing + begin, begin, size, why);
     if (window == nullptr) {
         return nullptr;
+    }
+    // Shaders may write these DRAM pages raw: order evidence, once per window (Coh::Ingress).
+    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
+        VideoCommon::Coh::Ingress::MarkHost(backing + begin, size, true);
+        VideoCommon::Coh::Ingress::Fence();
     }
     window->begin = begin;
     live_bytes += size;

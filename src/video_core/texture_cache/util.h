@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include <span>
 #include <vector>
@@ -87,6 +88,12 @@ using CopySpans = boost::container::small_vector<std::pair<u64, u64>, 4>;
 
 [[nodiscard]] bool IsValidEntry(const Tegra::MemoryManager& gpu_memory, const TICEntry& config);
 
+/// Edge scores {native, Maxwell} of a bounded level-0 window of `guest` (the image's guest
+/// bytes from its start) decoded in both GOB orders; nullopt when the format or shape has no
+/// verdict (Coh::Ingress content check).
+[[nodiscard]] std::optional<std::array<double, 2>> HintedOrderEdges(const ImageInfo& info,
+                                                                    std::span<const u8> guest);
+
 /// With `first_level` (block-linear images), only the levels from it on: `input` starts at that
 /// level of the first layer, and the copies count levels from it (a host image that keeps only
 /// those levels, ImageBase::host_level_offset).
@@ -119,6 +126,7 @@ struct ImageRowPlan {
     struct Layout {
         std::vector<Run> runs;
         u32 bpp_log2{};
+        bool native{}; ///< GOB order the runs are unswizzled in (Coh::Ingress, info.maxwell_order)
         size_t bytes{};
         ~Layout();
     };
