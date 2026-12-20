@@ -53,6 +53,17 @@ namespace Common::SchedClass {
 
 enum class Role : u8 { Gpu, GpuBack, VkWorker, Vcpu, HostTiming, Present };
 
+// Host-local path counts. Sites that also report work share one TLS address.
+// Only the owner writes or samples these, never the present or writer thread.
+enum class CohSite : u32 {
+    Transfer, Dirty, Changed, Accepted, Live, Gap, Planned, Scan, Nonempty, Bind, Commit, Gate,
+};
+struct SiteCounts {
+    u64 calls, work, extent;
+};
+template <CohSite site>
+inline constinit thread_local SiteCounts t_coh_site{};
+
 /// A registered thread's state that Tick reads; only its own thread touches it.
 struct Slot {
     u64 seen_frame{~0ULL};

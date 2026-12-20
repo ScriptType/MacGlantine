@@ -47,6 +47,8 @@
 #include "video_core/gpu_split.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
+#include "video_core/shader_environment.h"
+#include "video_core/nx2_coh.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_gpu_census.h"
 #include "video_core/nx2_inline_stats.h"
@@ -353,11 +355,18 @@ struct Signature {
         u8 stage;
         u8 cbuf_index;
         u32 cbuf_offset;
+        // Table offsets use 22 bits. Tag a direct bank-17 slot here so the common guest
+        // path still reads the offset pair together and only tests against ~0U.
+        static constexpr u32 RootDirect = ~1U;
         u32 indirect_offset;
         u32 written_size;
         auto operator<=>(const Slot&) const = default;
     };
     bool wildcard{};
+    /// BRX targets can differ across captures. A first shared translation or watched
+    /// writer must reach Publish even if the storage slots themselves did not change.
+    bool shared_native_compute{};
+    bool watched{};
     /// Graphics: the stages whose storage bindings the pipeline sets (its Spec).
     u8 configured{};
     /// Graphics: the stages whose storage bindings the draw replaces (set, or emptied where the
@@ -554,9 +563,75 @@ bool BackPublished(u64 key, const Tegra::MemoryManager& memory, bool fresh) {
            DepsInPlace(it->second.deps, memory, it->second.mapping_gen, now);
 }
 
+// Back thread only. Workgroup size and shared allocation select different pipelines but
+// not different prep keys. Keep the old native program identity across those translations,
+// including replacements that have no unbound pointers left to watch.
+struct ComputeFamily {
+    PrepProgramDep program;
+    boost::container::small_vector<u64, 2> keys;
+    bool watched{};
+    bool aliased{};
+};
+std::unordered_map<u64, ComputeFamily> back_compute_families;
+
+bool ObserveComputeFamily(const KeplerCompute& compute, const Tegra::MemoryManager& memory,
+                          const PrepProgramDeps& deps, u64 key, bool watched) {
+    // PrepComputeDeps supplies one live token and the code address on a successful lookup.
+    if (deps.size() != 1 || !deps.front().token ||
+        deps.front().token->removed.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const u64 id = Mix(Mix(Mix(0x636eULL, memory.GetID()), compute.regs.code_loc.Address()),
+                       compute.launch_description.program_start);
+    auto& family = back_compute_families[id];
+    if (family.program != deps.front()) {
+        family = ComputeFamily{deps.front(), {}};
+    }
+    if (family.aliased) {
+        return true;
+    }
+    family.watched |= watched;
+    if (std::ranges::find(family.keys, key) == family.keys.end()) {
+        family.keys.push_back(key);
+    }
+    if (!family.watched || family.keys.size() == 1) {
+        return false;
+    }
+    // Invalidate every skip, including the incoming key's, before publishing it normally.
+    // Promote only still-live rows, never copy a retired record over a replacement or miss.
+    family.aliased = true;
+    const u64 generation = shader_generation.load(std::memory_order_acquire);
+    const u64 now = memory.MappingGeneration();
+    {
+        std::scoped_lock lock{signature_mutex};
+        for (const u64 member : family.keys) {
+            back_kept.erase(member);
+            const auto back = back_published.find(member);
+            if (back == back_published.end()) {
+                continue;
+            }
+            auto& row = back->second;
+            if (!row.present || row.generation != generation || row.deps != deps ||
+                !DepsInPlace(row.deps, memory, row.mapping_gen, now)) {
+                continue;
+            }
+            row.signature.wildcard = true;
+            if (const auto it = signature_table.find(member);
+                it != signature_table.end() && it->second.present &&
+                it->second.generation == generation && it->second.deps == deps &&
+                it->second.mapping_gen == row.mapping_gen) {
+                it->second.signature.wildcard = true;
+            }
+        }
+    }
+    signature_version.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
 /// Whether it kept the record as it was (changed nothing).
 bool Publish(u64 key, const Tegra::MemoryManager& memory, Signature&& signature,
-             const PrepProgramDeps& deps, u64 mapping_gen) {
+             const PrepProgramDeps& deps, u64 mapping_gen,
+             const KeplerCompute* shared_compute = nullptr) {
     if (!back_kept.empty()) {
         back_kept.erase(key);
     }
@@ -571,6 +646,8 @@ bool Publish(u64 key, const Tegra::MemoryManager& memory, Signature&& signature,
                        DepsInPlace(mine.deps, memory, mine.mapping_gen, now);
     if (merge) {
         signature.wildcard |= mine.signature.wildcard;
+        signature.shared_native_compute |= mine.signature.shared_native_compute;
+        signature.watched |= mine.signature.watched;
         signature.configured &= mine.signature.configured;
         signature.replaced &= mine.signature.replaced;
         signature.slots.insert(signature.slots.end(), mine.signature.slots.begin(),
@@ -612,6 +689,12 @@ bool Publish(u64 key, const Tegra::MemoryManager& memory, Signature&& signature,
             }
             // A miss was noted over it: published again below.
         }
+    }
+    // A new key or first watch cannot take the unchanged-record return above. Keep the
+    // family lookup off repeated dispatches, including when publish skips are disabled.
+    if (shared_compute) {
+        signature.wildcard |= ObserveComputeFamily(*shared_compute, memory, deps, key,
+                                                   signature.watched);
     }
     if (!same_deps) {
         PrepProgramDeps merged = deps;
@@ -680,9 +763,14 @@ u8 ProgramStages(const Maxwell3D& maxwell3d, bool native) {
 }
 
 u64 ComputeKey(const KeplerCompute& kepler_compute, bool native, size_t as_id) {
-    return Mix(Mix(Mix(native ? 0x636eULL : 0x636cULL, as_id),
-                   kepler_compute.regs.code_loc.Address()),
-               kepler_compute.launch_description.program_start);
+    const auto& qmd = kepler_compute.launch_description;
+    const u32 total = qmd.local_pos_alloc + qmd.local_crs_alloc;
+    // Encode the decoded layout and mode in disjoint fields. Both lookup and publication
+    // use these launch fields, never raw QMD words. Fold the address space into the seed.
+    const u64 layout = native ? (u64{1} << 63) | (u64{qmd.local_crs_alloc.Value()} << 32) | total
+                              : total;
+    const u64 seed = (as_id + 1) * 0xBF58476D1CE4E5B9ULL;
+    return Mix(Mix(seed ^ layout, kepler_compute.regs.code_loc.Address()), qmd.program_start);
 }
 
 /// Writes the front can't place: global memory stores the storage pass left untracked, and
@@ -697,8 +785,11 @@ bool WritesOutsideStorage(const Shader::Info& info) {
 void AddSlots(Signature& signature, const Shader::Info& info, u8 stage) {
     for (const auto& desc : info.storage_buffers_descriptors) {
         if (desc.is_written) {
+            const bool root_direct = desc.cbuf_index == Maxwell3D::RootTables::Bank &&
+                                     desc.indirect_offset == ~0U;
             signature.slots.push_back({stage, static_cast<u8>(desc.cbuf_index), desc.cbuf_offset,
-                                       desc.indirect_offset, desc.written_size});
+                                       root_direct ? Signature::Slot::RootDirect : desc.indirect_offset,
+                                       desc.written_size});
         }
     }
 }
@@ -3742,7 +3833,9 @@ bool PrepChannel::WorkerMustFlush(DAddr addr, u64 size) {
     } else {
         UrgentCall(
             [&] {
-                result = real.MustFlushRegion(addr, size, VideoCommon::CacheType::BufferCache);
+                // (EDEN_NX2_COH_R1: a recorded constant owed there too; a bitwise or)
+                result = real.MustFlushRegion(addr, size, VideoCommon::CacheType::BufferCache) |
+                         real.R1Owes(addr, size);
             },
             false, SiteUrgentMustFlush);
         Nx2Perf::Add(result ? Counter::PrepMfBackDirty : Counter::PrepMfBackClean);
@@ -4343,7 +4436,10 @@ std::optional<AddrRange> PrepChannel::PredictStorage(GPUVAddr cbuf_address, u32 
         }
         ssbo_addr = holder + indirect_offset;
     }
-    const GPUVAddr pointer = ReadFront64(ssbo_addr);
+    return PredictPointer(ReadFront64(ssbo_addr), written_size);
+}
+
+std::optional<AddrRange> PrepChannel::PredictPointer(GPUVAddr pointer, u32 written_size) {
     if (pointer == 0) {
         return std::nullopt;
     }
@@ -4444,10 +4540,36 @@ void PrepChannel::PredictGraphics(Footprint& footprint) {
             sent->stale[stage].clear();
         }
     }
+    // Forget the previous bindings first. An unresolved writer in the replacement must
+    // survive this draw and the empty unknown-key sweep, until a later replacement.
+    // stale_lost is only consulted under stale_unknown and reset when unknown keys start.
+    sent->stale_unknown &= static_cast<u8>(~signature->replaced);
     for (const auto& slot : signature->slots) {
         const auto& cbuf = f3.state.shader_stages[slot.stage].const_buffers[slot.cbuf_index];
-        const auto range =
-            PredictStorage(cbuf.address, slot.cbuf_offset, slot.indirect_offset, slot.written_size);
+        std::optional<AddrRange> range;
+        if (slot.indirect_offset == ~0U) [[likely]] {
+            range = PredictPointer(ReadFront64(cbuf.address + slot.cbuf_offset), slot.written_size);
+        } else if (slot.cbuf_index == Maxwell3D::RootTables::Bank && !cbuf.enabled) [[unlikely]] {
+            const auto root = ReadRootTable<u64>(f3.root_tables, slot.cbuf_offset);
+            const bool indirect = slot.indirect_offset != Signature::Slot::RootDirect;
+            if (!Tegra::Nx2RootTables::on || !root ||
+                (*root && indirect && (*root + slot.indirect_offset < *root ||
+                 !memory_manager.IsFullyMappedRange(*root + slot.indirect_offset, sizeof(u64))))) {
+                const u8 bit = static_cast<u8>(1U << slot.stage);
+                sent->stale_unknown |= bit;
+                sent->stale_lost |= bit;
+                continue;
+            }
+            // Only the indirect entry is guest memory: use the same overlay as an ordinary slot.
+            const GPUVAddr pointer = *root && indirect
+                                         ? ReadFront64(*root + slot.indirect_offset)
+                                         : *root;
+            range = PredictPointer(pointer, slot.written_size);
+        } else {
+            const u32 offset = slot.indirect_offset == Signature::Slot::RootDirect
+                                   ? ~0U : slot.indirect_offset;
+            range = PredictStorage(cbuf.address, slot.cbuf_offset, offset, slot.written_size);
+        }
         if (!range) {
             continue;
         }
@@ -4472,7 +4594,6 @@ void PrepChannel::PredictGraphics(Footprint& footprint) {
     // The stages the draw does not replace keep the written bindings of earlier draws, and the
     // buffer cache still updates them as written (they are no shader's, the census hooks count
     // them): their ranges are this draw's too.
-    sent->stale_unknown &= static_cast<u8>(~signature->replaced);
     if (sent->stale_unknown != 0) {
         Nx2Perf::Add(Counter::PrepStaleWildcards);
         footprint.Wildcard();
@@ -4609,22 +4730,31 @@ void PrepPublishGraphics(const Maxwell3D& maxwell3d, std::span<const Shader::Inf
     }
 }
 
+void PrepForgetCompute(const Shader::Info& info) {
+    // One layout-independent pipeline can have kept signatures under several dispatch keys.
+    // Remove every alias before the allocator can give its address to another pipeline.
+    std::erase_if(back_kept, [&](const auto& entry) { return entry.second.infos == &info; });
+}
+
 void PrepPublishCompute(const KeplerCompute& kepler_compute, const Tegra::MemoryManager& memory,
                         const Shader::Info& info, const PrepProgramDeps& deps, u64 mapping_gen) {
     if (!g_prep_publish.load(std::memory_order_relaxed)) {
         return;
     }
+    const u64 key = ComputeKey(kepler_compute, kepler_compute.IsNativeMode(), memory.GetID());
+    const auto* shared_compute = info.shared_native_compute ? &kepler_compute : nullptr;
     const auto build = [&] {
         Signature built;
+        built.shared_native_compute = info.shared_native_compute;
+        built.watched = info.may_gain_storage_writes;
         built.wildcard = WritesOutsideStorage(info);
         built.configured = 1;
         built.replaced = 1;
         AddSlots(built, info, 0);
         return built;
     };
-    const u64 key = ComputeKey(kepler_compute, kepler_compute.IsNativeMode(), memory.GetID());
     if (!Nx2Perf::CsPublishSkipOn()) {
-        Publish(key, memory, build(), deps, mapping_gen);
+        Publish(key, memory, build(), deps, mapping_gen, shared_compute);
         return;
     }
     // EDEN_NX2_CS_PUBLISH_SKIP: the graphics skips (back trim bits 2 and 4) for
@@ -4655,7 +4785,8 @@ void PrepPublishCompute(const KeplerCompute& kepler_compute, const Tegra::Memory
         const bool same_signature = built == kept.signature;
         // Publish drops the kept entry. A mapping change or a removal since the inputs were read
         // may make it publish again rightly: its outcome is compared only when neither came.
-        const bool kept_record = Publish(key, memory, std::move(built), deps, mapping_gen);
+        const bool kept_record =
+            Publish(key, memory, std::move(built), deps, mapping_gen, shared_compute);
         const bool settled = memory.MappingGeneration() == mapping_now &&
                              removal_seq.load(std::memory_order_acquire) == removals;
         if (!same_signature || (!kept_record && settled)) {
@@ -4672,9 +4803,8 @@ void PrepPublishCompute(const KeplerCompute& kepler_compute, const Tegra::Memory
             back_kept.insert_or_assign(key, std::move(kept));
         }
     };
-    // `info` is a compute pipeline's, which only its constructor sets; the pipeline cache never
-    // frees one while the session lasts (PrepSessionReset clears back_kept): the same pointer
-    // holds the same info, so it builds the kept signature.
+    // This exact key, program and immutable info already passed build(). A family promotion
+    // drops all such skips, and PrepForgetCompute drops the info's skips before address reuse.
     if (const auto it = back_kept.find(key); it != back_kept.end() && it->second.stable &&
                                              it->second.infos == &info && same_state(it->second)) {
         skip(it->second);
@@ -4691,7 +4821,7 @@ void PrepPublishCompute(const KeplerCompute& kepler_compute, const Tegra::Memory
         return;
     }
     Signature published = signature;
-    if (Publish(key, memory, std::move(published), deps, mapping_gen)) {
+    if (Publish(key, memory, std::move(published), deps, mapping_gen, shared_compute)) {
         back_kept.insert_or_assign(key, KeptPublish{
                                             .memory = &memory,
                                             .generation = generation,
@@ -4803,6 +4933,7 @@ void PrepSessionReset() {
     front_signatures.entries.clear();
     front_signatures.version = 0;
     back_published.clear();
+    back_compute_families.clear();
     back_missed.clear();
     back_kept.clear();
     shader_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -5159,6 +5290,9 @@ void FencedReduction(Tegra::MemoryManager* memory, GPUVAddr address, u32 payload
     {
         Common::Nx2Direct::DeviceWriteScope guard{memory->GpuToCpuAddress(address).value_or(0),
                                                   sizeof(u32)};
+        if (!guard) [[unlikely]] {
+            return;
+        }
         base = memory->Read<u32>(address);
         value = Reduce(op, base, payload);
         memory->Write<u32>(address, value);
@@ -6577,8 +6711,11 @@ u32 PrepChannel::GuestProfCacheOwner(DAddr addr, u64 size) {
 }
 
 void PrepChannel::InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
+    const bool block = Coh::QueueBlockPacket(addr, size, static_cast<u32>(which));
     Emit(Kind::Other,
-         [this, addr, size, which](std::span<const u8>) {
+         [this, addr, size, which, block](std::span<const u8>) {
+             Coh::ApplyingBlockPacket(block);
+             SCOPE_EXIT { Coh::AppliedBlockPacket(block); };
              real.InvalidateRegion(addr, size, which);
          },
          {}, nullptr);

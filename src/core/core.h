@@ -27,6 +27,7 @@ class EmuWindow;
 } // namespace Core::Frontend
 
 namespace FileSys {
+struct EditionIdentity;
 class ContentProvider;
 class ContentProviderUnion;
 enum class ContentProviderUnionSlot;
@@ -154,10 +155,12 @@ struct PerfStatsResults;
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
                                          const std::string& path);
 
+class System;
+
 /// Whether the program a game file boots is a Switch 2 one (its NPDM has the Switch 2 ACID
 /// layout): a NUP container, an XCI or NSP (also compressed), or a loose ExeFS's main.
 bool IsSwitch2Program(const FileSys::VirtualFile& file, u64 program_id = 0,
-                      std::size_t program_index = 0);
+                      std::size_t program_index = 0, System* system = nullptr);
 
 /// Enumeration representing the return values of the System Initialize and Load process.
 enum class SystemResultStatus : u32 {
@@ -351,6 +354,10 @@ public:
     [[nodiscard]] const Core::SpeedLimiter& SpeedLimiter() const;
 
     [[nodiscard]] u64 GetApplicationProcessProgramID() const;
+    [[nodiscard]] FileSys::EditionIdentity GetEditionIdentity() const;
+    [[nodiscard]] u64 GetSaveProgramId(u64 program_id) const;
+    [[nodiscard]] u64 GetHostProgramId() const;
+    [[nodiscard]] u64 GetShaderRecordId(u64 program_id) const;
 
     [[nodiscard]] u64 GetProgramIdForProcessId(u64 process_id) const;
 

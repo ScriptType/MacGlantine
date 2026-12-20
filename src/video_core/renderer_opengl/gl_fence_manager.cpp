@@ -55,8 +55,9 @@ bool FenceManagerOpenGL::IsFenceSignaled(Fence& fence) const {
     return fence->IsSignaled();
 }
 
-void FenceManagerOpenGL::WaitFence(Fence& fence) {
+bool FenceManagerOpenGL::WaitFence(Fence& fence) {
     fence->Wait();
+    return true;
 }
 
 } // namespace OpenGL

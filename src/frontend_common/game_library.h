@@ -72,6 +72,8 @@ struct GameEntry {
     std::string publisher;
     std::string display_version; ///< As stored in the game; empty when the game has none
     Platform platform{};
+    u64 edition_program_id{}; ///< Verified guest alias, never a second library row.
+    bool boots_installed_update{}; ///< Packed programs only; extracted NSPs use their own ExeFS.
     std::string format; ///< "NSP", "XCI", "NUP", "Loose dump", ...
     u64 size{};         ///< Bytes on disk (ExeFS + RomFS for loose dumps)
     std::string icon_key; ///< Store::IconPath(icon_key) holds the original icon bytes

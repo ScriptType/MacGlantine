@@ -23,6 +23,7 @@
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/ips_layer.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/vfs/vfs_cached.h"
@@ -187,22 +188,21 @@ VirtualDir PatchManager::GetModificationLoadRoot(bool sdmc) const {
 }
 
 std::vector<std::string> PatchManager::GetDisabledAddons() const {
-    auto disabled = Settings::values.disabled_addons[title_id];
+    const auto& addons = Settings::values.disabled_addons;
+    std::vector<std::string> disabled;
+    if (const auto it = addons.find(title_id); it != addons.end()) {
+        disabled = it->second;
+    }
     if (parent_title_id) {
-        const auto& shared = Settings::values.disabled_addons[*parent_title_id];
-        disabled.insert(disabled.end(), shared.begin(), shared.end());
+        if (const auto it = addons.find(*parent_title_id); it != addons.end()) {
+            disabled.insert(disabled.end(), it->second.begin(), it->second.end());
+        }
     }
     return disabled;
 }
 
-VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
-    LOG_INFO(Loader, "Patching ExeFS for title_id={:016X}", title_id);
-
-    if (exefs == nullptr)
-        return exefs;
-
+VirtualDir PatchManager::GetEnabledUpdateExeFS() const {
     const auto disabled = GetDisabledAddons();
-
     bool update_disabled = true;
     std::optional<u32> enabled_version;
     bool checked_external = false;
@@ -322,12 +322,37 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
         update = content_provider.GetEntry(update_tid, ContentRecordType::Program);
     }
 
-    if (!update_disabled && update != nullptr && update->GetExeFS() != nullptr) {
+    return !update_disabled && update ? update->GetExeFS() : nullptr;
+}
+
+std::optional<bool> PatchManager::GetUpdatePlatform(u64* edition_id) const {
+    const auto exefs = GetEnabledUpdateExeFS();
+    const auto npdm = exefs ? exefs->GetFile("main.npdm") : nullptr;
+    ProgramMetadata metadata;
+    if (!npdm || metadata.Load(npdm) != Loader::ResultStatus::Success) {
+        return std::nullopt;
+    }
+    if (edition_id && metadata.IsSwitch2() && IsEditionPair(title_id, metadata.GetTitleID())) {
+        *edition_id = metadata.GetTitleID();
+    }
+    return metadata.IsSwitch2();
+}
+
+VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
+    LOG_INFO(Loader, "Patching ExeFS for title_id={:016X}", title_id);
+
+    if (exefs == nullptr)
+        return exefs;
+
+    const auto disabled = GetDisabledAddons();
+
+    const auto update_tid = GetUpdateTitleID(title_id);
+    if (const auto update = GetEnabledUpdateExeFS()) {
         const auto version =
             FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0));
         if (apply_update) {
             LOG_INFO(Loader, "    ExeFS: Update ({}) applied successfully", version);
-            exefs = update->GetExeFS();
+            exefs = update;
         } else {
             LOG_WARNING(Loader,
                         "    ExeFS: Ignoring installed update ({}) for {:016X}: the container "
@@ -340,7 +365,10 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
     const auto load_dir = GetModificationLoadRoot();
     const auto sdmc_load_dir = GetModificationLoadRoot(true);
 
-    std::vector<VirtualDir> patch_dirs = {sdmc_load_dir};
+    std::vector<VirtualDir> patch_dirs;
+    if (sdmc_load_dir) {
+        patch_dirs.push_back(sdmc_load_dir);
+    }
     if (load_dir != nullptr) {
         const auto load_patch_dirs = load_dir->GetSubdirectories();
         patch_dirs.insert(patch_dirs.end(), load_patch_dirs.begin(), load_patch_dirs.end());

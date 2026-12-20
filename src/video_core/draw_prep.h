@@ -118,6 +118,8 @@ void PrepPublishGraphics(const Tegra::Engines::Maxwell3D& maxwell3d,
                          std::span<const Shader::Info> infos, bool wildcard,
                          u8 configured_stages, u8 replaced_stages, const PrepProgramDeps& deps,
                          u64 mapping_gen, bool stable_infos = false);
+/// Back thread, before reclaiming a retired compute pipeline's Info address.
+void PrepForgetCompute(const Shader::Info& info);
 void PrepPublishCompute(const Tegra::Engines::KeplerCompute& kepler_compute,
                         const Tegra::MemoryManager& memory, const Shader::Info& info,
                         const PrepProgramDeps& deps, u64 mapping_gen);
@@ -450,6 +452,8 @@ private:
     void Verify(Kind kind, u64 seq);
     void PredictGraphics(Footprint& footprint);
     void PredictCompute(Footprint& footprint);
+    std::optional<std::pair<GPUVAddr, GPUVAddr>> PredictPointer(GPUVAddr pointer,
+                                                                u32 written_size);
     std::optional<std::pair<GPUVAddr, GPUVAddr>> PredictStorage(GPUVAddr cbuf_address,
                                                                 u32 cbuf_offset,
                                                                 u32 indirect_offset,

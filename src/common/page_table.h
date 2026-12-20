@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <utility>
 
 #include "common/common_types.h"
@@ -98,6 +99,28 @@ struct PageTable {
 
         inline void MarkRasterizerCached() noexcept {
             data_raw.fetch_or(0b111);
+        }
+
+        /// The raw entry, one atomic load: type and pointer derived from it belong together.
+        [[nodiscard]] u64 RawBits() const noexcept {
+            return data_raw.load(std::memory_order_relaxed);
+        }
+        [[nodiscard]] static PageType TypeOf(u64 raw) noexcept {
+            return static_cast<PageType>(std::bit_cast<Data>(raw).type);
+        }
+        /// The pointer of a raw entry, the marked bit ignored.
+        [[nodiscard]] static uintptr_t PointerOf(u64 raw) noexcept {
+            return ExtractPointer(std::bit_cast<Data>(raw), true);
+        }
+        [[nodiscard]] static u64 Pack(bool marked, PageType type, uintptr_t pointer) noexcept {
+            return std::bit_cast<u64>(Data{marked, type, pointer});
+        }
+        /// Replaces the entry only if it still holds `expected` (an attribute change made from a
+        /// read of it): a mapping change stored in between wins. On failure `expected` holds
+        /// what the entry holds now.
+        bool ReplaceIf(u64& expected, u64 desired) noexcept {
+            return data_raw.compare_exchange_strong(expected, desired, std::memory_order_seq_cst,
+                                                    std::memory_order_relaxed);
         }
 
         inline void MarkDebug(u64 ptr) noexcept {

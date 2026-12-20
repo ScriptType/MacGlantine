@@ -4,6 +4,10 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <optional>
+#include <span>
+#include <vector>
+
 #include <boost/container/static_vector.hpp>
 
 #include "common/settings.h"
@@ -134,11 +138,17 @@ public:
             deriv_x_accum.push_back(ctx.OpCompositeExtract(ctx.F32[1], derivatives, i * 2));
             deriv_y_accum.push_back(ctx.OpCompositeExtract(ctx.F32[1], derivatives, i * 2 + 1));
         }
-        const Id derivatives_X{ctx.OpCompositeConstruct(
-            ctx.F32[num_derivatives], std::span{deriv_x_accum.data(), deriv_x_accum.size()})};
-        const Id derivatives_Y{ctx.OpCompositeConstruct(
-            ctx.F32[num_derivatives], std::span{deriv_y_accum.data(), deriv_y_accum.size()})};
-        Add(spv::ImageOperandsMask::Grad, derivatives_X, derivatives_Y);
+        if (num_derivatives == 1) {
+            // A 1D image takes scalar derivatives; F32[1] is the scalar type, which can't be the
+            // result of a composite construct.
+            Add(spv::ImageOperandsMask::Grad, deriv_x_accum[0], deriv_y_accum[0]);
+        } else {
+            const Id derivatives_X{ctx.OpCompositeConstruct(
+                ctx.F32[num_derivatives], std::span{deriv_x_accum.data(), deriv_x_accum.size()})};
+            const Id derivatives_Y{ctx.OpCompositeConstruct(
+                ctx.F32[num_derivatives], std::span{deriv_y_accum.data(), deriv_y_accum.size()})};
+            Add(spv::ImageOperandsMask::Grad, derivatives_X, derivatives_Y);
+        }
         AddOffset(ctx, offset, ImageGradientOffsetAllowed);
         if (has_lod_clamp) {
             Add(spv::ImageOperandsMask::MinLod, lod_clamp);
@@ -291,7 +301,15 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
     }
 }
 
-std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureInstInfo info) {
+// A storage image or texel buffer loaded for an access, with its sampled type: a float, or a 32-bit
+// integer, unsigned or signed
+struct StorageImage {
+    Id image;
+    bool is_integer;
+    bool is_signed;
+};
+
+StorageImage Image(EmitContext& ctx, const IR::Value& index, IR::TextureInstInfo info) {
     if (info.type == TextureType::Buffer) {
         const ImageBufferDefinition def{ctx.image_buffers.at(info.descriptor_index)};
         if (def.count > 1) {
@@ -304,9 +322,9 @@ std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureI
                 DecorateNonUniform(ctx, ptr);
                 DecorateNonUniform(ctx, image);
             }
-            return {image, def.is_integer};
+            return {image, def.is_integer, def.is_signed};
         }
-        return {ctx.OpLoad(def.image_type, def.id), def.is_integer};
+        return {ctx.OpLoad(def.image_type, def.id), def.is_integer, def.is_signed};
     } else {
         const ImageDefinition def{ctx.images.at(info.descriptor_index)};
         if (def.count > 1) {
@@ -318,9 +336,9 @@ std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureI
                 DecorateNonUniform(ctx, ptr);
                 DecorateNonUniform(ctx, image);
             }
-            return {image, def.is_integer};
+            return {image, def.is_integer, def.is_signed};
         }
-        return {ctx.OpLoad(def.image_type, def.id), def.is_integer};
+        return {ctx.OpLoad(def.image_type, def.id), def.is_integer, def.is_signed};
     }
 }
 
@@ -359,6 +377,28 @@ Id Emit(MethodPtrType sparse_ptr, MethodPtrType non_sparse_ptr, EmitContext& ctx
     sparse->SetDefinition(ctx.OpImageSparseTexelsResident(ctx.U1, resident_code));
     Decorate(ctx, inst, sample);
     return ctx.OpCompositeExtract(result_type, sample, 1U);
+}
+
+// Sirit's OpImageSparseGather and OpImageSparseDrefGather reserve one word less than they write
+// when given an image operands mask (read in sirit v1.0.5, v1.0.7 and master): their last operand
+// is written past the stream's size, and the next reservation zeroes it, leaving an invalid
+// module. When the stream's capacity is its size, that write is a one-word heap overflow, and a
+// hardened standard library aborts on it. Passed as the first operand with no mask of its own,
+// the mask is counted, and the words written are the same as a correct reservation writes. The
+// bundled sirit builds can't be patched, so this is done here for every build.
+struct GatherOperands {
+    std::optional<spv::ImageOperandsMask> mask;
+    std::vector<Id> operands;
+};
+
+GatherOperands SparseGatherOperands(IR::Inst* inst, const ImageOperands& image_operands) {
+    const std::span<const Id> span{image_operands.Span()};
+    GatherOperands result{image_operands.MaskOptional(), {span.begin(), span.end()}};
+    if (result.mask && inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
+        result.operands.insert(result.operands.begin(), Id{static_cast<u32>(*result.mask)});
+        result.mask = std::nullopt;
+    }
+    return result;
 }
 
 bool IsDynamicPtp(IR::Inst* inst, const IR::Value& offset, const IR::Value& offset2) {
@@ -677,11 +717,12 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id 
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands image_operands(ctx, offset, offset2);
+    const GatherOperands operands{SparseGatherOperands(inst, image_operands)};
     const Id color{Emit(&EmitContext::OpImageSparseGather, &EmitContext::OpImageGather, ctx, inst,
                         result_type, Texture(ctx, info, index), coords,
-                        ctx.Const(info.gather_component), operands.MaskOptional(),
-                        operands.Span())};
+                        ctx.Const(info.gather_component), operands.mask,
+                        std::span<const Id>{operands.operands})};
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
@@ -703,10 +744,11 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
         })};
         return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
     }
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands image_operands(ctx, offset, offset2);
+    const GatherOperands operands{SparseGatherOperands(inst, image_operands)};
     const Id color{Emit(&EmitContext::OpImageSparseDrefGather, &EmitContext::OpImageDrefGather,
                         ctx, inst, result_type, Texture(ctx, info, index), coords, dref,
-                        operands.MaskOptional(), operands.Span())};
+                        operands.mask, std::span<const Id>{operands.operands})};
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
@@ -736,8 +778,14 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& i
     const Id image{TextureImage(ctx, info, index)};
     const Id zero{ctx.u32_zero_value};
     const bool skip_mips{skip_mips_val.U1()};
-    const auto mips{[&] { return skip_mips ? zero : ctx.OpImageQueryLevels(ctx.U32[1], image); }};
     const bool is_msaa{IsTextureMsaa(ctx, info)};
+    // OpImageQueryLevels requires MS 0, and a multisampled image has a single level.
+    const auto mips{[&] {
+        if (skip_mips) {
+            return zero;
+        }
+        return is_msaa ? ctx.Const(1U) : ctx.OpImageQueryLevels(ctx.U32[1], image);
+    }};
     const bool uses_lod{!is_msaa && info.type != TextureType::Buffer};
     const auto query{[&](Id type) {
         return uses_lod ? ctx.OpImageQuerySizeLod(type, image, lod)
@@ -791,11 +839,11 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
         LOG_WARNING(Shader_SPIRV, "Typeless image read not supported by host");
         return ctx.ConstantNull(ctx.U32[4]);
     }
-    const auto [image, is_integer] = Image(ctx, index, info);
-    const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
+    const auto [image, is_integer, is_signed] = Image(ctx, index, info);
+    const Id result_type{is_signed ? ctx.S32[4] : is_integer ? ctx.U32[4] : ctx.F32[4]};
     Id color{Emit(&EmitContext::OpImageSparseRead, &EmitContext::OpImageRead, ctx, inst,
                   result_type, image, coords, std::nullopt, std::span<const Id>{})};
-    if (!is_integer) {
+    if (!is_integer || is_signed) {
         color = ctx.OpBitcast(ctx.U32[4], color);
     }
     return color;
@@ -803,8 +851,10 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    const auto [image, is_integer] = Image(ctx, index, info);
-    if (!is_integer) {
+    const auto [image, is_integer, is_signed] = Image(ctx, index, info);
+    if (is_signed) {
+        color = ctx.OpBitcast(ctx.S32[4], color);
+    } else if (!is_integer) {
         color = ctx.OpBitcast(ctx.F32[4], color);
     }
     ctx.OpImageWrite(image, coords, color);

@@ -11,6 +11,7 @@
 #include "common/uuid.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
@@ -370,7 +371,7 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
     auto applet = std::make_shared<Applet>(m_system, std::move(m_pending_process),
                                            params.applet_id == AppletId::Application);
 
-    applet->program_id = params.program_id;
+    applet->program_id = m_system.GetEditionIdentity().GuestId(params.program_id);
     applet->applet_id = params.applet_id;
     applet->type = params.applet_type;
     applet->previous_program_index = params.previous_program_index;

@@ -6,6 +6,7 @@
 
 #include "common/bit_field.h"
 #include "common/common_types.h"
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 
 namespace Shader::Maxwell {
@@ -37,7 +38,20 @@ IR::U32 Offset(TranslatorVisitor& v, u64 insn) {
 }
 
 std::pair<IR::U32, IR::U32> WordOffset(TranslatorVisitor& v, u64 insn) {
-    const IR::U32 offset{Offset(v, insn)};
+    IR::U32 offset{Offset(v, insn)};
+    if (v.env.ShaderStage() == Stage::Compute && v.env.IsNativeProgram()) {
+        // Wrap the high allocation before the low one, preserving immediate store bounds checks.
+        const auto high = v.env.LocalMemoryHighSize();
+        if (!high) {
+            throw LogicError("Missing native local memory layout");
+        }
+        if (*high != 0) {
+            constexpr u32 mask = 0xffffffU;
+            offset = offset.IsImmediate()
+                         ? v.ir.Imm32((offset.U32() + *high) & mask)
+                         : v.ir.BitwiseAnd(v.ir.IAdd(offset, v.ir.Imm32(*high)), v.ir.Imm32(mask));
+        }
+    }
     if (offset.IsImmediate()) {
         return {v.ir.Imm32(offset.U32() / 4), offset};
     } else {

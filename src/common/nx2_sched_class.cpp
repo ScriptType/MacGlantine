@@ -203,6 +203,7 @@ struct alignas(64) SlotImpl : Slot {
 #endif
     std::atomic<u32> seq{};
     Sample sample;
+    u64 last_sites{}; // owner only, census snapshots
     // Owner-only counts, published with the next sample.
     u32 demotions = 0;
     u32 micro_blocks = 0;
@@ -590,6 +591,24 @@ void TickSlow(Slot& base, u64 packed) {
     }
     if (!c.census) {
         return;
+    }
+    // Keep population snapshots off the hot hooks and out of the shared
+    // sample. Differences between two in-window frames exclude boot counts.
+    if (frame - slot.last_sites >= 32 && (slot.role == Role::Vcpu ||
+        slot.role == Role::GpuBack || slot.role == Role::Gpu)) {
+        slot.last_sites = frame;
+        u64 id{};
+        pthread_threadid_np(nullptr, &id);
+        using enum CohSite;
+        LOG_INFO(Common, "coh_site tid={} frame={} transfer={} dirty={} changed={} accepted={} "
+                 "live={} gap={} planned={} scans={} words={} nonempty={} bytes={} bind={} "
+                 "guessed={} granules={} commit={} gate={} passed={}", id, frame,
+                 t_coh_site<Transfer>.calls, t_coh_site<Dirty>.calls, t_coh_site<Changed>.calls,
+                 t_coh_site<Accepted>.calls, t_coh_site<Live>.calls, t_coh_site<Gap>.calls,
+                 t_coh_site<Planned>.calls, t_coh_site<Scan>.calls, t_coh_site<Scan>.work,
+                 t_coh_site<Nonempty>.calls, t_coh_site<Nonempty>.work, t_coh_site<Bind>.calls,
+                 t_coh_site<Bind>.work, t_coh_site<Bind>.extent, t_coh_site<Commit>.calls,
+                 t_coh_site<Gate>.calls, t_coh_site<Gate>.work);
     }
     std::array<u64, MaxLevels * 4> counts{};
     // A failed read publishes nothing: the next sample covers the frames since the last one.

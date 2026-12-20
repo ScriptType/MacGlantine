@@ -34,7 +34,7 @@ public:
     ~WindowAdaptPass();
 
     /// Draws the layers into framebuffer, each converted to the encoding output.
-    void Draw(const Device& device, RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
+    bool Draw(const Device& device, RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
               std::list<Layer>& layers, std::span<const Tegra::FramebufferConfig> configs,
               const Layout::FramebufferLayout& layout, VkFramebuffer framebuffer,
               VkExtent2D extent, const HdrPresent& output);

@@ -73,7 +73,7 @@ public:
                                  StagingBufferPool& staging_buffer_pool);
     ~TextureCacheRuntime();
 
-    void Finish();
+    [[nodiscard]] bool Finish();
 
     void FlushDeferredClear() {}
 

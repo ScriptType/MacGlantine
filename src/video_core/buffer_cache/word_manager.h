@@ -40,6 +40,11 @@ enum class Type {
     CachedCPU,
     Untracked,
     Preflushable,
+    /// EDEN_NX2_COH_R1: the page owes a repair (a recorded constant) before a GPU consumer uses
+    /// the buffer copy. OR-ed into the CPU dirty queries (IsRegionModified(CPU), the sync-fast
+    /// and coverage primitives' any-modified) so every consumer that would skip a sync syncs;
+    /// never an upload range (ForEachModifiedRange(CPU) does not read it).
+    Coh,
     Max
 };
 
@@ -281,11 +286,43 @@ struct WordManager {
         //static_assert(type != Type::Untracked);
         const std::span<const u64> state_words = Span(type);
         const std::span<const u64> untracked_words = Span(Type::Untracked);
+        const std::span<const u64> coh_words = Span(Type::Coh);
+        // (CPU: a page owing a repair counts as one to sync; GPU: as one whose newest bytes are
+        // not in guest memory, which consumers reading guest memory then leave to the buffer
+        // path. A mask, not a branch: PGO)
+        const u64 coh_on =
+            u64{0} - (static_cast<u64>(type == Type::CPU) | static_cast<u64>(type == Type::GPU));
         bool result = false;
         IterateWords(offset, size, [&](size_t index, u64 mask) {
             if (type == Type::GPU)
                 mask &= ~untracked_words[index];
-            return (state_words[index] & mask) != 0 ? (result = true) : false;
+            return ((state_words[index] | (coh_words[index] & coh_on)) & mask) != 0 ? (result = true)
+                                                                                    : false;
+        });
+        return result;
+    }
+
+    /// EDEN_NX2_COH_R1: sets (or clears) the coherence word over the pages of a region; returns
+    /// how many pages changed.
+    u64 ChangeCoh(u64 offset, u64 size, bool set) noexcept {
+        const std::span<u64> coh_words = Span(Type::Coh);
+        u64 changed = 0;
+        IterateWords(offset, size, [&](size_t index, u64 mask) {
+            const u64 before = coh_words[index];
+            coh_words[index] = set ? before | mask : before & ~mask;
+            changed += static_cast<u64>(std::popcount(before ^ coh_words[index]));
+            return false;
+        });
+        return changed;
+    }
+
+    /// EDEN_NX2_COH_R1: whether a page of the region owes a repair.
+    [[nodiscard]] bool AnyCoh(u64 offset, u64 size) const noexcept {
+        const std::span<const u64> coh_words = Span(Type::Coh);
+        bool result = false;
+        IterateWords(offset, size, [&](size_t index, u64 mask) {
+            result = (coh_words[index] & mask) != 0;
+            return result;
         });
         return result;
     }
@@ -306,9 +343,10 @@ struct WordManager {
     [[nodiscard]] bool AnyCpuModifiedOrUntracked(u64 offset, u64 size) const noexcept {
         const std::span<const u64> cpu_words = Span(Type::CPU);
         const std::span<const u64> untracked_words = Span(Type::Untracked);
+        const std::span<const u64> coh_words = Span(Type::Coh);
         bool result = false;
         IterateWords(offset, size, [&](size_t index, u64 mask) {
-            result = ((cpu_words[index] | untracked_words[index]) & mask) != 0;
+            result = ((cpu_words[index] | untracked_words[index] | coh_words[index]) & mask) != 0;
             return result;
         });
         return result;
@@ -357,9 +395,12 @@ struct WordManager {
     bool AccumulateCpuCoverage(u64 offset, u64 size, CpuPageCoverage& result) const noexcept {
         const std::span<const u64> cpu_words = Span(Type::CPU);
         const std::span<const u64> untracked_words = Span(Type::Untracked);
+        const std::span<const u64> coh_words = Span(Type::Coh);
         IterateWords(offset, size, [&](size_t index, u64 mask) {
             const u64 word = cpu_words[index] & mask;
-            result.any_modified |= word != 0;
+            // A page owing a repair is one to sync, never one guest memory is authoritative for
+            // (all_modified: CPU only, so a read-only shadow of guest memory is refused there)
+            result.any_modified |= ((cpu_words[index] | coh_words[index]) & mask) != 0;
             result.all_modified &= word == mask;
             result.any_untracked |= (untracked_words[index] & mask) != 0;
             return result.any_modified && !result.all_modified;

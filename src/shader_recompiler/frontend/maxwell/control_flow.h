@@ -132,6 +132,11 @@ public:
         return exits_to_dispatcher;
     }
 
+    /// An immediate out-of-range store can disappear during translation. Classify it here.
+    [[nodiscard]] bool HasLocalMemoryAccesses() const noexcept {
+        return has_local_memory_accesses;
+    }
+
 private:
     void AnalyzeLabel(FunctionId function_id, Label& label);
 
@@ -162,6 +167,7 @@ private:
     boost::container::small_vector<Function, 1> functions;
     Location program_start;
     bool exits_to_dispatcher{};
+    bool has_local_memory_accesses{};
     Block* dispatch_block{};
 };
 

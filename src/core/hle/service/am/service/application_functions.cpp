@@ -36,6 +36,8 @@ namespace Service::AM {
 namespace {
 
 FileSys::PatchManager::Metadata GetApplicationMetadata(Core::System& system, u64 program_id) {
+    // AM and ARP identify the executable. Installed control data belongs to its host title.
+    program_id = system.GetEditionIdentity().HostId(program_id);
     auto metadata = FileSys::PatchManager::GetMetadataFromBaseOrUpdate(system, program_id);
     if (metadata.first != nullptr) {
         return metadata;
@@ -225,7 +227,8 @@ bool IApplicationFunctions::LooseDumpDisplayVersion(std::string& version) {
     auto& loader = system.GetAppLoader();
     u64 program_id{};
     if (loader.ReadProgramId(program_id) != Loader::ResultStatus::Success ||
-        FileSys::GetBaseTitleID(program_id) != FileSys::GetBaseTitleID(m_applet->program_id) ||
+        FileSys::GetBaseTitleID(program_id) !=
+            FileSys::GetBaseTitleID(system.GetEditionIdentity().HostId(m_applet->program_id)) ||
         loader.ReadDisplayVersion(version) != Loader::ResultStatus::Success || version.empty()) {
         return false;
     }

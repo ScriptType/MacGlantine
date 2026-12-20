@@ -19,6 +19,7 @@
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
+#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/submission_package.h"
 #include "core/hle/kernel/k_process.h"
@@ -171,17 +172,7 @@ bool IsBootableGameContainer(FileSys::VirtualFile file, FileType type, u64 progr
         if (nup.GetStatus() != ResultStatus::Success) {
             return false;
         }
-        // A base package boots normally; a standalone update (no base) carries
-        // a complete patched tree and boots on its own (SPEC section 4.1.2).
-        if (const auto base = nup.FindBasePackage();
-            base.has_value() && nup.GetExeFSDir(*base) != nullptr) {
-            return true;
-        }
-        if (const auto update = nup.FindBestUpdatePackage();
-            update.has_value() && nup.GetExeFSDir(*update) != nullptr) {
-            return true;
-        }
-        return false;
+        return nup.SelectProgram().has_value();
     }
 
     if (!IsContainerType(type)) {
@@ -340,6 +331,28 @@ std::ostream& operator<<(std::ostream& os, ResultStatus status) {
 AppLoader::AppLoader(FileSys::VirtualFile file_) : file(std::move(file_)) {}
 AppLoader::~AppLoader() = default;
 
+FileSys::EditionIdentity AppLoader::GetEditionIdentity(Core::System& system, u64 host_id) const {
+    if (const auto* nup = dynamic_cast<const AppLoader_NUP*>(this)) {
+        if (nup->HasEditionAlias() &&
+            nup->GetContainer().GetPackages()[nup->GetProgram()->identity_package].title_id == host_id) {
+            return {host_id, nup->GetProgram()->program_id};
+        }
+        return {};
+    }
+    const auto* nsp = dynamic_cast<const AppLoader_NSP*>(this);
+    if ((host_id >> 56) == 1 && ((nsp && !nsp->IsExtracted()) ||
+                                dynamic_cast<const AppLoader_NCA*>(this) ||
+                                dynamic_cast<const AppLoader_XCI*>(this))) {
+        const FileSys::PatchManager patches{host_id, system.GetFileSystemController(),
+                                            system.GetContentProvider()};
+        u64 executable{};
+        if (patches.GetUpdatePlatform(&executable) == true && executable) {
+            return {host_id, executable};
+        }
+    }
+    return {};
+}
+
 ResultStatus AppLoader::ReadDisplayVersion(std::string& version) {
     FileSys::NACP control;
     if (const ResultStatus result = ReadControlData(control); result != ResultStatus::Success) {
@@ -427,6 +440,19 @@ std::unique_ptr<AppLoader> GetLoader(Core::System& system, FileSys::VirtualFile 
                                      u64 program_id, std::size_t program_index) {
     if (!file) {
         return nullptr;
+    }
+
+    // ExecuteProgram may ask explicitly for the Edition that this package supplies. Do
+    // not replace it with an installed copy while still classifying the NUP's own NPDM.
+    if (program_index && program_id && FileSys::NupContainer::IsNupFile(file)) {
+        auto nup = std::make_unique<AppLoader_NUP>(file);
+        const auto& program = nup->GetProgram();
+        const auto requested = FileSys::GetBaseTitleIDWithProgramIndex(program_id, program_index);
+        if (program && nup->IsEditionProgram() &&
+            (program->program_id == requested ||
+             (nup->HasEditionAlias() && FileSys::GetSwitch1ApplicationID(program->program_id) == requested))) {
+            return nup;
+        }
     }
 
     if (const auto indexed = ResolveIndexedProgram(system, program_id, program_index)) {

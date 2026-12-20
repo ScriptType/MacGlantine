@@ -10,11 +10,13 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <optional>
 
 #include "common/common_types.h"
 #include "common/thread_worker.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/shader_info.h"
+#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_pipeline_log.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
@@ -42,6 +44,10 @@ inline thread_local bool compute_pipeline_warm_up = false;
 class ComputePipeline {
 public:
     [[nodiscard]] u64 ShaderHash() const noexcept { return shader_hash; }
+
+    /// EDEN_NX2_COH_CENSUS (nx2_coh_census.h): the pipeline's descriptors in the order Configure
+    /// notes them (made at the first call; null when the variable is unset).
+    [[nodiscard, gnu::noinline]] const VideoCommon::CohCensus::SiteTable* CohSites() noexcept;
     [[nodiscard]] const Shader::Info& Info() const noexcept { return info; }
     /// Global stores whose address could not be tracked to a storage buffer (provenance).
     [[nodiscard]] u32 UntrackedGlobalWrites() const noexcept {
@@ -97,10 +103,21 @@ public:
         return build_failed.load(std::memory_order::acquire);
     }
 
-    /// The build ran (built or failed): no queued build entry touches this pipeline any more.
-    [[nodiscard]] bool BuildOver() const noexcept {
-        return is_built.load(std::memory_order::acquire);
+    /// The scheduler can see is_built before the worker finishes notifying under build_mutex.
+    /// A rebuild or retirement must also observe that unlock before reclaiming the pipeline.
+    [[nodiscard]] bool BuildOver() noexcept {
+        if (!is_built.load(std::memory_order::acquire)) {
+            return false;
+        }
+        std::unique_lock lock{build_mutex, std::try_to_lock};
+        return lock.owns_lock();
     }
+
+    /// Only translations with local instructions are scoped to a dispatch layout.
+    std::optional<u64> local_layout;
+    /// Slow lookup: unbound slots, or a failed boot build to retry from live state.
+    std::atomic_bool check_dispatch{};
+    bool from_record{};
 
     /// Native programs (upstream 6645721f2c, 0e4bed82a9): pointer slots left unbound at
     /// translation, null or unmapped plain slots and pointer-table entries
@@ -123,6 +140,7 @@ private:
     /// those handles bind the null view and sampler.
     bool storage_pointer_handles{};
     u64 shader_hash{};
+    const VideoCommon::CohCensus::SiteTable* coh_sites{};
     /// Nx2Diag: storage bindings already reported smaller than the shader reaches (bit = index).
     std::atomic<u64> small_ssbo_reported{};
     /// Nx2Diag: the shader stores through untracked pointers with no buffer to route them to.

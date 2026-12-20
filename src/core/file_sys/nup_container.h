@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -120,6 +121,22 @@ public:
     /// Highest version among Update packages, if any.
     std::optional<std::size_t> FindBestUpdatePackage() const;
 
+    struct ProgramSelection {
+        std::size_t identity_package; // Library, settings and save history, not the executable.
+        std::optional<std::size_t> base;
+        std::optional<std::size_t> update;
+        VirtualDir exefs;
+        u64 program_id;
+        std::optional<bool> switch2;
+        std::optional<u32> embedded_romfs;
+        bool legacy_base; // A program-0 record may be labelled 04 despite its legacy NPDM.
+    };
+    std::optional<ProgramSelection> SelectProgram();
+    bool IsLegacyBase(std::size_t index, u64 guest_id);
+    std::optional<std::size_t> FindUpgradePack(u64 program_id) const;
+    VirtualDir GetProgramRomFS(const ProgramSelection& program, bool allow_upgrade);
+    VirtualDir GetSiblingRomFS(const ProgramSelection& program, std::size_t package_index);
+
     /// Opens a member file by node index; raw extents are zero-copy views into
     /// the container, zstd extents are lazily decompressed and cached.
     VirtualFile OpenFile(std::size_t file_index);
@@ -151,6 +168,8 @@ private:
         u8 codec{};
     };
 
+    std::optional<u32> FindDirectory(std::size_t package, std::string_view path) const;
+    bool HasNativeExecutable(std::size_t index, u64 program_id);
     bool Parse();
     bool ParseMeta(PackageInfo& package);
     bool ValidateDirTree() const;

@@ -9,7 +9,9 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "common/dynamic_library.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -115,6 +117,8 @@ private:
 #endif
     std::optional<TurboMode> turbo_mode;
 
+    // A cancelled readback can still be in flight. Keep both ends until teardown.
+    std::vector<std::pair<Frame, vk::Buffer>> cancelled_captures;
     Frame applet_frame;
     std::array<u64, 3> applet_capture_ticks{}; ///< Last use of each applet capture resource set
     size_t applet_capture_slot{};

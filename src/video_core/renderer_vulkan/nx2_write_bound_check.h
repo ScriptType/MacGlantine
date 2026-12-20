@@ -10,6 +10,13 @@
 // size whose writes reach past the marked bytes logs the shader, binding, marked and observed
 // bytes (nx2diag write_bound_overshoot; write_bound_checked counts the bindings checked). Unset,
 // nothing changes.
+//
+// EDEN_NX2_COH_WITNESS=1 (read once; only with EDEN_NX2_COH_CENSUS and EDEN_NX2_COH_DIR=shadow;
+// design-witness.md): the same buffer in the witness layout (shader_recompiler/coh_witness.h).
+// Compute programs also mark, per storage binding, which candidate intervals their loads,
+// stores and atomics met. The candidates of a dispatch are written into its row when its
+// accesses are fed to the directory; the completed row goes to the census's worker, which
+// resolves the cells it left unchecked. Functional runs only; a pipeline cache of its own.
 
 #include <span>
 
@@ -23,7 +30,11 @@ class Scheduler;
 
 namespace WriteBoundCheck {
 
+/// The check buffer is bound (either switch).
 bool Enabled();
+/// 0: no check buffer; 1: the write bound check's; 2: the witness layout in compute programs;
+/// 3: ... and the witness row in graphics programs (for cache keys).
+u32 Variant();
 
 /// The dispatch being configured: binds its check buffer (the next descriptor) and remembers the
 /// bytes marked and the size of each written storage binding (0: not written).

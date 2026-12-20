@@ -72,6 +72,7 @@ struct Result {
     u32 known{};      ///< Of those, in the title's cache already or built by an earlier step
     u32 built{};      ///< Built by this step
     u32 failed{};     ///< Not lowered, not translated or not compiled (not tried again)
+    u32 missing_layout{}; ///< Needs a live dispatch QMD before it can be translated
     u32 left{};       ///< Not reached (skip or stop)
     double seconds{}; ///< The whole step
 };
@@ -210,6 +211,10 @@ public:
     }
     [[nodiscard]] u32 LocalMemorySize() const override {
         return local_memory_size;
+    }
+    // Game-file programs contain no dispatch QMD. Warm only layout-independent translations.
+    [[nodiscard]] std::optional<u32> LocalMemoryHighSize() const override {
+        return std::nullopt;
     }
     [[nodiscard]] u32 SharedMemorySize() const override {
         return shared_memory_size;

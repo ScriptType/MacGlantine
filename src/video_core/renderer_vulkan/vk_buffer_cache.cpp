@@ -499,7 +499,9 @@ public:
             return;
         }
 
-        scheduler.Finish();
+        if (!scheduler.Finish()) [[unlikely]] {
+            return;
+        }
 
         num_indices = num_indices_;
         index_type = IndexTypeFromNumElements(num_indices);
@@ -789,6 +791,8 @@ bool BufferCacheRuntime::VerifyCleanUniform(Tegra::MaxwellDeviceMemoryManager& d
 bool BufferCacheRuntime::BindSmallUniformReusing(
     Tegra::MaxwellDeviceMemoryManager& device_memory, size_t stage, u32 index,
     DAddr device_addr, u32 size, bool may_untag) {
+    // EDEN_NX2_COH_R1: a stream reads guest memory: over a record, counted (today's bytes)
+    VideoCommon::Coh::R1NoteBypass(device_addr, size);
     using VideoCommon::Nx2Perf::Counter;
     // EDEN_NX2_UBOREUSE_VERIFY=1: also read each reused range the old way and compare.
     static const bool verify = [] {
@@ -922,14 +926,14 @@ void BufferCacheRuntime::RefreshGpuTick() {
     scheduler.GetMasterSemaphore().Refresh();
 }
 
-void BufferCacheRuntime::Wait(u64 tick) {
-    scheduler.Wait(scheduler.RecordedTick(tick));
+bool BufferCacheRuntime::Wait(u64 tick) {
+    return scheduler.Wait(scheduler.RecordedTick(tick));
 }
 
-void BufferCacheRuntime::Finish() {
+bool BufferCacheRuntime::Finish() {
     VideoCommon::ReadbackDiagnostics::Scope diagnostic{
         VideoCommon::ReadbackDiagnostics::Event::BufferFinish};
-    scheduler.Finish();
+    return scheduler.Finish();
 }
 
 std::span<const u8> BufferCacheRuntime::ReadBufferMapped(Buffer& buffer, u64 tick, DAddr addr,
@@ -957,7 +961,9 @@ std::span<const u8> BufferCacheRuntime::ReadBufferMapped(Buffer& buffer, u64 tic
     if (tick < current) {
         // Submitted already: its own closing barrier makes the writes host-visible.
         const auto start = std::chrono::steady_clock::now();
-        scheduler.Wait(tick);
+        if (!scheduler.Wait(tick)) [[unlikely]] {
+            return {};
+        }
         const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
                                             std::chrono::steady_clock::now() - start)
                                             .count());
@@ -1004,7 +1010,9 @@ std::span<const u8> BufferCacheRuntime::ReadBufferMapped(Buffer& buffer, u64 tic
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                               0, nullptr, barrier, nullptr);
     });
-    Finish();
+    if (!Finish()) [[unlikely]] {
+        return {};
+    }
     const u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - start)
                                         .count());

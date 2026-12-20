@@ -35,6 +35,10 @@ void EndBackingWriteExclusion();
 
 class BackingWriteScope {
 public:
+#ifdef NX2_COH_DIAG
+    // Only the GPU recorder has thread affinity; guest fibers can migrate.
+    static inline thread_local unsigned recorder_depth{};
+#endif
     BackingWriteScope();
     ~BackingWriteScope();
     BackingWriteScope(const BackingWriteScope&) = delete;

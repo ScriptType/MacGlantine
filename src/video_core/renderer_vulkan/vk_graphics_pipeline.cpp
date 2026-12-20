@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 
 #include "video_core/nx2_upcensus.h"
+#include "video_core/renderer_vulkan/nx2_coh_witness_gfx.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 
 #include "common/bit_field.h"
@@ -35,6 +36,8 @@
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/shader_notify.h"
 #include "video_core/shader_handle_program.h"
+#include "video_core/shader_environment.h"
+#include "video_core/nx2.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -295,8 +298,35 @@ struct DefaultSpec {
     static constexpr bool has_images = true;
 };
 
+// Select the root-aware resolver once. Ordinary pipelines keep the original specializations.
+struct RootSpec : DefaultSpec {};
+using RootTables = Tegra::Engines::Maxwell3D::RootTables;
+
+bool UsesRootResources(const Shader::Info& info) {
+    const auto root = [](const auto& desc) {
+        if constexpr (requires { desc.has_secondary; }) {
+            if (desc.has_secondary && desc.secondary_cbuf_index == RootTables::Bank) {
+                return true;
+            }
+        }
+        return desc.cbuf_index == RootTables::Bank;
+    };
+    // Conservatively include computed handles whose bytecode contains bank 17 as an operand.
+    return std::ranges::any_of(info.storage_buffers_descriptors, root) ||
+           std::ranges::any_of(info.texture_descriptors, root) ||
+           std::ranges::any_of(info.texture_buffer_descriptors, root) ||
+           std::ranges::any_of(info.image_descriptors, root) ||
+           std::ranges::any_of(info.image_buffer_descriptors, root) ||
+           std::ranges::any_of(info.handle_programs, [](const auto& program) {
+               return std::ranges::find(program, RootTables::Bank) != program.end();
+           });
+}
+
 ConfigureFuncPtr ConfigureFunc(const std::array<vk::ShaderModule, NUM_STAGES>& modules,
                                const std::array<Shader::Info, NUM_STAGES>& infos, u8& stages) {
+    if (std::ranges::any_of(infos, UsesRootResources)) {
+        return FindSpec<RootSpec>(modules, infos, stages);
+    }
     return FindSpec<SimpleVertexSpec, SimpleVertexFragmentSpec, SimpleStorageSpec, SimpleImageSpec,
                     DefaultSpec>(modules, infos, stages);
 }
@@ -449,6 +479,11 @@ GraphicsPipeline::GraphicsPipeline(
     }
 
     const VkDescriptorSetLayout set_layout{*descriptor_set_layout};
+    // EDEN_NX2_COH_WITNESS: the draw's witness row as set 1 (null without the switch)
+    builder.witness_set_layout = WitnessGfx::SetLayout();
+    coh_witness_row = static_cast<bool>(static_cast<u32>(set_layout != VK_NULL_HANDLE) &
+                                        static_cast<u32>(builder.witness_set_layout !=
+                                                         VK_NULL_HANDLE));
     pipeline_layout = builder.CreatePipelineLayout(set_layout);
     push_constant_stages = builder.PushConstantStages();
     if (!uses_descriptor_buffer) {
@@ -536,6 +571,34 @@ u8 GraphicsPipeline::SpecStages(const GraphicsShaderModules& modules,
     u8 stages = 0;
     ConfigureFunc(modules, infos, stages);
     return stages;
+}
+
+void GraphicsPipeline::CohWitnessBindRow() noexcept {
+    if (!coh_witness_row) {
+        return;
+    }
+    WitnessGfx::BindRow(scheduler, *pipeline_layout);
+}
+
+const VideoCommon::CohCensus::SiteTable* GraphicsPipeline::CohSites() noexcept {
+    namespace Census = VideoCommon::CohCensus;
+    if (!Census::on) {
+        return nullptr;
+    }
+    if (coh_sites == nullptr) {
+        try {
+            // Stage n's shader is program n + 1 (vertex A and B share stage 0); a stage the
+            // pipeline does not have has no descriptors
+            Census::SiteTable* const table = Census::NewSiteTable();
+            for (u32 stage = 0; stage < NUM_STAGES; ++stage) {
+                table->shader[stage] = key.unique_hashes[stage + 1];
+                Census::AppendStageSites(*table, stage_infos[stage], stage);
+            }
+            coh_sites = table;
+        } catch (...) {
+        }
+    }
+    return coh_sites;
 }
 
 bool GraphicsPipeline::WritesOnlyAttachments() const noexcept {
@@ -649,6 +712,13 @@ bool GraphicsPipeline::SupportsNativeIndirectParameters(
 }
 
 template <typename Spec>
+constexpr u32 PROV_STAGE_MASK = (Spec::enabled_stages[0] ? 1U : 0U) |
+                                (Spec::enabled_stages[1] ? 2U : 0U) |
+                                (Spec::enabled_stages[2] ? 4U : 0U) |
+                                (Spec::enabled_stages[3] ? 8U : 0U) |
+                                (Spec::enabled_stages[4] ? 16U : 0U);
+
+template <typename Spec>
 bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
     // 128: a 64-element handle table (light tables) and the pipeline's other textures
     // stay inline.
@@ -722,11 +792,21 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
     Perf::GuestPtrMemoCounts memo_counts;
     const auto config_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
         const Shader::Info& info{stage_infos[stage]};
+        constexpr bool root_aware = std::is_same_v<Spec, RootSpec>;
+        const auto& cbufs{maxwell3d->state.shader_stages[stage].const_buffers};
         buffer_cache.UnbindGraphicsStorageBuffers(stage);
         if constexpr (Spec::has_storage_buffers) {
             size_t ssbo_index{};
             for (const auto& desc : info.storage_buffers_descriptors) {
                 ASSERT(desc.count == 1);
+                if constexpr (root_aware) {
+                    if (desc.cbuf_index == RootTables::Bank && !cbufs[RootTables::Bank].enabled) {
+                        buffer_cache.BindGraphicsRootStorageBuffer(
+                            stage, ssbo_index++, desc, key.unique_hashes[stage + 1],
+                            &small_ssbo_reported[stage], info.storage_bases_first != ~0U);
+                        continue;
+                    }
+                }
                 buffer_cache.BindGraphicsStorageBuffer(stage, ssbo_index, desc.cbuf_index,
                                                        desc.cbuf_offset, desc.is_written,
                                                        key.unique_hashes[stage + 1],
@@ -740,7 +820,6 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                 ++ssbo_index;
             }
         }
-        const auto& cbufs{maxwell3d->state.shader_stages[stage].const_buffers};
         Tegra::GuestPtrMemo handle_memo;
         const auto read_word{[&](GPUVAddr word_addr) -> u32 {
             u32 value;
@@ -761,37 +840,55 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
             }
             return gpu_memory->Read<u32>(word_addr);
         }};
+        const auto read_cbuf = [&](u32 bank, u32 offset) -> u32 {
+            if constexpr (root_aware) {
+                if (bank == RootTables::Bank && !cbufs[bank].enabled) {
+                    return Tegra::Nx2RootTables::on
+                               ? VideoCommon::ReadRootTable<u32>(maxwell3d->root_tables, offset)
+                                     .value_or(0)
+                               : 0;
+                }
+            }
+            ASSERT(cbufs[bank].enabled);
+            return read_word(cbufs[bank].address + offset);
+        };
+        const auto program_word = [&](u32 bank, u32 offset, auto type) {
+            using T = decltype(type);
+            if constexpr (root_aware) {
+                if (bank == RootTables::Bank && !cbufs[bank].enabled) {
+                    return Tegra::Nx2RootTables::on
+                               ? VideoCommon::ReadRootTable<T>(maxwell3d->root_tables, offset)
+                                     .value_or(0)
+                               : T{};
+                }
+            }
+            const GPUVAddr base = bank < cbufs.size() && cbufs[bank].enabled
+                                      ? cbufs[bank].address : GPUVAddr{};
+            return base ? gpu_memory->Read<T>(base + offset) : T{};
+        };
         const auto read_handle{[&](const auto& desc, u32 index) {
             if (desc.handle_program != ~0U) {
                 // Read by the shader from a storage buffer: computed for this draw.
                 return TexturePair(VideoCommon::EvaluateTextureHandle(
                                        info, desc.handle_program, *gpu_memory,
                                        device.GetStorageBufferAlignment(),
-                                       [&](u32 cbuf) -> GPUVAddr {
-                                           return cbuf < cbufs.size() && cbufs[cbuf].enabled
-                                                      ? cbufs[cbuf].address
-                                                      : GPUVAddr{};
-                                       }),
+                                       program_word),
                                    via_header_index);
             }
-            ASSERT(cbufs[desc.cbuf_index].enabled);
             const u32 index_offset{index << desc.size_shift};
             const u32 offset{desc.cbuf_offset + index_offset};
-            const GPUVAddr addr{cbufs[desc.cbuf_index].address + offset};
             if constexpr (std::is_same_v<decltype(desc), const Shader::TextureDescriptor&> ||
                           std::is_same_v<decltype(desc), const Shader::TextureBufferDescriptor&>) {
                 if (desc.has_secondary) {
-                    ASSERT(cbufs[desc.secondary_cbuf_index].enabled);
                     const u32 second_offset{desc.secondary_cbuf_offset + index_offset};
-                    const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].address +
-                                                 second_offset};
-                    const u32 lhs_raw{read_word(addr) << desc.shift_left};
-                    const u32 rhs_raw{read_word(separate_addr) << desc.secondary_shift_left};
+                    const u32 lhs_raw{read_cbuf(desc.cbuf_index, offset) << desc.shift_left};
+                    const u32 rhs_raw{read_cbuf(desc.secondary_cbuf_index, second_offset)
+                                      << desc.secondary_shift_left};
                     const u32 raw{lhs_raw | rhs_raw};
                     return TexturePair(raw, via_header_index);
                 }
             }
-            return TexturePair(read_word(addr), via_header_index);
+            return TexturePair(read_cbuf(desc.cbuf_index, offset), via_header_index);
         }};
         const auto add_image{[&](const auto& desc, bool blacklist, bool written = false) LAMBDA_FORCEINLINE {
             for (u32 index = 0; index < desc.count; ++index) {
@@ -829,10 +926,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
                 VideoCommon::SamplerId sampler{};
                 VideoCommon::EvaluateTextureHandles(
                     info, desc.handle_program, *gpu_memory, device.GetStorageBufferAlignment(),
-                    [&](u32 cbuf) -> GPUVAddr {
-                        return cbuf < cbufs.size() && cbufs[cbuf].enabled ? cbufs[cbuf].address
-                                                                          : GPUVAddr{};
-                    },
+                    program_word,
                     desc.count, [&](u32, u32 raw) {
                         auto handle{TexturePair(raw, via_header_index)};
                         if (switch2_handles) {
@@ -923,6 +1017,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
         texture_cache.FillImageViews(std::span(views.data(), views.size()), false,
                                      Spec::has_images);
     }
+    // Provenance (EDEN_NX2_PROV): the enabled stages' views. One unconditional out-of-line
+    // call, a no-op outside a window (PGO profile kept).
+    ProvNoteGraphicsViews(stage_infos.data(), PROV_STAGE_MASK<Spec>, views.data(), texture_cache);
     if (VideoCommon::Nx2Perf::DrawPrepStats()) {
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DpConfigures);
         stats_last_views.resize(views.size());
@@ -1266,6 +1363,16 @@ u32 GraphicsPipeline::CertainWriteSlots() const noexcept {
     return written;
 }
 
+u32 GraphicsPipeline::FragmentColorOutputs() const noexcept {
+    const auto& fragment{stage_infos[NUM_STAGES - 1]};
+    const u32 count{key.state.attachment0_dual_source_blend != 0 ? 1U : 8U};
+    u32 outputs{};
+    for (u32 index = 0; index < count; ++index) {
+        outputs |= fragment.stores_frag_color[index] ? 1U << index : 0U;
+    }
+    return outputs;
+}
+
 void GraphicsPipeline::CensusBindings(std::span<const VideoCommon::ImageViewInOut> views,
                                       std::span<const VideoCommon::SamplerId> samplers,
                                       u64 uploads_before, bool is_indexed) {
@@ -1485,6 +1592,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     }
     if (scheduler.DepCensusCapture()) [[unlikely]] { // EDEN_NX2_DEP_CENSUS: this draw's capture
         scheduler.EndDepCapture(num_descriptor_entries);
+        scheduler.DepSetSites(CohSites()); // EDEN_NX2_COH_CENSUS
         scheduler.DepAttach(false);
     }
     // EDEN_NX2_DEP_EDGES: the worker takes the draw's accesses from the payload below
@@ -1561,6 +1669,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                                       descriptor_set, nullptr);
         }
     });
+    CohWitnessBindRow(); // EDEN_NX2_COH_WITNESS: set 1, after the pipeline and set 0 are bound
     return true;
 }
 

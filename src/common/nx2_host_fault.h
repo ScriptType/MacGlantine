@@ -37,10 +37,9 @@ void SetHandler(Handler handler);
 /// GPU finished all that was submitted to it (see GpuUnfinished).
 void SetRelease(std::function<bool()> release);
 
-/// A fault's release could not wait out the work submitted to the GPU (a lost or hung device):
-/// waits were released all the same, so "this tick is done" no longer says the GPU is done with
-/// what that tick used. Paths that reuse or free such backing check this and leave it until
-/// the device is torn down.
+/// The fault handler could not drain all submitted work. This enables additional
+/// quarantine at teardown. Reuse always requires an actual GPU completion; never trust
+/// the absence of this flag as proof (it can be set after waiters have woken).
 extern std::atomic<bool> gpu_unfinished;
 [[nodiscard]] inline bool GpuUnfinished() noexcept {
     return gpu_unfinished.load(std::memory_order_relaxed);

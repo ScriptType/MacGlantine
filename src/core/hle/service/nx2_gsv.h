@@ -862,10 +862,15 @@ private:
             std::scoped_lock lk{m_region_mutex};
             if (m_gpu_only_ranges.erase(first) != 0) {
                 // The game's tiles in it are forgotten with it (the unmap below takes them).
-                DropGpuOnlyTiles(first, size, false, calls);
-                calls.push_back([this, first] {
-                    system.GPU().RunInOrder(
-                        [first] { Tegra::Nx2GpuOnlyRegionDestroyed(first); });
+                // Reuse the first old GPU packet, never a new mandatory queue
+                // slot or a service-thread wait. Recreation may already have
+                // installed a shorter service extent when this record runs.
+                DropGpuOnlyTiles(first, size, false, calls, true);
+                calls.push_back([this, first, size, capture = calls.empty()] {
+                    system.GPU().RunInOrder([&gpu = system.GPU(), first, size, capture] {
+                        if (capture) gpu.PreserveTiles(first, size, true);
+                        Tegra::Nx2GpuOnlyRegionDestroyed(first);
+                    });
                 });
                 m_shared_regions.erase(first);
                 std::erase_if(m_shared_memory,
@@ -915,8 +920,11 @@ private:
         }
         for (const auto& backing : backings) {
             registry.ReleaseBacking(backing.cpu_address, backing.size,
-                                    [&sys = system, done = backing.done] {
-                sys.GPU().RunInOrder([done] { done->store(true, std::memory_order_release); });
+                                    [&sys = system, backing, first, size] {
+                sys.GPU().RunInOrder([&sys, backing, first, size] {
+                    sys.Host1x().MemoryManager().preserves.Acknowledge(
+                        {backing.cpu_address, backing.size}, backing.done, {first, size});
+                });
             });
         }
     }
@@ -1154,7 +1162,8 @@ private:
         if (const auto range = m_gpu_only_ranges.find(region);
             range != m_gpu_only_ranges.end()) {
             calls.push_back([this, region, region_size = range->second, gpu_address, size] {
-                system.GPU().RunInOrder([region, region_size, gpu_address, size] {
+                system.GPU().RunInOrder([&gpu = system.GPU(), region, region_size, gpu_address, size] {
+                    gpu.PreserveTiles(gpu_address, size);
                     Tegra::Nx2GpuOnlyRegionCreated(region, region_size);
                     Tegra::Nx2GpuOnlyTilesMapped(gpu_address, size);
                 });
@@ -1208,7 +1217,8 @@ private:
     // Forgets the game's tiles in [gpu_address, +size) of GPU-only regions; with `restore` (an
     // unmap) those ranges show the region's own memory again, or nothing where it has none.
     // Needs m_region_mutex; the registry calls go to `calls`.
-    void DropGpuOnlyTiles(u64 gpu_address, u64 size, bool restore, RegistryCalls& calls) {
+    void DropGpuOnlyTiles(u64 gpu_address, u64 size, bool restore, RegistryCalls& calls,
+                          bool destroy = false) {
         auto& registry = Nvidia::Devices::Nx2GpuMemoryRegistry::Get();
         auto it = m_gpu_only_tiles.upper_bound(gpu_address);
         if (it != m_gpu_only_tiles.begin()) {
@@ -1224,9 +1234,14 @@ private:
             // The part of the tile the request covers; its ends stay the game's.
             const u64 first = (std::max)(tile_address, gpu_address);
             const u64 last = (std::min)(tile_address + tile.size, gpu_address + size);
-            calls.push_back([this, first, bytes = last - first] {
-                system.GPU().RunInOrder(
-                    [first, bytes] { Tegra::Nx2GpuOnlyTilesDropped(first, bytes); });
+            const bool capture = !destroy || calls.empty();
+            calls.push_back([this, first, bytes = last - first, capture, destroy, gpu_address, size] {
+                system.GPU().RunInOrder([&gpu = system.GPU(), first, bytes, capture, destroy,
+                                         gpu_address, size] {
+                    if (capture) gpu.PreserveTiles(destroy ? gpu_address : first,
+                                                   destroy ? size : bytes, destroy);
+                    Tegra::Nx2GpuOnlyTilesDropped(first, bytes);
+                });
             });
             if (restore) {
                 if (const auto backing = OwnBackingOf(first, last - first)) {
@@ -1284,8 +1299,10 @@ private:
             calls.push_back([&registry, &sys = system, block_address,
                              cpu = backing->second.cpu_address, bytes = backing->second.size, done] {
                 registry.MapSparseTile(block_address, 0, bytes);
-                registry.ReleaseBacking(cpu, bytes, [&sys, done] {
-                    sys.GPU().RunInOrder([done] { done->store(true, std::memory_order_release); });
+                registry.ReleaseBacking(cpu, bytes, [&sys, done, cpu, bytes] {
+                    sys.GPU().RunInOrder([&sys, done, cpu, bytes] {
+                        sys.Host1x().MemoryManager().preserves.Acknowledge({cpu, bytes}, done);
+                    });
                 });
             });
             released += backing->second.size;
@@ -2245,8 +2262,28 @@ inline void Nx2PerfOnPresent(u64 present) {
         static_assert(static_cast<u32>(Perf::Counter::FeedbackVerifyNeedless) + 1 ==
                       static_cast<u32>(Perf::Counter::PipeTransitionMiss));
         static_assert(static_cast<u32>(Perf::Counter::ScratchMaps64m) + 1 ==
-                      static_cast<u32>(Perf::Counter::ClearAliasFills));
-        static_assert(static_cast<u32>(Perf::Counter::ClearAliasOther) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohMints));
+        static_assert(static_cast<u32>(Perf::Counter::CohFailed) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohLinks));
+        static_assert(static_cast<u32>(Perf::Counter::CohUnprotects) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohInvalidates));
+        static_assert(static_cast<u32>(Perf::Counter::CohRetires) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohPossibleBinds));
+        static_assert(static_cast<u32>(Perf::Counter::CohSuspectBinds) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohOps));
+        static_assert(static_cast<u32>(Perf::Counter::CohOps) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohDroppedBinds));
+        static_assert(static_cast<u32>(Perf::Counter::CohSuspectOverflow) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohStoreMarked));
+        static_assert(static_cast<u32>(Perf::Counter::CohStoreOverflow) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohEdgeOpens));
+        static_assert(static_cast<u32>(Perf::Counter::CohHvForced) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohFaults));
+        static_assert(static_cast<u32>(Perf::Counter::CohSelftestFail) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohBlockOverflow));
+        static_assert(static_cast<u32>(Perf::Counter::CohCloseCross) + 1 ==
+                      static_cast<u32>(Perf::Counter::CohExactFragments));
+        static_assert(static_cast<u32>(Perf::Counter::CacheAliasUncache) + 1 ==
                       static_cast<u32>(Perf::Counter::Count));
         if (!Perf::DrawPrepStats() &&
             i == static_cast<size_t>(Perf::Counter::SsboBindGfxDirectResolved)) {
@@ -3089,10 +3126,11 @@ private:
         });
     }
 
-    // EDEN_NX2_DUMP=<present>:<hex address>:<hex size>[,<hex address>:<hex size>...]: at that
-    // present, flush those GPU ranges back from the host GPU and save their bytes as
-    // nx2-dump-<address>.bin in the EDEN_NX2_FRAME_CAPTURE directory (to inspect what a pass
-    // rendered, e.g. a 3D volume, offline).
+    // EDEN_NX2_DUMP=<present>:<hex GPU address>:<hex size>[,<hex GPU address>:<hex size>...]: at
+    // that present, save the HOST bytes behind those GPU addresses as nx2-dump-<address>.bin (and
+    // what was read as nx2-dump-<address>.bin.txt) in the EDEN_NX2_FRAME_CAPTURE directory: the
+    // host image starting at the address (level 0, linear rows), else the buffer cache copies of
+    // the range (RasterizerInterface::Nx2HostDump; guest memory is not read back).
     void DumpRanges() {
         static const std::string spec = [] {
             const char* text = std::getenv("EDEN_NX2_DUMP");
@@ -3108,8 +3146,12 @@ private:
             const u64 address = std::strtoull(spec.c_str() + position + 1, &end, 16);
             const u64 size = *end == ':' ? std::strtoull(end + 1, &end, 16) : 0;
             position = spec.find(',', position + 1); // the next "address:size"
-            DumpBytes(address, size,
-                      fmt::format("{}/nx2-dump-{:x}.bin", directory ? directory : ".", address));
+            // On the GPU thread, as DumpBytes.
+            static_cast<void>(system.GPU().RunOnGpuThread(
+                [&system = system, address, size,
+                 path = fmt::format("{}/nx2-dump-{:x}.bin", directory ? directory : ".", address)] {
+                    system.GPU().Renderer().ReadRasterizer()->Nx2HostDump(address, size, path);
+                }));
         }
     }
 
@@ -3683,6 +3725,7 @@ private:
         std::optional<Tegra::Host1x::Nx2Picture> picture; // none: an empty end-of-stream frame
         u64 pts;
         bool end;
+        u64 frame_interval{};
     };
     struct Output {
         u32 image;
@@ -3690,6 +3733,7 @@ private:
         u32 height;
         u64 pts;
         bool end;
+        u64 frame_interval{};
     };
     struct Fence {
         u32 syncpoint;
@@ -3764,6 +3808,7 @@ private:
             m_height = w[6];
             m_clock.Reset();
             m_stream_start.reset();
+            m_last_decoded_pts = NoPts;
         }
         if (!m_worker.joinable()) {
             m_worker = std::thread{[this] { DecodeLoop(); }};
@@ -3843,16 +3888,15 @@ private:
         const auto* w = ctx.CommandBuffer();
         Log(ctx, "release output");
         {
-            // An older image comes back while the client still holds the frame it acquired last:
-            // the movie clock may follow a client that paces itself (Nx2MovieClock::Released).
             std::scoped_lock lk{m_mutex};
-            const auto acquired = m_acquired_image;
-            const auto is_acquired = [&](const Output& output) { return output.image == acquired; };
-            if (acquired && *acquired != w[2] && m_registered.contains(*acquired) &&
-                std::ranges::find(m_free, *acquired) == m_free.end() &&
-                std::ranges::none_of(m_outputs, is_acquired)) {
+            // The image given back may be that frame's own: Xenoblade Chronicles 3's movie player
+            // (nn::movie) has one image and holds each frame until its audio clock reaches it,
+            // which started ~0.4 s after the first acquire (a 2 fps movie while not followed).
+            if (const auto own_image = Nx2MovieClock::HeldRelease(
+                    m_acquired_image, w[2], m_registered, m_free, m_outputs)) {
                 m_clock.Released(HostTimeUs(),
-                                 Core::g_nx2_present_count.load(std::memory_order_relaxed));
+                                 Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                                 *own_image);
             }
         }
         const auto handle = HandOut(w[2], Fence{~w[4], w[6]});
@@ -3924,6 +3968,7 @@ private:
             m_end_queued = false;
             m_clock.Reset();
             m_stream_start.reset();
+            m_last_decoded_pts = NoPts;
             m_ready->room.store(true, std::memory_order_relaxed);
             // Only Stop: a client may flush (8) after its movies end and treat every completed
             // fence as a frame to acquire.
@@ -3944,6 +3989,7 @@ private:
             CompleteHandedFences();
             m_clock.Reset();
             m_stream_start.reset();
+            m_last_decoded_pts = NoPts;
         }
         TipcReplyWords(ctx, {});
     }
@@ -4033,7 +4079,8 @@ private:
                 output = m_outputs.front();
                 m_outputs.pop_front();
                 m_clock.Acquired(HostTimeUs(), output->pts, PauseEndUs(),
-                                 Core::g_nx2_present_count.load(std::memory_order_relaxed));
+                                 Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                                 static_cast<s64>(output->frame_interval));
                 m_acquired_image = output->image;
                 if (output->end) {
                     LOG_INFO(Service, "{} EOF delivered image={} frames={} handed={} queued outputs={}",
@@ -4057,6 +4104,19 @@ private:
                              0, 0, 0});
     }
 
+    // Keep decode-ahead bookkeeping out of the profiled decode loop. The preceding
+    // frame may still be queued, written, or already held by the client (m_mutex held).
+    YUZU_NO_INLINE void RecordInterval(u64 interval) noexcept {
+        m_frame_interval = interval;
+        if (!m_decoded.empty() && m_decoded.back().pts == m_last_decoded_pts) {
+            m_decoded.back().frame_interval = interval;
+        } else if (!m_outputs.empty() && m_outputs.back().pts == m_last_decoded_pts) {
+            m_outputs.back().frame_interval = interval;
+        } else {
+            m_clock.SetFrameInterval(m_last_decoded_pts, static_cast<s64>(interval));
+        }
+    }
+
     // The decode thread: turns queued input into decoded frames and decoded frames into output
     // images, in order.
     void DecodeLoop() {
@@ -4077,7 +4137,7 @@ private:
             if (m_flush) {
                 m_flush = false;
                 m_decoded.clear();
-                m_last_decoded_pts = 0;
+                m_last_decoded_pts = NoPts;
                 m_dropped_in_a_row = 0;
                 if (decoder) {
                     lk.unlock();
@@ -4105,7 +4165,8 @@ private:
                     WriteImage(decoder.get(), image, frame, bytes, tiled_bytes);
                 lk.lock();
                 // Even an image written during a flush counts: the client waits for its value.
-                m_outputs.push_back({image, width, height, frame.pts, frame.end});
+                m_outputs.push_back(
+                    {image, width, height, frame.pts, frame.end, frame.frame_interval});
                 m_stream_ended = frame.end;
                 if (frame.end) {
                     m_end_queued = false;
@@ -4179,10 +4240,10 @@ private:
             for (auto& picture : pictures) {
                 const u64 pts = picture.pts;
                 if (pts > m_last_decoded_pts && pts - m_last_decoded_pts <= 100'000) {
-                    m_frame_interval = pts - m_last_decoded_pts;
+                    RecordInterval(pts - m_last_decoded_pts);
                 }
                 m_last_decoded_pts = pts;
-                m_decoded.push_back({std::move(picture), pts, false});
+                m_decoded.push_back({std::move(picture), pts, false, 0});
             }
             if (input.end) {
                 // The client stops at the frame marked end of stream; give it one even when the
@@ -4348,7 +4409,9 @@ private:
     u64 m_drift_logged_frames{};
     Nx2MovieClock m_clock;
     u64 m_frame_interval{16667}; ///< us, from consecutive decoded frames
-    u64 m_last_decoded_pts{};
+    // Zero is a valid first PTS. No following PTS can advance past this sentinel.
+    static constexpr u64 NoPts = std::numeric_limits<u64>::max();
+    u64 m_last_decoded_pts{NoPts};
     u32 m_dropped_in_a_row{};
     std::optional<std::pair<s64, u64>> m_stream_start; ///< Host time (us) and pts of its first frame
     Nx2VideoInputQueue m_inputs;

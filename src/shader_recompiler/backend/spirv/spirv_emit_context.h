@@ -56,6 +56,7 @@ struct ImageBufferDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool is_signed{};
 };
 
 struct ImageDefinition {
@@ -64,6 +65,7 @@ struct ImageDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool is_signed{};
 };
 
 struct UniformDefinitions {
@@ -171,6 +173,14 @@ public:
     [[nodiscard]] Id Def(const IR::Value& value);
     /// Info::write_bound_check: atomic maximum of a storage write's end into its binding's word.
     void NoteStorageWrite(const IR::Value& binding, const IR::Value& offset, u32 bytes);
+    /// EDEN_NX2_COH_WITNESS: a storage load of `bytes` at `offset` marks the candidate intervals
+    /// of its binding it overlaps (coh_witness.h). Out of line and unconditional at its callers,
+    /// which keep their shape; returns at once without the witness layout.
+    [[gnu::noinline]] void NoteStorageRead(const IR::Value& binding, const IR::Value& offset,
+                                           u32 bytes) noexcept;
+    /// EDEN_NX2_COH_WITNESS, at the program's start (EmitPrologue): loads the intervals of
+    /// every storage binding once. Out of line and noexcept; returns at once without the row.
+    [[gnu::noinline]] void WitnessPrologue() noexcept;
 
     [[nodiscard]] Id BitOffset8(const IR::Value& offset);
     [[nodiscard]] Id BitOffset16(const IR::Value& offset);
@@ -463,6 +473,17 @@ public:
     /// Info::write_bound_check: u32 storage buffer, a word per storage binding
     Id write_bound_check_buffer{};
     Id write_bound_check_u32{}; ///< pointer type to one of its words
+    /// ... with the witness layout (coh_witness.h): the row's number of row bindings, and
+    /// the row binding of this stage's binding 0
+    bool coh_witness{};
+    u32 witness_header{};
+    u32 witness_first{};
+    /// The storage bindings with a descriptor, and per binding its intervals' bounds (2 SLOTS
+    /// words, as the ids' values), loaded once at the program's start (WitnessPrologue).
+    /// Left uninitialised on purpose (no code in the constructor, whose shape is the
+    /// profile's): read only below witness_bindings, after the prologue wrote them
+    u32 witness_bindings{};
+    std::array<u32, Info::MAX_SSBOS * 10> witness_bounds;
 
     Id load_const_func_u8{};
     Id load_const_func_u16{};
@@ -534,6 +555,18 @@ private:
     void DefineMesh(const IR::Program& program);
     void DefineMeshTrace(const Info& info, u32& binding);
     void DefineWriteBoundCheck(const Info& info, u32& binding);
+    /// EDEN_NX2_COH_WITNESS, graphics stages: the draw's witness row (set 1, binding 0) of a
+    /// stage that has storage buffers. Out of line and noexcept (a plain call in the
+    /// constructor, whose shape is the profile's); returns at once without the switch.
+    [[gnu::noinline]] void DefineCohWitnessRow(const Info& info) noexcept;
+    /// The witness's marks of one storage access over [start, end) of `binding`.
+    void WitnessAccess(u32 binding, Id start, Id end, bool write);
+    /// EDEN_NX2_COH_WITNESS: a routed access of `bytes` at `offset` of the storage buffer it
+    /// picked (`index`, or the constant `fixed` when `index` is no id) widens that binding's
+    /// envelope. Out of line and noexcept, unconditional at its callers (which emit nothing for
+    /// it themselves); returns at once without the row.
+    [[gnu::noinline]] void WitnessRouted(u32 fixed, Id index, Id offset, u32 bytes,
+                                         bool write) noexcept;
 };
 
 } // namespace Shader::Backend::SPIRV

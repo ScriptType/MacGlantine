@@ -258,6 +258,9 @@ public:
     /// Device memory's mapping generation (it changes with every device mapping change), and
     /// whether a backing page of device [addr, addr + size) is unmapped or has more than one
     /// device mapping (the same bytes then also answer to another device address).
+    [[nodiscard]] auto TryPinInline() noexcept {
+        return memory.TryPinInline();
+    }
     [[nodiscard]] u64 DeviceMappingGeneration() const noexcept {
         return memory.MappingGeneration();
     }
@@ -387,6 +390,7 @@ private:
     /// (deferred to the back under DeferCacheNotices).
     void NotifyModified(GPUVAddr gpu_addr, u64 size);
     void NotifyUnmapped(DAddr dev_addr, u64 size);
+    void PreserveOld(const VideoCommon::Preserve::Change& change);
     /// Whether the logged changes after `generation` up to `current` all missed [start, end).
     bool UnchangedSince(u64 generation, u64 current, GPUVAddr start, GPUVAddr end) const;
 
@@ -409,7 +413,7 @@ private:
     /// 4 KiB GPU page, to GpuCensus::NoteUnsafeRead.
     void ProbeGapRead(u8 site, GPUVAddr gpu_addr, std::size_t size, const void* caller) const;
     /// `scoped`: false when the caller holds a Core::Memory::BackingWriteScope.
-    void WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe, bool scoped = true);
+    bool WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe, bool scoped = true);
 
     [[nodiscard]] std::size_t PageEntryIndex(GPUVAddr gpu_addr, bool is_big_page) const {
         if (is_big_page) {
@@ -460,6 +464,10 @@ private:
         Reserved = 1,
         Mapped = 2,
     };
+
+    [[gnu::noinline]] GPUVAddr MapChecked(GPUVAddr gpu, DAddr device, size_t size,
+                                          PTEKind kind, EntryType entry, bool big);
+    [[gnu::noinline]] void PreserveChanged(GPUVAddr gpu, DAddr device, size_t size, EntryType entry, bool big);
 
     struct FreeDeleter {
         void operator()(u64* pointer) const noexcept {

@@ -7,11 +7,12 @@
 #include <cstring>
 
 #include "common/logging.h"
+#include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/nup_container.h"
 #include "core/file_sys/control_metadata.h"
-#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/vfs/vfs_vector.h"
@@ -92,41 +93,17 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
         return;
     }
 
-    const auto base_index = nup->FindBasePackage();
-    const auto update_index = nup->FindBestUpdatePackage();
-
-    // The program comes from the base package; a standalone update container
-    // (SPEC §4.1.2) carries a complete patched tree and boots on its own.
-    std::optional<std::size_t> program_index;
-    std::optional<std::size_t> exefs_index;
-    if (base_index && nup->GetExeFSDir(*base_index) != nullptr) {
-        program_index = base_index;
-        exefs_index = update_index && nup->GetExeFSDir(*update_index) != nullptr
-                          ? update_index
-                          : base_index;
-    } else if (update_index && nup->GetExeFSDir(*update_index) != nullptr) {
-        LOG_INFO(Loader,
-                 "NUP container is a standalone update; booting the update program directly");
-        program_index = update_index;
-        exefs_index = update_index;
-    }
-    if (!program_index || !exefs_index) {
-        LOG_ERROR(Loader, "NUP container has no package with a usable ExeFS");
+    selected = nup->SelectProgram();
+    if (!selected) {
+        LOG_ERROR(Loader, "NUP container has no matching program with a usable ExeFS");
         return;
     }
-
-    const auto& program = nup->GetPackages()[*program_index];
+    const auto& program = nup->GetPackages()[selected->identity_package];
     base_title_id = program.title_id;
-    has_program = true;
-
-    const auto exefs = nup->GetExeFSDir(*exefs_index);
-    if (exefs == nullptr || exefs->GetFile("main") == nullptr ||
-        exefs->GetFile("main.npdm") == nullptr) {
-        LOG_ERROR(Loader, "NUP package has no usable ExeFS");
-        return;
-    }
-    secondary_loader = std::make_unique<AppLoader_DeconstructedRomDirectory>(exefs, true, false);
-
+    secondary_loader =
+        std::make_unique<AppLoader_DeconstructedRomDirectory>(
+            selected->exefs, true, false, HasEditionAlias() ? FileSys::GetProgramFromPatchId(base_title_id) : 0);
+    const auto update_index = selected->update;
     if (update_index) {
         const auto& update = nup->GetPackages()[*update_index];
         display_version = update.display_version.empty() ? DecodeVersion(update.version)
@@ -150,18 +127,6 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
                 program.localized_icons.front().second, "icon.dat");
         }
     }
-
-    const auto addon_count = std::count_if(nup->GetPackages().begin(), nup->GetPackages().end(),
-                                           [](const auto& package) {
-                                               return package.kind ==
-                                                      NupContainer::PackageKind::Addon;
-                                           });
-    if (addon_count > 0) {
-        LOG_WARNING(Loader,
-                    "NUP container has {} add-on content package(s); AoC mounting is not "
-                    "supported yet",
-                    addon_count);
-    }
 }
 
 AppLoader_NUP::~AppLoader_NUP() = default;
@@ -177,7 +142,7 @@ AppLoader::LoadResult AppLoader_NUP::Load(Kernel::KProcess& process, Core::Syste
     if (nup->GetStatus() != ResultStatus::Success) {
         return {nup->GetStatus(), {}};
     }
-    if (!has_program || secondary_loader == nullptr) {
+    if (!selected || secondary_loader == nullptr) {
         return {ResultStatus::ErrorNUPNoBasePackage, {}};
     }
 
@@ -187,7 +152,7 @@ AppLoader::LoadResult AppLoader_NUP::Load(Kernel::KProcess& process, Core::Syste
     }
 
     system.GetFileSystemController().RegisterProcess(
-        process.GetProcessId(), base_title_id,
+        process.GetProcessId(), HasEditionAlias() ? selected->program_id : base_title_id,
         std::make_shared<FileSys::RomFSFactory>(*this, system.GetContentProvider(),
                                                 system.GetFileSystemController()));
 
@@ -204,14 +169,19 @@ ResultStatus AppLoader_NUP::VerifyIntegrity(
 }
 
 ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
-    const auto base_index = nup->FindBasePackage();
-    const auto base_romfs = base_index ? nup->GetRomFSDir(*base_index) : FileSys::VirtualDir{};
-    const auto update_index = nup->FindBestUpdatePackage();
-    const auto update_romfs =
-        update_index ? nup->GetRomFSDir(*update_index) : FileSys::VirtualDir{};
-    // A standalone update carries the complete merged tree; a base+update pair
-    // overlays the update onto the base (SPEC §4.1.4).
-    const auto merged = FileSys::NupContainer::MergeShadowDirs(base_romfs, update_romfs);
+    if (!selected) {
+        return ResultStatus::ErrorNotInitialized;
+    }
+    const auto enabled = [](u64 id) {
+        const auto& disabled = Settings::values.disabled_addons;
+        const auto it = disabled.find(id);
+        return it == disabled.end() || std::ranges::find(it->second, "DLC") == it->second.end();
+    };
+    const auto id = selected->program_id;
+    const bool allow_upgrade = enabled(base_title_id) && enabled(id) &&
+                               enabled(FileSys::GetBaseTitleID(id)) &&
+                               enabled(FileSys::GetBaseTitleID(FileSys::GetSwitch1ApplicationID(id)));
+    const auto merged = nup->GetProgramRomFS(*selected, allow_upgrade);
     if (merged == nullptr) {
         return ResultStatus::ErrorNoRomFS;
     }
@@ -222,13 +192,68 @@ ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
     return ResultStatus::Success;
 }
 
+bool AppLoader_NUP::HasEditionAlias() const {
+    if (!selected || selected->switch2 != true || base_title_id == selected->program_id) {
+        return false;
+    }
+    const auto& original = nup->GetPackages()[selected->identity_package];
+    const auto legacy = FileSys::GetSwitch1ApplicationID(base_title_id);
+    // Some multi-program packages label the original, legacy executable with the
+    // native program-0 ID. Never alias ordinary native sub-programs on that basis alone.
+    if (selected->legacy_base && FileSys::IsEditionPair(legacy, selected->program_id)) {
+        return true;
+    }
+    // An update-only package can retain the original update ID (bit 11 set).
+    return original.kind == NupContainer::PackageKind::Update &&
+           FileSys::IsEditionPair(FileSys::GetProgramFromPatchId(base_title_id), selected->program_id);
+}
+
+bool AppLoader_NUP::IsEditionProgram() const {
+    if (!selected || selected->switch2 != true) {
+        return false;
+    }
+    if (HasEditionAlias()) {
+        return true;
+    }
+    // Some packages list the Edition first, so the public and executable IDs already
+    // agree. Require its matching legacy program, not just another native subprogram.
+    const u64 guest = selected->program_id;
+    if ((guest >> 56) != 4 || guest != FileSys::GetBaseTitleIDWithProgramIndex(guest, 1)) {
+        return false;
+    }
+    if (selected->embedded_romfs || nup->FindUpgradePack(guest)) {
+        return true;
+    }
+    for (std::size_t i = 0; i < nup->GetPackages().size(); ++i) {
+        if (nup->IsLegacyBase(i, guest)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AppLoader_NUP::ReadSiblingRomFS(std::unordered_map<u64, FileSys::VirtualFile>& files) {
+    if (!selected || selected->switch2 != true) {
+        return;
+    }
+    const auto& packages = nup->GetPackages();
+    for (std::size_t i = 0; i < packages.size(); ++i) {
+        if (const auto dir = nup->GetSiblingRomFS(*selected, i)) {
+            const u64 id = FileSys::GetBaseTitleID(selected->program_id) + (packages[i].title_id & 0xFF);
+            if (auto romfs = FileSys::CreateRomFS(dir)) {
+                files.try_emplace(id, std::move(romfs));
+            }
+        }
+    }
+}
+
 bool AppLoader_NUP::IsRomFSUpdatable() const {
     // The update is already merged into the exposed RomFS.
     return false;
 }
 
 ResultStatus AppLoader_NUP::ReadProgramId(u64& out_program_id) {
-    if (!has_program) {
+    if (!selected) {
         return ResultStatus::ErrorNotInitialized;
     }
     out_program_id = base_title_id;
@@ -236,7 +261,7 @@ ResultStatus AppLoader_NUP::ReadProgramId(u64& out_program_id) {
 }
 
 ResultStatus AppLoader_NUP::ReadProgramIds(std::vector<u64>& out_program_ids) {
-    if (!has_program) {
+    if (!selected) {
         return ResultStatus::ErrorNotInitialized;
     }
     out_program_ids.push_back(base_title_id);

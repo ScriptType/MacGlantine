@@ -230,6 +230,12 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
             const Id label{node.data.block->Definition<Id>()};
+            if (!Sirit::ValidId(label)) {
+                // Only the blocks of program.blocks get a label. One RemoveUnreachableBlocks took
+                // out (unreached after a call that never returns) keeps its place in the syntax
+                // list, and later nodes may use its values, so the program can't be emitted.
+                throw NotImplementedException("Block removed from the program");
+            }
             if (current_block) {
                 ctx.OpBranch(label);
             }

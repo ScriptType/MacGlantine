@@ -4,11 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/uuid.h"
 #include "core/core.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/savedata_factory.h"
 #include "core/file_sys/vfs/vfs.h"
 
@@ -61,17 +64,47 @@ SaveDataFactory::SaveDataFactory(Core::System& system_, ProgramId program_id_,
 
 SaveDataFactory::~SaveDataFactory() = default;
 
+u64 SaveDataFactory::ResolveSaveId(EditionIdentity edition, const VirtualDir& dir) {
+    if (!dir || !edition.host) {
+        return edition.host;
+    }
+    // Check both layouts without creating either. A device save or another user's save is
+    // also evidence of the namespace; the first open must not shadow it with an empty tree.
+    const auto legacy = dir->GetDirectoryRelative("user/save/0000000000000000");
+    const auto accounts = dir->GetDirectoryRelative("user/save/account");
+    const auto devices = dir->GetDirectoryRelative("user/save/device");
+    return edition.Resolve(edition.host, [&](u64 id) {
+        const auto has_account = [](const VirtualDir& root, const std::string& path) {
+            return root && std::ranges::any_of(root->GetSubdirectories(), [&](const auto& user) {
+                return user->GetDirectoryRelative(path) != nullptr;
+            });
+        };
+        const auto future = fmt::format("{:016X}/0", id & ~0xFFULL);
+        return has_account(legacy, fmt::format("{:016X}", id)) || has_account(accounts, future) ||
+               (devices && devices->GetDirectoryRelative(future));
+    });
+}
+
+std::string SaveDataFactory::ResolvePath(SaveDataSpaceId space, SaveDataType type, u64 title_id,
+                                         u128 user_id, u64 save_id) const {
+    if (type == SaveDataType::Account || type == SaveDataType::Device) {
+        // FSP can supply zero (use the process); AM supplies the executable ID explicitly.
+        title_id = system.GetSaveProgramId(title_id ? title_id : program_id);
+    }
+    return GetFullPath(program_id, dir, space, type, title_id, user_id, save_id);
+}
+
 VirtualDir SaveDataFactory::Create(SaveDataSpaceId space, const SaveDataAttribute& meta) const {
-    const auto save_directory = GetFullPath(program_id, dir, space, meta.type, meta.program_id,
-                                            meta.user_id, meta.system_save_data_id);
+    const auto save_directory = ResolvePath(space, meta.type, meta.program_id,
+                                             meta.user_id, meta.system_save_data_id);
 
     return dir->CreateDirectoryRelative(save_directory);
 }
 
 VirtualDir SaveDataFactory::Open(SaveDataSpaceId space, const SaveDataAttribute& meta) const {
 
-    const auto save_directory = GetFullPath(program_id, dir, space, meta.type, meta.program_id,
-                                            meta.user_id, meta.system_save_data_id);
+    const auto save_directory = ResolvePath(space, meta.type, meta.program_id,
+                                             meta.user_id, meta.system_save_data_id);
 
     auto out = dir->GetDirectoryRelative(save_directory);
 
@@ -155,7 +188,7 @@ std::string SaveDataFactory::GetUserGameSaveDataRoot(u128 user_id, bool future) 
 SaveDataSize SaveDataFactory::ReadSaveDataSize(SaveDataType type, u64 title_id,
                                                u128 user_id) const {
     const auto path =
-        GetFullPath(program_id, dir, SaveDataSpaceId::User, type, title_id, user_id, 0);
+        ResolvePath(SaveDataSpaceId::User, type, title_id, user_id, 0);
     // A lookup does not create the folder (a user without a size file stays without a folder).
     const auto relative_dir = dir->GetDirectoryRelative(path);
     const auto size_file =
@@ -175,7 +208,7 @@ SaveDataSize SaveDataFactory::ReadSaveDataSize(SaveDataType type, u64 title_id,
 void SaveDataFactory::WriteSaveDataSize(SaveDataType type, u64 title_id, u128 user_id,
                                         SaveDataSize new_value) const {
     const auto path =
-        GetFullPath(program_id, dir, SaveDataSpaceId::User, type, title_id, user_id, 0);
+        ResolvePath(SaveDataSpaceId::User, type, title_id, user_id, 0);
     const auto relative_dir = GetOrCreateDirectoryRelative(dir, path);
 
     const auto size_file = relative_dir->CreateFile(GetSaveDataSizeFileName());

@@ -56,7 +56,7 @@ private:
     void CreatePipelineLayouts(const Device& device);
     void CreatePipelines(const Device& device);
     void UpdateDescriptorSets(const Device& device, VkImageView image_view, size_t image_index);
-    void UploadImages(const Device& device, Scheduler& scheduler);
+    bool UploadImages(Scheduler& scheduler);
 
     MemoryAllocator& m_allocator;
     const VkExtent2D m_extent;
@@ -81,6 +81,7 @@ private:
     };
     std::vector<Images> m_dynamic_images{};
     bool m_images_ready{};
+    vk::Buffer m_cancelled_upload;
 
     vk::Sampler m_sampler{};
 };

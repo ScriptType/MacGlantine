@@ -63,14 +63,14 @@ public:
                      const Layout::FramebufferLayout& layout, size_t current_swapchain_image_count,
                      VkFormat current_swapchain_view_format, const HdrPresent& output = {});
 
-    void PrepareFrame(const Device& device, Frame* frame, const Layout::FramebufferLayout& layout);
+    [[nodiscard]] bool PrepareFrame(const Device& device, Frame* frame, const Layout::FramebufferLayout& layout);
 
     [[nodiscard]] vk::Framebuffer CreateFramebuffer(const Device& device, const Layout::FramebufferLayout& layout,
                                                     VkImageView image_view,
                                                     VkFormat current_view_format);
 
 private:
-    void WaitIdle(const Device& device);
+    [[nodiscard]] bool WaitIdle(const Device& device);
     void SetWindowAdaptPass(const Device& device);
     /// The render pass of the frame's framebuffer: the HDR10 encode's, else the window adapt's.
     VkRenderPass FrameRenderPass() const;

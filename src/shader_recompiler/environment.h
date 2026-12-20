@@ -130,6 +130,9 @@ public:
 
     [[nodiscard]] virtual u32 LocalMemorySize() const = 0;
 
+    /// Top of native compute's 24-bit local address space. A missing capture is not zero.
+    [[nodiscard]] virtual std::optional<u32> LocalMemoryHighSize() const { return 0; }
+
     [[nodiscard]] virtual u32 SharedMemorySize() const = 0;
 
     [[nodiscard]] virtual std::array<u32, 3> WorkgroupSize() const = 0;

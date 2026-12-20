@@ -44,7 +44,8 @@ public:
     // does not take an installed update's ExeFS, which would run against another version's data.
     explicit AppLoader_DeconstructedRomDirectory(FileSys::VirtualDir directory,
                                                  bool override_update_ = false,
-                                                 bool apply_installed_update_ = true);
+                                                 bool apply_installed_update_ = true,
+                                                 u64 mod_program_id_ = 0);
 
     /**
      * Identifies whether or not the given file is a deconstructed ROM directory.
@@ -91,6 +92,7 @@ private:
     u64 title_id{};
     bool override_update;
     bool apply_installed_update{true};
+    u64 mod_program_id{};
 
     Modules modules;
 };

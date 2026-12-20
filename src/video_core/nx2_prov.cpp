@@ -71,6 +71,7 @@ struct ThreadState {
     u64 draw{};
     std::string ssbos;
     std::string images;
+    std::string textures;
 };
 thread_local ThreadState t_state;
 
@@ -404,6 +405,7 @@ void SetCurrentDrawSeq(u64 seq) {
 void ClearBindings() {
     t_state.ssbos.clear();
     t_state.images.clear();
+    t_state.textures.clear();
 }
 
 void NoteSsbo(u32 stage, u64 va, u64 daddr, u64 size, bool written) {
@@ -416,12 +418,20 @@ void NoteImage(u64 va, bool written) {
     AppendBinding(t_state.images, fmt::format("[\"{:x}\",{}]", va, written ? 1 : 0));
 }
 
+void NoteTexture(u32 stage, u64 va, u32 kind) {
+    AppendBinding(t_state.textures, fmt::format("[{},\"{:x}\",{}]", stage, va, kind));
+}
+
 std::string TakeSsbos() {
     return TakeList(t_state.ssbos);
 }
 
 std::string TakeImages() {
     return TakeList(t_state.images);
+}
+
+std::string TakeTextures() {
+    return TakeList(t_state.textures);
 }
 
 void AddWindowListener(std::function<void(bool begin)> listener) {

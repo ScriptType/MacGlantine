@@ -470,6 +470,9 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
         rasterizer->SignalFence([this, address, reduce] {
             Common::Nx2Direct::DeviceWriteScope guard{
                 memory_manager.GpuToCpuAddress(address).value_or(0), sizeof(u32)};
+            if (!guard) [[unlikely]] {
+                return;
+            }
             memory_manager.Write<u32>(address, reduce(memory_manager.Read<u32>(address)));
         });
         return;
@@ -954,6 +957,9 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         {
                             Common::Nx2Direct::DeviceWriteScope guard{
                                 memory_manager.GpuToCpuAddress(address).value_or(0), sizeof(u32)};
+                            if (!guard) [[unlikely]] {
+                                return;
+                            }
                             value = VideoCommon::Reduce(op, memory_manager.Read<u32>(address),
                                                         payload);
                             memory_manager.Write<u32>(address, value);
@@ -994,6 +1000,9 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         {
                             Common::Nx2Direct::DeviceWriteScope guard{
                                 memory_manager.GpuToCpuAddress(address).value_or(0), sizeof(u32)};
+                            if (!guard) [[unlikely]] {
+                                return;
+                            }
                             value = (std::max)(memory_manager.Read<u32>(address), payload);
                             memory_manager.Write<u32>(address, value);
                         }

@@ -26,6 +26,7 @@
 #include "common/heap_tracker.h"
 #include "common/logging.h"
 #include "common/nx2_direct_hook.h"
+#include "common/nx2_mem_census.h"
 #include "common/page_table.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -51,6 +52,7 @@
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_coh.h"
 #include "video_core/nx2_page_census.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/nx2_prov.h"
@@ -75,6 +77,22 @@ static inline Core::Hv::Vm* HypervisorFor(const Common::PageTable& table) {
 }
 #endif
 
+/// Page-table cache marking that lost its compare-exchange to a concurrent entry change (out of
+/// line, called only on a lost exchange).
+[[gnu::noinline]] static void Nx2NotePtCasLost(bool cached, u64 unmapped, u64 repointed,
+                                               u64 other) noexcept {
+    using VideoCommon::Nx2Perf::Counter;
+    VideoCommon::Nx2Perf::Add(cached ? Counter::PtCasLostCacheUnmapped
+                                     : Counter::PtCasLostUncacheUnmapped,
+                              unmapped);
+    VideoCommon::Nx2Perf::Add(cached ? Counter::PtCasLostCacheRepointed
+                                     : Counter::PtCasLostUncacheRepointed,
+                              repointed);
+    VideoCommon::Nx2Perf::Add(cached ? Counter::PtCasLostCacheOther
+                                     : Counter::PtCasLostUncacheOther,
+                              other);
+}
+
 // Implementation class used to keep the specifics of the memory subsystem hidden
 // from outside classes. This also allows modification to the internals of the memory
 // subsystem without needing to rebuild all files that make use of the memory interface.
@@ -85,9 +103,12 @@ struct Memory::Impl {
     /// g_map_refs_epoch): a process of an earlier session (leaked, finalized late) neither
     /// counts nor reports its mappings (Common::Nx2Direct::MapRefsScope).
     const u64 map_refs_epoch{Common::Nx2Direct::g_map_refs_epoch.load(std::memory_order_seq_cst)};
+    /// The current page table is the application process's (the memcensus page-table gauge).
+    bool application_table{};
 
     void SetCurrentPageTable(Kernel::KProcess& process) {
         current_page_table = &process.GetPageTable().GetImpl();
+        application_table = process.IsApplication();
 
         if (process.IsApplication() && Settings::IsFastmemEnabled()) {
             current_page_table->fastmem_arena = system.DeviceMemory().buffer.VirtualBasePointer();
@@ -188,9 +209,9 @@ struct Memory::Impl {
             }
         }
         for (const auto& [offset, bytes] : runs) {
-            Common::Nx2Direct::NotifyBackingChanged(offset, bytes,
-                                                    Common::Nx2Direct::BackingChange::Unmapped,
-                                                    in_flight);
+            // Unmapping never waits or publishes an alias; it only reports outstanding holds.
+            (void)Common::Nx2Direct::NotifyBackingChanged(
+                offset, bytes, Common::Nx2Direct::BackingChange::Unmapped, in_flight);
         }
     }
 
@@ -209,7 +230,7 @@ struct Memory::Impl {
         }
     }
 
-    void MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
+    bool MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
                          Common::PhysicalAddress target, Common::MemoryPermission perms,
                          bool separate_heap) {
         ASSERT_MSG((size & YUZU_PAGEMASK) == 0, "non-page aligned size: {:016X}", size);
@@ -256,11 +277,19 @@ struct Memory::Impl {
             }
             std::atomic_thread_fence(std::memory_order_seq_cst); // the counts before the void
             for (const Run& run : runs) {
-                Common::Nx2Direct::NotifyBackingChanged(
-                    run.offset, run.size,
-                    run.alias ? Common::Nx2Direct::BackingChange::MappingAlias
-                              : Common::Nx2Direct::BackingChange::Mapping,
-                    nullptr);
+                const auto change = run.alias ? Common::Nx2Direct::BackingChange::MappingAlias
+                                              : Common::Nx2Direct::BackingChange::Mapping;
+                if (!Common::Nx2Direct::NotifyBackingChanged(run.offset, run.size, change, nullptr))
+                    [[unlikely]] {
+                    // No page of this mapping is visible yet. Undo only the reservations
+                    // taken above; the old mapping and its backing references remain intact.
+                    for (const Run& added : runs) {
+                        for (u64 at = 0; at < added.size; at += YUZU_PAGESIZE) {
+                            Common::Nx2Direct::MapRefRemove((added.offset + at) >> YUZU_PAGEBITS);
+                        }
+                    }
+                    return false;
+                }
             }
         }
         std::unique_lock trap_lock{read_trap_mutex, std::defer_lock};
@@ -298,6 +327,7 @@ struct Memory::Impl {
             }
             RetireBacking(old_backing, nullptr);
         }
+        return true;
     }
 
     void UnmapRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
@@ -507,7 +537,7 @@ struct Memory::Impl {
     /// lock, where waiting for the GPU thread could deadlock. The GPU threads check their own
     /// accesses (Common::Nx2Direct::BeforeGuestRead/Write). Never nest two on one thread.
     /// 0: nothing to reserve, 1: reserved (EndHostAccess), 2: only without `wait`, GPU work owns
-    /// the bytes now (Common::Nx2Direct::g_host_access_begin).
+    /// the bytes now, HostStopped: access once unreserved, HostCancelled: stop without access.
     [[nodiscard]] int TryHostAccess(const u8* ptr, std::size_t size, bool is_write,
                                     bool wait) const {
         if (!Common::Nx2Direct::g_owned_any.load(std::memory_order_relaxed) ||
@@ -525,12 +555,12 @@ struct Memory::Impl {
     }
 
     /// Waits, then reserves. No lock the GPU thread takes may be held.
-    [[nodiscard]] bool BeginHostAccess(const u8* ptr, std::size_t size, bool is_write) const {
-        return TryHostAccess(ptr, size, is_write, true) == 1;
+    [[nodiscard]] int BeginHostAccess(const u8* ptr, std::size_t size, bool is_write) const {
+        return TryHostAccess(ptr, size, is_write, true);
     }
 
-    static void EndHostAccess(bool began) {
-        if (began) [[unlikely]] {
+    static void EndHostAccess(int state) {
+        if (state == 1) [[unlikely]] {
             Common::Nx2Direct::g_host_access_end();
         }
     }
@@ -539,22 +569,38 @@ struct Memory::Impl {
     /// caches' locks, where waiting for GPU work could deadlock, so it only reserves there and
     /// waits (outside) and retries when GPU work owns the bytes.
     template <typename F>
-    void RasterizerHostWrite(VAddr v_address, u8* ptr, std::size_t size, F&& store) {
+    bool RasterizerHostWrite(VAddr v_address, u8* ptr, std::size_t size, F&& store) {
         while (true) {
             bool stored = false;
             HandleRasterizerWrite(v_address, size, [&] {
                 const int state = TryHostAccess(ptr, size, true, false);
+                // EDEN_NX2_COH: a refused reservation (2) stores nothing, so the page-lock
+                // section publishes nothing (a plain store: a returned outcome moves a branch)
+                VideoCommon::Coh::t_host_access = state;
                 if (state == 2) {
                     return;
                 }
                 store();
                 stored = true;
-                EndHostAccess(state == 1);
+                EndHostAccess(state);
             });
             if (stored) {
-                return;
+                return true;
             }
-            EndHostAccess(BeginHostAccess(ptr, size, true));
+            const int state = BeginHostAccess(ptr, size, true);
+            if (state == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                return false;
+            }
+            if (state == Common::Nx2Direct::HostStopped) [[unlikely]] {
+                // No GPU thread left to submit this tick. Store under the usual page lock,
+                // without another nonblocking request that would refuse the same bytes.
+                HandleRasterizerWrite(v_address, size, [&] {
+                    VideoCommon::Coh::t_host_access = 0;
+                    store();
+                });
+                return true;
+            }
+            EndHostAccess(state);
         }
     }
 
@@ -569,6 +615,16 @@ struct Memory::Impl {
         std::size_t page_index = addr >> YUZU_PAGEBITS;
         std::size_t page_offset = addr & YUZU_PAGEMASK;
         bool user_accessible = true;
+        // Block operations can refuse a fragment after a cancelled host wait. Other
+        // walkers have void callbacks and retain their original control flow.
+        const auto visit = [](auto& callback, auto... args) {
+            if constexpr (std::is_void_v<decltype(callback(args...))>) {
+                callback(args...);
+                return true;
+            } else {
+                return callback(args...);
+            }
+        };
 
         current_page_table->entries.CommitRegion(page_index, page_index + (size >> YUZU_PAGEBITS) + 1);
         while (remaining_size != 0) {
@@ -583,17 +639,23 @@ struct Memory::Impl {
             }
             case Common::PageType::Memory: {
                 u8* mem_ptr = reinterpret_cast<u8*>(pointer + page_offset + (page_index << YUZU_PAGEBITS));
-                on_memory(offset, copy_amount, mem_ptr);
+                if (!visit(on_memory, offset, copy_amount, mem_ptr)) [[unlikely]] {
+                    return false;
+                }
                 break;
             }
             case Common::PageType::DebugMemory: {
                 u8* const mem_ptr = GetPointerFromDebugMemory(current_vaddr);
-                on_memory(offset, copy_amount, mem_ptr);
+                if (!visit(on_memory, offset, copy_amount, mem_ptr)) [[unlikely]] {
+                    return false;
+                }
                 break;
             }
             case Common::PageType::RasterizerCachedMemory: {
                 u8* const host_ptr = GetPointerFromRasterizerCachedMemory(current_vaddr);
-                on_rasterizer(current_vaddr, offset, copy_amount, host_ptr);
+                if (!visit(on_rasterizer, current_vaddr, offset, copy_amount, host_ptr)) [[unlikely]] {
+                    return false;
+                }
                 break;
             }
             default:
@@ -614,18 +676,26 @@ struct Memory::Impl {
             std::memset(reinterpret_cast<u8*>(buffer) + offset, 0, copy_amount);
         },
         [&](const std::size_t offset, const std::size_t copy_amount, const u8* const ptr) {
-            const bool host = BeginHostAccess(ptr, copy_amount, false);
+            const int host = BeginHostAccess(ptr, copy_amount, false);
+            if (host == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                return false;
+            }
             std::memcpy(reinterpret_cast<u8*>(buffer) + offset, ptr, copy_amount);
             EndHostAccess(host);
+            return true;
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, const u8* const ptr) {
             if (!unsafe) {
                 HandleRasterizerDownload(GetInteger(current_vaddr), copy_amount,
                                          ReadbackDiagnostics::Caller::ReadBlock);
             }
-            const bool host = BeginHostAccess(ptr, copy_amount, false);
+            const int host = BeginHostAccess(ptr, copy_amount, false);
+            if (host == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                return false;
+            }
             std::memcpy(reinterpret_cast<u8*>(buffer) + offset, ptr, copy_amount);
             EndHostAccess(host);
+            return true;
         });
     }
 
@@ -659,24 +729,31 @@ struct Memory::Impl {
             LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {})", GetInteger(current_vaddr), GetInteger(addr), size);
         },
         [&](const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
-            const bool host = BeginHostAccess(ptr, copy_amount, true);
+            const int host = BeginHostAccess(ptr, copy_amount, true);
+            if (host == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                return false;
+            }
             std::memcpy(ptr, reinterpret_cast<u8 const*>(buffer) + offset, copy_amount);
             EndHostAccess(host);
+            return true;
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
             const auto copy = [&] {
                 std::memcpy(ptr, reinterpret_cast<u8 const*>(buffer) + offset, copy_amount);
             };
             if (unsafe) {
-                const bool host = BeginHostAccess(ptr, copy_amount, true);
+                const int host = BeginHostAccess(ptr, copy_amount, true);
+                if (host == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                    return false;
+                }
                 {
                     BackingWriteScope scope;
                     copy();
                 }
                 EndHostAccess(host);
-            } else {
-                RasterizerHostWrite(GetInteger(current_vaddr), ptr, copy_amount, copy);
+                return true;
             }
+            return RasterizerHostWrite(GetInteger(current_vaddr), ptr, copy_amount, copy);
         });
     }
 
@@ -686,13 +763,17 @@ struct Memory::Impl {
             LOG_ERROR(HW_Memory, "Unmapped @ {:#016x} (start address = {:#016x}, size = {})", GetInteger(current_vaddr), GetInteger(addr), size);
         },
         [=, this](const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
-            const bool host = BeginHostAccess(ptr, copy_amount, true);
+            const int host = BeginHostAccess(ptr, copy_amount, true);
+            if (host == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                return false;
+            }
             std::memset(ptr, 0, copy_amount);
             EndHostAccess(host);
+            return true;
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
-            RasterizerHostWrite(GetInteger(current_vaddr), ptr, copy_amount,
-                                [&] { std::memset(ptr, 0, copy_amount); });
+            return RasterizerHostWrite(GetInteger(current_vaddr), ptr, copy_amount,
+                                       [&] { std::memset(ptr, 0, copy_amount); });
         });
     }
 
@@ -706,19 +787,25 @@ struct Memory::Impl {
             // Through a copy: the destination's reservation may wait for GPU work, which must not
             // happen while the source is reserved (the GPU thread may wait for that).
             std::array<u8, YUZU_PAGESIZE> bounce;
-            const bool host = BeginHostAccess(ptr, copy_amount, false);
+            const int host = BeginHostAccess(ptr, copy_amount, false);
+            if (host == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                return false;
+            }
             std::memcpy(bounce.data(), ptr, copy_amount);
             EndHostAccess(host);
-            WriteBlockImpl(dest_addr + offset, bounce.data(), copy_amount, false);
+            return WriteBlockImpl(dest_addr + offset, bounce.data(), copy_amount, false);
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
             HandleRasterizerDownload(GetInteger(current_vaddr), copy_amount,
                                      ReadbackDiagnostics::Caller::CopyBlock);
             std::array<u8, YUZU_PAGESIZE> bounce;
-            const bool host = BeginHostAccess(ptr, copy_amount, false);
+            const int host = BeginHostAccess(ptr, copy_amount, false);
+            if (host == Common::Nx2Direct::HostCancelled) [[unlikely]] {
+                return false;
+            }
             std::memcpy(bounce.data(), ptr, copy_amount);
             EndHostAccess(host);
-            WriteBlockImpl(dest_addr + offset, bounce.data(), copy_amount, false);
+            return WriteBlockImpl(dest_addr + offset, bounce.data(), copy_amount, false);
         });
     }
 
@@ -781,41 +868,55 @@ struct Memory::Impl {
         const u64 num_pages = ((vaddr + size - 1) >> YUZU_PAGEBITS) - (vaddr >> YUZU_PAGEBITS) + 1;
 
         current_page_table->entries.CommitRegion(vaddr >> YUZU_PAGEBITS, (vaddr >> YUZU_PAGEBITS) + num_pages);
+        using Entry = Common::PageTable::PageEntryData;
         for (u64 i = 0; i < num_pages; ++i, vaddr += YUZU_PAGESIZE) {
             auto& entry = current_page_table->entries.GetUnchecked(vaddr >> YUZU_PAGEBITS);
-            const auto [pointer, type] = entry.PointerType(true);
-            if (debug) {
-                // Switch page type to debug if now debug
-                switch (type) {
-                case Common::PageType::Unmapped:
-                    ASSERT(false && "Attempted to mark unmapped pages as debug");
-                    break;
-                case Common::PageType::RasterizerCachedMemory:
-                case Common::PageType::DebugMemory:
-                    // Page is already marked.
-                    break;
-                case Common::PageType::Memory:
-                    entry.MarkDebug(pointer);
-                    break;
-                default:
-                    UNREACHABLE();
+            // Debugger only. Each change is a compare-exchange against the entry it was made
+            // from: a kernel map or unmap stored in between wins (no stale pointer stored back).
+            // Lost to an attribute change on the same backing (the GPU's cache marking): retried.
+            u64 raw = entry.RawBits();
+            while (true) {
+                const uintptr_t pointer = Entry::PointerOf(raw);
+                const Common::PageType type = Entry::TypeOf(raw);
+                u64 desired = raw;
+                if (debug) {
+                    // Switch page type to debug if now debug
+                    switch (type) {
+                    case Common::PageType::Unmapped:
+                        ASSERT(false && "Attempted to mark unmapped pages as debug");
+                        break;
+                    case Common::PageType::RasterizerCachedMemory:
+                    case Common::PageType::DebugMemory:
+                        // Page is already marked.
+                        break;
+                    case Common::PageType::Memory:
+                        desired = Entry::Pack(true, Common::PageType::DebugMemory, pointer);
+                        break;
+                    default:
+                        UNREACHABLE();
+                    }
+                } else {
+                    // Switch page type to non-debug if now non-debug
+                    switch (type) {
+                    case Common::PageType::Unmapped:
+                        ASSERT(false && "Attempted to mark unmapped pages as non-debug");
+                        break;
+                    case Common::PageType::RasterizerCachedMemory:
+                    case Common::PageType::Memory:
+                        // Don't mess with already non-debug or rasterizer memory.
+                        break;
+                    case Common::PageType::DebugMemory:
+                        desired = Entry::Pack(false, Common::PageType::Memory, pointer);
+                        break;
+                    default:
+                        UNREACHABLE();
+                    }
                 }
-            } else {
-                // Switch page type to non-debug if now non-debug
-                switch (type) {
-                case Common::PageType::Unmapped:
-                    ASSERT(false && "Attempted to mark unmapped pages as non-debug");
-                    break;
-                case Common::PageType::RasterizerCachedMemory:
-                case Common::PageType::Memory:
-                    // Don't mess with already non-debug or rasterizer memory.
-                    break;
-                case Common::PageType::DebugMemory: {
-                    entry.Store(false, Common::PageType::Memory, pointer);
-                    break;
-                }
-                default:
-                    UNREACHABLE();
+                const u64 seen = raw;
+                if (desired == seen || entry.ReplaceIf(raw, desired) ||
+                    Entry::TypeOf(raw) == Common::PageType::Unmapped ||
+                    Entry::PointerOf(raw) != Entry::PointerOf(seen)) {
+                    break; // done, or the mapping changed under it (the kernel's entry stays)
                 }
             }
         }
@@ -867,9 +968,20 @@ struct Memory::Impl {
 
         const u64 num_pages = ((vaddr + size - 1) >> YUZU_PAGEBITS) - (vaddr >> YUZU_PAGEBITS) + 1;
         current_page_table->entries.CommitRegion(vaddr >> YUZU_PAGEBITS, (vaddr >> YUZU_PAGEBITS) + num_pages);
+        // Each change is a compare-exchange against the one read it was made from: a kernel map
+        // or unmap stored in between wins and is never overwritten with the old pointer (without
+        // fastmem nothing else orders this against Core::Memory's MapPages; a stale pointer
+        // stored back would resurrect an unmapped entry behind the guest mapping counts). A lost
+        // exchange is not retried and not rolled back; the losses are counted by what the entry
+        // holds now (pt_cas_lost_*). A debugger's attribute change winning the exchange
+        // (DebugMemory over a cached mark) is accepted: debugger only.
+        using Entry = Common::PageTable::PageEntryData;
         for (u64 i = 0; i < num_pages; ++i, vaddr += YUZU_PAGESIZE) {
             auto& entry = current_page_table->entries.GetUnchecked(vaddr >> YUZU_PAGEBITS);
-            const Common::PageType page_type = entry.Type();
+            u64 raw = entry.RawBits();
+            const Common::PageType page_type = Entry::TypeOf(raw);
+            const uintptr_t pointer = Entry::PointerOf(raw);
+            u64 desired = raw;
             if (cached) {
                 // Switch page type to cached if now cached
                 switch (page_type) {
@@ -879,7 +991,7 @@ struct Memory::Impl {
                     break;
                 case Common::PageType::DebugMemory:
                 case Common::PageType::Memory:
-                    entry.MarkRasterizerCached();
+                    desired = Entry::Pack(true, Common::PageType::RasterizerCachedMemory, pointer);
                     break;
                 case Common::PageType::RasterizerCachedMemory:
                     // There can be more than one GPU region mapped per CPU region, so it's common
@@ -901,18 +1013,28 @@ struct Memory::Impl {
                     // that this area is already unmarked as cached.
                     break;
                 case Common::PageType::RasterizerCachedMemory: {
-                    if (const uintptr_t ptr = entry.Pointer(true); ptr == 0) {
+                    if (pointer == 0) {
                         // It's possible that this function has been called while updating the
                         // pagetable after unmapping a VMA. In that case the underlying VMA will no
                         // longer exist, and we should just leave the pagetable entry blank.
-                        entry.Store(false, Common::PageType::Unmapped, 0);
+                        desired = Entry::Pack(false, Common::PageType::Unmapped, 0);
                     } else {
-                        entry.Store(false, Common::PageType::Memory, ptr);
+                        desired = Entry::Pack(false, Common::PageType::Memory, pointer);
                     }
                     break;
                 }
                 default:
                     UNREACHABLE();
+                }
+            }
+            if (desired != raw) {
+                if (!entry.ReplaceIf(raw, desired)) [[unlikely]] {
+                    // (`raw`: what the entry holds now)
+                    const bool now_unmapped = Entry::TypeOf(raw) == Common::PageType::Unmapped;
+                    const bool now_repointed = Entry::PointerOf(raw) != pointer;
+                    Nx2NotePtCasLost(cached, now_unmapped ? 1 : 0,
+                                     !now_unmapped && now_repointed ? 1 : 0,
+                                     !now_unmapped && !now_repointed ? 1 : 0);
                 }
             }
         }
@@ -1058,7 +1180,11 @@ struct Memory::Impl {
             ASSERT_MSG(type != Common::PageType::Memory,
                        "Mapping memory page without a pointer @ {:016x}", base * YUZU_PAGESIZE);
 
-            page_table.entries.ZeroRegion(base, end);
+            // Per-entry atomic stores, committed storage only (no memset, no decommit): the GPU's
+            // cache marking compare-exchanges these entries concurrently (RasterizerMarkRegionCached).
+            page_table.entries.ForEachCommitted(base, end, [&](u64 page) {
+                page_table.entries.GetUnchecked(page).Store(false, Common::PageType::Unmapped, 0);
+            });
         } else {
             page_table.entries.CommitRegion(base, end);
             while (base != end) {
@@ -1072,6 +1198,10 @@ struct Memory::Impl {
                 base += 1;
                 target += YUZU_PAGESIZE;
             }
+        }
+        if (&page_table == current_page_table && application_table) {
+            Common::MemCensus::Set(Common::MemCensus::Gauge::PageTableCommittedBytes,
+                                   page_table.entries.CommittedBytes());
         }
     }
 
@@ -1185,6 +1315,7 @@ struct Memory::Impl {
             bool stored = false;
             const auto store = [&] {
                 stored = Common::AtomicCompareAndSwap(reinterpret_cast<T*>(ptr), data, expected);
+                return stored; // (to the page-lock section: a failed store publishes nothing)
             };
             if (rasterizer) {
                 HandleRasterizerWrite(GetInteger(vaddr), sizeof(T), store);
@@ -1209,6 +1340,7 @@ struct Memory::Impl {
             bool stored = false;
             const auto store = [&] {
                 stored = Common::AtomicCompareAndSwap(reinterpret_cast<u64*>(ptr), data, expected);
+                return stored;
             };
             if (rasterizer) {
                 HandleRasterizerWrite(GetInteger(vaddr), sizeof(u128), store);
@@ -1408,6 +1540,9 @@ struct Memory::Impl {
     /// the page's CachedWriteLock, so an ownership transfer of the page sees either both or
     /// neither. A cache that tracked a page again between its mark and the store took the old
     /// bytes as clean: the write then marks its pages again (MarkAgainIfTracked).
+    /// `write` returns nothing, or whether it stored (an exclusive store that failed, a refused
+    /// reservation): the coherence fabric publishes only a store that happened (EDEN_NX2_COH,
+    /// VideoCommon::Coh::StoreSection).
     template <typename F>
     void HandleRasterizerWrite(VAddr v_address, size_t size, F&& write) {
         // Read before the caches are told: a page tracked again after it shows as a change.
@@ -1415,6 +1550,17 @@ struct Memory::Impl {
         if (MarkAndStore(v_address, size, std::forward<F>(write))) {
             MarkAgainIfTracked(v_address, size, generation);
         }
+    }
+
+    // The ninth alias spills the inline set once. The vector outlives the store section;
+    // the collector is per host thread and the section never yields or re-enters it.
+    [[gnu::noinline]] static DAddr* SpillAlias(const DAddr* aliases, size_t count, DAddr addr) {
+        thread_local std::vector<DAddr> spill;
+        if (count == 8) {
+            spill.assign(aliases, aliases + count);
+        }
+        spill.push_back(addr);
+        return spill.data();
     }
 
     /// HandleRasterizerWrite without the check after the store. True when a cache was told at
@@ -1437,6 +1583,7 @@ struct Memory::Impl {
             }
         };
         std::array<DAddr, 8> collect;
+        DAddr* aliases = collect.data();
         size_t num_collect = 0;
         bool marked = false;
         system.Host1x().MemoryManager().ApplyOpOnPointer(p, scratch_buffers[core], [&](DAddr address) {
@@ -1463,14 +1610,21 @@ struct Memory::Impl {
             if (num_collect < collect.size()) {
                 collect[num_collect++] = address;
             } else {
-                CollectDirty(core, address, size);
+                aliases = SpillAlias(aliases, num_collect++, address);
             }
         });
-        const std::scoped_lock lk{CachedWriteLock(p)};
+        // EDEN_NX2_EXACT_STORES: what this store is collected at, for its section's end
+        VideoCommon::Coh::t_collect = {aliases, num_collect, size, core};
+        // (the lock, and with EDEN_NX2_COH the store's publish when it is released)
+        VideoCommon::Coh::StoreSection lk{CachedWriteLock(p)};
         // The store first: a gather between the two then can't inline the old bytes.
-        write();
+        if constexpr (std::is_void_v<std::invoke_result_t<F&>>) {
+            write();
+        } else {
+            lk.stored = write();
+        }
         for (size_t i = 0; i < num_collect; ++i) {
-            CollectDirty(core, collect[i], size);
+            CollectDirty(core, aliases[i], size);
         }
         return marked;
     }
@@ -1497,7 +1651,9 @@ struct Memory::Impl {
             return; // untracked pages are CPU-modified to every cache: the next upload reads them
         }
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CpuWriteRemarked);
-        MarkAndStore(v_address, size, [] {});
+        VideoCommon::Coh::t_collect_repair = true; // EDEN_NX2_EXACT_STORES: stored bytes, re-marked
+        MarkAndStore(v_address, size, [] { return false; });
+        VideoCommon::Coh::t_collect_repair = false; // (never left for another section)
     }
 
     void CollectDirty(size_t core, DAddr address, size_t size) {
@@ -1507,7 +1663,9 @@ struct Memory::Impl {
     }
 
     void HandleRasterizerWrite(VAddr v_address, size_t size) {
-        MarkAndStore(v_address, size, [] {}); // no store to check after
+        VideoCommon::Coh::t_collect_repair = true; // EDEN_NX2_EXACT_STORES: bytes guest memory holds
+        MarkAndStore(v_address, size, [] { return false; }); // no store to check after
+        VideoCommon::Coh::t_collect_repair = false; // (never left for another section)
     }
 
     struct GPUDirtyState {
@@ -1571,10 +1729,10 @@ void Memory::SetCurrentPageTable(Kernel::KProcess& process) {
     impl->SetCurrentPageTable(process);
 }
 
-void Memory::MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
+bool Memory::MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
                              Common::PhysicalAddress target, Common::MemoryPermission perms,
                              bool separate_heap) {
-    impl->MapMemoryRegion(page_table, base, size, target, perms, separate_heap);
+    return impl->MapMemoryRegion(page_table, base, size, target, perms, separate_heap);
 }
 
 void Memory::UnmapRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
@@ -1806,6 +1964,10 @@ BackingWriteScope::BackingWriteScope() {
     while (true) {
         backing_writers.fetch_add(1, std::memory_order_seq_cst);
         if (!backing_transfer.load(std::memory_order_seq_cst)) {
+#ifdef NX2_COH_DIAG
+            if (Common::Nx2Direct::t_reader_mode == Common::Nx2Direct::ReaderMode::Recorder)
+                ++recorder_depth;
+#endif
             return;
         }
         // A copy-back is running (it never waits): step out until it is done.
@@ -1817,6 +1979,12 @@ BackingWriteScope::BackingWriteScope() {
 }
 
 BackingWriteScope::~BackingWriteScope() {
+#ifdef NX2_COH_DIAG
+    if (Common::Nx2Direct::t_reader_mode == Common::Nx2Direct::ReaderMode::Recorder) {
+        if (!recorder_depth) std::abort();
+        --recorder_depth;
+    }
+#endif
     backing_writers.fetch_sub(1, std::memory_order_seq_cst);
 }
 
@@ -1856,12 +2024,13 @@ bool Memory::InvalidateNCE(Common::ProcessAddress vaddr, size_t size) {
     return mapped && ptr != nullptr;
 }
 
-void Memory::ReadInvalidateNCE(Common::ProcessAddress vaddr, size_t size, ReadFaultArea& area) {
+bool Memory::ReadInvalidateNCE(Common::ProcessAddress vaddr, size_t size, ReadFaultArea& area) {
     bool rasterizer = false;
     u8* const ptr = impl->GetPointerImpl(GetInteger(vaddr), [] {}, [&] { rasterizer = true; });
     if (!rasterizer || ptr == nullptr) {
-        return;
+        return false;
     }
+    bool visited = false;
     auto& gpu = system.GPU();
     thread_local Common::ScratchBuffer<u32> scratch;
     // Read buffer wait: one command per device alias below, but one protection for the
@@ -1876,6 +2045,7 @@ void Memory::ReadInvalidateNCE(Common::ProcessAddress vaddr, size_t size, ReadFa
         }
     }
     system.Host1x().MemoryManager().ApplyOpOnPointer(ptr, scratch, [&](DAddr address) {
+        visited = true;
         if (area.start <= address && address + size <= area.end &&
             gpu.TryReadInvalidation(address, size, area.generation)) {
             // Flushed with no GPU work published since: only the caches' bookkeeping was left.
@@ -1886,6 +2056,7 @@ void Memory::ReadInvalidateNCE(Common::ProcessAddress vaddr, size_t size, ReadFa
                 .end = flushed.end_address,
                 .generation = flushed.completed_generation};
     });
+    return visited && VideoCommon::Nx2Perf::t_read_wait_tick == 0;
 }
 
 bool Memory::InvalidateSeparateHeap(void* fault_address) {

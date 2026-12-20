@@ -144,7 +144,7 @@ using VideoCommon::FileEnvironment;
 using VideoCommon::GenericEnvironment;
 using VideoCommon::GraphicsEnvironment;
 
-constexpr u32 CACHE_VERSION_SHARED = 42; // 42: round 11 (as CACHE_VERSION_DIRECT 45); 41: forkfix-shader A13 (BFE/F2I/R2P/phi-operand/local-memory fixes, IMAD/USHF/LEA write counts); 40: fix-shader (S1 IR fixes, S2 native lowering coverage); 39: pipeline keys without the D3 table masks (D4); 38: mf-op634 (HSETP2 with a cbuf operand); 37: mf-int6 (mf-ivy lowering fixes, mf-diag2, mf-exits); 36: table holders behind a phi with constant arms (mf-ivy); 35: mf-int5; 34: graphics storage buffers behind table-loaded pointers (mf-int4); 33: mf-int3b; 31: unified write bounds (mf-int2b); 28 mf-veg2, 29 mf-veg-safe, 30 mf-nscrash, 32 mf-veg3
+constexpr u32 CACHE_VERSION_SHARED = 44; // 44: as DIRECT 47; 43: as DIRECT 46; 42: round 11 (as CACHE_VERSION_DIRECT 45); 41: forkfix-shader A13 (BFE/F2I/R2P/phi-operand/local-memory fixes, IMAD/USHF/LEA write counts); 40: fix-shader (S1 IR fixes, S2 native lowering coverage); 39: pipeline keys without the D3 table masks (D4); 38: mf-op634 (HSETP2 with a cbuf operand); 37: mf-int6 (mf-ivy lowering fixes, mf-diag2, mf-exits); 36: table holders behind a phi with constant arms (mf-ivy); 35: mf-int5; 34: graphics storage buffers behind table-loaded pointers (mf-int4); 33: mf-int3b; 31: unified write bounds (mf-int2b); 28 mf-veg2, 29 mf-veg-safe, 30 mf-nscrash, 32 mf-veg3
 /// Direct guest memory (direct storage buffers, on with the hypervisor) translates storage
 /// buffer offsets against host bases (Shader::HostTranslateInfo::storage_host_bases): its own
 /// files (vulkan_direct.bin, vulkan_pipelines_direct.bin) and version, so runs with and without
@@ -164,7 +164,9 @@ constexpr u32 CACHE_VERSION_SHARED = 42; // 42: round 11 (as CACHE_VERSION_DIREC
 /// stage 482a796a44, passthrough/geometry outputs within device limits 197d16cced) and the mesh
 /// program without a task program keyed with SET_MESH_INIT_SHADER as 0 (9351d8970a: a key
 /// field changes meaning, so the oldest version below follows).
-constexpr u32 CACHE_VERSION_DIRECT = 45;
+/// 46: shader arithmetic, native lowering, attribute and storage-image translation fixes.
+/// 47: root tables, native high local memory, tessellation and additional native lowering forms.
+constexpr u32 CACHE_VERSION_DIRECT = 47;
 /// The oldest version whose record file a build of the versions above keeps. A record holds
 /// the lowered programs, the answers translation got from guest state, and the pipeline key;
 /// it is translated again when it loads, so a file survives changes of translation output
@@ -2260,6 +2262,32 @@ std::optional<PipelineCache::PrepStageInfos> PipelineCache::FindPrepStageInfos()
                  static_cast<unsigned long long>(code));
 }
 
+namespace {
+// No overlap with a decoded QMD. Legacy native records can only serve layout-free programs.
+constexpr u64 UnknownLocalLayout = ~u64{};
+
+u64 RecordLayout(const VideoCommon::FileEnvironment& env) {
+    const auto high = env.LocalMemoryHighSize();
+    return high ? (u64{*high} << 32) | env.LocalMemorySize() : UnknownLocalLayout;
+}
+} // namespace
+
+bool PipelineCache::ComputeEntry::Contains(u64 layout) const {
+    if (pipeline) {
+        return true;
+    }
+    const auto it = layouts.find(layout);
+    return it != layouts.end() && it->second.pipeline;
+}
+
+void PipelineCache::ComputeEntry::Install(std::unique_ptr<ComputePipeline> built) {
+    if (built->local_layout) {
+        layouts[*built->local_layout].pipeline = std::move(built);
+    } else {
+        pipeline = std::move(built);
+    }
+}
+
 ComputePipeline* PipelineCache::CurrentComputePipeline() {
 
     const ShaderInfo* const shader{ComputeShader()};
@@ -2273,19 +2301,58 @@ ComputePipeline* PipelineCache::CurrentComputePipeline() {
         .workgroup_size{qmd.block_dim_x, qmd.block_dim_y, qmd.block_dim_z},
     };
     const auto [pair, is_new]{compute_cache.try_emplace(key)};
-    auto& pipeline{pair->second};
-    if (!is_new) {
-        ComputePipeline* const current = pipeline.get();
-        if (current != nullptr && !current->unbound_pointer_slots.empty()) [[unlikely]] {
-            return RebuildIfUnboundSlotFilled(key, shader, pipeline);
+    auto& entry{pair->second};
+    if (ComputePipeline* const current = entry.pipeline.get()) {
+        if (current->check_dispatch.load(std::memory_order_relaxed)) [[unlikely]] {
+            return RebuildIfUnboundSlotFilled(key, shader, entry, entry.pipeline);
         }
         return current;
     }
-    ComputeLookaheadNew(shader);
+    if (is_new) {
+        ComputeLookaheadNew(shader);
+    }
+    return LookupComputeLayout(key, shader, entry);
+}
+
+ComputePipeline* PipelineCache::LookupComputeLayout(const ComputePipelineCacheKey& key,
+                                                     const ShaderInfo* shader, ComputeEntry& entry) {
+    const auto& qmd = kepler_compute->launch_description;
+    const u32 total = qmd.local_pos_alloc + qmd.local_crs_alloc;
+    const u32 high = kepler_compute->IsNativeMode() ? qmd.local_crs_alloc.Value() : 0;
+    const u64 layout = (u64{high} << 32) | total;
+    const auto it = entry.layouts.find(layout);
+    if (it != entry.layouts.end()) {
+        auto& slot = it->second;
+        if (ComputePipeline* const current = slot.pipeline.get()) {
+            if (current->check_dispatch.load(std::memory_order_relaxed)) [[unlikely]] {
+                return RebuildIfUnboundSlotFilled(key, shader, entry, slot.pipeline);
+            }
+            return current;
+        }
+        // Refused live translations are retried only after the offending register changes.
+        if (!slot.refused_bound_buffer ||
+            !VideoCommon::RetryComputeHandleBankRefusal(*slot.refused_bound_buffer,
+                                                        kepler_compute->regs.tex_cb_index,
+                                                        slot.handle_bank_retries)) {
+            return nullptr;
+        }
+        ++slot.handle_bank_retries;
+        slot.refused_bound_buffer.reset();
+    }
     const auto build_log{RequestComputeBuild(key, "run")};
-    pipeline = CreateComputePipeline(key, shader, build_log);
-    FinishBuildRequest(build_log, pipeline != nullptr, true);
-    return pipeline.get();
+    std::optional<u32> refused;
+    auto built = CreateComputePipeline(key, shader, build_log, {}, &refused);
+    FinishBuildRequest(build_log, built != nullptr, true);
+    auto* const result = built.get();
+    if (!built) {
+        entry.layouts[layout].refused_bound_buffer = refused;
+    } else {
+        if (!built->local_layout && it != entry.layouts.end()) {
+            entry.layouts.erase(it);
+        }
+        entry.Install(std::move(built));
+    }
+    return result;
 }
 
 namespace {
@@ -2308,13 +2375,24 @@ std::string FormatPointerSlot(const Shader::StoragePointerSlot& slot) {
 
 ComputePipeline* PipelineCache::RebuildIfUnboundSlotFilled(const ComputePipelineCacheKey& key,
                                                            const ShaderInfo* shader,
+                                                           ComputeEntry& entry,
                                                            std::unique_ptr<ComputePipeline>& slot) {
     while (!retired_compute_pipelines.empty() &&
            scheduler.IsFree(retired_compute_pipelines.front().first) &&
            retired_compute_pipelines.front().second->BuildOver()) {
+        VideoCommon::PrepForgetCompute(retired_compute_pipelines.front().second->Info());
         retired_compute_pipelines.pop_front();
     }
     ComputePipeline* const current = slot.get();
+    if (current->from_record && current->BuildFailed() && !current->pending_rebuild) {
+        // The boot load does not wait for driver jobs. A failed record must not poison live use.
+        const auto layout = current->local_layout;
+        retired_compute_pipelines.emplace_back(scheduler.CurrentTick(), std::move(slot));
+        if (layout) {
+            entry.layouts.erase(*layout);
+        }
+        return LookupComputeLayout(key, shader, entry);
+    }
     if (current->pending_rebuild) {
         ComputePipeline& pending = *current->pending_rebuild;
         if (!pending.BuildOver()) {
@@ -2332,6 +2410,17 @@ ComputePipeline* PipelineCache::RebuildIfUnboundSlotFilled(const ComputePipeline
         auto rebuilt = std::move(current->pending_rebuild);
         rebuilt->pointer_rebuilds = current->pointer_rebuilds + 1;
         retired_compute_pipelines.emplace_back(scheduler.CurrentTick(), std::move(slot));
+        if (&slot == &entry.pipeline && rebuilt->local_layout) {
+            // A shared translation's rebuild was captured for A. B can observe its completion,
+            // but must look up B, not consume A or keep using the superseded shared translation.
+            if (entry.Contains(*rebuilt->local_layout)) {
+                // An exact variant can predate the shared one. Keep its in-flight work alive.
+                retired_compute_pipelines.emplace_back(scheduler.CurrentTick(), std::move(rebuilt));
+            } else {
+                entry.Install(std::move(rebuilt));
+            }
+            return LookupComputeLayout(key, shader, entry);
+        }
         slot = std::move(rebuilt);
         return slot.get();
     }
@@ -2532,8 +2621,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     std::unordered_map<GraphicsPipelineCacheKey, std::vector<FileEnvironment>> later_graphics;
     std::vector<GraphicsPipelineCacheKey> dropped_graphics;
     std::unordered_set<ComputePipelineCacheKey> compute_keys;
-    std::unordered_map<ComputePipelineCacheKey, FileEnvironment> later_compute;
-    std::vector<ComputePipelineCacheKey> failed_compute;
+    std::unordered_map<ComputePipelineCacheKey, std::unordered_map<u64, FileEnvironment>> later_compute;
     // The fixed pipeline states (MeshClassState) the task/mesh records were built with and how
     // many records have each: the states the game draws task/mesh pipelines with.
     MeshStateCounts mesh_states;
@@ -2568,16 +2656,18 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         ComputePipelineCacheKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
         if (!compute_keys.insert(key).second) {
-            later_compute.insert_or_assign(key, std::move(env));
+            later_compute[key].insert_or_assign(RecordLayout(env), std::move(env));
             return;
         }
 
-        workers.QueueWork([this, key, env_ = std::move(env), &state, &callback, &failed_compute,
+        workers.QueueWork([this, key, env_ = std::move(env), &state, &callback,
                            compiles_left, compile_done, stop_loading]() mutable {
             // A pipeline from an earlier load keeps its place (nothing else writes the cache now).
             std::unique_lock lock{state.mutex};
             // Skipped after stop_loading, still counted.
-            const bool known = stop_loading.stop_requested() || compute_cache.contains(key);
+            const auto prior = compute_cache.find(key);
+            const bool known = stop_loading.stop_requested() ||
+                               (prior != compute_cache.end() && prior->second.Contains(RecordLayout(env_)));
             lock.unlock();
             std::unique_ptr<ComputePipeline> pipeline;
             if (!known) {
@@ -2599,10 +2689,9 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             }
             lock.lock();
             if (pipeline) {
-                compute_cache.emplace(key, std::move(pipeline));
+                pipeline->from_record = true;
+                compute_cache[key].Install(std::move(pipeline));
                 PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
-            } else if (!known) {
-                failed_compute.push_back(key);
             }
             ++state.built;
             if (state.has_loaded) {
@@ -2739,7 +2828,10 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     LOG_INFO(Render_Vulkan, "Total Pipeline Count: {}", state.total);
 
     std::unique_lock lock{state.mutex};
-    state.later = later_graphics.size() + later_compute.size();
+    state.later = later_graphics.size();
+    for (const auto& [key, layouts] : later_compute) {
+        state.later += layouts.size();
+    }
     const size_t progress_total{state.total + state.later};
     callback(VideoCore::LoadCallbackStage::Build, 0, progress_total);
     state.has_loaded = true;
@@ -2753,24 +2845,26 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     const auto later_progress{[&] {
         callback(VideoCore::LoadCallbackStage::Build, state.total + ++later_built, progress_total);
     }};
-    for (const ComputePipelineCacheKey& key : failed_compute) {
-        const auto later{later_compute.find(key)};
-        if (later == later_compute.end() || stop_loading.stop_requested()) {
-            continue;
+    for (auto& [key, layouts] : later_compute) {
+        for (auto& [layout, env] : layouts) {
+            const auto prior = compute_cache.find(key);
+            if (stop_loading.stop_requested() ||
+                (prior != compute_cache.end() && prior->second.Contains(layout))) {
+                continue;
+            }
+            ShaderPools pools;
+            auto pipeline{CreateComputePipeline(pools, key, env, disk_statistics.get(), true,
+                                                nullptr)};
+            later_progress();
+            if (!pipeline) {
+                continue;
+            }
+            compiles_left->fetch_add(1, std::memory_order_relaxed);
+            pipeline->OnBuilt(compile_done);
+            pipeline->from_record = true;
+            compute_cache[key].Install(std::move(pipeline));
+            PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
         }
-        ShaderPools pools;
-        auto pipeline{CreateComputePipeline(pools, key, later->second, disk_statistics.get(), true,
-                                            nullptr)};
-        later_progress();
-        if (!pipeline) {
-            continue;
-        }
-        compiles_left->fetch_add(1, std::memory_order_relaxed);
-        pipeline->OnBuilt(compile_done);
-        lock.lock();
-        compute_cache.emplace(key, std::move(pipeline));
-        PublishPipelineCensus(graphics_cache.size(), compute_cache.size());
-        lock.unlock();
     }
     for (const GraphicsPipelineCacheKey& key : dropped_graphics) {
         // A record appended after the first one gave no pipeline (its recapture): load that one.
@@ -3117,7 +3211,7 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
                          VK_UUID_SIZE},
         nonce != nullptr ? nonce : "", profile.supported_spirv, profile.atomic_subgroup,
         profile.route_loop, profile.native_f32_add, profile.storage_base_slots,
-        profile.max_subgroup_size, WriteBoundCheck::Enabled(), resolution.up_scale,
+        profile.max_subgroup_size, WriteBoundCheck::Variant(), resolution.up_scale,
         resolution.down_shift, resolution.active,
         Settings::values.disable_shader_loop_safety_checks.GetValue(),
         Settings::values.fix_bloom_effects.GetValue(),
@@ -3169,8 +3263,10 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         LOG_INFO(Render_Vulkan, "Shader precache: done before for these game files");
         return;
     }
-    for (const auto& [key, pipeline] : compute_cache) {
-        cached.insert(key.Hash());
+    for (const auto& [key, entry] : compute_cache) {
+        if (entry.pipeline && !entry.pipeline->BuildFailed()) {
+            cached.insert(key.Hash()); // Only a shared translation serves an unknown split.
+        }
     }
 
     Precache::Result result{.ran = true};
@@ -3209,7 +3305,7 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         const Precache::ComputeProgram& program{programs.compute[index]};
         workers.QueueWork(
             [this, &program, &cached, &tried, &state, &progress, stop_loading] {
-                enum class Outcome { Left, Known, Built, Failed } outcome{Outcome::Left};
+                enum class Outcome { Left, Known, Built, MissingLayout, Failed } outcome{Outcome::Left};
                 u64 hash{};
                 if (!stop_loading.stop_requested() && !Precache::SkipRequested()) {
                     // A program the game never ran, with guessed answers: whatever throws
@@ -3224,8 +3320,8 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
                                 .shared_memory_size = program.shared_memory_size,
                                 .workgroup_size = program.workgroup_size,
                             };
-                            const std::array<u64, 2> words{key.Hash(),
-                                                           program.local_memory_size};
+                            const std::array<u64, 3> words{key.Hash(), program.local_memory_size,
+                                                           UnknownLocalLayout};
                             hash = Common::CityHash64(reinterpret_cast<const char*>(words.data()),
                                                       sizeof(words));
                             if (cached.contains(words[0]) || tried.contains(hash)) {
@@ -3240,9 +3336,11 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
                                 SCOPE_EXIT {
                                     compute_pipeline_warm_up = false;
                                 };
+                                bool missing_layout{};
                                 const auto pipeline{CreateComputePipeline(pools, key, env, nullptr,
-                                                                          false, nullptr)};
-                                outcome = pipeline && pipeline->IsBuiltAndBound()
+                                                                          false, nullptr, &missing_layout)};
+                                outcome = missing_layout ? Outcome::MissingLayout
+                                          : pipeline && pipeline->IsBuiltAndBound()
                                               ? Outcome::Built
                                               : Outcome::Failed;
                             }
@@ -3263,6 +3361,9 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
                     ++state.counts.built;
                     state.built.push_back(hash);
                     break;
+                case Outcome::MissingLayout:
+                    ++state.counts.missing_layout;
+                    break;
                 case Outcome::Failed:
                     ++state.counts.failed;
                     if (hash != 0) {
@@ -3279,6 +3380,7 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         std::unique_lock lock{progress.mutex};
         progress.done_cv.wait(lock, [&] { return state.finished == compute_count; });
     }
+    result.missing_layout = state.counts.missing_layout;
     result.known = state.counts.known;
     result.built = state.counts.built;
     result.failed = state.counts.failed;
@@ -3289,8 +3391,9 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         marker.failed.insert(marker.failed.end(), state.failed.begin(), state.failed.end());
         LOG_INFO(Render_Vulkan,
                  "Shader precache: {} compute programs, {} built, {} known, {} failed, {} left, "
-                 "{:.1f} s",
-                 compute_count, result.built, result.known, result.failed, result.left, seconds());
+                 "{} need a live local layout, {:.1f} s",
+                 compute_count, result.built, result.known, result.failed, result.left,
+                 result.missing_layout, seconds());
     }
     // The load's driver compiles first: a guessed pipeline can take Metal's compiler service
     // down (PrecacheMeshState), and every compile in flight fails with it. A record's pipeline
@@ -3353,8 +3456,10 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
     }
     Precache::EndStep(result);
     LOG_INFO(Render_Vulkan,
-             "Shader precache: {} programs, {} built, {} known, {} failed, {} left ({}), {:.1f} s",
-             result.programs, result.built, result.known, result.failed, result.left,
+             "Shader precache: {} programs, {} built, {} known, {} failed, {} need a live local "
+             "layout, {} left ({}), {:.1f} s",
+             result.programs, result.built, result.known, result.failed, result.missing_layout,
+             result.left,
              result.complete ? "complete" : Precache::SkipRequested() ? "skipped" : "stopped",
              result.seconds);
 }
@@ -4591,7 +4696,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::AdoptTranslatedGraphicsPipeline
 std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     const ComputePipelineCacheKey& key, const ShaderInfo* shader,
     const std::shared_ptr<VideoCommon::PipelineLog::Build>& build_log,
-    std::span<const u64> keep_pointers) {
+    std::span<const u64> keep_pointers, std::optional<u32>* refused_bank) {
     const auto begin = std::chrono::steady_clock::now();
     SCOPE_EXIT {
         ReportRuntimePipeline("Compute", begin);
@@ -4605,6 +4710,9 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 
     main_pools.ReleaseContents();
     auto pipeline{CreateComputePipeline(main_pools, key, env, nullptr, true, build_log)};
+    if (!pipeline && refused_bank) {
+        *refused_bank = env.RefusedBoundBuffer();
+    }
     if (!pipeline || pipeline_cache_filename.empty()) {
         return pipeline;
     }
@@ -4622,7 +4730,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     ShaderPools& pools, const ComputePipelineCacheKey& key, Shader::Environment& env,
     PipelineStatistics* statistics, bool build_in_parallel,
-    std::shared_ptr<VideoCommon::PipelineLog::Build> build_log) try {
+    std::shared_ptr<VideoCommon::PipelineLog::Build> build_log, bool* missing_layout) try {
     auto hash = key.Hash();
     if (device.HasBrokenCompute()) {
         LOG_ERROR(Render_Vulkan, "Skipping {:#016x}", hash);
@@ -4640,6 +4748,21 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     };
     Shader::Maxwell::Flow::CFG cfg{env, pools.flow_block, env.StartAddress()};
 
+    std::optional<u64> local_layout;
+    if (cfg.HasLocalMemoryAccesses()) {
+        const auto high = env.LocalMemoryHighSize();
+        if (!high) {
+            if (missing_layout) {
+                *missing_layout = true;
+            } else {
+                LOG_INFO(Render_Vulkan, "Compute shader {:016x} needs a live local layout",
+                         key.unique_hash);
+            }
+            return nullptr;
+        }
+        local_layout = (u64{*high} << 32) | env.LocalMemorySize();
+    }
+
     // Dump it before error.
     if (Settings::values.dump_guest_shaders) {
         env.Dump(hash, key.unique_hash);
@@ -4652,6 +4775,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         throw Shader::RuntimeError("Compute program reads constant buffer mask {:#x}",
                                    program.info.constant_buffer_mask);
     }
+    VideoCommon::CheckComputeHandleBanks(program.info);
     // EDEN_NX2_DUMP_CSHASH=<hex>[,...]: write the IR of those compute shaders to
     // EDEN_NX2_DUMP_DIR (default /tmp) as cs-<hash>.ir (diagnostics).
     if (const char* list = std::getenv("EDEN_NX2_DUMP_CSHASH")) {
@@ -4756,12 +4880,26 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     }
     Common::ThreadWorker* const thread_worker{build_in_parallel ? &workers : nullptr};
     VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::PipelineBuilds);
+    auto unbound_slots = env.IsNativeProgram() ? env.UnboundStoragePointerSlots()
+                                               : std::vector<Shader::StoragePointerSlot>{};
+    // An array with one mapped slot can already have a tracked store. Filling another slot
+    // can expand its write signature even when no store was counted as untracked.
+    program.info.shared_native_compute = env.IsNativeProgram() && !local_layout;
+    program.info.may_gain_storage_writes =
+        program.info.shared_native_compute && !unbound_slots.empty() &&
+        (program.info.untracked_global_stores != 0 ||
+         std::ranges::any_of(program.info.storage_buffers_descriptors,
+                             [](const auto& desc) { return desc.is_written; }));
     auto pipeline{std::make_unique<ComputePipeline>(
         device, scheduler, vulkan_pipeline_cache, descriptor_pool, guest_descriptor_queue,
         descriptor_buffer_ring, thread_worker, statistics, &shader_notify, program.info,
         std::move(spv_module), key.unique_hash, std::move(build_log))};
+    pipeline->local_layout = local_layout;
     if (env.IsNativeProgram()) {
-        pipeline->unbound_pointer_slots = env.UnboundStoragePointerSlots();
+        pipeline->unbound_pointer_slots = std::move(unbound_slots);
+        if (!pipeline->unbound_pointer_slots.empty()) {
+            pipeline->check_dispatch.store(true, std::memory_order_relaxed);
+        }
         pipeline->mapped_pointers = env.MappedStoragePointerKeys();
         // Once per translation (capped): the slots a native compute program left unbound, which
         // RebuildIfUnboundSlotFilled watches (a culling program missing a list slot shows here).

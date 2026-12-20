@@ -27,6 +27,7 @@
 #include "video_core/host_shaders/native_dispatch_comp_spv.h"
 #include "video_core/host_shaders/vulkan_quad_indexed_comp_spv.h"
 #include "video_core/host_shaders/vulkan_uint8_comp_spv.h"
+#include "video_core/host_shaders/block_linear_copy_comp_spv.h"
 #include "video_core/host_shaders/block_linear_unswizzle_3d_bcn_comp_spv.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/surface.h"
@@ -860,7 +861,7 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
     if (flush_only) {
         scheduler.Flush();
     } else {
-        scheduler.Finish();
+        (void)scheduler.Finish(); // Decode timing only; the queue barrier orders the next use.
     }
     const auto end = std::chrono::steady_clock::now();
     static u32 decodes{};
@@ -918,6 +919,141 @@ void BcEncoderPass::Encode(VkImageView source, u32 width, u32 height, u32 layers
     });
 }
 
+namespace {
+struct BlockLinearCopyPushConstants {
+    u32 blocks[2];
+    u32 bytes_per_block_log2;
+    u32 block_size;
+    u32 x_shift;
+    u32 block_height;
+    u32 block_height_mask;
+    u32 native_tiling;
+    u32 to_guest;
+    u32 row_blocks;
+    u32 linear_base;
+    u32 guest_base;
+};
+static_assert(sizeof(BlockLinearCopyPushConstants) == 48);
+// (descriptor offsets must be multiples of the device's storage buffer offset alignment: the
+// ranges are bound from a multiple of this and the rest goes into the push constants)
+constexpr VkDeviceSize BL_COPY_BIND_ALIGN = 256;
+} // Anonymous namespace
+
+BlockLinearCopyPass::BlockLinearCopyPass(const Device& device_, Scheduler& scheduler_,
+                                         DescriptorPool& descriptor_pool_,
+                                         ComputePassDescriptorQueue& compute_pass_descriptor_queue_)
+    : ComputePass(device_, scheduler_, descriptor_pool_,
+                  std::array<VkDescriptorSetLayoutBinding, 2>{{
+                      {
+                          .binding = 0,
+                          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                          .descriptorCount = 1,
+                          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                          .pImmutableSamplers = nullptr,
+                      },
+                      {
+                          .binding = 1,
+                          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                          .descriptorCount = 1,
+                          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                          .pImmutableSamplers = nullptr,
+                      },
+                  }},
+                  std::array<VkDescriptorUpdateTemplateEntry, 2>{{
+                      {
+                          .dstBinding = 0,
+                          .dstArrayElement = 0,
+                          .descriptorCount = 1,
+                          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                          .offset = 0,
+                          .stride = sizeof(DescriptorUpdateEntry),
+                      },
+                      {
+                          .dstBinding = 1,
+                          .dstArrayElement = 0,
+                          .descriptorCount = 1,
+                          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                          .offset = sizeof(DescriptorUpdateEntry),
+                          .stride = sizeof(DescriptorUpdateEntry),
+                      },
+                  }},
+                  DescriptorBankInfo{
+                      .uniform_buffers = 0,
+                      .storage_buffers = 2,
+                      .texture_buffers = 0,
+                      .image_buffers = 0,
+                      .textures = 0,
+                      .images = 0,
+                      .score = 2,
+                  },
+                  COMPUTE_PUSH_CONSTANT_RANGE<sizeof(BlockLinearCopyPushConstants)>,
+                  BLOCK_LINEAR_COPY_COMP_SPV),
+      scheduler{scheduler_}, compute_pass_descriptor_queue{compute_pass_descriptor_queue_} {}
+
+BlockLinearCopyPass::~BlockLinearCopyPass() = default;
+
+void BlockLinearCopyPass::Copy(VkBuffer linear, VkDeviceSize linear_offset,
+                               VkDeviceSize linear_size, VkBuffer guest,
+                               VkDeviceSize guest_offset, VkDeviceSize guest_size,
+                               const Level& level, bool to_guest) {
+    const VkDeviceSize block_mask = (VkDeviceSize{1} << level.bytes_per_block_log2) - 1;
+    ASSERT((linear_offset & block_mask) == 0 && (guest_offset & block_mask) == 0);
+    const VkDeviceSize linear_bind = Common::AlignDown(linear_offset, BL_COPY_BIND_ALIGN);
+    const VkDeviceSize guest_bind = Common::AlignDown(guest_offset, BL_COPY_BIND_ALIGN);
+    const BlockLinearCopyPushConstants pc{
+        .blocks = {level.blocks_x, level.blocks_y},
+        .bytes_per_block_log2 = level.bytes_per_block_log2,
+        .block_size = level.block_size,
+        .x_shift = level.x_shift,
+        .block_height = level.block_height,
+        .block_height_mask = level.block_height_mask,
+        .native_tiling = level.native_tiling ? 1U : 0U,
+        .to_guest = to_guest ? 1U : 0U,
+        .row_blocks = level.row_blocks,
+        .linear_base = static_cast<u32>(linear_offset - linear_bind),
+        .guest_base = static_cast<u32>(guest_offset - guest_bind),
+    };
+    scheduler.RequestOutsideRenderPassOperationContext(
+        VideoCommon::Nx2Perf::BreakReason::Texture);
+    compute_pass_descriptor_queue.Acquire(scheduler, 2);
+    compute_pass_descriptor_queue.AddBuffer(linear, linear_bind,
+                                            linear_size + (linear_offset - linear_bind));
+    compute_pass_descriptor_queue.AddBuffer(guest, guest_bind,
+                                            guest_size + (guest_offset - guest_bind));
+    const void* const descriptor_data{compute_pass_descriptor_queue.UpdateData()};
+    const u32 groups_x = Common::DivCeil(level.blocks_x, 32U);
+    const u32 groups_y = Common::DivCeil(level.blocks_y, 32U);
+    scheduler.Record([this, descriptor_data, pc, groups_x, groups_y](vk::CommandBuffer cmdbuf) {
+        // What a transfer or an earlier pass wrote is read here; what this writes is read by
+        // transfers and later passes
+        constexpr VkAccessFlags any_buffer_access =
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        const VkMemoryBarrier before{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = any_buffer_access,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, before);
+        const VkDescriptorSet set = descriptor_allocator.Commit();
+        device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptor_data);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+        cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, pc);
+        cmdbuf.Dispatch(groups_x, groups_y, 1);
+        const VkMemoryBarrier after{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = any_buffer_access | VK_ACCESS_HOST_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, after);
+    });
+}
+
 constexpr u32 BL3D_BINDING_INPUT_BUFFER  = 0;
 constexpr u32 BL3D_BINDING_OUTPUT_BUFFER = 1;
 
@@ -935,7 +1071,7 @@ struct alignas(16) BlockLinearUnswizzle3DPushConstants {
 
     u32 block_depth;             // Offset 48
     u32 block_depth_mask;        // Offset 52
-    s32 _pad;                    // Offset 56
+    u32 native_tiling;           // Offset 56
 
     s32 destination[3];          // Offset 60
     s32 _pad_end;                // Offset 72
@@ -1056,6 +1192,8 @@ void BlockLinearUnswizzle3DPass::UnswizzleChunk(
     pc.block_height_mask    = params.block_height_mask;
     pc.block_depth          = params.block_depth;
     pc.block_depth_mask     = params.block_depth_mask;
+    // (the shader's SwizzleOffset: the address space's tiling, as the image was made with)
+    pc.native_tiling        = image.info.native_tiling ? 1U : 0U;
 
     pc.blocks_dim[0] = blocks_x;
     pc.blocks_dim[1] = blocks_y;

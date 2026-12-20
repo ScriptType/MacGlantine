@@ -73,9 +73,9 @@ void TransitionImageLayout(vk::CommandBuffer& cmdbuf, VkImage image, VkImageLayo
                            0, barrier);
 }
 
-void UploadImage(const Device& device, MemoryAllocator& allocator, Scheduler& scheduler,
-                 vk::Image& image, VkExtent2D dimensions, VkFormat format,
-                 std::span<const u8> initial_contents) {
+[[nodiscard]] bool UploadImage(MemoryAllocator& allocator, Scheduler& scheduler,
+                               vk::Image& image, VkExtent2D dimensions, vk::Buffer& cancelled,
+                               std::span<const u8> initial_contents) {
     const VkBufferCreateInfo upload_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
@@ -103,15 +103,18 @@ void UploadImage(const Device& device, MemoryAllocator& allocator, Scheduler& sc
     }}};
 
     scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
-    scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-        TransitionImageLayout(cmdbuf, *image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    scheduler.Record([src = *upload_buffer, dst = *image, regions](vk::CommandBuffer cmdbuf) {
+        TransitionImageLayout(cmdbuf, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                               VK_IMAGE_LAYOUT_UNDEFINED);
-        cmdbuf.CopyBufferToImage(*upload_buffer, *image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 regions);
-        TransitionImageLayout(cmdbuf, *image, VK_IMAGE_LAYOUT_GENERAL,
+        cmdbuf.CopyBufferToImage(src, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions);
+        TransitionImageLayout(cmdbuf, dst, VK_IMAGE_LAYOUT_GENERAL,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     });
-    scheduler.Finish();
+    if (!scheduler.Finish()) [[unlikely]] {
+        cancelled = std::move(upload_buffer); // retain until the owning pass retires
+        return false;
+    }
+    return true;
 }
 
 void DownloadColorImage(vk::CommandBuffer& cmdbuf, VkImage image, VkBuffer buffer,

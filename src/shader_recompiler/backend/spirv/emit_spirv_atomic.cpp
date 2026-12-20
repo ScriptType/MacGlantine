@@ -99,28 +99,15 @@ Id StorageAtomicU32(EmitContext& ctx, const IR::Value& binding, const IR::Value&
 }
 
 Id StorageAtomicU64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,
-                    Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id),
-                    Id (Sirit::Module::*non_atomic_func)(Id, Id, Id)) {
-    if (!ctx.profile.support_descriptor_aliasing) {
-        LOG_WARNING(Shader_SPIRV, "Descriptor aliasing not supported, this cannot be atomic.");
-        NoteDegraded(Degraded::Int64AtomicNonAtomic);
-        return ctx.ConstantNull(ctx.U64);
+                    Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
+    // Two 32-bit accesses cannot preserve an atomic 64-bit read-modify-write.
+    if (!ctx.profile.support_descriptor_aliasing || !ctx.profile.support_int64_atomics) {
+        throw NotImplementedException("64-bit storage atomics require an atomic 64-bit view");
     }
-
-    if (ctx.profile.support_int64_atomics) {
-        const Id pointer{StoragePointer(ctx, ctx.storage_types.U64, &StorageDefinitions::U64,
-                                        binding, offset, sizeof(u64))};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
-        return (ctx.*atomic_func)(ctx.U64, pointer, scope, semantics, value);
-    }
-    LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
-    NoteDegraded(Degraded::Int64AtomicNonAtomic);
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32x2, &StorageDefinitions::U32x2,
-                                    binding, offset, sizeof(u32[2]))};
-    const Id original_value{ctx.OpBitcast(ctx.U64, ctx.OpLoad(ctx.U32[2], pointer))};
-    const Id result{(ctx.*non_atomic_func)(ctx.U64, value, original_value)};
-    ctx.OpStore(pointer, ctx.OpBitcast(ctx.U32[2], result));
-    return original_value;
+    const Id pointer{StoragePointer(ctx, ctx.storage_types.U64, &StorageDefinitions::U64,
+                                    binding, offset, sizeof(u64))};
+    const auto [scope, semantics]{AtomicArgs(ctx)};
+    return (ctx.*atomic_func)(ctx.U64, pointer, scope, semantics, value);
 }
 
 Id StorageAtomicU32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,
@@ -306,67 +293,47 @@ Id EmitStorageAtomicCompareExchange32(EmitContext& ctx, const IR::Value& binding
 
 Id EmitStorageAtomicIAdd64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicIAdd,
-                            &Sirit::Module::OpIAdd);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicIAdd);
 }
 
 Id EmitStorageAtomicSMin64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicSMin,
-                            &Sirit::Module::OpSMin);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicSMin);
 }
 
 Id EmitStorageAtomicUMin64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicUMin,
-                            &Sirit::Module::OpUMin);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicUMin);
 }
 
 Id EmitStorageAtomicSMax64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicSMax,
-                            &Sirit::Module::OpSMax);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicSMax);
 }
 
 Id EmitStorageAtomicUMax64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicUMax,
-                            &Sirit::Module::OpUMax);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicUMax);
 }
 
 Id EmitStorageAtomicAnd64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                           Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicAnd,
-                            &Sirit::Module::OpBitwiseAnd);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicAnd);
 }
 
 Id EmitStorageAtomicOr64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                          Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicOr,
-                            &Sirit::Module::OpBitwiseOr);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicOr);
 }
 
 Id EmitStorageAtomicXor64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                           Id value) {
-    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicXor,
-                            &Sirit::Module::OpBitwiseXor);
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicXor);
 }
 
 Id EmitStorageAtomicExchange64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                                Id value) {
-    if (ctx.profile.support_int64_atomics) {
-        const Id pointer{StoragePointer(ctx, ctx.storage_types.U64, &StorageDefinitions::U64,
-                                        binding, offset, sizeof(u64))};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
-        return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
-    }
-    LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
-    NoteDegraded(Degraded::Int64AtomicNonAtomic);
-    const Id pointer{StoragePointer(ctx, ctx.storage_types.U32x2, &StorageDefinitions::U32x2,
-                                    binding, offset, sizeof(u32[2]))};
-    const Id original{ctx.OpBitcast(ctx.U64, ctx.OpLoad(ctx.U32[2], pointer))};
-    ctx.OpStore(pointer, value);
-    return original;
+    return StorageAtomicU64(ctx, binding, offset, value, &Sirit::Module::OpAtomicExchange);
 }
 
 Id EmitStorageAtomicIAdd32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,

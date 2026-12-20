@@ -31,7 +31,7 @@ WindowAdaptPass::WindowAdaptPass(const Device& device, VkFormat frame_format, vk
 
 WindowAdaptPass::~WindowAdaptPass() = default;
 
-void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
+bool WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
                            std::list<Layer>& layers,
                            std::span<const Tegra::FramebufferConfig> configs,
                            const Layout::FramebufferLayout& layout,
@@ -63,8 +63,10 @@ void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, S
             break;
         }
 
-        layer_it->ConfigureDraw(device, &push_constants[i], &descriptor_sets[i], rasterizer, *sampler,
-                                image_index, configs[i], layout, output);
+        if (!layer_it->ConfigureDraw(device, &push_constants[i], &descriptor_sets[i], rasterizer,
+                                     *sampler, image_index, configs[i], layout, output)) [[unlikely]] {
+            return false;
+        }
         layer_it++;
     }
 
@@ -104,6 +106,7 @@ void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, S
 
         cmdbuf.EndRenderPass();
     });
+    return true;
 }
 
 VkDescriptorSetLayout WindowAdaptPass::GetDescriptorSetLayout() {

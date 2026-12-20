@@ -40,6 +40,10 @@
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/nx2_profile.h"
 
+#ifdef NX2_COH_MEASURE
+#include "video_core/nx2_coh_measure.inc"
+#endif
+
 namespace VideoCommon {
 
 namespace {
@@ -774,8 +778,14 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     u64 tier_present = 0; // EDEN_NX2_WAKE_STAMPS: CountCpuTierPerPresent
     // Eager publish: whether back_waiting may be left at BackPolling (cleared before a batch).
     bool polling = false;
+#ifdef NX2_COH_MEASURE
+    CohMeasure::Recording recording;
+#endif
     while (!stop_token.stop_requested()) {
         Common::SchedClass::Tick(sched_slot);
+#ifdef NX2_COH_MEASURE
+        if (sched_slot) recording.Tick(sched_slot->seen_frame);
+#endif
         Nx2Profile::Report("GPU back thread");
         u64 available = published.load(std::memory_order_acquire);
         if (available == read_position) {

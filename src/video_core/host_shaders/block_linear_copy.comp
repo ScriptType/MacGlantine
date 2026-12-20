@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// One layer of one mip level between a linear buffer (rows of blocks) and a block-linear
+// (swizzled) buffer, on raw bytes: no image and no format, only the bytes of a block (1, 2, 4, 8
+// or 16). to_guest != 0: linear -> block-linear; else block-linear -> linear. The addressing is
+// block_linear_unswizzle_2d.comp's.
+
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(push_constant) uniform PushConstants {
+    uvec2 blocks;          // the level's size in blocks
+    uint bytes_per_block_log2;
+    uint block_size;
+    uint x_shift;
+    uint block_height;
+    uint block_height_mask;
+    uint native_tiling;
+    uint to_guest;
+    uint row_blocks;       // blocks in a row of the linear buffer (>= blocks.x)
+    uint linear_base;      // byte offsets into the two bound ranges (multiples of the block's bytes)
+    uint guest_base;
+};
+
+layout(binding = 0, std430) buffer LinearU8 { uint8_t lin8[]; };
+layout(binding = 0, std430) buffer LinearU16 { uint16_t lin16[]; };
+layout(binding = 0, std430) buffer LinearU32 { uint lin32[]; };
+layout(binding = 0, std430) buffer LinearU64 { uvec2 lin64[]; };
+layout(binding = 0, std430) buffer LinearU128 { uvec4 lin128[]; };
+
+layout(binding = 1, std430) buffer GuestU8 { uint8_t gst8[]; };
+layout(binding = 1, std430) buffer GuestU16 { uint16_t gst16[]; };
+layout(binding = 1, std430) buffer GuestU32 { uint gst32[]; };
+layout(binding = 1, std430) buffer GuestU64 { uvec2 gst64[]; };
+layout(binding = 1, std430) buffer GuestU128 { uvec4 gst128[]; };
+
+layout(local_size_x = 32, local_size_y = 32, local_size_z = 1) in;
+
+const uint GOB_SIZE_X = 64;
+const uint GOB_SIZE_Y = 8;
+const uint GOB_SIZE_X_SHIFT = 6;
+const uint GOB_SIZE_Y_SHIFT = 3;
+const uint GOB_SIZE_SHIFT = GOB_SIZE_X_SHIFT + GOB_SIZE_Y_SHIFT;
+const uvec2 SWIZZLE_MASK = uvec2(GOB_SIZE_X - 1, GOB_SIZE_Y - 1);
+
+uint SwizzleTable(uint pos) {
+    const uint t[8] = uint[](
+        0x12100200, 0x13110301, 0x16140604, 0x17150705,
+        0x1a180a08, 0x1b190b09, 0x1e1c0e0c, 0x1f1d0f0d
+    );
+    const uint i = pos >> 4;
+    const uint h = (t[i / 4] >> ((i % 4) * 8)) & 0xff;
+    return (h << 4) | (pos & 0xf);
+}
+
+uint SwizzleOffset(uvec2 pos) {
+    pos = pos & SWIZZLE_MASK;
+    uint offset = SwizzleTable(pos.y * 64 + pos.x);
+    if (native_tiling != 0) {
+        uint difference = ((offset >> 5) ^ (offset >> 6)) & 1;
+        offset ^= (difference << 5) | (difference << 6);
+    }
+    return offset;
+}
+
+void main() {
+    const uvec2 block = gl_GlobalInvocationID.xy;
+    if (block.x >= blocks.x || block.y >= blocks.y) {
+        return;
+    }
+    const uint x_bytes = block.x << bytes_per_block_log2;
+    const uint block_y = block.y >> GOB_SIZE_Y_SHIFT;
+
+    uint guest = guest_base;
+    guest += (block_y >> block_height) * block_size;
+    guest += (block_y & block_height_mask) << GOB_SIZE_SHIFT;
+    guest += (x_bytes >> GOB_SIZE_X_SHIFT) << x_shift;
+    guest += SwizzleOffset(uvec2(x_bytes, block.y));
+
+    const uint linear = linear_base + ((block.y * row_blocks + block.x) << bytes_per_block_log2);
+
+    switch (bytes_per_block_log2) {
+    case 0:
+        if (to_guest != 0) { gst8[guest] = lin8[linear]; } else { lin8[linear] = gst8[guest]; }
+        break;
+    case 1:
+        if (to_guest != 0) { gst16[guest / 2] = lin16[linear / 2]; }
+        else { lin16[linear / 2] = gst16[guest / 2]; }
+        break;
+    case 2:
+        if (to_guest != 0) { gst32[guest / 4] = lin32[linear / 4]; }
+        else { lin32[linear / 4] = gst32[guest / 4]; }
+        break;
+    case 3:
+        if (to_guest != 0) { gst64[guest / 8] = lin64[linear / 8]; }
+        else { lin64[linear / 8] = gst64[guest / 8]; }
+        break;
+    case 4:
+        if (to_guest != 0) { gst128[guest / 16] = lin128[linear / 16]; }
+        else { lin128[linear / 16] = gst128[guest / 16]; }
+        break;
+    }
+}

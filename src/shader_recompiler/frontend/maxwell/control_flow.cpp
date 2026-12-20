@@ -329,6 +329,10 @@ CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Locati
         return AnalyzeEXIT(block, function_id, pc, inst);
     case Opcode::PRET:
         throw NotImplementedException("PRET flow analysis");
+    case Opcode::LDL:
+    case Opcode::STL:
+        has_local_memory_accesses = true;
+        break;
     case Opcode::CAL:
     case Opcode::JCAL: {
         const bool is_absolute{IsAbsoluteJump(opcode)};
@@ -436,6 +440,11 @@ CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst, 
     if (!brx_table) {
         TrackIndirectBranchTable(env, pc, program_start);
         throw NotImplementedException("Failed to track indirect branch");
+    }
+    if (brx_table->cbuf_index >= 18) {
+        throw NotImplementedException(
+            "Out of bounds constant buffer binding {} in an indirect branch",
+            brx_table->cbuf_index);
     }
     const IR::FlowTest flow_test{inst.branch.flow_test};
     const Predicate pred{inst.Pred()};

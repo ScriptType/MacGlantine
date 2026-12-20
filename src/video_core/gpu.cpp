@@ -26,6 +26,7 @@
 #include "core/frontend/graphics_context.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "core/perf_stats.h"
+#include "video_core/nx2_coh.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/control/scheduler.h"
@@ -285,6 +286,9 @@ struct GPU::Impl {
         if (gpu_thread.IsCurrentThread() || VideoCommon::GpuSplit::IsBackThread()) {
             // Guest read faults never arrive here; flush and invalidate in place.
             auto area = OnCPURead(addr, size);
+            // EDEN_NX2_COH: a read fault's invalidation is an unprotect, not a guest write
+            // (OnCacheInvalidation takes the flag)
+            VideoCommon::Coh::t_read_fault = addr;
             renderer->ReadRasterizer()->OnCacheInvalidation(addr, size);
             return area;
         }
@@ -543,6 +547,8 @@ void GPU::WaitForSyncOperation(u64 fence) {
 }
 
 void GPU::TickWork() {
+    // Also service a deferred release whose nonblocking fence wake met a full queue.
+    Host1x().MemoryManager().preserves.Drain();
     impl->TickWork();
 }
 
@@ -694,6 +700,13 @@ bool GPU::TryRunInOrder(std::function<void()>&& func) {
     return impl->TryRunInOrder(std::move(func));
 }
 
+void GPU::PreserveTiles(GPUVAddr address, u64 size, bool destroy) {
+    using namespace VideoCommon::Preserve;
+    const Range range{address, size};
+    impl->renderer->ReadRasterizer()->PreserveImages(
+        {Change::Kind::Tiles, 0, {&range, 1}, {}, destroy});
+}
+
 void GPU::RunPageTableChange(MemoryManager& memory, GPUVAddr addr, u64 size,
                              std::function<void()>&& func) {
     impl->RunPageTableChange(memory, addr, size, std::move(func));
@@ -721,6 +734,14 @@ VideoCore::QueryReadEarly GPU::EarlyQueryRead(DAddr addr, u64 size) {
 
 bool GPU::WaitReadTick(u64 tick) {
     return impl->renderer->ReadRasterizer()->WaitReadTick(tick);
+}
+
+bool GPU::TryNoCpuChunks(DAddr page) {
+    u64 mask = 0;
+    for (auto& manager : impl->system.GetGPUDirtyMemoryManager()) {
+        if (manager.AnyCollected() && (!manager.PendingChunks(page, mask) || mask)) return false;
+    }
+    return true;
 }
 
 void GPU::CollectedCpuChunks(DAddr page, u64& mask, bool page_locked) {

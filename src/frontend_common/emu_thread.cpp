@@ -56,7 +56,7 @@ void EmuThread::Run(std::stop_token stop_token) {
     callbacks.load_progress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     if (Settings::values.use_disk_shader_cache.GetValue()) {
         system.Renderer().ReadRasterizer()->LoadDiskResources(
-            system.GetApplicationProcessProgramID(), stop_token,
+            system.GetShaderRecordId(system.GetApplicationProcessProgramID()), stop_token,
             [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
                 callbacks.load_progress(stage, value, total);
             });
@@ -144,7 +144,7 @@ void EmuThread::ReloadDiskShaderCache(u64 program_id, std::stop_token stop_token
     callbacks.shader_reload_started();
     callbacks.load_progress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     system.Renderer().ReadRasterizer()->LoadDiskResources(
-        program_id, stop_token,
+        system.GetShaderRecordId(program_id), stop_token,
         [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
             callbacks.load_progress(stage, value, total);
         });

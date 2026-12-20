@@ -19,6 +19,7 @@
 #include "common/logging.h"
 #include <ranges>
 #include "common/scope_exit.h"
+#include "common/nx2_host_fault.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
 #include "core/frontend/graphics_context.h"
@@ -260,7 +261,15 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         const size_t generated_frames = frame_gen.GeneratedFrameCount();
         for (size_t generation = 0; generation < generated_frames; ++generation) {
             Frame* generated = present_manager.GetRenderFrame();
-            blit_swapchain.PrepareFrame(device, generated, render_window.GetFramebufferLayout());
+            if (!blit_swapchain.PrepareFrame(device, generated, render_window.GetFramebufferLayout())) {
+                // Both checkouts have reset fences. A raw device-idle failure need not
+                // have latched a fault; cancel presentation rather than recycling them.
+                if (!Common::HostFault::Latched()) {
+                    Common::HostFault::Report(Common::HostFault::Kind::DriverError,
+                                              "Failed to prepare generated presentation frame");
+                }
+                return;
+            }
             frame_gen.GenerateInto(device, generated, generation);
             scheduler.Flush(*generated->render_ready);
             present_manager.Present(generated);
@@ -353,19 +362,25 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
         return f;
     }();
 
+    if (!frame.framebuffer) [[unlikely]] {
+        return {};
+    }
     auto dst_buffer = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
     blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format,
                              CaptureHdrPresent());
 
     VideoCommon::Nx2Perf::BreakSite nx2_site{VideoCommon::Nx2Perf::Counter::SiteRbScreen};
     scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Readback);
-    scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-        DownloadColorImage(cmdbuf, *frame.image, *dst_buffer,
-                           VkExtent3D{layout.width, layout.height, 1});
+    scheduler.Record([src = *frame.image, dst = *dst_buffer,
+                      extent = VkExtent3D{layout.width, layout.height, 1}](vk::CommandBuffer cmdbuf) {
+        DownloadColorImage(cmdbuf, src, dst, extent);
     });
 
     // Ensure the copy is fully completed before saving the capture
-    scheduler.Finish();
+    if (!scheduler.Finish()) [[unlikely]] {
+        cancelled_captures.emplace_back(std::move(frame), std::move(dst_buffer));
+        return {};
+    }
 
     // Copy backing image data to the capture buffer
     dst_buffer.Invalidate();
@@ -380,6 +395,9 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
         const auto& layout = capture->layout;
         const auto dst_buffer = RenderToBuffer(layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
                                                layout.width * layout.height * 4);
+        if (!dst_buffer) [[unlikely]] {
+            return;
+        }
         std::memcpy(capture->bits, dst_buffer.Mapped().data(), dst_buffer.Mapped().size());
         std::thread{capture->callback, false}.detach();
     }
@@ -394,6 +412,9 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
     const auto dst_buffer = RenderToBuffer(screenshot_layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
                                            layout.width * layout.height * 4);
 
+    if (!dst_buffer) [[unlikely]] {
+        return;
+    }
     std::memcpy(renderer_settings.screenshot_bits, dst_buffer.Mapped().data(),
                 dst_buffer.Mapped().size());
     renderer_settings.screenshot_complete_callback(false);
@@ -408,18 +429,24 @@ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
     if (!applet_frame.image) {
         return out;
     }
+    if (!applet_frame.framebuffer) [[unlikely]] {
+        return {};
+    }
 
-    const auto dst_buffer =
+    auto dst_buffer =
         CreateWrappedBuffer(memory_allocator, VideoCore::Capture::TiledSize, MemoryUsage::Download);
 
     VideoCommon::Nx2Perf::BreakSite nx2_site{VideoCommon::Nx2Perf::Counter::SiteRbScreen};
     scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Readback);
-    scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-        DownloadColorImage(cmdbuf, *applet_frame.image, *dst_buffer, CaptureImageExtent);
+    scheduler.Record([src = *applet_frame.image, dst = *dst_buffer](vk::CommandBuffer cmdbuf) {
+        DownloadColorImage(cmdbuf, src, dst, CaptureImageExtent);
     });
 
     // Ensure the copy is fully completed before writing the capture
-    scheduler.Finish();
+    if (!scheduler.Finish()) [[unlikely]] {
+        cancelled_captures.emplace_back(Frame{}, std::move(dst_buffer));
+        return {}; // A short capture tells VI not to write the shared slot.
+    }
 
     // Swizzle image data to the capture buffer
     dst_buffer.Invalidate();
@@ -442,6 +469,10 @@ void RendererVulkan::RenderAppletCaptureLayer(
         applet_frame.image_view = CreateWrappedImageView(device, applet_frame.image, CaptureFormat);
         applet_frame.framebuffer = blit_applet.CreateFramebuffer(device,
             VideoCore::Capture::Layout, *applet_frame.image_view, CaptureFormat);
+    }
+
+    if (!applet_frame.framebuffer) [[unlikely]] {
+        return;
     }
 
     // The capture is drawn every frame. With one set of layer resources each frame waited for

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <optional>
 
 #include "common/common_types.h"
@@ -19,6 +20,7 @@ public:
 
     void Reset() {
         offset.reset();
+        last_acquire_interval = 0;
     }
 
     // A client that holds the frame it acquired last through this many of its own presents before
@@ -30,7 +32,7 @@ public:
     // move it: Kirby Air Riders takes a frame before it shows it and holds it until its own clock
     // reaches it, and following those acquires ran the clock ahead of the picture, so 563 of 588
     // frames came out late.
-    void Acquired(s64 now, u64 pts, s64 pause_end, u64 presents) {
+    void Acquired(s64 now, u64 pts, s64 pause_end, u64 presents, s64 frame_interval = 0) {
         const s64 acquired_offset = now - static_cast<s64>(pts);
         if (!offset || now - last_acquire > PauseGap || pause_end > last_acquire ||
             pts < last_acquired_pts || acquired_offset - *offset > MaxCatchUp) {
@@ -39,17 +41,44 @@ public:
         last_acquire = now;
         last_acquired_pts = pts;
         last_acquire_presents = presents;
+        last_acquire_interval = frame_interval > 0 ? frame_interval : 0;
     }
 
-    // The client gave an older image back while it still holds the frame it acquired last. If it
-    // held that frame through PacedPresents presents, it waited for its own clock to reach it and
-    // shows it now, so the clock moves to it. Kirby Air Riders can start its clock well after its
-    // first acquire; a clock started at that acquire stayed that far ahead for the whole movie,
-    // and every frame between the ones it held was dropped. A client
-    // that shows frames as it gets them (Ocarina of Time) gives the older image back within a
-    // present and isn't followed.
-    void Released(s64 now, u64 presents) {
-        if (offset && presents - last_acquire_presents >= PacedPresents) {
+    // Records the acquired frame's interval when the following frame is decoded while the client
+    // still holds it, without overwriting an interval already known for that frame.
+    void SetFrameInterval(u64 pts, s64 frame_interval) {
+        if (offset && last_acquire_interval == 0 && last_acquired_pts == pts &&
+            frame_interval > 0) {
+            last_acquire_interval = frame_interval;
+        }
+    }
+
+    // A held image has neither returned to the free pool nor been filled again. A release
+    // of that very image (single-output clients) has a stricter pacing test than an older one.
+    template <typename Registered, typename Free, typename Outputs>
+    static std::optional<bool> HeldRelease(std::optional<u32> acquired, u32 released,
+                                           const Registered& registered, const Free& free,
+                                           const Outputs& outputs) {
+        if (!acquired || !registered.contains(*acquired) ||
+            std::ranges::find(free, *acquired) != std::ranges::end(free) ||
+            std::ranges::any_of(outputs,
+                                [&](const auto& output) { return output.image == *acquired; })) {
+            return std::nullopt;
+        }
+        return *acquired == released;
+    }
+
+    void Released(s64 now, u64 presents, bool own_image = false) {
+        const u64 held = presents - last_acquire_presents;
+        // Only a PTS delta for this frame qualifies. The decoder's default drop interval
+        // and a previous stream's last interval are not measurements of this image.
+        const s64 interval = last_acquire_interval;
+        // A 30 Hz movie at 60 Hz normally keeps its own image for two presents. Do not
+        // re-anchor on every such release: that would prevent late-frame drops entirely.
+        const bool paced = own_image ? held > PacedPresents && interval > 0 &&
+                                           now - last_acquire >= interval * 3 / 2
+                                     : held >= PacedPresents;
+        if (offset && paced) {
             offset = now - static_cast<s64>(last_acquired_pts);
         }
     }
@@ -77,6 +106,7 @@ private:
     s64 last_acquire{};
     u64 last_acquired_pts{};
     u64 last_acquire_presents{};
+    s64 last_acquire_interval{};
 };
 
 } // namespace Service

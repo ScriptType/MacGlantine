@@ -14,6 +14,7 @@
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
 
+#include "video_core/nx2_coh_dir.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/types.h"
@@ -50,6 +51,12 @@ struct OverlapResult {
 
 [[nodiscard]] u32 CalculateLayerSize(const ImageInfo& info) noexcept;
 
+[[nodiscard]] bool CohCopySpansSelfTest();
+using CopySpans = boost::container::small_vector<std::pair<u64, u64>, 4>;
+[[nodiscard]] CopySpans CohCopySpans(const ImageInfo& info, u64 base, u64 begin, u64 end,
+                                     std::span<const ImageCopy> copies, bool block_units,
+                                     s32 src_trim = 0);
+
 [[nodiscard]] LevelArray CalculateMipLevelOffsets(const ImageInfo& info) noexcept;
 
 [[nodiscard]] LevelArray CalculateMipLevelSizes(const ImageInfo& info) noexcept;
@@ -60,6 +67,11 @@ struct OverlapResult {
     const ImageInfo& info);
 
 [[nodiscard]] u32 CalculateLevelStrideAlignment(const ImageInfo& info, u32 level);
+
+/// The stride alignment SwizzleImage and UnswizzleImage lay a level out with: from the image's
+/// block, where CalculateLevelStrideAlignment takes the level's adjusted one. A GPU pass that
+/// must give those functions' bytes takes this one (plan Stage 2C).
+[[nodiscard]] u32 CalculateSwizzleStrideAlignment(const ImageInfo& info, s32 level);
 
 [[nodiscard]] VideoCore::Surface::PixelFormat PixelFormatFromTIC(
     const Tegra::Texture::TICEntry& config) noexcept;
@@ -93,6 +105,37 @@ struct OverlapResult {
 [[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
     std::span<const std::pair<u64, u64>> dirty_ranges, Common::ScratchBuffer<u8>& output);
+
+/// One batch, in guest read order. The copy at the same index gives the exact output
+/// span (including the padding of the last GOB), not just the visible image extent.
+struct ImageRowPlan {
+    struct Run {
+        u64 offset;
+        size_t bytes;
+        u32 tiles;
+        u32 rows;
+        u32 block_height;
+    };
+    struct Layout {
+        std::vector<Run> runs;
+        u32 bpp_log2{};
+        size_t bytes{};
+        ~Layout();
+    };
+    // Destroy the layout out of line before the copy list, preserving the profiled loops'
+    // existing copy-list cleanup on the normal and exceptional exits.
+    boost::container::small_vector<BufferImageCopy, 16> copies;
+    Layout layout;
+
+    [[nodiscard]] size_t size() const noexcept { return layout.bytes; }
+};
+
+[[nodiscard]] ImageRowPlan PlanImageRows(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                                         const ImageInfo& info,
+                                         std::span<const std::pair<u64, u64>> dirty_ranges,
+                                         bool in_setup, Common::ScratchBuffer<u8>& scratch);
+void ExecuteImageRows(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageRowPlan& plan,
+                      const Common::ScratchBuffer<u8>& scratch, std::span<u8> output);
 
 /// The block-linear layout of one level, as ImageRowRects and UnswizzleImageRows see it: the
 /// level's bytes start at `offset` in a layer and are bands of `band_bytes`, each `band_px`
@@ -150,9 +193,21 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
 [[nodiscard]] boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(
     const ImageInfo& info);
 
-void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+bool SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
-                  Common::ScratchBuffer<u8>& tmp_buffer);
+                  Common::ScratchBuffer<u8>& tmp_buffer, const CohDir::Ticket& ticket = {});
+
+/// Plan Stage 2C, R0's private legs: SwizzleImage's and UnswizzleImage's layout code with a span
+/// in place of guest memory (the reference the GPU transfers are byte-tested against).
+/// The host-layout texels `memory` of `copies` (as a download gives them) go into `guest`, the
+/// image's guest bytes from its start. Bytes no texel covers (padding) are left as they are.
+void SwizzleImageToSpan(const ImageInfo& info, std::span<const BufferImageCopy> copies,
+                        std::span<const u8> memory, std::span<u8> guest, bool native_tiling);
+/// The image's guest bytes `guest` go into host layout `output`; returns the copies an upload of
+/// `output` takes. No guest memory is read (UnswizzleImage's pitch-linear path reads it).
+[[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageFromSpan(
+    Tegra::MemoryManager& gpu_memory, const ImageInfo& info, std::span<const u8> guest,
+    std::span<u8> output);
 
 /// Whether an image scaled by the resolution setting is at most max_extent texels wide and tall
 /// on the host (MSAA images have their sample grid in info.size).

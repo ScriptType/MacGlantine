@@ -19,9 +19,9 @@ vk::Buffer CreateWrappedBuffer(MemoryAllocator& allocator, VkDeviceSize size, Me
 vk::Image CreateWrappedImage(MemoryAllocator& allocator, VkExtent2D dimensions, VkFormat format);
 void TransitionImageLayout(vk::CommandBuffer& cmdbuf, VkImage image, VkImageLayout target_layout,
                            VkImageLayout source_layout = VK_IMAGE_LAYOUT_GENERAL);
-void UploadImage(const Device& device, MemoryAllocator& allocator, Scheduler& scheduler,
-                 vk::Image& image, VkExtent2D dimensions, VkFormat format,
-                 std::span<const u8> initial_contents = {});
+[[nodiscard]] bool UploadImage(MemoryAllocator& allocator, Scheduler& scheduler,
+                               vk::Image& image, VkExtent2D dimensions, vk::Buffer& cancelled,
+                               std::span<const u8> initial_contents);
 void DownloadColorImage(vk::CommandBuffer& cmdbuf, VkImage image, VkBuffer buffer,
                         VkExtent3D extent);
 void ClearColorImage(vk::CommandBuffer& cmdbuf, VkImage image);

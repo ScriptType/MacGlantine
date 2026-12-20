@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <string_view>
 #include <thread>
 
 #include <sys/mman.h>
@@ -386,6 +387,7 @@ DirectMemory::~DirectMemory() {
         Common::Nx2Direct::g_host_access_begin = nullptr;
         Common::Nx2Direct::g_host_access_end = nullptr;
         Common::Nx2Direct::g_device_write_begin = nullptr;
+        Common::Nx2Direct::g_try_inline_write = nullptr;
         Common::Nx2Direct::g_owned_any.store(false, std::memory_order_relaxed);
         Common::Nx2Direct::g_pending_writes.store(false, std::memory_order_relaxed);
         Common::Nx2Direct::g_wait_gpu_writes = nullptr;
@@ -500,10 +502,22 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
         DirectMemory* const self = instance;
         return self != nullptr && self->WritePending(addr, size);
     };
+    Common::Nx2Direct::g_try_inline_write = [](const u8* host, std::unique_lock<std::mutex>& owner) {
+        DirectMemory* const self = instance;
+        if (!self || host < self->backing || host >= self->backing + self->backing_size) return false;
+        // The sole recorder cannot stamp during its own store. CheckStamper's
+        // exceptional non-recorder path stamps under owned_mutex.
+        owner = std::unique_lock{self->owned_mutex, std::try_to_lock};
+        if (!owner) return false;
+        const u64 granule = ((host - self->backing) >> PAGE_BITS) / GRANULE_PAGES;
+        const u64 through = self->free_through.load(std::memory_order_acquire);
+        return self->wt.GranuleMax(granule) <= through && self->rt.GranuleMax(granule) <= through;
+    };
     Common::Nx2Direct::g_wait_owned_write = [](u64 addr, u64 size) {
         if (DirectMemory* const self = instance) {
-            self->WaitOwnedWrite(addr, size);
+            return self->WaitOwnedWrite(addr, size);
         }
+        return true; // renderer already detached: no reservation is needed
     };
     Common::Nx2Direct::g_owned_any.store(true, std::memory_order_relaxed);
     Common::Nx2Direct::g_lease_wait = &DirectMemory::OwnershipHook;
@@ -520,8 +534,9 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
         [](u64 offset, u64 size, Common::Nx2Direct::BackingChange change,
            Common::Nx2Direct::BackingInFlightFn in_flight, void* ctx) {
             if (DirectMemory* const self = instance) {
-                self->BackingChanged(offset, size, change, in_flight, ctx);
+                return self->BackingChanged(offset, size, change, in_flight, ctx);
             }
+            return true;
         },
         std::memory_order_seq_cst);
     Common::Nx2Direct::g_host_access_begin = [](u64 begin, u64 size, bool is_write,
@@ -541,6 +556,18 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
     sticky_cap = u64{1024} << 20;
     if (const char* cap = std::getenv("EDEN_NX2_DIRECT_STICKY_MB")) {
         sticky_cap = std::strtoull(cap, nullptr, 0) << 20; // 0: no sticky leases
+    }
+    if (const char* lazy = std::getenv("EDEN_NX2_DIRECT_LAZY_DONE")) {
+        lazy_done = std::string_view{lazy} != "off" && std::string_view{lazy} != "0";
+    }
+    // (the STALE exclusion only where the skip itself is effective: QueueWriteRelease)
+    const bool lazy_effective = lazy_done && sticky_cap != 0 && !guest_reads_wait;
+    skip_read_only = (sticky_cap != 0 ? u64{1} : 0) |
+                     (sticky_cap != 0 && !lazy_effective ? u64{1} << STALE : 0);
+    if (lazy_done) {
+        LOG_INFO(Render_Vulkan, "nx2direct: lazy write completion (EDEN_NX2_DIRECT_LAZY_DONE){}",
+                 sticky_cap != 0 && !guest_reads_wait ? "" : ": inactive (no sticky leases, or "
+                                                             "guest reads wait)");
     }
     releaser = std::jthread([this](std::stop_token token) { ReleaserLoop(token); });
     LOG_INFO(Render_Vulkan,
@@ -1075,20 +1102,21 @@ bool DirectMemory::WritePending(DAddr addr, u64 size) {
     return PendingWriteTick(addr, size) != 0;
 }
 
-void DirectMemory::WaitWrites(DAddr addr, u64 size) {
+bool DirectMemory::WaitWrites(DAddr addr, u64 size) {
     if (in_wait) {
-        return;
+        return false;
     }
     if (const u64 tick = PendingWriteTick(addr, size); tick != 0) {
-        WaitWriteTick(addr, size, tick);
+        return WaitWriteTick(addr, size, tick);
     }
+    return true;
 }
 
-void DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
+bool DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
     // The draw-prep front waits through WaitTickFromFront, never here.
     DEBUG_ASSERT(Common::Nx2Direct::t_reader_mode != Common::Nx2Direct::ReaderMode::Front);
     if (in_wait) {
-        return;
+        return false;
     }
     const DAddr end = addr + size;
     static std::atomic<u32> logged{};
@@ -1113,6 +1141,7 @@ void DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
         }
         hot_ranges[slot] = {.begin = addr, .end = end, .frame = frame_number};
     }
+    bool reached;
     in_wait = true;
     const auto mode = Common::Nx2Direct::t_reader_mode;
     Common::Nx2Direct::t_reader_mode = Common::Nx2Direct::ReaderMode::None;
@@ -1137,10 +1166,11 @@ void DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
         // for the GPU (never a submission timeout). Leases of the work it submits are
         // acknowledged first.
         AcknowledgeProtection();
-        scheduler.Wait(scheduler.RecordedTick(tick));
+        reached = scheduler.Wait(scheduler.RecordedTick(tick));
     }
     Common::Nx2Direct::t_reader_mode = mode;
     in_wait = false;
+    return reached;
 }
 
 void DirectMemory::ReadHook(u64 addr, u64 size) {
@@ -1210,7 +1240,9 @@ void DirectMemory::ReadPending(u64 addr, u64 size) {
             return;
         }
     }
-    WaitWriteTick(addr, size, tick);
+    // The advisory read hook carries no write authority. DMA callers separately
+    // require a successful WaitWrites before copying any source bytes.
+    (void)WaitWriteTick(addr, size, tick);
 }
 
 void DirectMemory::TracePointerRead(u64 addr, u64 size) {
@@ -1235,7 +1267,9 @@ void DirectMemory::TracePointerRead(u64 addr, u64 size) {
     const u64 current = scheduler.CurrentTick();
     const u64 known = master.KnownGpuTick();
     const auto start = std::chrono::steady_clock::now();
-    WaitWrites(addr, size);
+    if (!WaitWrites(addr, size)) [[unlikely]] {
+        return;
+    }
     const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - start)
                              .count();
@@ -1732,7 +1766,7 @@ bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write
         return false;
     }
     if (write || sticky_cap == 0) {
-        QueueRelease(first, last - first + 1, tick);
+        QueueWriteRelease(first, last - first + 1, tick);
     }
     Perf::Add(write ? Perf::Counter::DirectClassGKib : Perf::Counter::DirectClassRKib,
               length >> 10);
@@ -2169,11 +2203,11 @@ bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick
     return true;
 }
 
-void DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::BackingChange change,
+bool DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::BackingChange change,
                                   Common::Nx2Direct::BackingInFlightFn in_flight, void* ctx) {
     using Common::Nx2Direct::BackingChange;
     if (!available || size == 0 || offset >= backing_size) {
-        return;
+        return true;
     }
     const u64 end = (std::min)(offset + size, backing_size);
     const u64 first = offset >> PAGE_BITS;
@@ -2195,8 +2229,7 @@ void DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
         mapping && recorder ? 0 : (mapping ? mapping_calls : unmapped_calls).fetch_add(1) + 1;
     if (mapping && test.retirestuck_every != 0 && call == test.retirestuck_every) [[unlikely]] {
         // EDEN_NX2_DIRECT_TEST=retirestuck: a tick that never completes (the lifetime fault).
-        WaitBacking(offset, end - offset, ~u64{0} >> 1);
-        return;
+        return WaitBacking(offset, end - offset, ~u64{0} >> 1);
     }
     if (mapping && test.aliaswait_every != 0 && call != 0 && call % test.aliaswait_every == 0)
         [[unlikely]] {
@@ -2205,8 +2238,9 @@ void DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
         auto& master = scheduler.GetMasterSemaphore();
         master.Refresh();
         const u64 tick = master.KnownGpuTick() + 1;
-        if (scheduler.RecordedTick(tick) < master.CurrentTick()) {
-            WaitBacking(offset, end - offset, tick);
+        if (scheduler.RecordedTick(tick) < master.CurrentTick() &&
+            !WaitBacking(offset, end - offset, tick)) {
+            return false;
         }
     }
     if (!mapping && test.retirehold_every != 0 && call % test.retirehold_every == 0 &&
@@ -2245,7 +2279,7 @@ void DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
         }
     }
     if (!owned) [[likely]] {
-        return;
+        return true;
     }
     u64 newest = 0;
     {
@@ -2265,7 +2299,7 @@ void DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
         }
         if (!any_owned) {
             Perf::Add(Perf::Counter::RetireVoidSkips);
-            return;
+            return true;
         }
         // The void: no admission takes the pages as armed from now on (LeaseKnown sees the bump,
         // the access memo is void); the next one installs and verifies (MarkLeased with
@@ -2326,13 +2360,13 @@ void DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
         Perf::Add(Perf::Counter::RetireOrphanedKib, orphaned * (PAGE_SIZE >> 10));
     }
     if (change == BackingChange::Unmapped || newest == 0) {
-        return; // an unmap never waits: the kernel holds the reported runs
+        return true; // an unmap never waits: the kernel holds the reported runs
     }
     // A new mapping onto in-flight backing waits for that work before it is published.
-    WaitBacking(offset, end - offset, newest);
+    return WaitBacking(offset, end - offset, newest);
 }
 
-void DirectMemory::WaitBacking(u64 offset, u64 size, u64 tick) {
+bool DirectMemory::WaitBacking(u64 offset, u64 size, u64 tick) {
     auto& master = scheduler.GetMasterSemaphore();
     const auto fault = [&](const char* why) {
         master.Refresh();
@@ -2345,8 +2379,11 @@ void DirectMemory::WaitBacking(u64 offset, u64 size, u64 tick) {
                      Common::Nx2Direct::g_recorder_in_kernel.load(std::memory_order_relaxed));
         AssertFatalImpl();
     };
+    if (master.Cancelled()) [[unlikely]] {
+        return false;
+    }
     if (Common::Nx2Direct::g_gpu_stopping.load(std::memory_order_acquire)) {
-        return; // emulation ends: published (the holds stay), as in the poll below
+        return !master.Cancelled();
     }
     if (Common::Nx2Direct::t_reader_mode == Common::Nx2Direct::ReaderMode::Recorder) {
         fault("on the recording thread"); // it would wait for itself
@@ -2356,6 +2393,9 @@ void DirectMemory::WaitBacking(u64 offset, u64 size, u64 tick) {
     auto next_error = std::chrono::milliseconds{100};
     u64 slept_unsubmitted = 0; // the tick last slept on unsubmitted (its submission's lag)
     for (u32 rounds = 0;; ++rounds) {
+        if (master.Cancelled()) [[unlikely]] {
+            return false; // no new alias may escape the existing holds
+        }
         master.Refresh();
         const u32 gpu_seen = master.GpuGeneration(); // before Done's look (WaitGpu)
         if (slept_unsubmitted != 0 && slept_unsubmitted < master.CurrentTick()) {
@@ -2406,12 +2446,22 @@ void DirectMemory::WaitBacking(u64 offset, u64 size, u64 tick) {
               static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
                                    std::chrono::steady_clock::now() - start)
                                    .count()));
+    return !master.Cancelled();
 }
 
 namespace {
 /// The releaser thread (ReleaserLoop): its own Enqueue does not wake it.
 thread_local bool t_releaser = false;
 } // namespace
+
+void DirectMemory::QueueWriteRelease(u64 first, u64 count, u64 tick) {
+    // (NoteGpuAccess queues reads only without sticky leases: the skip takes writes only)
+    if (lazy_done && sticky_cap != 0 && !guest_reads_wait) {
+        Perf::Add(Perf::Counter::DirectLazyDoneSkips);
+        return;
+    }
+    QueueRelease(first, count, tick);
+}
 
 void DirectMemory::QueueRelease(u64 first, u64 count, u64 tick) {
     const std::pair<u64, u64> entry{first << 32 | count, tick};
@@ -2550,8 +2600,8 @@ u64 DirectMemory::ReleaseRange(u64 first, u64 count) {
             continue;
         }
         const bool written = w >= owned_since[p] && w > g_done[p];
-        if (!written && sticky_cap != 0) {
-            continue; // read-only: sticky
+        if (!written && ((skip_read_only >> (flags & STALE)) & 1) != 0) {
+            continue; // read-only: sticky (with lazy_done, not a STALE page)
         }
         if (!w_done) {
             later(w);
@@ -3062,6 +3112,9 @@ void DirectMemory::ReleaserLoop(std::stop_token token) {
         }
         // Completion is a signaled value (KnownGpuTick after a refresh), never a timeout.
         auto& master = scheduler.GetMasterSemaphore();
+        if (master.Cancelled()) [[unlikely]] {
+            return; // retain the pending releases; a permanently cancelled wait must not spin
+        }
         try {
             master.Refresh();
         } catch (const vk::Exception& exception) {
@@ -3164,13 +3217,15 @@ bool DirectMemory::WaitTickFromGuest(u64 tick) {
             return true;
         }
         if (recorded < current) {
-            master.Wait(recorded);
+            if (!master.Wait(recorded)) [[unlikely]] {
+                return false;
+            }
             read_check();
             return true;
         }
         // Emulation ends: the GPU thread submits nothing more (a service handler waiting here
         // kept its server, and the shutdown that stops it, waiting for good).
-        if (Common::Nx2Direct::g_gpu_stopping.load(std::memory_order_acquire)) {
+        if (master.Cancelled() || Common::Nx2Direct::g_gpu_stopping.load(std::memory_order_acquire)) {
             return false;
         }
         RequestSubmit(recorded);
@@ -3211,8 +3266,13 @@ void DirectMemory::WaitTickFromFront(u64 tick) {
             break;
         }
         if (recorded < current) {
-            master.Wait(recorded);
+            if (!master.Wait(recorded)) [[unlikely]] {
+                return;
+            }
             break;
+        }
+        if (master.Cancelled()) [[unlikely]] {
+            return;
         }
         // Still recorded by the back: it submits it at its next service (after each packet,
         // or now when woken), the queued packets made visible first.
@@ -3315,7 +3375,20 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u
             if (class_r_write && read_pending && !in_reach) {
                 guess_us.emplace(Perf::Counter::RFaultGuessWaitUs);
             }
-            WaitTickFromGuest(tick);
+            if (!WaitTickFromGuest(tick)) [[unlikely]] {
+                // Only an ordinary stop abandons an unsubmitted tick. The hypervisor
+                // retries the instruction regardless of our return, so clear its lease.
+                if (Common::Nx2Direct::g_gpu_stopping.load(std::memory_order_acquire) &&
+                    !scheduler.GetMasterSemaphore().Cancelled()) {
+                    std::scoped_lock lock{owned_mutex};
+                    if (clear) clear(clear_arg);
+                    return false;
+                }
+                // A cancelled queue may still own the page. Return to the vCPU stop
+                // check without granting access or spinning on repeated faults.
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                return true;
+            }
         }
     }
     // Demotes after the wait (the streamed rings' cheaper protection until D3.3's read-only
@@ -3380,9 +3453,9 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u
     return true;
 }
 
-void DirectMemory::WaitOwnedWrite(DAddr addr, u64 size) {
+bool DirectMemory::WaitOwnedWrite(DAddr addr, u64 size) {
     if (size == 0) {
-        return;
+        return true;
     }
     // Lock-free: the GPU work reading or writing the pages, by their ticks (a pending tick is
     // always an owned page's: ownership goes only once its ticks are done).
@@ -3415,11 +3488,11 @@ void DirectMemory::WaitOwnedWrite(DAddr addr, u64 size) {
         tick = (std::max)({tick, wt.Point(page), rt.Point(page)});
     }
     if (Done(tick)) {
-        return;
+        return true;
     }
     Perf::Add(Perf::Counter::DirectOwnedWriteWaits);
     AcknowledgeProtection(); // before the wait submits the work they protect
-    scheduler.Wait(scheduler.RecordedTick(tick));
+    return scheduler.Wait(scheduler.RecordedTick(tick));
 }
 
 bool DirectMemory::HostAccessConflict(u64 begin, u64 end, bool write) const {
@@ -3574,7 +3647,10 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
                 guess_us.emplace(Perf::Counter::RFaultGuessWaitUs);
             }
             if (!WaitTickFromGuest(tick)) {
-                return 0; // Emulation stops: nothing reserved, the bytes are read as they are
+                if (scheduler.GetMasterSemaphore().Cancelled()) {
+                    return Common::Nx2Direct::HostCancelled;
+                }
+                return Common::Nx2Direct::HostStopped;
             }
         }
         lock.lock();

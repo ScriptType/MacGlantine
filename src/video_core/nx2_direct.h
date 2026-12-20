@@ -263,6 +263,7 @@ public:
         RFault,      ///< A guest write fault into class R with a pending read
         HostR,       ///< A kernel/HLE write into class R with a pending read
         Lease,       ///< A lease that could not be installed on the resolved backing
+        R1,          ///< EDEN_NX2_COH_R1: a recorded constant clear (guest memory is stale)
     };
 
     /// EDEN_NX2_DRAWPREP_STATS (ssbo_demoted_rule_*, SsboDemotedRuleUnknown order): the rule

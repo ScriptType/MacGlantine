@@ -41,6 +41,9 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_coh.h"
+#include "video_core/nx2_coh_dir.h"
+#include "video_core/nx2_coh_hold.h"
 #include "video_core/nx2_page_census.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/nx2_prov.h"
@@ -208,6 +211,134 @@ void ArmReadCensus(System& system) {
               counters.wfirst, counters.rearmed);
 }
 
+// EDEN_NX2_COH_DIR_TRACE (video_core/nx2_coh_dir.h): at every present the pages the ownership
+// directory names (under an unsettled GPU-owned entry while a write epoch is open over them)
+// are armed with the same first-access trace; the fault handler counts each page's first
+// access as a read or a write. Every present starts from nothing armed, so the counts are per
+// present and page. Not together with a provenance window (one user of the traces at a time).
+void ArmCohTrace(System& system) {
+    namespace Dir = VideoCommon::CohDir;
+    auto& vm = Hv::Vm::Get();
+    if (!vm.IsReady() || Prov::On()) {
+        return;
+    }
+    std::scoped_lock lk{g_census_mutex};
+    if (!Dir::settle) {
+        Dir::NoteTraceUntouched(vm.ReadTraceCounters().armed);
+        vm.ClearAllReadTraces();
+    }
+    const u64 Budget = Dir::settle ? ~u64{0} : 1024;
+    static std::vector<std::pair<u64, u64>> runs;
+    Dir::TracePages(runs, Budget);
+    if (runs.empty()) {
+        return;
+    }
+    vm.StartReadTraceEpoch(Budget);
+    auto& device_memory = system.Host1x().MemoryManager();
+    Hv::t_read_census_pass = true;
+    for (const auto& [begin, end] : runs) {
+        device_memory.ArmReadTraps(begin, end - begin);
+    }
+    Hv::t_read_census_pass = false;
+    vm.CommitReadTraces();
+    if (Dir::settle) {
+        // A request alone is not proof: unmapped or non-data pages may have been skipped.
+        for (const auto& [begin, end] : runs) {
+            bool covered = true;
+            for (u64 at = begin; at < end; at += PageMask + 1) {
+                const u64 guest = device_memory.GuestPageOf(at);
+                if (!guest || !vm.Query(guest).traced) {
+                    covered = false;
+                    break;
+                }
+            }
+            if (covered) {
+                Dir::TraceConfirmed(begin, end);
+            }
+        }
+    }
+    const auto stats = vm.ReadTraceCounters();
+    // Live traces persist. Count newly armed pages, not all previous epochs again.
+    Dir::NoteTraceArmed(Dir::settle ? Budget - stats.budget_left : stats.armed);
+}
+
+// EDEN_NX2_COH_HOLD (video_core/nx2_coh_hold.h): what a hold needs from the device memory
+// manager (its reference on the page's cached count, the guest page behind a device page) and
+// from this thread (whether it owes a revocation)
+// One ordered flush on the existing slow path, followed by a read-only release if held.
+[[gnu::noinline]] void ReadCachedPage(Memory::Memory& memory, Hv::Vm& vm, u64 page, u64 physical,
+                                    Memory::Memory::ReadFaultArea& area) {
+    Hv::Vm::ReadAfterRefusal(vm.BeginHeldRead(page),
+        [&] { return memory.ReadInvalidateNCE(page, PageMask + 1, area); },
+        [&](u64 token) { vm.FinishHeldRead(page, physical, token); });
+}
+
+void RegisterCohHold(System& system) {
+    static std::once_flag once;
+    std::call_once(once, [&system] {
+        Hv::Vm::HeldReadSelfTest();
+        VideoCommon::CohHold::SetOps({
+            .count =
+                [](void* context, u64 device_page, s32 delta) {
+                    static_cast<System*>(context)->Host1x().MemoryManager().UpdatePagesCachedCount(
+                        device_page, PageMask + 1, delta);
+                },
+            .guest_page =
+                [](void* context, u64 device_page) {
+                    return u64{static_cast<System*>(context)->Host1x().MemoryManager().GuestPageOf(
+                        device_page)};
+                },
+            .owes = [](void*) { return Common::Nx2Direct::t_kick_owed; },
+            .context = &system,
+            .alias_guard = &system.Host1x().MemoryManager().HoldAliasGuard(),
+            .protected_page = [](void*, u64 guest) { return Hv::Vm::Get().WriteProtected(guest); },
+            .range = [](void* context, u64 begin, u64 end, s32 delta) {
+                static_cast<System*>(context)->Host1x().MemoryManager().UpdatePagesCachedCount(
+                    begin, end - begin, delta);
+            },
+            .cover = [](void*) { Core::NoteTrackedAgain(); },
+        });
+    });
+}
+
+// An exit and the eventual permission change are distinct operations. A borrow
+// or ordinary track can win in between; decide again while holding its guard.
+struct CachedFaultPage {
+    System& system;
+    Kernel::KProcess* process;
+    u64 page;
+
+    [[gnu::noinline]] void Clear(bool forced) const noexcept {
+        auto& device = system.Host1x().MemoryManager();
+        auto& vm = Hv::Vm::Get();
+        const bool cleared = VideoCommon::CohHold::ClearIfUnused(device.HoldAliasGuard(), [&] {
+            if (VideoCommon::CohHold::RefusesUnprotect(page)) return true;
+            const auto state = vm.Query(page);
+            return !state.mapped || state.paddr < DramMemoryMap::Base ||
+                   device.GuestCachedLocked(state.paddr - DramMemoryMap::Base, page, &process->GetMemory());
+        }, [&] {
+            VideoCommon::Coh::NoteWritableTracked(forced);
+            vm.MarkCached(page, PageMask + 1, false, false);
+        });
+        if (forced && cleared) {
+            LOG_ERROR(Core_ARM, "Hypervisor: page {:#x} stays protected, unprotecting it", page);
+        }
+    }
+};
+
+void RegisterCohTrace(System& system) {
+    if (!VideoCommon::CohDir::TraceWanted()) {
+        return;
+    }
+    static std::once_flag once;
+    std::call_once(once, [&system] {
+        VideoCommon::CohDir::SetTraceHook(
+            [](void* context) { ArmCohTrace(*static_cast<System*>(context)); }, &system);
+        LOG_INFO(Core_ARM, "EDEN_NX2_COH_DIR_TRACE: first-access traces on {}",
+                 VideoCommon::CohDir::settle ? "discarded content" : "open, unsettled pages");
+    });
+}
+
 void RegisterReadCensus(System& system) {
     if (!Prov::Enabled()) {
         return;
@@ -301,6 +432,8 @@ ArmHypervisor::ArmHypervisor(System& system, Kernel::KProcess* process, std::siz
     LOG_INFO(Core_ARM, "Hypervisor: core {} runs natively{}", core_index,
              m_stats_enabled ? ", exit statistics on" : "");
     RegisterReadCensus(system);
+    RegisterCohTrace(system); // EDEN_NX2_COH_DIR_TRACE
+    RegisterCohHold(system);  // EDEN_NX2_COH_HOLD
     m_prof = Hv::Gprof::Enabled();
     if (m_prof) {
         Hv::Gprof::Start(system);
@@ -718,7 +851,14 @@ void ArmHypervisor::RecordTracedAccess(Vcpu& vcpu, u64 esr, u64 far, u64 elr, u6
     auto& vm = Hv::Vm::Get();
     // Only the vCPU that disarms the page records it; the access is retried either way. A store
     // leaves the page for the next census pass to re-arm (the first read may still come).
-    if (!vm.ClearReadTrace(far, is_write && Prov::On()) || !Prov::On()) {
+    const bool cleared = vm.ClearReadTrace(far, is_write && Prov::On());
+    if (cleared && VideoCommon::CohDir::TraceWanted()) {
+        VideoCommon::CohDir::NoteTracedAccess(is_write); // EDEN_NX2_COH_DIR_TRACE
+    }
+    const bool witness = cleared && VideoCommon::CohDir::settle &&
+                         VideoCommon::CohDir::TraceWanted();
+    const bool read = witness && !is_write && vm.Query(far).readable;
+    if (!cleared || (!witness && !Prov::On())) {
         return;
     }
     const u64 tid = m_thread != nullptr ? m_thread->GetThreadId() : 0;
@@ -733,6 +873,16 @@ void ArmHypervisor::RecordTracedAccess(Vcpu& vcpu, u64 esr, u64 far, u64 elr, u6
                 if ((address >> Core::DEVICE_PAGEBITS) == 0) {
                     return; // No device mapping.
                 }
+                if (read) {
+                    // The fault address is always known. Only count more than that byte
+                    // when the syndrome actually describes the access width.
+                    const u64 width = (esr & (u64{1} << 24)) ? u64{1} << ((esr >> 22) & 3) : 1;
+                    VideoCommon::CohDir::WitnessRead((address & ~PageMask) | (far & PageMask),
+                        (std::min<u64>)(width, PageMask + 1 - (far & PageMask)));
+                }
+                if (witness) {
+                    VideoCommon::CohDir::TraceConsumed(address & ~PageMask);
+                }
                 if (!device_address) {
                     device_address = address;
                 }
@@ -740,6 +890,9 @@ void ArmHypervisor::RecordTracedAccess(Vcpu& vcpu, u64 esr, u64 far, u64 elr, u6
             });
     }
 
+    if (!Prov::On()) {
+        return;
+    }
     if (is_write) {
         Prov::Rec("cwr", R"("c":{},"tid":{},"pc":"{:x}","va":"{:x}","da":"{:x}","al":{})",
                   m_core_index, tid, elr, far, device_address.value_or(0), aliases);
@@ -1388,6 +1541,7 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                         m_ctx.pc = batch.pc;
                         m_ctx.pstate =
                             static_cast<u32>((m_ctx.pstate & ~NzcvMask) | batch.nzcv);
+                        VideoCommon::CohHold::NoteStoreGuest(page); // EDEN_NX2_COH_HOLD
                         ++m_stats.precise_stores;
                         ++m_stats.store_batches;
                         m_stats.batch_steps += steps;
@@ -1445,6 +1599,7 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                         m_ctx.pc = run.pc;
                         m_ctx.pstate =
                             static_cast<u32>((m_ctx.pstate & ~NzcvMask) | run.nzcv);
+                        VideoCommon::CohHold::NoteStoreGuest(page); // EDEN_NX2_COH_HOLD
                         ++m_stats.precise_stores;
                         ++m_stats.store_runs;
                         m_stats.run_steps += steps;
@@ -1527,6 +1682,7 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                             }
                         }
                     }
+                    VideoCommon::CohHold::NoteStoreGuest(page); // EDEN_NX2_COH_HOLD
                     ++m_stats.precise_stores;
                     if (m_prof) {
                         m_prof_cost = Hv::Gprof::Cost::PreciseStore;
@@ -1534,6 +1690,10 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                     }
                     return Resolution::Continue;
                 }
+                // EDEN_NX2_COH_HOLD: the store cannot be emulated, so the page cannot stay
+                // protected: a hold on it is abandoned (one of the two mandatory exits) before
+                // the caches unprotect it below
+                VideoCommon::CohHold::ExitGuest(page, VideoCommon::CohHold::End::AbandonFallback);
                 if (m_stats.store_fallbacks++ == 0 && m_stats_enabled) {
                     LOG_INFO(Core_ARM, "Hypervisor core {}: cached store fallback {:#010x}",
                              m_core_index, instruction);
@@ -1739,11 +1899,10 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
             {
                 // EDEN_NX2_DEFER_CPU_WRITES: the caches may unprotect the page from here
                 // instead of waiting for their locks (Tegra::Nx2DeferCpuWrites).
-                u64 fault_page = page;
+                CachedFaultPage fault_page{m_system, m_process, page};
                 Tegra::Nx2CpuWriteFault fault{
                     .unprotect = [](void* user) {
-                        Hv::Vm::Get().MarkCached(*static_cast<u64*>(user), PageMask + 1, false,
-                                                 false);
+                        static_cast<CachedFaultPage*>(user)->Clear(false);
                     },
                     .user = &fault_page,
                     .deferred = false,
@@ -1785,7 +1944,8 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                     if (defer_read) {
                         Add(Counter::HvReadBw);
                     }
-                    m_process->GetMemory().ReadInvalidateNCE(page, PageMask + 1, m_read_area);
+                    ReadCachedPage(m_process->GetMemory(), vm, page, state.paddr & ~PageMask,
+                                   m_read_area);
                     VideoCommon::Nx2Perf::t_query_refused_read = false;
                     VideoCommon::Nx2Perf::t_read_defer_wait = false;
                     if (const u64 tick = VideoCommon::Nx2Perf::t_read_wait_tick; tick != 0) {
@@ -1812,9 +1972,11 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                 }
             }
             FlushPageAtEntry(vcpu, page);
+            m_fault_repeats = VideoCommon::CohHold::ForceRepeats(m_fault_repeats, page, is_write);
             if (m_fault_repeats > 1000) {
-                LOG_ERROR(Core_ARM, "Hypervisor: page {:#x} stays protected, unprotecting it", page);
-                vm.MarkCached(page, PageMask + 1, false, false);
+                // EDEN_NX2_COH_HOLD: the other mandatory exit
+                VideoCommon::CohHold::ExitGuest(page, VideoCommon::CohHold::End::AbandonForced);
+                CachedFaultPage{m_system, m_process, page}.Clear(true);
                 m_fault_repeats = 0;
             }
             return Resolution::Continue;

@@ -189,18 +189,21 @@ void SMAA::UpdateDescriptorSets(const Device& device, VkImageView image_view, si
     device.GetLogical().UpdateDescriptorSets(updates, {});
 }
 
-void SMAA::UploadImages(const Device& device, Scheduler& scheduler) {
+bool SMAA::UploadImages(Scheduler& scheduler) {
     if (m_images_ready) {
-        return;
+        return true;
     }
 
     static constexpr VkExtent2D area_extent{AREATEX_WIDTH, AREATEX_HEIGHT};
     static constexpr VkExtent2D search_extent{SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT};
 
-    UploadImage(device, m_allocator, scheduler, m_static_images[Area], area_extent,
-                VK_FORMAT_R8G8_UNORM, ARRAY_TO_SPAN(areaTexBytes));
-    UploadImage(device, m_allocator, scheduler, m_static_images[Search], search_extent,
-                VK_FORMAT_R8_UNORM, ARRAY_TO_SPAN(searchTexBytes));
+    if (m_cancelled_upload ||
+        !UploadImage(m_allocator, scheduler, m_static_images[Area], area_extent,
+                     m_cancelled_upload, ARRAY_TO_SPAN(areaTexBytes)) ||
+        !UploadImage(m_allocator, scheduler, m_static_images[Search], search_extent,
+                     m_cancelled_upload, ARRAY_TO_SPAN(searchTexBytes))) [[unlikely]] {
+        return false;
+    }
 
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
         for (auto& images : m_dynamic_images) {
@@ -209,9 +212,9 @@ void SMAA::UploadImages(const Device& device, Scheduler& scheduler) {
             }
         }
     });
-    scheduler.Finish();
-
-    m_images_ready = true;
+    // Queue-ordered clears only, but do not claim readiness on cancellation.
+    m_images_ready = scheduler.Finish();
+    return m_images_ready;
 }
 
 void SMAA::Draw(const Device& device, Scheduler& scheduler, size_t image_index, VkImage* inout_image, VkImageView* inout_image_view) {
@@ -233,7 +236,9 @@ void SMAA::Draw(const Device& device, Scheduler& scheduler, size_t image_index, 
         *images.framebuffers[BlendingWeightCalculation];
     VkFramebuffer neighborhood_blending_framebuffer = *images.framebuffers[NeighborhoodBlending];
 
-    UploadImages(device, scheduler);
+    if (!UploadImages(scheduler)) [[unlikely]] {
+        return;
+    }
     UpdateDescriptorSets(device, *inout_image_view, image_index);
 
     scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);

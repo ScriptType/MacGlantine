@@ -49,9 +49,9 @@ void SHF(TranslatorVisitor& v, u64 insn, const IR::U32& shift, const IR::U32& hi
     const IR::U32 low_bits{v.X(shf.lo_bits_reg)};
     const IR::U64 packed_int{v.ir.PackUint2x32(v.ir.CompositeConstruct(low_bits, high_bits))};
     const IR::U32 max_shift{shf.max_shift == MaxShift::U32 ? v.ir.Imm32(32) : v.ir.Imm32(63)};
-    const IR::U32 safe_shift{shf.wrap != 0
-                                 ? v.ir.BitwiseAnd(shift, v.ir.ISub(max_shift, v.ir.Imm32(1)))
-                                 : v.ir.UMin(shift, max_shift)};
+    const IR::U32 wrap_mask{v.ir.Imm32(shf.max_shift == MaxShift::U32 ? 31 : 63)};
+    const IR::U32 safe_shift{shf.wrap != 0 ? v.ir.BitwiseAnd(shift, wrap_mask)
+                                           : v.ir.UMin(shift, max_shift)};
 
     const bool is_signed{shf.max_shift == MaxShift::S64};
     const IR::U64 shifted_value{PackedShift(v.ir, packed_int, safe_shift, right_shift, is_signed)};
@@ -66,8 +66,9 @@ void TranslatorVisitor::SHF_l_reg(u64 insn) {
     SHF(*this, insn, GetReg20(insn), GetReg39(insn), false);
 }
 
+// The immediate is a six-bit shift count, not the ALU immediate that includes MaxShift.
 void TranslatorVisitor::SHF_l_imm(u64 insn) {
-    SHF(*this, insn, GetImm20(insn), GetReg39(insn), false);
+    SHF(*this, insn, ir.Imm32(static_cast<u32>(insn >> 20) & 0x3fU), GetReg39(insn), false);
 }
 
 void TranslatorVisitor::SHF_r_reg(u64 insn) {
@@ -75,7 +76,7 @@ void TranslatorVisitor::SHF_r_reg(u64 insn) {
 }
 
 void TranslatorVisitor::SHF_r_imm(u64 insn) {
-    SHF(*this, insn, GetImm20(insn), GetReg39(insn), true);
+    SHF(*this, insn, ir.Imm32(static_cast<u32>(insn >> 20) & 0x3fU), GetReg39(insn), true);
 }
 
 } // namespace Shader::Maxwell

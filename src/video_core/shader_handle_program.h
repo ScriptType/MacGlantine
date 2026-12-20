@@ -23,6 +23,17 @@
 
 namespace VideoCommon {
 
+/// Graphics root-aware programs supply a word reader. Other callers only need a guest base.
+template <typename T, typename CbufAddress>
+T ReadHandleConstant(Tegra::MemoryManager& memory, CbufAddress& source, u32 index, u32 offset) {
+    if constexpr (requires { source(index, offset, T{}); }) {
+        return source(index, offset, T{});
+    } else {
+        const GPUVAddr base = source(index);
+        return base ? memory.Read<T>(base + offset) : T{};
+    }
+}
+
 /// The address storage buffer `binding` of a shader has (its pointer word, through the table
 /// entry for an indirect one); 0 when it has none. cbuf_address(index) is the bound constant
 /// buffer's address, 0 when none is bound.
@@ -33,11 +44,8 @@ GPUVAddr StorageBufferPointer(const Shader::Info& info, u32 binding,
         return 0;
     }
     const auto& descriptor{info.storage_buffers_descriptors[binding]};
-    const GPUVAddr cbuf{cbuf_address(descriptor.cbuf_index)};
-    if (cbuf == 0) {
-        return 0;
-    }
-    GPUVAddr base{gpu_memory.Read<u64>(cbuf + descriptor.cbuf_offset)};
+    GPUVAddr base = ReadHandleConstant<u64>(gpu_memory, cbuf_address, descriptor.cbuf_index,
+                                            descriptor.cbuf_offset);
     if (base != 0 && descriptor.indirect_offset != ~0U) {
         base = gpu_memory.Read<u64>(base + descriptor.indirect_offset);
     }
@@ -56,8 +64,7 @@ u32 EvaluateTextureHandle(const Shader::Info& info, u32 program, Tegra::MemoryMa
     return Shader::EvaluateHandleProgram(
                info.handle_programs[program],
                [&](u32 index, u32 offset) -> u32 {
-                   const GPUVAddr base{cbuf_address(index)};
-                   return base != 0 ? gpu_memory.Read<u32>(base + offset) : 0U;
+                   return ReadHandleConstant<u32>(gpu_memory, cbuf_address, index, offset);
                },
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{
@@ -94,8 +101,7 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Tegra::Memory
                 return words[word].value;
             }
         }
-        const GPUVAddr base{cbuf_address(index)};
-        const u32 value{base != 0 ? gpu_memory.Read<u32>(base + offset) : 0U};
+        const u32 value = ReadHandleConstant<u32>(gpu_memory, cbuf_address, index, offset);
         if (num_words < words.size()) {
             words[num_words++] = {index, offset, value};
         }

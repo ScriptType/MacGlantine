@@ -19,6 +19,7 @@
 #include "common/display_clock.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/memory_pressure.h"
 #include "common/nx2_host_fault.h"
@@ -36,6 +37,7 @@
 #include "core/debugger/debugger.h"
 #include "core/device_memory.h"
 #include "core/file_sys/card_image.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/nup_container.h"
@@ -74,6 +76,7 @@
 #include "core/hle/service/sm/sm.h"
 #include "core/internal_network/network.h"
 #include "core/loader/loader.h"
+#include "core/loader/nup.h"
 #include "core/memory.h"
 #include "core/memory/cheat_engine.h"
 #include "core/perf_stats.h"
@@ -153,37 +156,33 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
 
 // Detects the platform before the kernel memory layout and the guest clock are chosen.
 bool IsSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
-                      std::size_t program_index) {
-    FileSys::ProgramMetadata metadata;
+                      std::size_t program_index, System* system) {
     if (FileSys::NupContainer::IsNupFile(file)) {
         FileSys::NupContainer nup{file};
-        if (nup.GetStatus() != Loader::ResultStatus::Success) {
-            return false;
-        }
-        // The executable the NUP loader boots: the newest update's when it has one, else the
-        // base's (a base packed without an executable has no ExeFS).
-        std::optional<std::size_t> program;
-        if (const auto update = nup.FindBestUpdatePackage();
-            update && nup.GetExeFSDir(*update) != nullptr) {
-            program = update;
-        } else if (const auto base = nup.FindBasePackage();
-                   base && nup.GetExeFSDir(*base) != nullptr) {
-            program = base;
-        }
-        const auto exefs = program ? nup.GetExeFSDir(*program) : nullptr;
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return npdm != nullptr && metadata.Load(npdm) == Loader::ResultStatus::Success &&
-               metadata.IsSwitch2();
+        const auto program = nup.SelectProgram();
+        return program && program->switch2 == true;
     }
-    const auto has_switch2_npdm = [&metadata](const FileSys::VirtualDir& exefs) {
-        const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
-        return npdm != nullptr && metadata.Load(npdm) == Loader::ResultStatus::Success &&
-               metadata.IsSwitch2();
+    const auto has_switch2_npdm = [system](const FileSys::VirtualDir& exefs, u64 id = 0) {
+        if (system && id) {
+            const FileSys::PatchManager patches{id, system->GetFileSystemController(),
+                                                system->GetContentProvider()};
+            if (const auto platform = patches.GetUpdatePlatform()) {
+                return *platform;
+            }
+        }
+        const auto npdm = exefs ? exefs->GetFile("main.npdm") : nullptr;
+        FileSys::ProgramMetadata metadata;
+        return npdm && metadata.Load(npdm) == Loader::ResultStatus::Success && metadata.IsSwitch2();
     };
     // By the name: identifying the file would read a whole NSP or XCI once more than the two
     // times it is read here and by its loader.
     const auto type = file != nullptr ? Loader::GuessFromFilename(file->GetName())
                                       : Loader::FileType::Unknown;
+    if (type == Loader::FileType::NCA) {
+        const FileSys::NCA nca{file};
+        return nca.GetStatus() == Loader::ResultStatus::Success &&
+               has_switch2_npdm(nca.GetExeFS(), nca.GetTitleId());
+    }
     if (type == Loader::FileType::XCI || type == Loader::FileType::XCZ) {
         const FileSys::XCI xci{file, program_id, program_index};
         if (xci.GetStatus() == Loader::ResultStatus::Success) {
@@ -192,7 +191,7 @@ bool IsSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
                                      ? partition->GetNCA(xci.GetProgramTitleID(),
                                                          FileSys::ContentRecordType::Program)
                                      : nullptr;
-            return has_switch2_npdm(program != nullptr ? program->GetExeFS() : nullptr);
+            return has_switch2_npdm(program ? program->GetExeFS() : nullptr, xci.GetProgramTitleID());
         }
         if (type == Loader::FileType::XCI) {
             return false;
@@ -211,7 +210,7 @@ bool IsSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
                 nsp.GetNCA(nsp.GetProgramTitleID(), FileSys::ContentRecordType::Program);
             exefs = program != nullptr ? program->GetExeFS() : nullptr;
         }
-        return has_switch2_npdm(exefs);
+        return has_switch2_npdm(exefs, nsp.IsExtractedType() ? 0 : nsp.GetProgramTitleID());
     }
     // Switch 2 titles boot as a loose ExeFS, with main.npdm next to main.
     return has_switch2_npdm(file != nullptr ? file->GetContainingDirectory() : nullptr);
@@ -460,7 +459,7 @@ struct System::Impl {
         const bool switch2_program =
             virtual_filesystem != nullptr &&
             IsSwitch2Program(GetGameFileFromPath(virtual_filesystem, filepath), params.program_id,
-                             params.program_index);
+                             params.program_index, &system);
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
         // The session's memory levers, before its renderer exists.
         Common::MemProfile::Resolve();
@@ -586,6 +585,20 @@ struct System::Impl {
 
         // Make the process created be the application
         kernel.SetApplicationProcess(process->GetHandle());
+        const u64 guest_id = process->GetProgramId();
+        if (switch2_program && process->GetHandle()->IsSwitch2() && params.program_id != guest_id) {
+            bool alias = FileSys::IsEditionPair(params.program_id, guest_id);
+            if (app_loader->GetFileType() == Loader::FileType::NUP) {
+                const auto& loader = static_cast<const Loader::AppLoader_NUP&>(*app_loader);
+                alias = loader.HasEditionAlias() && loader.GetProgram()->program_id == guest_id;
+            }
+            if (alias) {
+                edition = {params.program_id, guest_id};
+                const auto save_dir = virtual_filesystem->OpenDirectory(
+                    Common::FS::GetEdenPathString(Common::FS::EdenPath::SaveDir), FileSys::OpenMode::Read);
+                save_program_id = FileSys::SaveDataFactory::ResolveSaveId(edition, save_dir);
+            }
+        }
 
         // The title's game files for the shader precache (its RomFS as the game opens it,
         // update and mods included), opened only if the precache is switched on.
@@ -678,9 +691,12 @@ struct System::Impl {
                 self(self, sub, prefix + sub->GetName() + '/');
             }
         };
-        add_dir(add_dir, fs_controller.GetModificationLoadRoot(files.program_id), "load/");
-        add_dir(add_dir, fs_controller.GetSDMCModificationLoadRoot(files.program_id), "sdmc/");
-        if (const auto it = Settings::values.disabled_addons.find(files.program_id);
+        const u64 mod_id = edition.host && files.program_id == edition.executable
+                               ? FileSys::GetProgramFromPatchId(edition.host) : files.program_id;
+        files.program_id = kernel.System().GetShaderRecordId(files.program_id);
+        add_dir(add_dir, fs_controller.GetModificationLoadRoot(mod_id), "load/");
+        add_dir(add_dir, fs_controller.GetSDMCModificationLoadRoot(mod_id), "sdmc/");
+        if (const auto it = Settings::values.disabled_addons.find(mod_id);
             it != Settings::values.disabled_addons.end()) {
             for (const auto& name : it->second) {
                 identity += "off:" + name + ';';
@@ -767,6 +783,8 @@ struct System::Impl {
         fs_controller.Reset();
         core_timing.ClearPendingEvents();
         app_loader.reset();
+        edition = {};
+        save_program_id = 0;
         audio_core.reset();
         gpu_core.reset();
         host1x_core.reset();
@@ -867,6 +885,8 @@ struct System::Impl {
     std::unique_ptr<FileSys::ContentProviderUnion> content_provider;
     /// AppLoader used to load the current executing application
     std::unique_ptr<Loader::AppLoader> app_loader;
+    FileSys::EditionIdentity edition;
+    u64 save_program_id{};
     std::stop_source stop_event;
 
     mutable std::mutex suspend_guard;
@@ -1108,6 +1128,37 @@ const Core::SpeedLimiter& System::SpeedLimiter() const {
 u64 System::GetApplicationProcessProgramID() const {
     const auto* const process = impl->kernel.ApplicationProcess();
     return process != nullptr ? process->GetProgramId() : 0;
+}
+
+FileSys::EditionIdentity System::GetEditionIdentity() const {
+    return impl->edition;
+}
+
+u64 System::GetSaveProgramId(u64 program_id) const {
+    if (impl->edition.host && impl->edition.HostId(program_id) == impl->edition.host) {
+        return impl->save_program_id;
+    }
+    return program_id;
+}
+
+u64 System::GetHostProgramId() const {
+    return impl->edition.HostId(GetApplicationProcessProgramID());
+}
+
+u64 System::GetShaderRecordId(u64 program_id) const {
+    return impl->edition.Resolve(program_id, [](u64 id) {
+        const auto dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir) /
+                         fmt::format("{:016x}", id);
+        // KK uses light tables. Only the matching direct-memory variant can seed its file;
+        // an unrelated pipeline binary or another mode's records must not hide this one.
+        const auto stem = VideoCommon::Nx2Direct::Enabled() ? "vulkan_direct" : "vulkan";
+        std::error_code ec;
+        auto path = dir / fmt::format("{}_lt.bin", stem);
+        if (!std::filesystem::exists(path, ec)) {
+            path = dir / fmt::format("{}.bin", stem);
+        }
+        return std::filesystem::file_size(path, ec) > 0 && !ec;
+    });
 }
 
 u64 System::GetProgramIdForProcessId(u64 process_id) const {

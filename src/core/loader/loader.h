@@ -25,6 +25,7 @@ class System;
 
 namespace FileSys {
 class NACP;
+struct EditionIdentity;
 } // namespace FileSys
 
 namespace Kernel {
@@ -187,6 +188,9 @@ public:
      * @return FileType corresponding to the loaded file
      */
     virtual FileType GetFileType() const = 0;
+
+    /// Verified pre-boot alias for the save recovery guard and native save-folder lookup.
+    FileSys::EditionIdentity GetEditionIdentity(Core::System& system, u64 host_id) const;
 
     /**
      * Load the application and return the created Process instance

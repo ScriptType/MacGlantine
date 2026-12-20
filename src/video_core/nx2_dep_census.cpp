@@ -23,6 +23,7 @@
 
 #include "common/logging.h"
 #include "core/core.h"
+#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_dep_census.h"
 
 namespace VideoCommon::DepCensus {
@@ -1300,6 +1301,15 @@ void WorkerStart() {
     g_on.store(true, std::memory_order_release);
 }
 
+void FinalStats() noexcept {
+    // A short run ends before the periodic line's first turn (every 8192 command buffers), and
+    // in the edges mode nothing stops the census before the renderer goes. The worker is idle
+    // by then; its counters are read as they are.
+    if (EdgesMode() && edge_stats.cbs != 0) {
+        EdgeStatsLine();
+    }
+}
+
 void WorkerStop() {
     if (!g_on.load(std::memory_order_relaxed) || !OnWorker()) {
         return;
@@ -1369,13 +1379,41 @@ void WorkerDispatchDone() {
     }
 }
 
-void HookClearAttachments() {
+/// EDEN_NX2_COH_CENSUS: what a vkCmdClearAttachments clears (a predicated one may not run: the
+/// oracle takes it as run, but not as a known constant). Out of line: the hook keeps its shape.
+[[gnu::noinline]] void CohClearAttachments(std::span<const VkClearAttachment> attachments,
+                                           std::span<const VkClearRect> rects,
+                                           bool predicated) noexcept {
+    if (!CohCensus::on) {
+        return;
+    }
+    for (const VkClearAttachment& attachment : attachments) {
+        const bool color = (attachment.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+        const auto& value = attachment.clearValue.color.uint32;
+        const bool zero = color && (value[0] | value[1] | value[2] | value[3]) == 0;
+        for (const VkClearRect& rect : rects) {
+            CohCensus::WorkerClearAttachment(color ? attachment.colorAttachment : ~0U,
+                                             rect.rect.offset.x, rect.rect.offset.y,
+                                             rect.rect.extent.width, rect.rect.extent.height,
+                                             rect.baseArrayLayer, rect.layerCount,
+                                             zero && !predicated,
+                                             color ? std::array<u32, 4>{value[0], value[1],
+                                                                        value[2], value[3]}
+                                                   : std::array<u32, 4>{},
+                                             !predicated);
+        }
+    }
+}
+
+void HookClearAttachments(std::span<const VkClearAttachment> attachments,
+                          std::span<const VkClearRect> rects) {
     // EDEN_NX2_DEP_EDGES: a predicated clear reads the predicate like a draw (the driver draws
     // it); its attachments are the pass's
     if (!OnWorker() || !EdgesMode()) {
         return;
     }
     Select();
+    CohClearAttachments(attachments, rects, !cb->cond_raw.empty());
     if (!cb->active || dep_add == nullptr || !cb->op.open || cb->op.kind != 'R' ||
         cb->cond_raw.empty()) {
         return;
@@ -1435,10 +1473,12 @@ void HookBeginRenderPass() {
     if (pass_attach_set) {
         cb->op.acc.insert(cb->op.acc.end(), pass_attach.begin(), pass_attach.end());
         pass_attach_set = false;
+        CohCensus::WorkerPass(pass_attach.data(), pass_attach.size());
     } else {
         cb->op.att_unknown = true;
         cmd_full = true;
         full_why = WhyPassNoAttach;
+        CohCensus::WorkerPass(nullptr, 0);
     }
     Emit(KindPass);
 }
@@ -1449,6 +1489,7 @@ void HookEndRenderPass() {
     }
     Select();
     WriteOp(cb->op);
+    CohCensus::WorkerPassEnd();
 }
 
 void HookEnd() {
@@ -1490,7 +1531,12 @@ void HookDraw(VkBuffer indirect, VkDeviceSize offset, u32 draw_count, u32 stride
         EnsureRenderOp();
     }
     ++cb->op.draws;
+    // EDEN_NX2_COH_CENSUS: the draw's own accesses start here (outside the edges the list
+    // holds the whole pass); the oracle is told what follows by the list's length at each
+    // step (calls only: the hook keeps its shape)
+    const size_t coh_first = cb->op.acc.size();
     if (draw_attach) {
+        CohCensus::WorkerDrawCapture(draw_attach.get());
         AddCapture(*draw_attach);
         last_draw_attach = std::move(draw_attach);
         last_draw_attach_tag = cb->op.tag;
@@ -1499,12 +1545,15 @@ void HookDraw(VkBuffer indirect, VkDeviceSize offset, u32 draw_count, u32 stride
                last_draw_attach_cmd == t_cmd) {
         // A further draw in the same pass without a configure of its own (a draw split, or a
         // helper's attachment clear): the previous list stands in.
+        CohCensus::WorkerDrawCapture(last_draw_attach.get());
         AddCapture(*last_draw_attach);
         ++cb->op.reused;
     } else {
+        CohCensus::WorkerDrawCapture(nullptr);
         ++cb->op.no_desc;
         cmd_full = true;
     }
+    const size_t coh_captured = cb->op.acc.size();
     const bool direct = indirect == VK_NULL_HANDLE;
     if (indexed && cb->index_buffer.buffer != VK_NULL_HANDLE) {
         const u64 size = cb->index_type == VK_INDEX_TYPE_UINT32  ? 4
@@ -1518,6 +1567,7 @@ void HookDraw(VkBuffer indirect, VkDeviceSize offset, u32 draw_count, u32 stride
             cb->op.acc.push_back(BufferAccess(cb->index_buffer.buffer, cb->index_buffer.offset, WHOLE, false));
         }
     }
+    const size_t coh_indexed = cb->op.acc.size();
     for (const BoundBuffer& vb : cb->vertex_buffers) {
         if (vb.buffer == VK_NULL_HANDLE) {
             continue;
@@ -1525,6 +1575,7 @@ void HookDraw(VkBuffer indirect, VkDeviceSize offset, u32 draw_count, u32 stride
         const u64 end = vb.size == WHOLE ? WHOLE : vb.offset + vb.size;
         cb->op.acc.push_back(BufferAccess(vb.buffer, vb.offset, end, false));
     }
+    const size_t coh_vertex = cb->op.acc.size();
     (void)vertex_count;
     (void)first_vertex;
     if (!direct) {
@@ -1536,6 +1587,9 @@ void HookDraw(VkBuffer indirect, VkDeviceSize offset, u32 draw_count, u32 stride
         }
     }
     cb->op.acc.insert(cb->op.acc.end(), cb->cond_reads.begin(), cb->cond_reads.end());
+    CohCensus::WorkerDraw(cb->op.acc.data() + coh_first, cb->op.acc.size() - coh_first,
+                          coh_captured - coh_first, coh_indexed - coh_captured,
+                          coh_vertex - coh_indexed);
     if (EdgesMode()) {
         // EDEN_NX2_DEP_VERIFY: the fast edges against the census accesses collected above
         cmd_full = false;
@@ -1575,6 +1629,7 @@ void HookDispatch(VkBuffer indirect, VkDeviceSize offset) {
             ++edge_stats.verify_no_reference;
         }
         if (census) {
+            CohCensus::WorkerDispatchCapture(dispatch_attach.get()); // EDEN_NX2_COH_CENSUS
             cb->op.acc.insert(cb->op.acc.end(), dispatch_attach->accesses.begin(),
                               dispatch_attach->accesses.end());
             if (!dispatch_sticky) {
@@ -1588,6 +1643,7 @@ void HookDispatch(VkBuffer indirect, VkDeviceSize offset) {
             fast_list.push_back(args);
             cb->op.acc.push_back(args);
         }
+        CohCensus::WorkerDispatch(cb->op.acc.data(), cb->op.acc.size());
         if (cb->active && dep_op != nullptr) {
             EmitEdges(KindDispatch, fast_list, flags,
                       census ? std::span<const Access>{cb->op.acc}
@@ -1597,11 +1653,14 @@ void HookDispatch(VkBuffer indirect, VkDeviceSize offset) {
         cmd_full = false;
         return;
     } else if (dispatch_attach) {
+        CohCensus::WorkerDispatchCapture(dispatch_attach.get()); // EDEN_NX2_COH_CENSUS
         AddCapture(*dispatch_attach);
+        CohCensus::WorkerDispatch(cb->op.acc.data(), cb->op.acc.size());
         if (!dispatch_sticky) {
             dispatch_attach.reset();
         }
     } else {
+        CohCensus::WorkerDispatch(nullptr, 0);
         ++cb->op.no_desc;
         cmd_full = true;
     }
@@ -1647,6 +1706,7 @@ void HookCopyBuffer(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> re
     for (const VkBufferCopy& r : regions) {
         cb->op.acc.push_back(BufferAccess(src, r.srcOffset, r.srcOffset + r.size, false));
         cb->op.acc.push_back(BufferAccess(dst, r.dstOffset, r.dstOffset + r.size, true));
+        CohCensus::WorkerCopy(cb->op.acc.data() + cb->op.acc.size() - 2, CohCensus::KindCopy);
     }
     Emit(KindCopy);
 }
@@ -1662,6 +1722,7 @@ void HookCopyImage(VkImage src, VkImage dst, std::span<const VkImageCopy> region
         const auto& d = r.dstSubresource;
         cb->op.acc.push_back(ImageAccess(src, s.mipLevel, 1, s.baseArrayLayer, s.layerCount, false));
         cb->op.acc.push_back(ImageAccess(dst, d.mipLevel, 1, d.baseArrayLayer, d.layerCount, true));
+        CohCensus::WorkerCopy(cb->op.acc.data() + cb->op.acc.size() - 2, CohCensus::KindCopy);
     }
     Emit(KindCopy);
 }
@@ -1678,6 +1739,7 @@ void HookCopyBufferToImage(VkBuffer src, VkImage dst,
         cb->op.acc.push_back(BufferAccess(src, r.bufferOffset, WHOLE, false));
         const auto& d = r.imageSubresource;
         cb->op.acc.push_back(ImageAccess(dst, d.mipLevel, 1, d.baseArrayLayer, d.layerCount, true));
+        CohCensus::WorkerCopy(cb->op.acc.data() + cb->op.acc.size() - 2, CohCensus::KindCopy);
     }
     Emit(KindCopy);
 }
@@ -1693,31 +1755,52 @@ void HookCopyImageToBuffer(VkImage src, VkBuffer dst,
         const auto& s = r.imageSubresource;
         cb->op.acc.push_back(ImageAccess(src, s.mipLevel, 1, s.baseArrayLayer, s.layerCount, false));
         cb->op.acc.push_back(BufferAccess(dst, r.bufferOffset, WHOLE, true));
+        CohCensus::WorkerCopy(cb->op.acc.data() + cb->op.acc.size() - 2, CohCensus::KindCopy);
     }
     Emit(KindCopy);
 }
 
-void HookFillBuffer(VkBuffer dst, VkDeviceSize offset, VkDeviceSize size) {
+void HookFillBuffer(VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, u32 data) {
     if (!OnWorker()) {
         return;
     }
     Select();
     OpenOp('F');
     cb->op.acc.push_back(BufferAccess(dst, offset, size == VK_WHOLE_SIZE ? WHOLE : offset + size, true));
+    CohCensus::WorkerFill(cb->op.acc.data() + cb->op.acc.size() - 1, data);
     Emit(KindFill);
 }
 
-void HookClearColorImage(VkImage image, std::span<const VkImageSubresourceRange> ranges) {
+void HookClearColorImage(VkImage image, std::span<const VkImageSubresourceRange> ranges,
+                         const VkClearColorValue& color) {
     if (!OnWorker()) {
         return;
     }
+    const bool zero = (color.uint32[0] | color.uint32[1] | color.uint32[2] | color.uint32[3]) == 0;
     Select();
     OpenOp('L');
     for (const VkImageSubresourceRange& r : ranges) {
         cb->op.acc.push_back(ImageAccess(image, r.baseMipLevel, r.levelCount, r.baseArrayLayer,
                                      r.layerCount, true));
+        CohCensus::WorkerClearImage(cb->op.acc.data() + cb->op.acc.size() - 1, zero);
     }
     Emit(KindClear);
+}
+
+void HookCohClearDepthStencilImage(VkCommandBuffer cmd, VkImage image,
+                                   const VkImageSubresourceRange* ranges, u32 count) noexcept {
+    if (!CohCensus::on || !g_on.load(std::memory_order_relaxed)) {
+        return;
+    }
+    t_cmd = cmd;
+    if (!OnWorker()) {
+        return;
+    }
+    for (const VkImageSubresourceRange& r : std::span{ranges, count}) {
+        const Access access =
+            ImageAccess(image, r.baseMipLevel, r.levelCount, r.baseArrayLayer, r.layerCount, true);
+        CohCensus::WorkerClearImage(&access, false);
+    }
 }
 
 void HookBlitImage(VkImage src, VkImage dst, std::span<const VkImageBlit> regions) {
@@ -1731,6 +1814,7 @@ void HookBlitImage(VkImage src, VkImage dst, std::span<const VkImageBlit> region
         const auto& d = r.dstSubresource;
         cb->op.acc.push_back(ImageAccess(src, s.mipLevel, 1, s.baseArrayLayer, s.layerCount, false));
         cb->op.acc.push_back(ImageAccess(dst, d.mipLevel, 1, d.baseArrayLayer, d.layerCount, true));
+        CohCensus::WorkerCopy(cb->op.acc.data() + cb->op.acc.size() - 2, CohCensus::KindBlit);
     }
     Emit(KindBlit);
 }
@@ -1746,6 +1830,7 @@ void HookResolveImage(VkImage src, VkImage dst, std::span<const VkImageResolve> 
         const auto& d = r.dstSubresource;
         cb->op.acc.push_back(ImageAccess(src, s.mipLevel, 1, s.baseArrayLayer, s.layerCount, false));
         cb->op.acc.push_back(ImageAccess(dst, d.mipLevel, 1, d.baseArrayLayer, d.layerCount, true));
+        CohCensus::WorkerCopy(cb->op.acc.data() + cb->op.acc.size() - 2, CohCensus::KindBlit);
     }
     Emit(KindResolve);
 }

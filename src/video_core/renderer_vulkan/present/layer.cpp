@@ -87,10 +87,11 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
 }
 
 Layer::~Layer() {
-    ReleaseRawImages();
+    // Live list removal preflights every layer. Final destruction is renderer teardown.
+    (void)ReleaseRawImages();
 }
 
-void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
+bool Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
                           VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                           VkSampler sampler, size_t image_index,
                           const Tegra::FramebufferConfig& framebuffer,
@@ -107,17 +108,23 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         (framebuffer.layer_stack_mask & Service::Nvnflinger::LayerStackBit(
                                             Service::Nvnflinger::LayerStackId::Recording)) == 0;
 
-    RefreshResources(device, framebuffer);
-    if (!hdr_output) {
-        SetAntiAliasPass(device);
+    if (!RefreshResources(device, framebuffer)) [[unlikely]] {
+        return false;
+    }
+    if (!hdr_output && !SetAntiAliasPass(device)) [[unlikely]] {
+        return false;
     }
 #ifdef HAS_RESHADE
-    SetPostProcessPass(device, is_applet || hdr_output);
+    if (!SetPostProcessPass(device, is_applet || hdr_output)) [[unlikely]] {
+        return false;
+    }
 #endif
 
     // Finish any pending renderpass
     scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
-    scheduler.Wait(resource_ticks[image_index]);
+    if (!scheduler.Wait(resource_ticks[image_index])) [[unlikely]] {
+        return false;
+    }
     SCOPE_EXIT {
         resource_ticks[image_index] = scheduler.CurrentTick();
     };
@@ -135,7 +142,9 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         if (!hdr_convert || hdr_convert->Extent().width != scaled_width ||
             hdr_convert->Extent().height != scaled_height) {
             for (const u64 tick : resource_ticks) {
-                scheduler.Wait(tick);
+                if (!scheduler.Wait(tick)) [[unlikely]] {
+                    return false;
+                }
             }
             hdr_convert.emplace(device, memory_allocator, image_count,
                                 VkExtent2D{scaled_width, scaled_height});
@@ -187,6 +196,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
 
     UpdateDescriptorSet(device, source_image_view, sampler, image_index);
     *out_descriptor_set = descriptor_sets[image_index];
+    return true;
 }
 
 void Layer::CreateDescriptorPool(const Device& device) {
@@ -227,10 +237,13 @@ void Layer::CreateRawImages(const Device& device, const Tegra::FramebufferConfig
     }
 }
 
-void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
+bool Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
     if (framebuffer.width == raw_width && framebuffer.height == raw_height &&
         framebuffer.pixel_format == pixel_format && !raw_images.empty()) {
-        return;
+        return true;
+    }
+    if (!ReleaseRawImages()) [[unlikely]] {
+        return false;
     }
 
     raw_width = framebuffer.width;
@@ -238,14 +251,17 @@ void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfi
     pixel_format = framebuffer.pixel_format;
     anti_alias.emplace<std::monostate>();
 
-    ReleaseRawImages();
     CreateStagingBuffer(device, framebuffer);
     CreateRawImages(device, framebuffer);
+    return true;
 }
 
-void Layer::SetAntiAliasPass(const Device& device) {
+bool Layer::SetAntiAliasPass(const Device& device) {
     if (!std::holds_alternative<std::monostate>(anti_alias) && anti_alias_setting == filters.get_anti_aliasing())
-        return;
+        return true;
+    if (!std::holds_alternative<std::monostate>(anti_alias) && !WaitForResources()) {
+        return false;
+    }
 
     anti_alias_setting = filters.get_anti_aliasing();
 
@@ -265,13 +281,14 @@ void Layer::SetAntiAliasPass(const Device& device) {
         anti_alias.emplace<std::monostate>();
         break;
     }
+    return true;
 }
 
 #ifdef HAS_RESHADE
-void Layer::SetPostProcessPass(const Device& device, bool is_applet) {
+bool Layer::SetPostProcessPass(const Device& device, bool is_applet) {
     if (is_applet) {
         post_process.reset();
-        return;
+        return true;
     }
     const VkExtent2D render_area{
         .width = Settings::values.resolution_info.ScaleUp(raw_width),
@@ -284,11 +301,13 @@ void Layer::SetPostProcessPass(const Device& device, bool is_applet) {
     if (post_process_generation == generation && post_process_enabled == enabled &&
         post_process_extent.width == render_area.width &&
         post_process_extent.height == render_area.height) {
-        return;
+        return true;
     }
 
     for (const u64 tick : resource_ticks) {
-        scheduler.Wait(tick);
+        if (!scheduler.Wait(tick)) [[unlikely]] {
+            return false;
+        }
     }
 
     post_process_generation = generation;
@@ -297,7 +316,7 @@ void Layer::SetPostProcessPass(const Device& device, bool is_applet) {
     post_process.reset();
 
     if (!enabled || VideoCore::FxChain::Instance().Size() == 0) {
-        return;
+        return true;
     }
 
     post_process.emplace(device, memory_allocator, scheduler, image_count, render_area);
@@ -305,15 +324,26 @@ void Layer::SetPostProcessPass(const Device& device, bool is_applet) {
     if (post_process->Empty()) {
         post_process.reset();
     }
+    return true;
 }
 #endif
 
-void Layer::ReleaseRawImages() {
+bool Layer::WaitForResources() {
     for (const u64 tick : resource_ticks) {
-        scheduler.Wait(tick);
+        if (!scheduler.Wait(tick)) [[unlikely]] {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Layer::ReleaseRawImages() {
+    if (!WaitForResources()) [[unlikely]] {
+        return false;
     }
     raw_images.clear();
     buffer.reset();
+    return true;
 }
 
 u64 Layer::CalculateBufferSize(const Tegra::FramebufferConfig& framebuffer) const {

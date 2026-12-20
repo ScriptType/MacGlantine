@@ -32,7 +32,7 @@ public:
 
     bool IsSignaled() const;
 
-    void Wait();
+    bool Wait();
 
     /// The host GPU tick it waits for (0: stubbed). Set by Queue.
     u64 WaitTick() const noexcept {
@@ -77,7 +77,7 @@ protected:
     Fence CreateFence(bool is_stubbed) override;
     void QueueFence(Fence& fence) override;
     bool IsFenceSignaled(Fence& fence) const override;
-    void WaitFence(Fence& fence) override;
+    bool WaitFence(Fence& fence) override;
 
 private:
     Scheduler& scheduler;

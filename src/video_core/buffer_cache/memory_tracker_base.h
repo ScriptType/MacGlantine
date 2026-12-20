@@ -181,6 +181,29 @@ public:
         });
     }
 
+    /// EDEN_NX2_COH_R1: sets (or clears) the coherence word over a region (regions are created
+    /// when setting); returns how many pages changed.
+    u64 ChangeRegionCoh(VAddr cpu_addr, u64 query_size, bool set) {
+        u64 changed = 0;
+        if (set) {
+            IteratePages<true>(cpu_addr, query_size, [&changed](Manager* manager, u64 offset, size_t size) {
+                changed += manager->ChangeCoh(offset, size, true);
+            });
+        } else {
+            IteratePages<false>(cpu_addr, query_size, [&changed](Manager* manager, u64 offset, size_t size) {
+                changed += manager->ChangeCoh(offset, size, false);
+            });
+        }
+        return changed;
+    }
+
+    /// EDEN_NX2_COH_R1: whether a page of a region owes a repair (no region is created).
+    [[nodiscard]] bool IsRegionCoh(VAddr cpu_addr, u64 query_size) noexcept {
+        return IteratePages<false>(cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
+            return manager->AnyCoh(offset, size);
+        });
+    }
+
     /// Unmark region as CPU modified, notifying the device_tracker about this change
     void UnmarkRegionAsCpuModified(VAddr dirty_cpu_addr, u64 query_size) {
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {

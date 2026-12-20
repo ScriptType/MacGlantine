@@ -165,6 +165,7 @@ void EmitWriteGlobal128(EmitContext& ctx, Id address, Id value) {
 }
 
 Id EmitLoadStorageU8(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    ctx.NoteStorageRead(binding, offset, 1); // EDEN_NX2_COH_WITNESS
     if (ctx.profile.support_int8 && ctx.profile.support_storage_buffer_8bit &&
         ctx.profile.support_descriptor_aliasing) {
         return ctx.OpUConvert(ctx.U32[1],
@@ -177,6 +178,7 @@ Id EmitLoadStorageU8(EmitContext& ctx, const IR::Value& binding, const IR::Value
 }
 
 Id EmitLoadStorageS8(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    ctx.NoteStorageRead(binding, offset, 1); // EDEN_NX2_COH_WITNESS
     if (ctx.profile.support_int8 && ctx.profile.support_storage_buffer_8bit &&
         ctx.profile.support_descriptor_aliasing) {
         return ctx.OpSConvert(ctx.U32[1],
@@ -189,6 +191,7 @@ Id EmitLoadStorageS8(EmitContext& ctx, const IR::Value& binding, const IR::Value
 }
 
 Id EmitLoadStorageU16(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    ctx.NoteStorageRead(binding, offset, 2); // EDEN_NX2_COH_WITNESS
     if (ctx.profile.support_int16 && ctx.profile.support_storage_buffer_16bit &&
         ctx.profile.support_descriptor_aliasing) {
         return ctx.OpUConvert(ctx.U32[1],
@@ -201,6 +204,7 @@ Id EmitLoadStorageU16(EmitContext& ctx, const IR::Value& binding, const IR::Valu
 }
 
 Id EmitLoadStorageS16(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    ctx.NoteStorageRead(binding, offset, 2); // EDEN_NX2_COH_WITNESS
     if (ctx.profile.support_int16 && ctx.profile.support_storage_buffer_16bit &&
         ctx.profile.support_descriptor_aliasing) {
         return ctx.OpSConvert(ctx.U32[1],
@@ -213,10 +217,12 @@ Id EmitLoadStorageS16(EmitContext& ctx, const IR::Value& binding, const IR::Valu
 }
 
 Id EmitLoadStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    ctx.NoteStorageRead(binding, offset, 4); // EDEN_NX2_COH_WITNESS
     return LoadStorage32(ctx, binding, offset);
 }
 
 Id EmitLoadStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    ctx.NoteStorageRead(binding, offset, 8); // EDEN_NX2_COH_WITNESS
     if (ctx.profile.support_descriptor_aliasing) {
         return LoadStorage(ctx, binding, offset, ctx.U32[2], ctx.storage_types.U32x2,
                            sizeof(u32[2]), &StorageDefinitions::U32x2);
@@ -227,6 +233,7 @@ Id EmitLoadStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value
 }
 
 Id EmitLoadStorage128(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    ctx.NoteStorageRead(binding, offset, 16); // EDEN_NX2_COH_WITNESS
     if (ctx.profile.support_descriptor_aliasing) {
         return LoadStorage(ctx, binding, offset, ctx.U32[4], ctx.storage_types.U32x4,
                            sizeof(u32[4]), &StorageDefinitions::U32x4);

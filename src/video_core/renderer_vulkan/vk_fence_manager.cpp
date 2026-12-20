@@ -38,13 +38,13 @@ bool InnerFence::IsSignaled() const {
     return scheduler.IsFree(wait_tick);
 }
 
-void InnerFence::Wait() {
+bool InnerFence::Wait() {
     if (is_stubbed) {
-        return;
+        return true;
     }
     // Queue submitted wait_tick on the recording thread, so this (the fencing thread) never
     // flushes here and waits for the GPU itself: no submission timeout counts as completion.
-    scheduler.Wait(wait_tick);
+    return scheduler.Wait(wait_tick);
 }
 
 FenceManager::FenceManager(VideoCore::RasterizerInterface& rasterizer_, Tegra::GPU& gpu_,
@@ -73,8 +73,8 @@ bool FenceManager::IsFenceSignaled(Fence& fence) const {
     return fence->IsSignaled();
 }
 
-void FenceManager::WaitFence(Fence& fence) {
-    fence->Wait();
+bool FenceManager::WaitFence(Fence& fence) {
+    return fence->Wait();
 }
 
 } // namespace Vulkan

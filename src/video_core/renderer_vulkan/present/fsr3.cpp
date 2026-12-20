@@ -151,7 +151,7 @@ void FSR3::UploadImages(const Device& device, Scheduler& scheduler) {
             }
             ClearColorImage(cmdbuf, *m_prev_frame_image);
         });
-        scheduler.Finish();
+        (void)scheduler.Finish(); // Queue-ordered clears only; no host reuse or readback.
     }
 }
 

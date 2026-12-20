@@ -107,6 +107,7 @@ enum Bit : u8 {
     ShaderBit = 8,   ///< ShaderCache: a program entry
     RejectedBit = 16, ///< ShaderCache: a rejected or prep-failed program address
     TrapBit = 32,    ///< BufferCache: an armed read trap (read_trapped_ranges)
+    CohBit = 128, ///< directory interest, independent of physical invalidation
     TrackerBit = 64, ///< WordManager: the tracker page is not CPU modified + untracked + uncached
 };
 
@@ -142,9 +143,9 @@ inline void PublishTracker(u64 first_page, u64 mask, u64 noop) noexcept {
     if (last >= NUM_PAGES || last < first) {
         return 0xff;
     }
-    u8 flags = g_page_flags[first].load(std::memory_order_acquire);
+    u8 flags = g_page_flags[first].load(std::memory_order_seq_cst);
     for (u64 page = first + 1; page <= last; ++page) {
-        flags |= g_page_flags[page].load(std::memory_order_acquire);
+        flags |= g_page_flags[page].load(std::memory_order_seq_cst);
     }
     return flags;
 }
@@ -222,7 +223,7 @@ inline void NoteTrackerClear(u64 pages) noexcept {
 inline void ResetSession() noexcept {
     for (u64 page = 0; page < NUM_PAGES; ++page) {
         if (g_page_flags[page].load(std::memory_order_relaxed) != 0) {
-            g_page_flags[page].store(0, std::memory_order_relaxed);
+            g_page_flags[page].fetch_and(CohBit, std::memory_order_relaxed);
         }
     }
     g_other_tracker_clear.store(false, std::memory_order_relaxed);

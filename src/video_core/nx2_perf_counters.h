@@ -25,8 +25,12 @@
 #include "common/fiber_tls.h"
 #include "common/logging.h"
 #include "common/nx2_frame_timeline.h"
+#include "common/nx2_sched_class.h"
 #include "common/scratch_buffer.h"
 #include "common/spin_recursive_mutex.h"
+#ifdef NX2_COH_DIAG
+#include "video_core/nx2_l5_diag.h"
+#endif
 
 // Per-frame renderer counters for the EDEN_NX2_PERF_TRIGGER measurement window. They only count
 // while that variable is set (one predictable branch otherwise); the guest present path reads
@@ -698,10 +702,10 @@ enum class Counter : u32 {
     // Census (D3.3 demote sources): the first demote source of each 2 MiB granule, by source,
     // and those after the first 600 frames (Nx2Direct::DemoteSource order)
     FirstDemoteRoSync, FirstDemoteWriterSync, FirstDemoteLegacyWrite, FirstDemoteAlias,
-    FirstDemoteMarkWritten, FirstDemoteRFault, FirstDemoteHostR, FirstDemoteLease,
+    FirstDemoteMarkWritten, FirstDemoteRFault, FirstDemoteHostR, FirstDemoteLease, FirstDemoteR1,
     FirstDemoteLateRoSync, FirstDemoteLateWriterSync, FirstDemoteLateLegacyWrite,
     FirstDemoteLateAlias, FirstDemoteLateMarkWritten, FirstDemoteLateRFault, FirstDemoteLateHostR,
-    FirstDemoteLateLease,
+    FirstDemoteLateLease, FirstDemoteLateR1,
     // ... legacy read-only syncs over direct pages (the demoting ones), by reader (UploadSite)
     RoSyncUboGfx, RoSyncUboCompute, RoSyncSsboRo, RoSyncSsboRw, RoSyncTexBuf, RoSyncVertex,
     RoSyncIndex, RoSyncInline, RoSyncIndirect, RoSyncIndirectCopy, RoSyncDma, RoSyncMultiRange,
@@ -2097,15 +2101,143 @@ enum class Counter : u32 {
     PipeTransitionEvict, ///< Transitions dropped by the 16-per-pipeline cap (AddTransition)
     ScratchMaps,         ///< ScratchBuffers mapped (>= 8 MiB; copied from Common at the census)
     ScratchMaps64m,      ///< ... of those over 64 MiB
-    // EDEN_NX2_CLEAR_ALIAS (RasterizerVulkan::ClearAlias): zero colour clears mirrored into the
-    // buffer cache copy of their image (fills, bytes), and the colour clears of images a recent
-    // storage binding is based in that are not mirrored: a partial rect, a value that is not
-    // all-zero bytes (nonzero, -0.0, a channel subset, a signed or one-filled format), direct
-    // pages in range, no single buffer over the range yet, other (predicated, a layer, not a
-    // single-level single-layer 2D image, an image that is not the render target's, a
-    // discontiguous mapping, an unaligned range, an exception).
-    ClearAliasFills, ClearAliasBytes, ClearAliasPartial, ClearAliasValue, ClearAliasDirect,
-    ClearAliasNoBuffer, ClearAliasOther,
+    // EDEN_NX2_COH (nx2_coh.h, the coherence fabric): guest writes emitted (mints), stale
+    // marks pushed, repairs by recipe (constant fill, upload from a host buffer, conversion
+    // to guest layout, the slow path through guest memory) and their bytes, bytes left
+    // suspect (an unprovable reach past the budget), repairs that found equal bytes, uses of
+    // a stale view the sampler caught, and the latch.
+    CohMints, CohMarks, CohRepairsFill, CohRepairsUp, CohRepairsConv, CohRepairsSlow,
+    CohRepairBytes, CohSuspectBytes, CohSpurious, CohStaleAccept, CohFailed,
+    // ... written storage bindings whose base lies in a GPU-modified image (a link, once per
+    // binding and draw), emits reached inside a materialisation (not minted), and CPU read
+    // faults' unprotects (not minted).
+    CohLinks, CohMaterialised, CohUnprotects,
+    // ... the CPU's signals: stores announced before they are in guest memory (no tick),
+    // publishes when pages go back under protection (they tick: also in coh_mints), and
+    // device unmaps (a retire, no tick).
+    CohInvalidates, CohReprotects, CohRetires,
+    // ... written storage bindings by reach class: of guessed size with the base in an image's
+    // page (possible: they mint), and of guessed size elsewhere (suspect: they never mint).
+    CohPossibleBinds, CohSuspectBinds,
+    // ... guest operations (a draw, clear or dispatch) that minted: their GPU-side emits share
+    // one sequence number.
+    CohOps,
+    // ... binds reserved in an operation that ended without a commit (nothing minted), and
+    // guessed binds that could not be resolved: outside any operation, past the list.
+    // (coh_suspect_binds: resolved, no image holds the base.)
+    CohDroppedBinds, CohSuspectOutsideOp, CohSuspectOverflow,
+    // ... host stores that are not collected (plan, amendment 4): device aliases noted for
+    // the store's page-lock section, published at its end, not published because the store
+    // did not happen, and noted past the list of 8. marked = publishes + unstored.
+    CohStoreMarked, CohStorePublishes, CohStoreUnstored, CohStoreOverflow,
+    // ... write epochs: pages whose cached count reached 0 inside a hand-over funnel (a guest
+    // write: the close mints) and outside one (suspect: no mint), suspect epochs closed,
+    // closes queued behind a revocation this thread owed, pages the hypervisor made writable
+    // while caches count them (a store fault's deferred unprotect; the fault handler's forced
+    // one).
+    CohEdgeOpens, CohEdgeSuspect, CohSuspectCloses, CohCloseDeferred,
+    CohHvWritableTracked, CohHvForced,
+    // ... signals dropped by EDEN_NX2_COH_FAULT, and failed checks of the boot self-test.
+    CohFaults, CohSelftestFail,
+    // ... block writes: a fragment whose range could not be kept apart (no memory: merged
+    // into the last one's hull), and block writes on draw prep's front; closes under a range
+    // that is being unmapped (no mint); closes while another thread owed a revocation.
+    CohBlockOverflow, CohBlockFront, CohRetireCloses, CohCloseCross,
+    // ... EDEN_NX2_EXACT_STORES: store fragments recorded (one per alias), chunks the gather
+    // inlined from fragments, chunks it inlined whole (no fragment), with verify the bytes it
+    // left to the GPU (the chunk path would have overwritten them) and failed byte checks.
+    CohExactFragments, CohExactChunks, CohExactFallback, CohExactSpared, CohExactCheckFail,
+    // ... chunks a gather found a marker for (only failed stores: nothing to inline), collects of
+    // sections that stored nothing (a marker each),
+    // collects past 8 aliases (no fragment), and fragments a gather left (no GPU bytes there).
+    CohExactAgain, CohExactUnstored, CohExactOverflow, CohExactOrphans,
+    // (2C-c: pending bytes only a repair holds, in the chunks a landing or a transfer looked at)
+    CohExactRepairPeeked,
+    // ... landings and ownership transfers: chunks written around a fragment, and with verify
+    // the GPU bytes they brought to guest memory that the chunk path dropped (GPU bytes differing
+    // from guest memory outside the CPU's fragment), landing and transfer.
+    CohExactLandChunks, CohExactSavedLand, CohExactXferChunks, CohExactSavedXfer,
+    // ... the gather's wait for the page's store lock: waits (the lock was taken), their ns,
+    // and by length: under 10 us, 10-100 us, 100 us-1 ms, 1 ms or more.
+    CohExactLockWaits, CohExactLockNs, CohExactLockLt10us, CohExactLockLt100us,
+    CohExactLockLt1ms, CohExactLockGe1ms,
+    // ... with verify the GPU bytes the exact gather kept that differed from guest memory (the
+    // chunk path's real loss: read from the buffer's host-coherent mapping when idle), chunks a
+    // table had no room for (inlined whole), and page locks the debug ownership check left untaken.
+    CohExactSavedGather, CohExactFull, CohExactLockBusy,
+    // ... verify: bytes checked after a merge (gather, landing, transfer) and the failed ones
+    // there (coh_exact_check_fail counts all three)
+    CohExactCheckedGather, CohExactCheckedLand, CohExactCheckedXfer, CohExactFailGather,
+    CohExactFailLand, CohExactFailXfer,
+    // EDEN_NX2_DIRECT_LAZY_DONE: GPU write release entries not queued (QueueWriteRelease)
+    DirectLazyDoneSkips,
+    // EDEN_NX2_COH_R1 (Stage 2B R1): constant clears recorded, fills at the first consumer and
+    // their bytes, records dropped (an image update since), clears not
+    // recorded (unsupported format/value/layout; over direct pages), bytes cut by newer CPU and
+    // GPU writes, bytes a guessed size only overlaps (suspect: not repaired), unaligned remnant
+    // bytes filled by a staging copy, record edge bytes off whole pages (not recorded), pages
+    // demoted for the direct path, pages owing a repair cleared
+    CohR1Records, CohR1Fills, CohR1FillBytes, CohR1DropWritten, CohR1Unsupported,
+    // 2C-c point 2: clears whose record was reserved before their acceptance; record bytes a CPU
+    // publication took between the reservation and the installation (rejected); takes under
+    // their candidates' page stripes: the stripes locked, the locks waited for, and (with the
+    // counters on) the time the lock set took
+    CohR1Reserves, CohR1StoresOver, CohR1TakeLocked, CohR1TakeStripes, CohR1TakeWaits,
+    CohR1TakeLockNs,
+    CohR1Direct, CohR1CpuCut, CohR1GpuCut, CohR1Suspect, CohR1RemnantBytes, CohR1EdgeBytes,
+    CohR1Demoted, CohR1CohCleared, CohR1BypassReads, CohR1UnmapCut,
+    // R1 consumer syncs: no page owed, filtered by the record extents, tracker queried
+    CohR1SyncZero, CohR1SyncFiltered, CohR1SyncQueried,
+    // Times the sync pre-filter took the records' extents again (the epoch moved)
+    CohR1ExtentRefresh,
+    // BufferCache::DownloadMemory calls that met a page owing a recorded constant (it is filled
+    // first, then landed), and those that left pages owed (no buffer copy over them)
+    CohR1DownloadOwed, CohR1DownloadUnfilled,
+    // The operation transaction (plan amendment 6, ruling 3; counted in every mode): binds
+    // reserved in an operation; record bytes a commit cut that no inherit had filled (a direct
+    // bind, a bind without a buffer copy); and, with the fabric on only, binds reserved or
+    // operations committed by another thread than the one that began the operation
+    CohReservations, CohR1CutUninherited, CohOpForeign,
+    // ... and binds past an operation's 64 reservations: cut where they are made, not minted;
+    // guessed binds whose reach went by R1's records alone (a write of its own, which holds
+    // the buffer cache's lock only, or a query made without the texture cache's lock)
+    CohReserveOverflow, CohReachRecordsOnly,
+    // EDEN_NX2_COH_DIR=shadow, the ownership directory (plan amendment 6, stage 2C-b; nothing
+    // of it is applied): writes appended to the log; entries seeded by a constant, at an
+    // image's creation, at a binding's preflight, at a write's first demand; ownership moved by
+    // a commit; join copies that handed an entry over, and that dropped it (a conversion);
+    // links not made: unknown history (below the log's floor or voided), unordered (one
+    // operation wrote both views, or a "may" on top), the entry cap; GPU-owned bytes given up
+    // unsettled, by reason (CPU store, image deleted, unmap, join not copied, refresh over own
+    // unsettled bytes); direct reads and writes of pages an entry would take out of direct use;
+    // predicted repairs (constant fill, image -> buffer copy, buffer copy -> image); and with
+    // the census: accesses whose GPU last writer has no entry (a miss), entries whose writer the
+    // oracle contradicts, injected faults that fired
+    CohDirLog, CohDirSeedConst, CohDirSeedImage, CohDirSeedBinding, CohDirSeedDemand,
+    CohDirMoves, CohDirHandover, CohDirHandoverDrop,
+    CohDirUnknown, CohDirTie, CohDirCap,
+    CohDirAbCpu, CohDirAbDelete, CohDirAbUnmap, CohDirAbJoin, CohDirAbRefresh,
+    CohDirDirectRead, CohDirDirectWrite,
+    CohDirPredFill, CohDirPredR3, CohDirPredR2,
+    CohDirMiss, CohDirDisagree, CohDirFaultFired, CohDirFeedDropped,
+    // 2C-c point 3, the hold (nx2_coh_hold.h): holds set; certified when their reference was
+    // taken, by the setting thread's own revocation debt, and pending certificates dropped;
+    // how holds ended; precise stores served on held pages; the two mandatory exits taken
+    // (held or not); deferred fault unprotections refused for a held page
+    CohHoldSet, CohHoldCertSync, CohHoldCertDebt, CohHoldCertDropped,
+    CohHoldSettled, CohHoldSuperseded, CohHoldRetired, CohHoldInterval,
+    CohHoldAbandonFallback, CohHoldAbandonForced,
+    CohHoldStores, CohHoldExitFallback, CohHoldExitForced, CohHoldRefused,
+    CohHoldRefs, CohHoldOverflow, CohGatePass,
+    CohBindArm, CohBindGuess, CohBindGranules, CohBindCommit,
+    // Page-table cache marking (Memory::RasterizerMarkRegionCached) that lost its compare-exchange
+    // to a concurrent entry change, by direction and by what the entry holds now: unmapped, mapped
+    // to another pointer, or the same pointer with other attributes
+    PtCasLostCacheUnmapped, PtCasLostCacheRepointed, PtCasLostCacheOther,
+    PtCasLostUncacheUnmapped, PtCasLostUncacheRepointed, PtCasLostUncacheOther,
+    // A device page's cache count 1 -> 0 while another device page backed by the same physical
+    // page still counts it cached (DeviceMemoryManager, keyed by physical page: over-reports)
+    CacheAliasUncache,
     Count,
 };
 
@@ -2319,10 +2451,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(Counter::Count)> co
     "sw_reach_hot", "sw_provable_small",
     "first_demote_ro_sync", "first_demote_writer_sync", "first_demote_legacy_write",
     "first_demote_alias", "first_demote_mark_written", "first_demote_r_fault",
-    "first_demote_host_r", "first_demote_lease", "first_demote_late_ro_sync",
+    "first_demote_host_r", "first_demote_lease", "first_demote_r1", "first_demote_late_ro_sync",
     "first_demote_late_writer_sync", "first_demote_late_legacy_write", "first_demote_late_alias",
     "first_demote_late_mark_written", "first_demote_late_r_fault", "first_demote_late_host_r",
-    "first_demote_late_lease",
+    "first_demote_late_lease", "first_demote_late_r1",
     "ro_sync_ubo_gfx", "ro_sync_ubo_compute", "ro_sync_ssbo_ro", "ro_sync_ssbo_rw",
     "ro_sync_tex_buf", "ro_sync_vertex", "ro_sync_index", "ro_sync_inline", "ro_sync_indirect",
     "ro_sync_indirect_copy", "ro_sync_dma", "ro_sync_multi_range", "ro_sync_overlap_join",
@@ -2711,8 +2843,54 @@ inline constexpr std::array<const char*, static_cast<size_t>(Counter::Count)> co
     "cond_nis_accumulated", "cond_nis_amend", "cond_nis_phantom", "cond_nis_unsynced",
     "feedback_verify", "feedback_verify_missed", "feedback_verify_needless",
     "pipe_transition_miss", "pipe_transition_evict", "scratch_maps", "scratch_maps_64m",
-    "clear_alias_fills", "clear_alias_bytes", "clear_alias_partial", "clear_alias_value",
-    "clear_alias_direct", "clear_alias_no_buffer", "clear_alias_other",
+    "coh_mints", "coh_marks", "coh_repairs_fill", "coh_repairs_up", "coh_repairs_conv",
+    "coh_repairs_slow", "coh_repair_bytes", "coh_suspect_bytes", "coh_spurious",
+    "coh_stale_accept", "coh_failed", "coh_links", "coh_materialised", "coh_unprotects",
+    "coh_invalidates", "coh_reprotects", "coh_retires",
+    "coh_possible_binds", "coh_suspect_binds", "coh_ops",
+    "coh_dropped_binds", "coh_suspect_outside_op", "coh_suspect_overflow",
+    "coh_store_marked", "coh_store_publishes", "coh_store_unstored", "coh_store_overflow",
+    "coh_edge_opens", "coh_edge_suspect", "coh_suspect_closes", "coh_close_deferred",
+    "coh_hv_writable_tracked", "coh_hv_forced", "coh_faults", "coh_selftest_fail",
+    "coh_block_overflow", "coh_block_front", "coh_retire_closes", "coh_close_cross",
+    "coh_exact_fragments", "coh_exact_chunks", "coh_exact_fallback", "coh_exact_spared",
+    "coh_exact_check_fail", "coh_exact_again", "coh_exact_unstored", "coh_exact_overflow",
+    "coh_exact_orphans", "coh_exact_repair_peeked", "coh_exact_land_chunks",
+    "coh_exact_saved_land",
+    "coh_exact_xfer_chunks", "coh_exact_saved_xfer", "coh_exact_lock_waits",
+    "coh_exact_lock_ns", "coh_exact_lock_lt10us", "coh_exact_lock_lt100us",
+    "coh_exact_lock_lt1ms", "coh_exact_lock_ge1ms", "coh_exact_saved_gather", "coh_exact_full",
+    "coh_exact_lock_busy", "coh_exact_checked_gather", "coh_exact_checked_land",
+    "coh_exact_checked_xfer", "coh_exact_fail_gather", "coh_exact_fail_land",
+    "coh_exact_fail_xfer", "direct_lazy_done_skips",
+    "coh_r1_records", "coh_r1_fills", "coh_r1_fill_bytes", "coh_r1_drop_written",
+    "coh_r1_unsupported", "coh_r1_reserves", "coh_r1_stores_over", "coh_r1_take_locked",
+    "coh_r1_take_stripes", "coh_r1_take_waits", "coh_r1_take_lock_ns", "coh_r1_direct",
+    "coh_r1_cpu_cut",
+    "coh_r1_gpu_cut", "coh_r1_suspect", "coh_r1_remnant_bytes", "coh_r1_edge_bytes",
+    "coh_r1_demoted", "coh_r1_coh_cleared", "coh_r1_bypass_reads", "coh_r1_unmap_cut",
+    "coh_r1_sync_zero", "coh_r1_sync_filtered", "coh_r1_sync_queried", "coh_r1_extent_refresh",
+    "coh_r1_download_owed", "coh_r1_download_unfilled",
+    "coh_reservations", "coh_r1_cut_uninherited", "coh_op_foreign", "coh_reserve_overflow",
+    "coh_reach_records_only",
+    "coh_dir_log", "coh_dir_seed_const", "coh_dir_seed_image", "coh_dir_seed_binding",
+    "coh_dir_seed_demand",
+    "coh_dir_moves", "coh_dir_handover", "coh_dir_handover_drop",
+    "coh_dir_unknown", "coh_dir_tie", "coh_dir_cap",
+    "coh_dir_ab_cpu", "coh_dir_ab_delete", "coh_dir_ab_unmap", "coh_dir_ab_join",
+    "coh_dir_ab_refresh",
+    "coh_dir_direct_read", "coh_dir_direct_write",
+    "coh_dir_pred_fill", "coh_dir_pred_r3", "coh_dir_pred_r2",
+    "coh_dir_miss", "coh_dir_disagree", "coh_dir_fault_fired", "coh_dir_feed_dropped",
+    "coh_hold_set", "coh_hold_cert_sync", "coh_hold_cert_debt", "coh_hold_cert_dropped",
+    "coh_hold_settled", "coh_hold_superseded", "coh_hold_retired", "coh_hold_interval",
+    "coh_hold_abandon_fallback", "coh_hold_abandon_forced",
+    "coh_hold_stores", "coh_hold_exit_fallback", "coh_hold_exit_forced", "coh_hold_refused",
+    "coh_hold_refs", "coh_hold_overflow", "coh_gate_pass",
+    "coh_bind_arm", "coh_bind_guess", "coh_bind_granules", "coh_bind_commit",
+    "pt_cas_lost_cache_unmapped", "pt_cas_lost_cache_repointed", "pt_cas_lost_cache_other",
+    "pt_cas_lost_uncache_unmapped", "pt_cas_lost_uncache_repointed", "pt_cas_lost_uncache_other",
+    "cache_alias_uncache",
 };
 static_assert(static_cast<u32>(Counter::ArrayGroupEndDrawWrite) -
                   static_cast<u32>(Counter::ArrayGroupEndUpload) ==
@@ -2786,10 +2964,12 @@ inline constexpr std::array census_counters{
     Counter::DirectConvertBlockedTexDownload,
     Counter::FirstDemoteRoSync,     Counter::FirstDemoteWriterSync, Counter::FirstDemoteLegacyWrite,
     Counter::FirstDemoteAlias,      Counter::FirstDemoteMarkWritten, Counter::FirstDemoteRFault,
-    Counter::FirstDemoteHostR,      Counter::FirstDemoteLease,    Counter::FirstDemoteLateRoSync,
+    Counter::FirstDemoteHostR,      Counter::FirstDemoteLease,    Counter::FirstDemoteR1,
+    Counter::FirstDemoteLateRoSync,
     Counter::FirstDemoteLateWriterSync, Counter::FirstDemoteLateLegacyWrite,
     Counter::FirstDemoteLateAlias,  Counter::FirstDemoteLateMarkWritten,
     Counter::FirstDemoteLateRFault, Counter::FirstDemoteLateHostR, Counter::FirstDemoteLateLease,
+    Counter::FirstDemoteLateR1,
     Counter::GpuVaAllocs,           Counter::SparseLockContended, Counter::SparseLockDrops,
     Counter::SparseWaitDrops,       Counter::GcSparseKept,
     // EDEN_NX2_INVAL_SKIP: totals from boot (soaks).
@@ -3043,6 +3223,16 @@ inline thread_local u32 t_entry_batch{};
 inline std::atomic<u64> window_begin_ns{};
 /// Same for the window's last present; the per-thread CPU time report waits for it.
 inline std::atomic<u64> window_end_ns{};
+
+// Identical straight-line increments in training, timing and sample boots.
+using Common::SchedClass::CohSite;
+template <CohSite site>
+inline void CountCohSite(u64 work = 0, u64 extent = 0) noexcept {
+    auto& row = Common::SchedClass::t_coh_site<site>;
+    ++row.calls;
+    row.work += work;
+    row.extent += extent;
+}
 
 /// EDEN_NX2_AB_PERIOD=<presents> with the perf trigger: in-run A/B phases. Inside the window
 /// Nx2PerfOnPresent flips this every that many presents and tags each `nx2perf frame` line with
@@ -3343,6 +3533,24 @@ inline bool FrontTrimCheck() {
 }
 
 inline void Add(Counter counter, u64 amount = 1) {
+#ifdef NX2_COH_DIAG
+    if (L5::path) {
+        switch (counter) {
+        case Counter::CcTexLayoutNs: L5::TexAdd(L5::Layout, amount); break;
+        case Counter::CcTexRefreshNs: L5::FrameAdd(L5::Refresh, amount); break;
+        case Counter::CcTexDeswizzleBytes: L5::FrameAdd(L5::BlockBytes, amount); break;
+        case Counter::CcTexLinearBytes: L5::FrameAdd(L5::LinearBytes, amount); break;
+        case Counter::SplitDrainNs: L5::FrontObserved(amount, false); break;
+        case Counter::SplitSpaceNs:
+        case Counter::PrepUrgentWaitNs: L5::FrontObserved(amount, true); break;
+        case Counter::HvReadXfer: L5::FrameAdd(L5::HvRead, amount); break;
+        case Counter::HvStoreXfer: L5::FrameAdd(L5::HvStore, amount); break;
+        case Counter::DirectRWriteFaults: L5::FrameAdd(L5::Rfault, amount); break;
+        case Counter::DirectRWriteWaitUs: L5::FrameAdd(L5::RwaitUs, amount); break;
+        default: break;
+        }
+    }
+#endif
     if (enabled || counter == Counter::Draws) {
         counters.values[static_cast<size_t>(counter)].fetch_add(amount, std::memory_order_relaxed);
     }
@@ -4056,12 +4264,12 @@ static_assert(static_cast<u32>(Counter::SsboDemotedRuleLease) -
                   static_cast<u32>(Counter::SsboDemotedRuleUnknown) ==
               14);
 // Nx2Direct::Pages::Source order (Source::RoSync = 1 is the first).
-static_assert(static_cast<u32>(Counter::FirstDemoteLease) -
+static_assert(static_cast<u32>(Counter::FirstDemoteR1) -
                   static_cast<u32>(Counter::FirstDemoteRoSync) ==
-              7);
-static_assert(static_cast<u32>(Counter::FirstDemoteLateLease) -
+              8);
+static_assert(static_cast<u32>(Counter::FirstDemoteLateR1) -
                   static_cast<u32>(Counter::FirstDemoteLateRoSync) ==
-              7);
+              8);
 
 static_assert(static_cast<u32>(Counter::SsboDemotedAgeNever) -
                   static_cast<u32>(Counter::SsboDemotedAge0) ==
@@ -4126,6 +4334,9 @@ struct CsPhaseScope {
 template <typename Repeat>
 inline void CsNoteMarkWritten(u64 bytes, Repeat&& repeat) {
     if (cs_phase.phase != CsPhase::None) [[unlikely]] {
+#ifdef NX2_COH_DIAG
+        L5::Charge l5_observer{L5::Observer}; // exclude the stats-only gpu_marks scan
+#endif
         Add(Counter::CsMarkWrittenCalls);
         Add(Counter::CsMarkWrittenBytes, bytes);
         if (bytes != 0 && repeat()) {

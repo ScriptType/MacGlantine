@@ -22,7 +22,9 @@
 #include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/div_ceil.h"
+#include "common/nx2_direct_hook.h"
 #include "common/scratch_buffer.h"
+#include "video_core/nx2_coh_measure.h"
 #include "common/settings.h"
 #include "video_core/compatible_formats.h"
 #include "video_core/engines/maxwell_3d.h"
@@ -509,9 +511,11 @@ template <u32 GOB_EXTENT>
     return num_slices;
 }
 
-void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
-                             const ImageInfo& info, const BufferImageCopy& copy,
-                             std::span<const u8> memory) {
+/// The rows of a pitch-linear copy, each handed to `write(guest offset, bytes, size)`: the one
+/// layout code of the write-back into guest memory and of the private span leg (plan Stage 2C).
+template <typename Write>
+void SwizzlePitchLinearRows(const ImageInfo& info, const BufferImageCopy& copy,
+                            std::span<const u8> memory, Write&& write) {
     ASSERT(copy.image_offset.z == 0);
     ASSERT(copy.image_extent.depth == 1);
     ASSERT(copy.image_subresource.base_level == 0);
@@ -526,14 +530,86 @@ void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
         const u32 host_offset_y = line * info.pitch;
         const u32 guest_offset_y = (copy.image_offset.y + line) * info.pitch;
         const u32 guest_offset = guest_offset_x + guest_offset_y;
-        gpu_memory.WriteBlockUnsafe(gpu_addr + guest_offset, memory.data() + host_offset_y,
-                                    row_length);
+        write(guest_offset, memory.data() + host_offset_y, row_length);
     }
 }
 
-void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+// Compute on exactly the mapped row/layer bytes. Compare the direct output against the
+// independent span destination, never the padding between texels, layers or levels.
+struct SpanCheck {
+    const CohDir::Ticket& ticket;
+    std::vector<u8> reference;
+    std::vector<u8> footprint;
+
+    template <typename Fn>
+    void Written(size_t offset, size_t size, Fn&& fn) const {
+        if (!ticket) {
+            return;
+        }
+        if (footprint.empty()) {
+            fn(offset, size); // a pitch row is already exact
+            return;
+        }
+        const auto end = footprint.begin() + offset + size;
+        for (auto it = footprint.begin() + offset; it != end;) {
+            it = std::find(it, end, u8{1});
+            if (it == end) {
+                break;
+            }
+            const auto stop = std::find(it, end, u8{0});
+            fn(static_cast<size_t>(it - footprint.begin()), static_cast<size_t>(stop - it));
+            it = stop;
+        }
+    }
+
+    mutable bool complete = true;
+    void Plan(Tegra::MemoryManager& memory, GPUVAddr gpu, size_t offset, size_t size) const {
+        if (!ticket) {
+            return;
+        }
+        while (size) {
+            const size_t mapped = memory.MaxContinuousRange(gpu, size);
+            const size_t bytes = (std::min<size_t>)(size, mapped ? mapped : 4096 - (gpu & 4095));
+            if (const auto addr = memory.GpuToCpuAddress(gpu); addr && mapped) {
+                const u64 written = CohDir::LandGuest(ticket, *addr, *addr + bytes, false,
+                                                       reference.data() + offset);
+                complete &= written == bytes;
+            } else {
+                complete = false;
+            }
+            offset += bytes;
+            size -= bytes;
+            gpu += bytes;
+        }
+    }
+
+    void Compare(size_t offset, const u8* actual, size_t bytes) const {
+        if (!reference.empty()) {
+            CohDir::NoteSpan(bytes, offset <= reference.size() && bytes <= reference.size() - offset &&
+                                      std::memcmp(reference.data() + offset, actual, bytes) == 0);
+        }
+    }
+};
+
+void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
                              const ImageInfo& info, const BufferImageCopy& copy,
-                             std::span<const u8> input, Common::ScratchBuffer<u8>& tmp_buffer) {
+                             std::span<const u8> memory, const SpanCheck& check) {
+    SwizzlePitchLinearRows(info, copy, memory, [&](u32 guest_offset, const u8* bytes, u32 size) {
+        check.Plan(gpu_memory, gpu_addr + guest_offset, guest_offset, size);
+        if (CohDir::settle) {
+            return;
+        }
+        check.Compare(guest_offset, bytes, size);
+        gpu_memory.WriteBlockUnsafe(gpu_addr + guest_offset, bytes, size);
+    });
+}
+
+/// The layers of one level of a block-linear copy, each swizzled by `with_dst(guest offset,
+/// subresource size, fill)`, which calls `fill(span)` on the guest bytes of that layer: the one
+/// layout code of the write-back into guest memory and of the private span leg.
+template <typename WithDst>
+void SwizzleBlockLinearLayers(const ImageInfo& info, const BufferImageCopy& copy,
+                              std::span<const u8> input, bool native_tiling, WithDst&& with_dst) {
     const Extent3D size = info.size;
     const LevelInfo level_info = MakeLevelInfo(info);
     const Extent2D tile_size = DefaultBlockSize(info.format);
@@ -564,22 +640,41 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
 
     for (s32 layer = 0; layer < info.resources.layers; ++layer) {
         const std::span<const u8> src = input.subspan(host_offset);
-        {
-            Tegra::Memory::GpuGuestMemoryScoped<u8,
-                                                Tegra::Memory::GuestMemoryFlags::UnsafeReadWrite>
-                dst(gpu_memory, gpu_addr + guest_offset, subresource_size, &tmp_buffer);
-
+        with_dst(guest_offset, subresource_size, [&](std::span<u8> dst) {
             SwizzleTexture(dst, src, bytes_per_block, num_tiles.width, num_tiles.height,
                            num_tiles.depth, block.height, block.depth,
                            StrideAlignment(num_tiles, info.block, BytesPerBlockLog2(info.format),
                                            info.tile_width_spacing),
-                           gpu_memory.UsesNativeTiling());
-        }
+                           native_tiling);
+        });
 
         host_offset += host_bytes_per_layer;
         guest_offset += layer_stride;
     }
     ASSERT(host_offset - copy.buffer_offset == copy.buffer_size);
+}
+
+void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                             const ImageInfo& info, const BufferImageCopy& copy,
+                             std::span<const u8> input, Common::ScratchBuffer<u8>& tmp_buffer,
+                             const SpanCheck& check) {
+    SwizzleBlockLinearLayers(
+        info, copy, input, gpu_memory.UsesNativeTiling(),
+        [&](size_t guest_offset, size_t subresource_size, auto&& fill) {
+            check.Written(guest_offset, subresource_size, [&](size_t offset, size_t bytes) {
+                check.Plan(gpu_memory, gpu_addr + offset, offset, bytes);
+            });
+            if (CohDir::settle) {
+                return;
+            }
+            Tegra::Memory::GpuGuestMemoryScoped<u8,
+                                                Tegra::Memory::GuestMemoryFlags::UnsafeReadWrite>
+                dst(gpu_memory, gpu_addr + guest_offset, subresource_size, &tmp_buffer);
+            fill(dst);
+            check.Written(guest_offset, subresource_size, [&](size_t offset, size_t bytes) {
+                check.Compare(offset, dst.data() + (offset - guest_offset), bytes);
+            });
+        });
 }
 
 } // Anonymous namespace
@@ -733,6 +828,13 @@ u32 CalculateLevelStrideAlignment(const ImageInfo& info, u32 level) {
     const Extent3D block = AdjustMipBlockSize(num_tiles, info.block, level, info.resources.levels);
     const u32 bpp_log2 = BytesPerBlockLog2(info.format);
     return StrideAlignment(num_tiles, block, bpp_log2, info.tile_width_spacing);
+}
+
+u32 CalculateSwizzleStrideAlignment(const ImageInfo& info, s32 level) {
+    const Extent3D num_tiles =
+        AdjustTileSize(AdjustMipSize(info.size, level), DefaultBlockSize(info.format));
+    return StrideAlignment(num_tiles, info.block, BytesPerBlockLog2(info.format),
+                           info.tile_width_spacing);
 }
 
 PixelFormat PixelFormatFromTIC(const TICEntry& config) noexcept {
@@ -1040,18 +1142,26 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRowsInto(
                     // A run of consecutive blocks is laid out like an image that many GOBs wide.
                     const u32 run_tiles = (last - first) * gob_tiles;
                     const size_t guest_bytes = size_t{last - first} * block_bytes;
-                    Nx2Perf::Add(Nx2Perf::Counter::CcTexDeswizzleBytes, guest_bytes);
-                    run.resize(guest_bytes);
-                    gpu_memory.ReadBlockUnsafe(gpu_addr + segment_begin + u64{band} * band_bytes +
-                                                   u64{first} * block_bytes,
-                                               run.data(), guest_bytes);
+                    const u64 offset = segment_begin + u64{band} * band_bytes + u64{first} * block_bytes;
+                    if constexpr (!std::is_same_v<Output, ImageRowPlan>) {
+                        Nx2Perf::Add(Nx2Perf::Counter::CcTexDeswizzleBytes, guest_bytes);
+                        run.resize(guest_bytes);
+                        gpu_memory.ReadBlockUnsafe(gpu_addr + offset, run.data(), guest_bytes);
+                    }
                     const size_t host_offset = output.size();
                     const size_t host_bytes = (size_t{tile_rows} * run_tiles) << bpp_log2;
-                    GrowRows(output, host_offset + host_bytes);
-                    Tegra::Texture::UnswizzleTexture(std::span<u8>{output.data(), output.size()}.subspan(host_offset, host_bytes),
-                                                     run, 1U << bpp_log2, run_tiles, tile_rows, 1,
-                                                     block.height, block.depth, run_alignment,
-                                                     gpu_memory.UsesNativeTiling());
+                    if constexpr (std::is_same_v<Output, ImageRowPlan>) {
+                        output.layout.bpp_log2 = bpp_log2;
+                        output.layout.runs.push_back({offset, guest_bytes, run_tiles, tile_rows,
+                                                      block.height});
+                        output.layout.bytes += host_bytes;
+                    } else {
+                        GrowRows(output, host_offset + host_bytes);
+                        Tegra::Texture::UnswizzleTexture(
+                            std::span<u8>{output.data(), output.size()}.subspan(host_offset, host_bytes),
+                            run, 1U << bpp_log2, run_tiles, tile_rows, 1, block.height, block.depth,
+                            run_alignment, gpu_memory.UsesNativeTiling());
+                    }
                     const u32 x = first_tile * tile_size.width;
                     const u32 y = first_row * tile_size.height;
                     copies.push_back(BufferImageCopy{
@@ -1089,6 +1199,57 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageRows(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
     std::span<const std::pair<u64, u64>> dirty_ranges, Common::ScratchBuffer<u8>& output) {
     return UnswizzleImageRowsInto(gpu_memory, gpu_addr, info, dirty_ranges, output);
+}
+
+ImageRowPlan::Layout::~Layout() = default;
+
+ImageRowPlan PlanImageRows(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+                           std::span<const std::pair<u64, u64>> dirty_ranges, bool in_setup,
+                           Common::ScratchBuffer<u8>& scratch) {
+    ImageRowPlan plan;
+    // ReadBlockUnsafe can submit a pending direct writer. During draw/dispatch setup the
+    // record window protects staging across a submit. Else keep the original read-before-
+    // allocation path if writes are outstanding. Nothing here submits or waits explicitly.
+    if (in_setup || !Common::Nx2Direct::g_pending_writes.load(std::memory_order_relaxed)) {
+        plan.copies = UnswizzleImageRowsInto(gpu_memory, gpu_addr, info, dirty_ranges, plan);
+        if (plan.size() <= (32U << 20) && (!plan.copies.empty() || plan.layout.runs.empty())) {
+            return plan;
+        }
+        // A late unsupported mip, or expanding dirty spans to GOB boundaries put this batch
+        // over the normal limit. Reproduce the original scratch path in either case.
+        plan.layout.runs.clear();
+    }
+    plan.copies = UnswizzleImageRows(gpu_memory, gpu_addr, info, dirty_ranges, scratch);
+    plan.layout.bytes = scratch.size();
+    return plan;
+}
+
+void ExecuteImageRows(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageRowPlan& plan,
+                      const Common::ScratchBuffer<u8>& scratch, std::span<u8> output) {
+    if (plan.layout.runs.empty()) {
+#ifdef NX2_COH_DIAG
+        const u64 l5_start = L5::path ? L5::Now() : 0;
+#endif
+        std::memcpy(output.data(), scratch.data(), scratch.size());
+#ifdef NX2_COH_DIAG
+        if (l5_start) L5::Copied(scratch.size(), l5_start);
+#endif
+        return;
+    }
+    const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexLayoutNs, Nx2Perf::enabled};
+    std::vector<u8> run;
+    const u32 bpp_log2 = plan.layout.bpp_log2;
+    for (size_t i = 0; i < plan.copies.size(); ++i) {
+        const auto& row = plan.layout.runs[i];
+        const auto& copy = plan.copies[i];
+        Nx2Perf::Add(Nx2Perf::Counter::CcTexDeswizzleBytes, row.bytes);
+        run.resize(row.bytes);
+        gpu_memory.ReadBlockUnsafe(gpu_addr + row.offset, run.data(), row.bytes);
+        Tegra::Texture::UnswizzleTexture(output.subspan(copy.buffer_offset, copy.buffer_size), run,
+                                         1U << bpp_log2, row.tiles, row.rows, 1,
+                                         row.block_height, 0, GOB_SIZE_X_SHIFT - bpp_log2,
+                                         gpu_memory.UsesNativeTiling());
+    }
 }
 
 std::vector<LevelBands> ImageRowBands(const ImageInfo& info) {
@@ -1469,23 +1630,393 @@ boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(const I
     return params;
 }
 
-void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+// The two aliases name the same backing. Return only bytes reached by the
+// copied source blocks, never the aligned allocation or neighboring depth slices.
+// Byte-walk reference, used only at boot in either build.
+static CopySpans WalkCopySpans(const ImageInfo& info, u64 base, u64 begin, u64 end,
+                       std::span<const ImageCopy> copies, bool block_units, s32 src_trim) {
+    CopySpans spans;
+    if (begin >= end || copies.empty()) return spans;
+    const auto emit = [&](u64 lo, u64 hi) {
+        lo = (std::max)(lo, begin);
+        hi = (std::min)(hi, end);
+        if (hi <= lo) return;
+        if (!spans.empty() && spans.back().second == lo) spans.back().second = hi;
+        else spans.emplace_back(lo, hi);
+    };
+    const auto levels = FullUploadSwizzles(info);
+    const u32 bpp = BytesPerBlock(info.format);
+    const auto tile = block_units ? Extent2D{1, 1} : DefaultBlockSize(info.format);
+    const u64 layer_stride = info.resources.layers == 1 ? 0 :
+        (info.layer_stride ? info.layer_stride : CalculateLayerStride(info));
+    for (const auto& copy : copies) {
+        const auto& sub = copy.src_subresource;
+        const s32 guest_level = sub.base_level + src_trim;
+        const auto& level = levels[guest_level];
+        const auto& size = level.num_tiles;
+        const auto& start = copy.src_offset;
+        const u32 x0 = static_cast<u32>(start.x) / tile.width * bpp;
+        const u32 y0 = static_cast<u32>(start.y) / tile.height;
+        const u32 x1 = (std::min)(size.width, Common::DivCeil(start.x + copy.extent.width, tile.width)) * bpp;
+        const u32 y1 = (std::min)(size.height, Common::DivCeil(start.y + copy.extent.height, tile.height));
+        const u32 z1 = (std::min)(size.depth, start.z + copy.extent.depth);
+        if (info.type == ImageType::Linear) {
+            for (u32 y = y0; y < y1; ++y) emit(base + y * info.pitch + x0, base + y * info.pitch + x1);
+            continue;
+        }
+        const u32 bh = level.block.height, bd = level.block.depth;
+        const u64 stride = Common::AlignUpLog2(size.width, CalculateSwizzleStrideAlignment(info, guest_level)) * bpp;
+        const u64 row = ((stride + 63) / 64) << (9 + bh + bd);
+        const u64 plane = Common::DivCeilLog2(size.height, bh + 3) * row;
+        for (s32 layer = sub.base_layer; layer < sub.base_layer + sub.num_layers; ++layer) {
+            const u64 origin = base + layer * layer_stride + level.buffer_offset;
+            for (u32 z = start.z; z < z1; ++z) {
+                const u64 slice = origin + (z >> bd) * plane + (u64{z & ((1U << bd) - 1)} << (9 + bh));
+                // Full GOB-aligned rows are contiguous when depth is not interleaved.
+                if (!bd && !x0 && x1 == stride && !(y0 % (8U << bh)) && !(y1 % (8U << bh))) {
+                    emit(slice + (y0 >> (3 + bh)) * row, slice + (y1 >> (3 + bh)) * row);
+                    continue;
+                }
+                for (u32 band = y0 >> (bh + 3); band < Common::DivCeilLog2(y1, bh + 3); ++band) {
+                    for (u32 col = x0 >> 6; col < (x1 + 63) / 64; ++col) {
+                        const u64 block = slice + band * row + (u64{col} << (9 + bh + bd));
+                        for (u32 g = 0; g < (1U << bh); ++g) {
+                            const u32 x = col * 64, y = ((band << bh) + g) * 8;
+                            if (y + 8 <= y0 || y >= y1) continue;
+                            const u64 gob = block + g * 512;
+                            if (x >= x0 && x + 64 <= x1 && y >= y0 && y + 8 <= y1) {
+                                emit(gob, gob + 512);
+                                continue;
+                            }
+                            // Same within-GOB permutation as SwizzleTexture, inverted
+                            // only at a partial edge (native tiling swaps bits 5/6).
+                            for (u32 offset = 0; offset < 512; ++offset) {
+                                const u32 swap = info.native_tiling ? ((offset >> 5) ^ (offset >> 6)) & 1 : 0;
+                                const u32 b = offset ^ (swap * 96);
+                                const u32 px = x + ((b & 15) | ((b >> 1) & 16) | ((b >> 3) & 32));
+                                const u32 py = y + (((b >> 4) & 1) | ((b >> 5) & 6));
+                                if (px >= x0 && px < x1 && py >= y0 && py < y1) emit(gob + offset, gob + offset + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return spans;
+}
+
+namespace {
+// Relative to a single layer/depth slice. No addresses, lifetimes or ownership
+// enter this cache. The same geometry recurs across fresh join destinations.
+struct CopyRect {
+    u64 row;
+    u32 bh, bd, x0, x1, y0, y1;
+    bool native;
+    bool operator==(const CopyRect&) const = default;
+};
+
+void BuildRect(const CopyRect& r, CopySpans& out) {
+    const auto emit = [&](u64 lo, u64 hi) {
+        if (!out.empty() && out.back().second == lo) out.back().second = hi;
+        else out.emplace_back(lo, hi);
+    };
+    const u32 height = 8U << r.bh;
+    const u32 shift = 9 + r.bh + r.bd;
+    const auto edge = [&](u64 gob, u32 x, u32 y) {
+        // Each physical sector is a contiguous 16-byte horizontal interval.
+        // Native tiling exchanges address bits 5/6 (sector bits 1/2).
+        for (u32 s = 0; s < 32; ++s) {
+            const u32 b = r.native ? (s & ~6U) | ((s & 2) << 1) | ((s & 4) >> 1) : s;
+            const u32 py = y + ((b & 1) | ((b >> 1) & 6));
+            if (py < r.y0 || py >= r.y1) continue;
+            const u32 px = x + ((b & 2) << 3) + ((b & 16) << 1);
+            const u32 lo = (std::max)(r.x0, px), hi = (std::min)(r.x1, px + 16);
+            if (lo < hi) emit(gob + s * 16 + (lo - px), gob + s * 16 + (hi - px));
+        }
+    };
+    const u32 last = (r.y1 - 1) / height;
+    for (u32 band = r.y0 / height; band <= last; ++band) {
+        const u32 y = band * height;
+        const u32 top = (std::max)(y, r.y0), bottom = (std::min)(y + height, r.y1);
+        const u64 row = band * r.row;
+        for (u32 col = r.x0 / 64; col <= (r.x1 - 1) / 64;) {
+            const u32 x = col * 64;
+            const u64 block = row + (u64{col} << shift);
+            if (x >= r.x0 && x + 64 <= r.x1) {
+                // An entire band of non-interleaved columns is contiguous.
+                if (!r.bd && top == y && bottom == y + height) {
+                    col = r.x1 / 64;
+                    emit(block, row + (u64{col} << shift));
+                    continue;
+                }
+                const u32 first = (top - y + 7) / 8, stop = (bottom - y) / 8;
+                if (top % 8) edge(block + (first - 1) * 512, x, top & ~7U);
+                if (first < stop) emit(block + first * 512, block + stop * 512);
+                if (bottom % 8 && stop >= first) edge(block + stop * 512, x, bottom & ~7U);
+            } else {
+                for (u32 g = (top - y) / 8; g <= (bottom - y - 1) / 8; ++g)
+                    edge(block + g * 512, x, y + g * 8);
+            }
+            ++col;
+        }
+    }
+}
+
+const CopySpans& RectSpans(const CopyRect& key, CopySpans& scratch) {
+    struct Cached {
+        CopyRect key{};
+        CopySpans spans;
+    };
+    thread_local std::array<Cached, 16> cache;
+    thread_local size_t next{};
+    for (const auto& entry : cache)
+        if (entry.key == key) return entry.spans;
+    scratch.clear();
+    BuildRect(key, scratch);
+    // Do not retain oversized geometry or a prior scratch allocation.
+#ifdef NX2_COH_LAZY_JOINS
+    // The clipped HD case has about 1,880 runs. Retain the immutable geometry, never
+    // image addresses, across demand windows. The cache remains bounded to 16 shapes.
+    if (scratch.capacity() > 4096) return scratch;
+#else
+    if (scratch.capacity() > 1024) return scratch;
+#endif
+    auto& entry = cache[next++ % cache.size()];
+    entry.spans = std::move(scratch);
+    entry.key = key;
+    return entry.spans;
+}
+} // namespace
+
+CopySpans CohCopySpans(const ImageInfo& info, u64 base, u64 begin, u64 end,
+                       std::span<const ImageCopy> copies, bool block_units, s32 src_trim) {
+    COH_SCOPE(Geometry);
+    CopySpans spans;
+    if (begin >= end || copies.empty()) return spans;
+    const auto emit = [&](u64 lo, u64 hi) {
+        lo = (std::max)(lo, begin);
+        hi = (std::min)(hi, end);
+        if (hi <= lo) return;
+        if (!spans.empty() && spans.back().second == lo) spans.back().second = hi;
+        else spans.emplace_back(lo, hi);
+    };
+    const auto levels = FullUploadSwizzles(info);
+    const u32 bpp = BytesPerBlock(info.format);
+    const auto tile = block_units ? Extent2D{1, 1} : DefaultBlockSize(info.format);
+    const u64 layer_stride = info.resources.layers == 1 ? 0 :
+        (info.layer_stride ? info.layer_stride : CalculateLayerStride(info));
+    for (const auto& copy : copies) {
+        const auto& sub = copy.src_subresource;
+        const s32 mip = sub.base_level + src_trim;
+        const auto& level = levels[mip];
+        const auto& size = level.num_tiles;
+        const auto& start = copy.src_offset;
+        const u32 x0 = static_cast<u32>(start.x) / tile.width * bpp;
+        const u32 y0 = static_cast<u32>(start.y) / tile.height;
+        const u32 x1 = (std::min)(size.width, Common::DivCeil(start.x + copy.extent.width, tile.width)) * bpp;
+        const u32 y1 = (std::min)(size.height, Common::DivCeil(start.y + copy.extent.height, tile.height));
+        if (x0 >= x1 || y0 >= y1) continue;
+        if (info.type == ImageType::Linear) {
+            if (x0 == 0 && x1 == info.pitch) emit(base + y0 * info.pitch, base + y1 * info.pitch);
+            else for (u32 y = y0; y < y1; ++y) emit(base + y * info.pitch + x0, base + y * info.pitch + x1);
+            continue;
+        }
+        const u32 bh = level.block.height, bd = level.block.depth;
+        const u64 stride = Common::AlignUpLog2(size.width, CalculateSwizzleStrideAlignment(info, mip)) * bpp;
+        const u64 row = ((stride + 63) / 64) << (9 + bh + bd);
+        const u64 plane = Common::DivCeilLog2(size.height, bh + 3) * row;
+        const u32 z1 = (std::min)(size.depth, start.z + copy.extent.depth);
+        CopySpans scratch;
+        const auto& rect = RectSpans({row, bh, bd, x0, x1, y0, y1, info.native_tiling}, scratch);
+#ifndef NX2_COH_LAZY_JOINS
+        if (spans.empty() && rect.size() > spans.capacity()) spans.reserve(rect.size());
+#endif
+        for (s32 layer = sub.base_layer; layer < sub.base_layer + sub.num_layers; ++layer) {
+            const u64 origin = base + layer * layer_stride + level.buffer_offset;
+            for (u32 z = start.z; z < z1; ++z) {
+                const u64 slice = origin + (z >> bd) * plane + (u64{z & ((1U << bd) - 1)} << (9 + bh));
+#ifdef NX2_COH_LAZY_JOINS
+                if (slice >= end || rect.empty() || slice + rect.back().second <= begin) continue;
+                // Runs within one physical slice are sorted; layers and depth slices
+                // themselves need not be. Preserve the outer copy order, including ties.
+                auto it = rect.begin();
+                if (slice < begin) {
+                    it = std::upper_bound(it, rect.end(), begin - slice,
+                                          [](u64 value, auto run) { return value < run.second; });
+                }
+                if (spans.empty() && slice + rect.back().second <= end &&
+                    static_cast<size_t>(rect.end() - it) > spans.capacity())
+                    spans.reserve(rect.end() - it);
+                for (; it != rect.end() && slice + it->first < end; ++it)
+                    emit(slice + it->first, slice + it->second);
+#else
+                for (const auto& [lo, hi] : rect) emit(slice + lo, slice + hi);
+#endif
+            }
+        }
+    }
+    return spans;
+}
+
+bool CohCopySpansSelfTest() {
+    // A one-GOB layer must land at the second layer's offset even when
+    // the descriptor leaves the stride implicit. Reject the old empty clip:
+    // two empty lists are not evidence that the full-layer copy worked.
+    ImageInfo array{};
+    array.type = ImageType::e2D;
+    array.format = PixelFormat::A8B8G8R8_UNORM;
+    array.size = {16, 8, 1};
+    array.resources.layers = 2;
+    const std::array second{ImageCopy{.src_subresource = {.base_layer = 1}, .extent = array.size}};
+    const auto at_offset = [&](u64 length, u64 offset) {
+        const auto spans = CohCopySpans(array, 0, 0, length, second, false);
+        return spans.size() == 1 && spans.front().first == offset && spans.front().second == offset + 512;
+    };
+    if (!at_offset(1024, 512) || at_offset(0, 512) || at_offset(1024, 0)) return false;
+    array.layer_stride = 1024;
+    if (!at_offset(2048, 1024)) return false;
+
+    // Fixed seed; require exact order and boundaries, not only total coverage.
+    u32 seed = 0xce51a7;
+    const auto pick = [&](u32 n) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed % n;
+    };
+    constexpr std::array formats{PixelFormat::R8_UNORM, PixelFormat::R16_UNORM,
+        PixelFormat::A8B8G8R8_UNORM, PixelFormat::R16G16B16A16_UINT, PixelFormat::BC4_UNORM};
+    for (u32 test = 0; test < 384; ++test) {
+        ImageInfo info{};
+        const bool linear = test % 13 == 0, volume = !linear && test % 3 == 0;
+        info.type = linear ? ImageType::Linear : volume ? ImageType::e3D : ImageType::e2D;
+        info.format = linear ? formats[2] : formats[pick(formats.size())];
+        info.size = {16 + pick(194), 8 + pick(130), volume ? 2 + pick(7) : 1};
+        info.native_tiling = pick(2) != 0;
+        info.resources.levels = linear ? 1 : 1 + pick(3);
+        info.resources.layers = volume || linear ? 1 : 1 + pick(3);
+        if (linear) info.pitch = info.size.width * 4 + pick(17);
+        else info.block = {0, pick(5), volume ? pick(4) : 0};
+        const bool blocks = pick(2) != 0;
+        const s32 trim = pick(info.resources.levels);
+        std::array<ImageCopy, 2> copies{};
+        for (auto& copy : copies) {
+            auto& sub = copy.src_subresource;
+            const s32 level = trim + pick(info.resources.levels - trim);
+            sub.base_level = level - trim;
+            sub.base_layer = pick(info.resources.layers);
+            sub.num_layers = 1 + pick(info.resources.layers - sub.base_layer);
+            auto limit = AdjustMipSize(info.size, level);
+            if (blocks) limit = AdjustTileSize(limit, DefaultBlockSize(info.format));
+            const u32 x = pick(limit.width), y = pick(limit.height), z = pick(limit.depth);
+            copy.src_offset = {s32(x), s32(y), s32(z)};
+            copy.extent = {1 + pick(limit.width - x), 1 + pick(limit.height - y),
+                           1 + pick(limit.depth - z)};
+            if (test % 4 == 0) {
+                copy.src_offset = {};
+                copy.extent = limit;
+            }
+        }
+        // Guest size requires a materialized array pitch. Keep the copy input
+        // implicit, but use the normalized layout for sizing and the oracle.
+        auto layout = info;
+        if (layout.resources.layers > 1) {
+            layout.layer_stride = CalculateLayerStride(layout);
+            if (!layout.layer_stride) return false;
+        }
+        const u64 length = CalculateGuestSizeInBytes(layout);
+        if (!length) return false;
+        for (u64 base : {u64{0x10000}, u64{0x234567}}) {
+            const u64 lo = base == 0x10000 ? base : base + pick(length);
+            const u64 hi = base == 0x10000 ? base + length : lo + 1 + pick(base + length - lo);
+            const auto actual = CohCopySpans(info, base, lo, hi, copies, blocks, trim);
+            if (base == 0x10000 && actual.empty()) return false;
+            if (actual != WalkCopySpans(layout, base, lo, hi, copies, blocks, trim)) return false;
+        }
+    }
+    return true;
+}
+
+bool SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
-                  Common::ScratchBuffer<u8>& tmp_buffer) {
+                  Common::ScratchBuffer<u8>& tmp_buffer, const CohDir::Ticket& ticket) {
+    SpanCheck check{ticket, {}, {}};
+    if (ticket) {
+        check.reference.resize(CalculateGuestSizeInBytes(info));
+        if (info.type != ImageType::Linear) {
+            // Swizzle coverage through the exact same native/non-native tiling. Padding is
+            // never a write, even if its value happens to match a texel or the old backing.
+            const std::vector<u8> texels(CalculateUnswizzledSizeBytes(info), 1);
+            check.footprint.resize(check.reference.size());
+            SwizzleImageToSpan(info, copies, texels, check.footprint, gpu_memory.UsesNativeTiling());
+        }
+        SwizzleImageToSpan(info, copies, memory, check.reference, gpu_memory.UsesNativeTiling());
+    }
     const Nx2Perf::ScopedNs cc_ns{Nx2Perf::Counter::CcTexSwizzleNs, Nx2Perf::enabled}; // copycensus
     const bool is_pitch_linear = info.type == ImageType::Linear;
     for (const BufferImageCopy& copy : copies) {
         Nx2Perf::Add(Nx2Perf::Counter::CcTexSwizzleBytes, copy.buffer_size);
         if (is_pitch_linear) {
-            SwizzlePitchLinearImage(gpu_memory, gpu_addr, info, copy, memory);
+            SwizzlePitchLinearImage(gpu_memory, gpu_addr, info, copy, memory, check);
         } else {
-            SwizzleBlockLinearImage(gpu_memory, gpu_addr, info, copy, memory, tmp_buffer);
+            SwizzleBlockLinearImage(gpu_memory, gpu_addr, info, copy, memory, tmp_buffer, check);
         }
     }
     // Guest memory changed with no packet of the draw prep front saying so (EDEN_NX2_UBO_TAGS).
     if (Nx2Perf::ubo_tags != Nx2Perf::AbMode::Off) {
         UboTags::guest_writebacks.fetch_add(1, std::memory_order_release);
     }
+    return !CohDir::settle || CohDir::FinishImage(ticket, check.complete);
+}
+
+void SwizzleImageToSpan(const ImageInfo& info, std::span<const BufferImageCopy> copies,
+                        std::span<const u8> memory, std::span<u8> guest, bool native_tiling) {
+    const bool is_pitch_linear = info.type == ImageType::Linear;
+    for (const BufferImageCopy& copy : copies) {
+        if (is_pitch_linear) {
+            SwizzlePitchLinearRows(info, copy, memory,
+                                   [&](u32 guest_offset, const u8* bytes, u32 size) {
+                                       ASSERT(size_t{guest_offset} + size <= guest.size());
+                                       std::memcpy(guest.data() + guest_offset, bytes, size);
+                                   });
+        } else {
+            SwizzleBlockLinearLayers(
+                info, copy, memory, native_tiling,
+                [&](size_t guest_offset, size_t subresource_size, auto&& fill) {
+                    fill(guest.subspan(guest_offset, subresource_size));
+                });
+        }
+    }
+}
+
+boost::container::small_vector<BufferImageCopy, 16> UnswizzleImageFromSpan(
+    Tegra::MemoryManager& gpu_memory, const ImageInfo& info, std::span<const u8> guest,
+    std::span<u8> output) {
+    if (info.type != ImageType::Linear) {
+        // (the block-linear path takes its bytes from the span already; the address is unused)
+        return UnswizzleImage(gpu_memory, 0, info, guest, output);
+    }
+    // UnswizzleImage's pitch-linear path with the span in place of its guest memory read
+    const size_t guest_size_bytes = guest.size_bytes();
+    ASSERT(output.size_bytes() >= guest_size_bytes);
+    std::memcpy(output.data(), guest.data(), guest_size_bytes);
+    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    return {{
+        .buffer_offset = 0,
+        .buffer_size = guest_size_bytes,
+        .buffer_row_length = info.pitch * tile_size.width >> bpp_log2,
+        .buffer_image_height = info.size.height,
+        .image_subresource =
+            {
+                .base_level = 0,
+                .base_layer = 0,
+                .num_layers = 1,
+            },
+        .image_offset = {0, 0, 0},
+        .image_extent = info.size,
+    }};
 }
 
 bool ScaledImageFits(const ImageInfo& info, const Settings::ResolutionScalingInfo& resolution,

@@ -455,6 +455,10 @@ struct Info {
     std::array<Interpolation, 32> interpolation{};
     VaryingState loads;
     VaryingState stores;
+    /// The stores mask right after the header's output map replaced it, before direct stores are
+    /// added back: what an indexed attribute store may write. Backends read its position, generics
+    /// and clip distances.
+    VaryingState indexed_stores;
     VaryingState passthrough;
 
     std::map<IR::Attribute, IR::Attribute> legacy_stores_mapping;
@@ -496,10 +500,14 @@ struct Info {
     /// again from the guest code when the disk cache loads, so warm caches report it too
     /// (Nx2Diag shader_degraded, once per shader when it is first bound).
     u32 degraded{};
-    /// Diagnostics only (Nx2Diag): every global access the storage pass left untracked, also the
-    /// native ones with no pointer candidate, and of those the stores and atomics.
+    /// Every global access the storage pass left untracked, including native accesses with no
+    /// pointer candidate, and of those the stores and atomics.
     u32 untracked_global_accesses{};
     u32 untracked_global_stores{};
+    /// Native compute translations shared across decoded local layouts.
+    bool shared_native_compute{};
+    /// A compute rebuild after a watched pointer fills may bind additional writers.
+    bool may_gain_storage_writes{};
     bool uses_local_memory{};
 
     bool uses_fp16{};

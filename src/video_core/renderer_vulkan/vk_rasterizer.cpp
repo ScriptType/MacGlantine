@@ -55,14 +55,20 @@
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
+#include "video_core/renderer_vulkan/nx2_coh_witness_gfx.h"
 #include "video_core/renderer_vulkan/nx2_write_bound_check.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/cache_tracking_diagnostics.h"
+#include "video_core/nx2_coh.h"
+#include "video_core/nx2_coh_dir.h"
+#include "video_core/nx2_coh_hold.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_inval_skip.h"
 #include "video_core/draw_prep.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/texture_cache/accelerated_swizzle.h"
+#include "video_core/texture_cache/formatter.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
@@ -114,6 +120,212 @@ NativeIndirectBufferVulkan::~NativeIndirectBufferVulkan() {
         lifetime->pool->FreeDeferred(staging);
     }
 }
+
+namespace {
+// EDEN_NX2_COH_R1: the bytes a clear to colour `c` gives a texel of `format` (a float or unorm
+// format the encoder knows), as the u32 a fill repeats when they repeat with period <= 4 bytes.
+u16 R1Half(f32 value) {
+    // float -> IEEE half, round to nearest even
+    const u32 bits = std::bit_cast<u32>(value);
+    const u32 sign = (bits >> 16) & 0x8000;
+    const u32 exponent = (bits >> 23) & 0xff;
+    u32 mantissa = bits & 0x7fffff;
+    if (exponent == 0xff) {
+        return static_cast<u16>(sign | 0x7c00 | (mantissa != 0 ? 0x200 : 0));
+    }
+    const s32 e = static_cast<s32>(exponent) - 127 + 15;
+    if (e >= 0x1f) {
+        return static_cast<u16>(sign | 0x7c00);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return static_cast<u16>(sign);
+        }
+        mantissa |= 0x800000;
+        const u32 shift = static_cast<u32>(14 - e);
+        u32 half = mantissa >> shift;
+        const u32 rest = mantissa & ((1u << shift) - 1);
+        const u32 halfway = 1u << (shift - 1);
+        if (rest > halfway || (rest == halfway && (half & 1) != 0)) {
+            ++half;
+        }
+        return static_cast<u16>(sign | half);
+    }
+    u32 half = (static_cast<u32>(e) << 10) | (mantissa >> 13);
+    const u32 rest = mantissa & 0x1fff;
+    if (rest > 0x1000 || (rest == 0x1000 && (half & 1) != 0)) {
+        ++half; // (a carry into the exponent is right, up to infinity)
+    }
+    return static_cast<u16>(sign | half);
+}
+
+u32 R1Unorm(f32 value, u32 bits) {
+    if (!(value > 0.0f)) {
+        return 0; // (NaN, negative)
+    }
+    if (value >= 1.0f) {
+        return (1u << bits) - 1;
+    }
+    return static_cast<u32>(std::lround(value * static_cast<f32>((1u << bits) - 1)));
+}
+
+// The VkClearColorValue Clear records for `format` (the same conversion, kept identical to
+// Clear's: a change there must be made here too).
+VkClearColorValue R1ClearValue(VideoCore::Surface::PixelFormat format,
+                               const std::array<f32, 4>& clear_color) {
+    VkClearColorValue value{};
+    if (!VideoCore::Surface::IsPixelFormatInteger(format)) {
+        std::memcpy(value.float32, clear_color.data(), sizeof(value.float32));
+    } else if (!VideoCore::Surface::IsPixelFormatSignedInteger(format)) {
+        const size_t int_size = VideoCore::Surface::PixelComponentSizeBitsInteger(format);
+        for (size_t i = 0; i < 4; i++) {
+            value.uint32[i] = u32(f32(u64(int_size) << 1U) * clear_color[i]);
+        }
+    } else {
+        const size_t int_size = VideoCore::Surface::PixelComponentSizeBitsInteger(format);
+        for (size_t i = 0; i < 4; i++) {
+            value.int32[i] = s32(f32(s64(int_size - 1) << 1) * (clear_color[i] - 0.5f));
+        }
+    }
+    return value;
+}
+
+// The texel bytes a clear to `v` gives `format`, as the u32 a fill repeats when their period
+// divides 4 (1, 2 or 4 bytes). nullopt: a format the encoder does not know, an integer the
+// format cannot represent (undefined in Vulkan), or a longer period.
+std::optional<u32> R1Pattern(VideoCore::Surface::PixelFormat format, const VkClearColorValue& v) {
+    using PF = VideoCore::Surface::PixelFormat;
+    std::array<u8, 16> texel{};
+    u32 size = 0;
+    bool representable = true;
+    const auto put = [&](u64 value, u32 bytes) {
+        for (u32 i = 0; i < bytes; ++i) {
+            texel[size++] = static_cast<u8>(value >> (8 * i));
+        }
+    };
+    const auto uint = [&](u32 i, u32 bits) {
+        if (bits < 32 && v.uint32[i] >= (u32{1} << bits)) {
+            representable = false;
+        }
+        return u64{v.uint32[i]};
+    };
+    const std::array<f32, 4> c{v.float32[0], v.float32[1], v.float32[2], v.float32[3]};
+    switch (format) {
+    case PF::R32G32B32A32_FLOAT:
+        for (u32 i = 0; i < 4; ++i) {
+            put(std::bit_cast<u32>(c[i]), 4);
+        }
+        break;
+    case PF::R32G32_FLOAT:
+        put(std::bit_cast<u32>(c[0]), 4);
+        put(std::bit_cast<u32>(c[1]), 4);
+        break;
+    case PF::R32_FLOAT:
+        put(std::bit_cast<u32>(c[0]), 4);
+        break;
+    case PF::R16G16B16A16_FLOAT:
+        for (u32 i = 0; i < 4; ++i) {
+            put(R1Half(c[i]), 2);
+        }
+        break;
+    case PF::R16G16_FLOAT:
+        put(R1Half(c[0]), 2);
+        put(R1Half(c[1]), 2);
+        break;
+    case PF::R16_FLOAT:
+        put(R1Half(c[0]), 2);
+        break;
+    case PF::A8B8G8R8_UNORM:
+        for (u32 i = 0; i < 4; ++i) {
+            put(R1Unorm(c[i], 8), 1);
+        }
+        break;
+    case PF::B8G8R8A8_UNORM:
+        put(R1Unorm(c[2], 8), 1);
+        put(R1Unorm(c[1], 8), 1);
+        put(R1Unorm(c[0], 8), 1);
+        put(R1Unorm(c[3], 8), 1);
+        break;
+    case PF::R8G8_UNORM:
+        put(R1Unorm(c[0], 8), 1);
+        put(R1Unorm(c[1], 8), 1);
+        break;
+    case PF::R8_UNORM:
+        put(R1Unorm(c[0], 8), 1);
+        break;
+    case PF::R16G16B16A16_UNORM:
+        for (u32 i = 0; i < 4; ++i) {
+            put(R1Unorm(c[i], 16), 2);
+        }
+        break;
+    case PF::R16G16_UNORM:
+        put(R1Unorm(c[0], 16), 2);
+        put(R1Unorm(c[1], 16), 2);
+        break;
+    case PF::R16_UNORM:
+        put(R1Unorm(c[0], 16), 2);
+        break;
+    case PF::A2B10G10R10_UNORM:
+        put(R1Unorm(c[0], 10) | (R1Unorm(c[1], 10) << 10) | (R1Unorm(c[2], 10) << 20) |
+                (R1Unorm(c[3], 2) << 30),
+            4);
+        break;
+    case PF::R32G32B32A32_UINT:
+        for (u32 i = 0; i < 4; ++i) {
+            put(uint(i, 32), 4);
+        }
+        break;
+    case PF::R32G32_UINT:
+        put(uint(0, 32), 4);
+        put(uint(1, 32), 4);
+        break;
+    case PF::R32_UINT:
+        put(uint(0, 32), 4);
+        break;
+    case PF::R16G16B16A16_UINT:
+        for (u32 i = 0; i < 4; ++i) {
+            put(uint(i, 16), 2);
+        }
+        break;
+    case PF::R16G16_UINT:
+        put(uint(0, 16), 2);
+        put(uint(1, 16), 2);
+        break;
+    case PF::R16_UINT:
+        put(uint(0, 16), 2);
+        break;
+    case PF::A8B8G8R8_UINT:
+        for (u32 i = 0; i < 4; ++i) {
+            put(uint(i, 8), 1);
+        }
+        break;
+    case PF::R8G8_UINT:
+        put(uint(0, 8), 1);
+        put(uint(1, 8), 1);
+        break;
+    case PF::R8_UINT:
+        put(uint(0, 8), 1);
+        break;
+    default:
+        return std::nullopt;
+    }
+    if (!representable) {
+        return std::nullopt;
+    }
+    // Period dividing 4: every byte equals the one at its offset mod 4 in the first word, which
+    // repeats the texel when it is shorter than 4 bytes (1, 2 bytes; 4 divides by them)
+    std::array<u8, 4> word{};
+    for (u32 i = 0; i < 4; ++i) {
+        word[i] = texel[i % size];
+    }
+    for (u32 i = 4; i < size; ++i) {
+        if (texel[i] != word[i % 4]) {
+            return std::nullopt;
+        }
+    }
+    return std::bit_cast<u32>(word);
+}
+} // Anonymous namespace
 
 namespace {
 struct DrawParams {
@@ -383,6 +595,16 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     buffer_cache.direct_image_conflict = [this](DAddr addr, u64 size) {
         return texture_cache.AnyGpuModifiedIn(addr, size);
     };
+    // EDEN_NX2_COH (plan amendment 6): the texture cache's part of a guessed write bind's reach
+    VideoCommon::Coh::image_end_query = {
+        [](void* self, u64 device_addr) noexcept -> u64 {
+            return static_cast<RasterizerVulkan*>(self)->CohImageEnd(device_addr);
+        },
+        this,
+        [](void* self) noexcept -> bool {
+            return static_cast<RasterizerVulkan*>(self)->texture_cache.mutex.HeldByThisThread();
+        },
+    };
     buffer_cache.texture_fence_write_pending = [this](DAddr addr, u64 size) {
         return texture_cache.FenceWritePendingIn(addr, size);
     };
@@ -400,14 +622,87 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
             [this] { return scheduler.CurrentTick(); },
             [this](u64 tick) { return scheduler.IsFree(tick); });
     }
+    if (VideoCommon::CohCensus::on) [[unlikely]] {
+        // EDEN_NX2_COH_CENSUS: the oracle maps device addresses onto the DRAM backing itself
+        VideoCommon::CohCensus::SetMemory(
+            device_memory.PhysicalBase(), device_memory.PhysicalSize(),
+            [](void* memory, u64 addr) -> const u8* {
+                return static_cast<Tegra::MaxwellDeviceMemoryManager*>(memory)->GetPointer<u8>(
+                    addr);
+            },
+            &device_memory);
+    }
+    if (VideoCommon::CohDir::on) {
+        VideoCommon::CohDir::SetChunks([](void* context, u64 page, u64& mask) {
+            static_cast<Tegra::GPU*>(context)->CollectedCpuChunks(page, mask, true);
+        }, &gpu, [](void* context, u64 page) {
+            return static_cast<Tegra::GPU*>(context)->TryNoCpuChunks(page);
+        });
+        // EDEN_NX2_COH_DIR: the same page walk, for the direct windows' accesses
+        VideoCommon::CohDir::SetMemory(
+            [](void* memory, u64 addr) -> const u8* {
+                return static_cast<Tegra::MaxwellDeviceMemoryManager*>(memory)->GetPointer<u8>(
+                    addr);
+            },
+            &device_memory);
+    }
+    VideoCommon::Coh::SelfTest(); // EDEN_NX2_COH with the census or a fault class: once
+    VideoCommon::Coh::ExactSelfTest(); // EDEN_NX2_EXACT_STORES: once
+    R1SelfTest(); // EDEN_NX2_COH_R1: once
+    VideoCommon::Coh::R1ListSelfTest();
+    VideoCommon::CohDir::SelfTest(); // EDEN_NX2_COH_DIR: once
+    VideoCommon::CohHold::SelfTest(); // 2C-c point 3 (the certification rules, on fakes): once
+    // EDEN_NX2_COH_WITNESS: the graphics stages' row set and its boot self-test, once
+    graphics_witness = WitnessGfx::Init(device, scheduler, memory_allocator, buffer_cache_runtime);
+    if (VideoCommon::Coh::r1_on) {
+        std::scoped_lock lock{buffer_cache.mutex};
+        buffer_cache.R1SelfTest();
+    }
+    if (VideoCommon::CohCensus::on || VideoCommon::Coh::mode != VideoCommon::Coh::Mode::Off)
+        [[unlikely]] {
+        // The direct conflict question with its diagnostics: the same answer; a yes is
+        // classified by reach for the fabric (EDEN_NX2_COH) and written down with its images
+        // for the census (TryDirectStorage itself stays as it is)
+        buffer_cache.direct_image_conflict = [this](DAddr addr, u64 size) {
+            const bool conflict = texture_cache.AnyGpuModifiedIn(addr, size);
+            if (conflict) {
+                if (VideoCommon::Coh::mode != VideoCommon::Coh::Mode::Off) {
+                    const auto [inside, covered] = texture_cache.CohConflictReach(addr, size);
+                    VideoCommon::Coh::NoteConflictReach(addr, size, inside, covered);
+                }
+                if (VideoCommon::CohCensus::on) {
+                    VideoCommon::CohCensus::NoteDirectConflict(
+                        addr, size, true, texture_cache.CohGpuModifiedIn(addr, size));
+                }
+            }
+            return conflict;
+        };
+    }
+    if (VideoCommon::CohCensus::on) [[unlikely]] {
+        VideoCommon::CohCensus::SetRecorder(
+            [](void* recorder) { static_cast<Scheduler*>(recorder)->CohDrain(); }, &scheduler);
+    }
 }
 
 RasterizerVulkan::~RasterizerVulkan() {
+    VideoCommon::Coh::image_end_query = {};
     if (VideoCommon::PageCensus::On()) {
         VideoCommon::PageCensus::SetHooks({}, {}, {});
     }
     scheduler.WaitWorker();
-    scheduler.Finish();
+    (void)scheduler.Finish(); // renderer teardown only, no further CPU reads of the assets
+    // EDEN_NX2_DEP_EDGES: the last statistics line (and the coherence census's end line), on
+    // the worker, whose counters they are, in order with what it still runs
+    scheduler.Record([](vk::CommandBuffer) {
+        VideoCommon::DepCensus::FinalStats();
+        VideoCommon::Coh::WriteAudit();
+        VideoCommon::CohCensus::WorkerEnd();
+        // EDEN_NX2_COH_DIR: its counters since boot and its entries (after the worker's last
+        // comparison)
+        VideoCommon::CohDir::Dump();
+    });
+    scheduler.WaitWorker();
+    R1LogRefusals(); // EDEN_NX2_COH_R1: coh_r1_unsupported by reason
     query_cache_runtime.DrainHoistChecks(true);
     scheduler.RegisterOnRenderPassEnd({});
     native_indirect_lifetime.reset();
@@ -751,7 +1046,8 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
                 device_addr && !buffer_cache.IsDirectWritePending(*device_addr, size)
                     ? gpu_memory->GetSpan(address, size)
                     : nullptr;
-            if (data && device_addr && !buffer_cache.IsRegionGpuModified(*device_addr, size)) {
+            if (data && device_addr && !buffer_cache.IsRegionGpuModified(*device_addr, size) &&
+                !buffer_cache.R1OwesInline(*device_addr, size)) {
                 flat_indices = std::span<const u8>{data, size};
                 flat_first = true;
             }
@@ -851,6 +1147,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
             return;
         }
     }
+    CohBeforeOp(pipeline, 0); // EDEN_NX2_COH_CENSUS
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     // Donkey Kong Bananza's terrain: a GPU program run over points resets each rock/dirt piece's
     // 5-word indirect draw record ({triangles 0, copies 1, 0, 0, 0}) through the pointers in a list
@@ -1031,6 +1328,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     draw_guard = pipeline->ConfigureWaitedForBuild() ? &scheduler : nullptr;
     draw_pipeline = pipeline;
     draw_emitted = false;
+    coh_draw_possible = true; // EDEN_NX2_COH: until a CPU-known count says otherwise
     if (flat_indices) {
         flat_rotated_count = buffer_cache_runtime.BindFlatRotatedIndexBuffer(
             flat_draw.index_buffer.format, guest_topology == Topology::TriangleStrip,
@@ -1425,6 +1723,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             }
             ProvMesh::OnDraw(mesh_pipeline->CacheKey().unique_hashes, draw_params.num_vertices);
             draw_emitted = draw_params.num_vertices != 0;
+            coh_draw_possible = false; // EDEN_NX2_COH: a CPU-known count
             scheduler.Record([guard = draw_guard, groups = draw_params.num_vertices](
                                  vk::CommandBuffer cmdbuf) {
                 if (SkipFailedDraw(guard)) {
@@ -1438,6 +1737,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             if (*flat_rotated_count == 0) {
                 prov_draw_type = "skip";
                 prov_draw_why = "flat rotation left no triangles";
+                coh_draw_possible = false; // EDEN_NX2_COH: a CPU-known zero, it writes nothing
                 return;
             }
             draw_params.num_vertices = *flat_rotated_count;
@@ -1485,6 +1785,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         }
         // (Bitwise: no branch is added to PrepareDraw, which this is inlined into.)
         draw_emitted = (draw_params.num_vertices != 0) & (draw_params.num_instances != 0);
+        coh_draw_possible = false;
         scheduler.Record([guard = draw_guard, draw_params](vk::CommandBuffer cmdbuf) {
             if (SkipFailedDraw(guard)) {
                 return;
@@ -1607,10 +1908,12 @@ void RasterizerVulkan::DrawIndirect() {
                 if ((*words)[0] == 0) {
                     prov_draw_type = "skip";
                     prov_draw_why = "native array draw: zero count";
+                    coh_draw_possible = false; // EDEN_NX2_COH: a CPU-known zero
                     return;
                 }
                 // (The other indirect draws below: counts only the GPU has, no evidence.)
                 draw_emitted = mesh_draw | ((*words)[1] != 0);
+                coh_draw_possible = false; // EDEN_NX2_COH: a CPU-known count
                 scheduler.Record([guard = draw_guard, command = *words,
                                   mesh = mesh_draw](vk::CommandBuffer cmdbuf) {
                     if (SkipFailedDraw(guard)) {
@@ -1704,6 +2007,7 @@ void RasterizerVulkan::DrawIndirect() {
 }
 
 void RasterizerVulkan::DrawTexture() {
+    VideoCommon::CohCensus::NoteGuestOp(3); // EDEN_NX2_COH_CENSUS: a guest operation of its own
     // Render enable decided on the CPU (operand not in stream): no host predicate covers the
     // blit. The bound Maxwell is the back's mirror under draw prep. Host predication keeps it true.
     if (!maxwell3d->ShouldExecute()) {
@@ -1760,6 +2064,7 @@ void RasterizerVulkan::DrawTexture() {
                          static_cast<u32>(ScaleSrc(texture.size.height)), texture.size.depth};
     blit_image.BlitColor(framebuffer, texture.RenderTarget(), sampler->Handle(), dst_region,
                          src_region, src_size);
+    CohDrawTexture(); // EDEN_NX2_COH: the recorded blit wrote the bound colour target
 }
 
 void RasterizerVulkan::Clear(u32 layer_count) {
@@ -1773,8 +2078,10 @@ void RasterizerVulkan::Clear(u32 layer_count) {
                  regs.clear_color[1], regs.clear_color[2], regs.clear_color[3]);
     }
     TraceWindowTarget(*maxwell3d, *gpu_memory, "clear", layer_count);
+    ProvRecordClear(layer_count);
     FlushWork();
     gpu_memory->FlushCaching();
+    CohBeforeClear(); // EDEN_NX2_COH, EDEN_NX2_COH_CENSUS
 
     auto& regs = maxwell3d->regs;
     const bool use_color = regs.clear_surface.R || regs.clear_surface.G || regs.clear_surface.B ||
@@ -1784,7 +2091,6 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     if (!use_color && !use_depth && !use_stencil) {
         return;
     }
-    ClearAlias(layer_count); // before the texture mutex: it takes both cache mutexes
 
     std::scoped_lock lock{texture_cache.mutex};
     texture_cache.UpdateRenderTargets(true);
@@ -1907,10 +2213,22 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     // writes all of them: not a scissored one, one of some layers, a channel-masked colour
     // clear or a depth/stencil clear with a partial stencil mask. (Bitwise, and the conditions
     // out of line: no branch is added here.)
+    // EDEN_NX2_COH: what the clear was accepted for (the arguments below are its evidence of
+    // full coverage)
+    coh_clear_accepted = static_cast<u8>(use_color | (use_depth << 1) | (use_stencil << 2));
+    // EDEN_NX2_COH_R1: the installing interval opens before the clear's number is taken
+    const auto plan = R1Qualify(regs.clear_surface.RT, use_color & color_full_channels,
+                                clear_covers_render_area & (base_array_layer == 0) &
+                                    (layer_count >= framebuffer_layers));
+    R1ClearReserve(plan);
     CommitClearWrites(*framebuffer, regs.clear_surface.RT, use_color & color_full_channels,
                       use_depth & !stencil_partial, use_stencil & !stencil_partial,
                       clear_covers_render_area & (base_array_layer == 0) &
                           (layer_count >= framebuffer_layers));
+    // EDEN_NX2_COH_R1: the accepted colour attachment, as CommitClearWrites'
+    ConstantClear(plan);
+    VideoCommon::Coh::R1ReserveEnd(); // (installed by now, or not recorded)
+    if (plan.size) VideoCommon::CohDir::EndClear();
 
     if (VideoCommon::Nx2Perf::enabled) {
         query_cache_runtime.NoteHostConditionalUse(QueryCacheRuntime::HcrUse::Clear);
@@ -2069,7 +2387,9 @@ std::optional<bool> RasterizerVulkan::FrontBufferGpuModified(DAddr addr, u64 siz
         }
     }
     const u64 locked_clears = buffer_cache.GpuModifiedClears();
-    const bool modified = buffer_cache.IsRegionGpuModified(addr, size);
+    // (EDEN_NX2_COH_R1: a recorded constant owed there too; a bitwise or, no branch)
+    const bool modified =
+        buffer_cache.IsRegionGpuModified(addr, size) | buffer_cache.R1Owes(addr, size);
     buffer_cache.mutex.unlock();
     if (modified) {
         dirty_ranges[dirty_next] = {addr, addr + size, locked_clears};
@@ -2917,7 +3237,9 @@ bool RasterizerVulkan::ReadNativeIndirectParameters(
         if (tick < current) {
             // Submitted: its render pass ended (and the capture was recorded, with its HOST
             // barrier) before that submit, and every command buffer ends with a host barrier.
-            scheduler.Wait(tick);
+            if (!scheduler.Wait(tick)) [[unlikely]] {
+                return false;
+            }
             const u64 us = elapsed_us();
             Readback(ReadbackSite::Indirect, ReadbackWait::Wait);
             Add(Counter::RbWaitUs, us);
@@ -2939,7 +3261,9 @@ bool RasterizerVulkan::ReadNativeIndirectParameters(
                 cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                        VK_PIPELINE_STAGE_HOST_BIT, 0, host_read);
             });
-            scheduler.Finish();
+            if (!scheduler.Finish()) [[unlikely]] {
+                return false;
+            }
             const u64 us = elapsed_us();
             Readback(ReadbackSite::Indirect, ReadbackWait::Flush);
             Add(Counter::RbFlushUs, us);
@@ -2955,6 +3279,9 @@ bool RasterizerVulkan::ReadNativeIndirectParameters(
 bool RasterizerVulkan::CopyNativeIndirectDimensions(
     const std::shared_ptr<VideoCore::NativeIndirectBuffer>& handle, GPUVAddr destination,
     bool* direct_guest) {
+    // EDEN_NX2_COH_CENSUS: a guest operation of its own; its copy out of the snapshot is the
+    // guest's write of those 12 bytes (to the oracle a copy from a staging buffer is an upload)
+    CohSnapshotCopy(handle, destination);
     // The copy writes one device range from the first page's address: a destination that is not
     // device-contiguous takes the caller's inline write.
     if (!handle || !gpu_memory->IsContinuousRange(destination, 12))
@@ -2981,6 +3308,8 @@ bool RasterizerVulkan::CopyNativeIndirectDimensions(
             buffer_cache_runtime.Direct().RecordCopyToSlice(snapshot->staging.buffer,
                                                            snapshot->staging.offset, slice, 12);
         }, false, BufferCache::GuestWriteKind::Snapshot)) {
+        VideoCommon::Coh::EmitRange(VideoCommon::Coh::ViewDirect, VideoCommon::Coh::KindDma, true,
+                                    *dst, 12); // EDEN_NX2_COH
         if (direct_guest != nullptr) {
             *direct_guest = true;
         }
@@ -3104,7 +3433,7 @@ void RasterizerVulkan::DispatchCompute() {
     SCOPE_EXIT {
         Core::g_nx2_cs_readback_on.store(false);
         if (!nx2_readback) return;
-        scheduler.Finish();
+        if (!scheduler.Finish()) return;
         const u32 count = Core::g_nx2_cs_rb_count.load();
         const u64 present = Core::g_nx2_present_count.load();
         LOG_INFO(HW_GPU, "DT p={} RB cs={:016x} buffers={}", present, nx2_rb_hash, count);
@@ -3151,6 +3480,8 @@ void RasterizerVulkan::DispatchCompute() {
             }
         }
     };
+    HostDumpDispatch(pipeline->ShaderHash(), false); // EDEN_NX2_HOSTDUMP
+    CohBeforeOp(nullptr, pipeline->ShaderHash());    // EDEN_NX2_COH_CENSUS
     std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
     const auto indirect_address = kepler_compute->GetIndirectComputeAddress();
     std::optional<StagingBufferRef> native_dimensions;
@@ -3239,6 +3570,7 @@ void RasterizerVulkan::DispatchCompute() {
             (void)scheduler.PrepareGuestDispatch(true);
         }
         if (scheduler.DepRecording()) [[unlikely]] {
+            scheduler.DepSetSites(pipeline->CohSites()); // EDEN_NX2_COH_CENSUS
             scheduler.DepAttach(true); // EDEN_NX2_DEP_CENSUS
         }
         scheduler.Record([pipeline, indirect_buffer, indirect_offset](vk::CommandBuffer cmdbuf) {
@@ -3272,6 +3604,8 @@ void RasterizerVulkan::DispatchCompute() {
         if (WriteBoundCheck::Enabled()) [[unlikely]] {
             WriteBoundCheck::OnDispatch(scheduler);
         }
+        CohCommitDispatch(nullptr, nullptr); // EDEN_NX2_COH: the grid is the GPU's: it may write
+        HostDumpDispatch(pipeline->ShaderHash(), true); // EDEN_NX2_HOSTDUMP
         prov_dispatched = true;
         return;
     }
@@ -3357,6 +3691,7 @@ void RasterizerVulkan::DispatchCompute() {
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::FirstWgSplits);
     }
     if (scheduler.DepRecording()) [[unlikely]] {
+        scheduler.DepSetSites(pipeline->CohSites()); // EDEN_NX2_COH_CENSUS
         scheduler.DepAttach(true, split); // EDEN_NX2_DEP_CENSUS
     }
     // Its accesses are in the scheduler's windows (PrepareGuestDispatch)
@@ -3405,6 +3740,7 @@ void RasterizerVulkan::DispatchCompute() {
     if (WriteBoundCheck::Enabled()) [[unlikely]] {
         WriteBoundCheck::OnDispatch(scheduler);
     }
+    HostDumpDispatch(pipeline->ShaderHash(), true); // EDEN_NX2_HOSTDUMP
     prov_dispatched = true;
     prov_split = split;
 
@@ -3504,6 +3840,7 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
     // Downloads must not land over CPU writes whose invalidation is still queued. Callers may hold
     // one cache lock: only when both are free.
     ApplyDeferredCpuWrites(false);
+    VideoCommon::CohCensus::NoteFlush(); // EDEN_NX2_COH_CENSUS: the landings below are one flush
     if (True(which & VideoCommon::CacheType::TextureCache)) {
         VideoCommon::ReadbackDiagnostics::Scope diagnostic{
             VideoCommon::ReadbackDiagnostics::Event::TextureReadback, size};
@@ -3523,10 +3860,21 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
     }
 }
 
+bool RasterizerVulkan::R1Owes(DAddr addr, u64 size) {
+    if (!VideoCommon::Coh::r1_on) {
+        return false;
+    }
+    std::scoped_lock lock{buffer_cache.mutex};
+    return buffer_cache.R1Owes(addr, size);
+}
+
 bool RasterizerVulkan::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
     if ((True(which & VideoCommon::CacheType::BufferCache))) {
         std::scoped_lock lock{buffer_cache.mutex};
-        if (buffer_cache.IsRegionGpuModified(addr, size)) {
+        // (EDEN_NX2_COH_R1: a page owing a recorded constant is flushed too: the flush fills
+        // the buffer copy first, DownloadMemory)
+        if (buffer_cache.IsRegionGpuModified(addr, size) ||
+            buffer_cache.R1OwesInline(addr, size)) {
             return true;
         }
         // Direct GPU writes not run yet (known to the recording thread only).
@@ -3561,6 +3909,12 @@ u32 RasterizerVulkan::GuestProfCacheOwner(DAddr addr, u64 size) {
 }
 
 VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {
+    if (device_memory.preserves.Held({addr, size}) &&
+        (texture_cache.mutex.HeldByThisThread() || buffer_cache.mutex.HeldByThisThread() ||
+         !device_memory.preserves.Join({addr, size}))) {
+        VideoCommon::Preserve::LegacyFallback(VideoCommon::Preserve::Admission::Dependency);
+        return {};
+    }
     VideoCommon::ReadbackDiagnostics::Scope diagnostic{
         VideoCommon::ReadbackDiagnostics::Event::FlushArea, size};
     VideoCore::RasterizerDownloadArea result{
@@ -3601,6 +3955,7 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
     if (addr == 0 || size == 0) {
         return;
     }
+    VideoCommon::Coh::NotifyInvalidation(addr, size, static_cast<u32>(which));
     if (True(which & VideoCommon::CacheType::TextureCache)) {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.WriteMemory(addr, size);
@@ -3624,6 +3979,9 @@ size_t RasterizerVulkan::DropNoOpInvalidations(std::span<std::pair<DAddr, std::s
     const size_t count = ranges.size();
     auto& counters = Skip::t_counters;
     counters.Add(Counter::InvalSkipRanges, count);
+    // EDEN_NX2_COH_CENSUS: every guest write, before any is dropped
+    VideoCommon::CohCensus::NoteCpuStores(ranges, VideoCommon::CohCensus::StoreFlush);
+    [[maybe_unused]] const auto batch = VideoCommon::Coh::EmitStores(ranges);
     // Off: a diagnostic that hooks WriteMemory (it would miss the dropped ranges), or the
     // GPU-modified pages are not published (draw prep off).
     static const bool diagnostics =
@@ -3631,6 +3989,7 @@ size_t RasterizerVulkan::DropNoOpInvalidations(std::span<std::pair<DAddr, std::s
         VideoCommon::PageCensus::On() || VideoCommon::Prov::Enabled() ||
         !Tegra::Nx2PublishGpuModified();
     if (diagnostics || ::Nx2Watch::Enabled()) {
+        VideoCommon::CohDir::ProdStores(ranges);
         counters.Add(Counter::InvalSkipKeptOff, count);
         return count;
     }
@@ -3649,10 +4008,25 @@ size_t RasterizerVulkan::DropNoOpInvalidations(std::span<std::pair<DAddr, std::s
     static thread_local u32 sample_tick{};
     size_t candidates = 0;
     size_t checks = 0;
-    for (size_t i = 0; i < count; ++i) {
+#ifdef NX2_COH_LEGACY_BATCH
+    static thread_local std::vector<std::pair<DAddr, std::size_t>> interested;
+    interested.clear();
+#endif
+    const auto classify = [&](size_t i, u8 all_flags) __attribute__((always_inline)) {
         const auto [addr, size] = ranges[i];
         u8 reason = Drop;
-        const u8 flags = Skip::FlagsIn(addr, size);
+#ifdef NX2_COH_LEGACY_BATCH
+#ifdef NX2_COH_DIAG
+        if (!(all_flags & Skip::CohBit)) VideoCommon::CohDir::VerifySkipped(addr, size);
+#endif
+#ifdef NX2_COH_MEASURE
+        if (!(all_flags & Skip::CohBit)) VideoCommon::CohDir::SignalSkipped(addr, size);
+#endif
+        if (all_flags & Skip::CohBit) [[unlikely]] interested.emplace_back(addr, size);
+        const u8 flags = all_flags & ~Skip::CohBit;
+#else
+        const u8 flags = buffer_cache.ReceiveBatchStore(ranges, i, batch.seq, all_flags);
+#endif
         if ((flags & ~Skip::TrackerBit) != 0) [[unlikely]] {
             reason = (flags & Skip::ImageBit)                       ? Image
                      : (flags & Skip::QueryBit)                     ? Query
@@ -3673,7 +4047,29 @@ size_t RasterizerVulkan::DropNoOpInvalidations(std::span<std::pair<DAddr, std::s
         }
         reasons[i] = reason;
         candidates += reason == Drop || reason == Checked ? 1 : 0;
+    };
+    for (size_t i = 0; i < count; ++i) {
+        const u8 flags = Skip::FlagsIn(ranges[i].first, ranges[i].second);
+#ifndef NX2_COH_LEGACY_BATCH
+        if (flags & Skip::CohBit) [[unlikely]] {
+            // A cut may resolve the last announce on its page. Snapshot the suffix
+            // before the first cut, so even identical later occurrences keep their
+            // original gate. No extra storage or second scan on tracker-only batches.
+            reasons[i] = flags;
+            for (size_t j = i + 1; j < count; ++j) {
+                reasons[j] = Skip::FlagsIn(ranges[j].first, ranges[j].second);
+            }
+            for (; i < count; ++i) {
+                classify(i, reasons[i]);
+            }
+            break;
+        }
+#endif
+        classify(i, flags);
     }
+#ifdef NX2_COH_LEGACY_BATCH
+    if (!interested.empty()) VideoCommon::CohDir::ProdStores(interested, true);
+#endif
     // The ranges the old path gives the buffer and shader caches: rounded out to 32-byte blocks
     // (InnerInvalidation; a checked range's pages hold no GPU-modified data, so both ends round),
     // which stay in the range's pages.
@@ -3785,6 +4181,9 @@ size_t RasterizerVulkan::DropNoOpInvalidations(std::span<std::pair<DAddr, std::s
         counters.Add(Counter::InvalSkipKeptTracker, by_reason[Tracker]);
         counters.Add(Counter::InvalSkipKeptTrap, by_reason[Trap]);
     }
+#ifndef NX2_COH_LEGACY_BATCH
+    if (out == 0) batch.Dropped();
+#endif
     if (out == 0 && checks == 0) {
         // InnerInvalidation's InvalidateRegions removes the programs other threads marked for
         // removal (OnCacheInvalidation, unmaps) even when its ranges hit nothing, after waiting
@@ -3796,6 +4195,7 @@ size_t RasterizerVulkan::DropNoOpInvalidations(std::span<std::pair<DAddr, std::s
 }
 
 void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
+    VideoCommon::Coh::EmitStoresKept(sequences); // EDEN_NX2_COH: unless emitted before the drop
     namespace Perf = VideoCommon::Nx2Perf;
     // EDEN_NX2_DRAWPREP_STATS (gw_*): per range what its pages hold before the invalidation (bit
     // 0 cached buffers, 1 cached images, 2 direct pages; read-only checks under the locks the
@@ -3961,12 +4361,15 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
 
 bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     DEBUG_ASSERT(addr != 0 || size != 0);
+    // EDEN_NX2_COH: announced (and noted for the census), published later
+    VideoCommon::Coh::OnCpuWrite(addr, size);
     {
         std::scoped_lock lock{buffer_cache.mutex};
         if (buffer_cache.OnCPUWrite(addr, size)) {
             return true;
         }
     }
+    VideoCommon::Coh::StoreMarked(addr, size); // not collected: published after the store
     {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.WriteMemory(addr, size);
@@ -4176,6 +4579,11 @@ bool RasterizerVulkan::TryTransferGpuOwnership(DAddr addr, u64 size,
         }
         return false;
     }
+    // (EDEN_NX2_COH_R1, with the counters on: the cuts the transfer makes from here are tallied
+    // as its own)
+    const VideoCommon::Coh::R1FunnelScope funnel_scope{
+        VideoCommon::Nx2Perf::enabled,
+        static_cast<u8>(VideoCommon::Coh::R1FunnelTransferWrite + cpu_read)};
     if (!buffer_cache.TransferGpuOwnership(addr, size, cpu_chunks, predicted, commit)) {
         count_retry(RetryCounter::XferRetryOther, RetryCounter::XferRetryNsOther);
         return false;
@@ -4192,6 +4600,10 @@ bool RasterizerVulkan::TryTransferGpuOwnership(DAddr addr, u64 size,
                                  Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE) -
                                      Common::AlignDown(addr, Core::DEVICE_PAGESIZE));
     }
+    // EDEN_NX2_COH: the page is the CPU's now and the faulting access is retried natively (a
+    // store is announced, a read unprotects). Its write epoch opened where the buffer cache
+    // gave the page up (Coh::EdgeOpen).
+    CohOwnershipTransfer(addr, size, cpu_read);
     // What TryCacheInvalidation does for a page the GPU did not write.
     texture_cache.WriteMemory(addr, size);
     end_hold();
@@ -4369,6 +4781,9 @@ bool RasterizerVulkan::WaitReadTick(u64 tick) {
         if (recorded < current) {
             return master.WaitGpuTick(recorded, deadline, true) && read_check();
         }
+        if (master.Cancelled()) [[unlikely]] {
+            return false;
+        }
         // Not submitted: in order on the GPU thread, never blocking here.
         if (!requested) {
             requested = true;
@@ -4397,6 +4812,12 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
     if (addr == 0 || size == 0) {
         return;
     }
+    // (a CPU read fault's call is a store of unproven extent for the census and an unprotect
+    // for the fabric: Coh::t_read_fault. The flag holds the call's address and is not cleared
+    // on the return above: a store there would give this function a new block, and only a
+    // later call for the same address could take it)
+    VideoCommon::CohCensus::NoteCpuStore(addr, size, VideoCommon::CohCensus::StoreTrap);
+    VideoCommon::Coh::EmitTrap(addr, size);
 
     {
         std::scoped_lock lock{texture_cache.mutex};
@@ -4413,6 +4834,11 @@ void RasterizerVulkan::OnCachedWrite(DAddr addr, u64 size) {
     if (addr == 0 || size == 0) {
         return;
     }
+    VideoCommon::CohCensus::NoteCpuStore(addr, size, VideoCommon::CohCensus::StoreCached);
+    // The gather: the collected store is published (not certain over the range: it is the
+    // collector's 64-byte chunks until stores are exact, plan stage 2A)
+    VideoCommon::Coh::EmitRange(VideoCommon::Coh::ViewRam, VideoCommon::Coh::KindCpu, false, addr,
+                                size);
     {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.WriteMemory(addr, size);
@@ -4422,6 +4848,7 @@ void RasterizerVulkan::OnCachedWrite(DAddr addr, u64 size) {
         // whole from guest memory, over what the GPU wrote there and never copied back.
         std::scoped_lock lock{buffer_cache.mutex};
         buffer_cache.CachedWriteMemory(addr, size);
+        buffer_cache.CachedWriteConsumeRest(addr, size); // EDEN_NX2_EXACT_STORES
     }
     pipeline_cache.InvalidateRegion(addr, size);
 }
@@ -4437,6 +4864,8 @@ bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
         std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
         if (std::try_lock(buffer_lock, texture_lock) == -1) {
             if (buffer_cache.IsRegionGpuModified(addr, size)) return false;
+            VideoCommon::CohCensus::NoteCpuStore(addr, size, VideoCommon::CohCensus::StoreTrap);
+            VideoCommon::Coh::Invalidate(addr, size);
             texture_cache.WriteMemory(addr, size);
             buffer_cache.WriteMemory(addr, size);
             buffer_lock.unlock();
@@ -4463,6 +4892,8 @@ bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
     {
         std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
         if (buffer_cache.IsRegionGpuModified(addr, size)) return false;
+        VideoCommon::CohCensus::NoteCpuStore(addr, size, VideoCommon::CohCensus::StoreTrap);
+        VideoCommon::Coh::Invalidate(addr, size);
         texture_cache.WriteMemory(addr, size);
         buffer_cache.WriteMemory(addr, size);
     }
@@ -4487,6 +4918,9 @@ bool RasterizerVulkan::TryReadInvalidation(DAddr addr, u64 size,
         buffer_cache.NoteCpuRead(Common::AlignDown(addr, Core::DEVICE_PAGESIZE),
                                  Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE) -
                                      Common::AlignDown(addr, Core::DEVICE_PAGESIZE));
+        VideoCommon::CohCensus::NoteCpuStore(addr, size, VideoCommon::CohCensus::StoreRead);
+        VideoCommon::Coh::EmitRange(VideoCommon::Coh::ViewRam, VideoCommon::Coh::KindUnprotect,
+                                    false, addr, size);
         texture_cache.WriteMemory(addr, size);
         buffer_cache.WriteMemory(addr, size);
     }
@@ -4513,6 +4947,8 @@ void RasterizerVulkan::ApplyDeferredCpuWrites(bool wait) {
     }
     // What TryCacheInvalidation does for a write that does not wait.
     for (const auto& [addr, size] : writes) {
+        VideoCommon::CohCensus::NoteCpuStore(addr, size, VideoCommon::CohCensus::StoreDeferred);
+        VideoCommon::Coh::Invalidate(addr, size);
         texture_cache.WriteMemory(addr, size);
         buffer_cache.WriteMemory(addr, size);
     }
@@ -4530,6 +4966,56 @@ void RasterizerVulkan::InvalidateGPUCache() {
 
 void RasterizerVulkan::AcknowledgeDirectLeases() {
     buffer_cache_runtime.Direct().AcknowledgeProtection();
+}
+
+void RasterizerVulkan::PreserveImages(const VideoCommon::Preserve::Change& change) {
+    using namespace VideoCommon::Preserve;
+    using Kind = Change::Kind;
+    auto& holds = device_memory.preserves;
+    if (holds.Stopped()) return; // external teardown only
+    // In-place device replacement cannot keep its old destination after unmap.
+    // Join any prior owners *without* the cache lock needed by their pops.
+    const auto join = [&] {
+        for (auto range : change.ranges) if (!holds.JoinDevice(range)) return false;
+        holds.Drain();
+        for (auto range : change.ranges) if (holds.Conflicts(range, true)) return false;
+        return true;
+    };
+    if (change.kind == Kind::Device && !join()) {
+        LegacyFallback(Admission::Dependency);
+        return;
+    }
+    std::shared_ptr<VideoCommon::Preserve::Batch> batch;
+    {
+        std::scoped_lock lk{texture_cache.mutex};
+        if (!texture_cache.GatherPreserves(change, batch, gpu.Host1x().System())) return;
+    }
+    if (batch) {
+        // Keep the guest store observer installed even if the old cache slot
+        // is untracked by the immediately following notification.
+        for (const auto& image : batch->images) {
+            for (const auto& run : image.runs) {
+                device_memory.ObservePreserve(run, true);
+            }
+        }
+        // SyncOperation queues an operation behind the actual texture pop;
+        // SignalFence's own callback may instead run at submission time.
+        fence_manager.SyncOperation([this, batch] {
+            auto& pending = device_memory.preserves;
+            if (batch->landed + batch->skipped == batch->images.size()) {
+                for (const auto& image : batch->images) {
+                    for (const auto& run : image.runs) {
+                        device_memory.ObservePreserve(run, false);
+                    }
+                }
+            }
+            if (pending.Publish(batch)) {
+                gpu.TryRunInOrder([this] { device_memory.preserves.Drain(); });
+            }
+        });
+        fence_manager.SignalReference();
+    }
+    if (change.kind == Kind::Device && !join()) LegacyFallback(Admission::Dependency);
 }
 
 void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
@@ -4978,9 +5464,10 @@ void RasterizerVulkan::ProvRecordDraw(bool is_indexed) {
     }
     banks += ']';
     const auto& origin = Prov::CurrentOrigin();
-    body += fmt::format(R"(,"cb":{},"cbv":"guest","ssbo":{},"seg":"{:x}","sub":{},"pbe":{},"mac":{})", banks,
-                        Prov::TakeSsbos(), maxwell3d->current_dma_segment, origin.sub, origin.pbe,
-                        origin.mac);
+    body += fmt::format(R"(,"cb":{},"cbv":"guest","ssbo":{},"img":{},"tex":{},"seg":"{:x}","sub":{},)"
+                        R"("pbe":{},"mac":{})",
+                        banks, Prov::TakeSsbos(), Prov::TakeImages(), Prov::TakeTextures(),
+                        maxwell3d->current_dma_segment, origin.sub, origin.pbe, origin.mac);
     Prov::WriteReserved(seq, "drw", body);
 }
 
@@ -5021,128 +5508,89 @@ void RasterizerVulkan::ProvRecordDispatch(const ComputePipeline* pipeline, std::
     }
     banks += ']';
     const auto& origin = Prov::CurrentOrigin();
-    body += fmt::format(R"(,"cb":{},"cbv":"guest","ssbo":{},"img":{},"seg":"{:x}","sub":{},)"
-                        R"("pbe":{},"mac":{})",
-                        banks, Prov::TakeSsbos(), Prov::TakeImages(),
+    body += fmt::format(R"(,"cb":{},"cbv":"guest","ssbo":{},"img":{},"tex":{},"seg":"{:x}",)"
+                        R"("sub":{},"pbe":{},"mac":{})",
+                        banks, Prov::TakeSsbos(), Prov::TakeImages(), Prov::TakeTextures(),
                         kepler_compute->current_dma_segment, origin.sub, origin.pbe, origin.mac);
     Prov::WriteReserved(seq, "dsp", body);
 }
 
-void RasterizerVulkan::ClearAlias(u32 layer_count) noexcept {
-    // A game can clear memory it uses as a storage buffer through a render target over the same
-    // guest bytes (Star Fox zero-clears its upscaler network's tensor arena as a 1536x1408
-    // RGBA16F target before each frame's network). The clear reaches the texture cache's image
-    // only; the buffer cache copy the dispatches bind keeps the previous frame's bytes. Mirrored
-    // here, in command order (recorded before the clear), as a fill of the buffer copy of the
-    // image's guest bytes:
-    // - the active colour target (index below the target count, a format, an address) and its
-    //   image: the layout the target's registers describe now (format, size, block, tile width
-    //   spacing, layer stride, samples, guest size; the fill covers that guest size), contiguous
-    //   in GPU and device space, not sparse, remapped, unbacked or discontiguous;
-    // - all four channels, every clear value +0.0 and a format whose zero is all-zero bytes
-    //   (float, unorm, uint; not snorm, sint or the one-filled O* formats);
-    // - not predicated, layer 0 of a single-level single-layer 2D image, the game's rect (surface
-    //   clip, the scissor when enabled, the target extent) covering the image;
-    // - a storage binding based in the image's guest bytes in the last 8 presents, one buffer
-    //   holding them, a 4-byte aligned range, no direct pages.
-    // Not mirrored but counted (clear_alias_* on the frame line) for images a recent storage
-    // binding is based in: partial rects, other values, direct pages, no buffer yet, the rest.
-    static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_CLEAR_ALIAS");
-        return value == nullptr || value[0] != '0';
-    }();
-    if (!enabled) {
-        return;
+// Qualification reads the accepted attachment under the texture lock. Do not arm any
+// pages until every structural, mapping, pattern and direct-access check has passed.
+RasterizerVulkan::R1Plan RasterizerVulkan::R1Qualify(u32 slot, bool color, bool covers) noexcept {
+    if (!VideoCommon::Coh::r1_on || !color) {
+        return {};
     }
     using VideoCommon::Nx2Perf::Counter;
     try {
-        static constexpr u32 MaxAge = 8;
         const auto& regs = maxwell3d->regs;
-        const bool use_color = regs.clear_surface.R || regs.clear_surface.G ||
-                               regs.clear_surface.B || regs.clear_surface.A;
-        const u32 slot = regs.clear_surface.RT;
-        if (!use_color || slot >= regs.rt_control.count || slot >= Maxwell::NumRenderTargets) {
-            return;
+        if (slot >= regs.rt_control.count || slot >= Maxwell::NumRenderTargets) {
+            return {};
         }
         const auto& rt = regs.rt[slot];
         if (rt.format == Tegra::RenderTargetFormat::NONE || rt.Address() == 0) {
-            return;
+            return {};
         }
-        const auto format = VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(rt.format);
-        const bool zero_bytes = [&] {
-            switch (rt.format) {
-            case Tegra::RenderTargetFormat::R32G32B32A32_SINT:
-            case Tegra::RenderTargetFormat::R32G32B32X32_SINT:
-            case Tegra::RenderTargetFormat::R16G16B16A16_SNORM:
-            case Tegra::RenderTargetFormat::R16G16B16A16_SINT:
-            case Tegra::RenderTargetFormat::R32G32_SINT:
-            case Tegra::RenderTargetFormat::A8B8G8R8_SNORM:
-            case Tegra::RenderTargetFormat::A8B8G8R8_SINT:
-            case Tegra::RenderTargetFormat::R16G16_SNORM:
-            case Tegra::RenderTargetFormat::R16G16_SINT:
-            case Tegra::RenderTargetFormat::R32_SINT:
-            case Tegra::RenderTargetFormat::R8G8_SNORM:
-            case Tegra::RenderTargetFormat::R8G8_SINT:
-            case Tegra::RenderTargetFormat::R16_SNORM:
-            case Tegra::RenderTargetFormat::R16_SINT:
-            case Tegra::RenderTargetFormat::R8_SNORM:
-            case Tegra::RenderTargetFormat::R8_SINT:
-                return false;
-            default:
-                // The one-filled O1R5G5B5 (0xFC) and O8R8G8B8 (0xFE): not in the enum, the
-                // latter decoded as A8B8G8R8_UNORM (TryPixelFormatFromRenderTargetFormat).
-                if (const u32 raw = static_cast<u32>(rt.format); raw == 0xFC || raw == 0xFE) {
-                    return false;
-                }
-                break;
-            }
-            // Bitwise +0.0 (Clear turns the floats into the format's values; -0.0 is not 0).
-            for (const f32 value : regs.clear_color) {
-                if (std::bit_cast<u32>(value) != 0) {
-                    return false;
-                }
-            }
-            return regs.clear_surface.R && regs.clear_surface.G && regs.clear_surface.B &&
-                   regs.clear_surface.A;
-        }();
-        std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
-        const auto image = texture_cache.GuestImageAt(rt.Address());
-        if (!image.found ||
-            !buffer_cache.RecentStorageBaseIn(image.cpu_addr, image.guest_size, MaxAge)) {
-            return;
+        const auto image = texture_cache.ColorTargetImage(slot);
+        if (!image.found) {
+            return {};
         }
-        if (!zero_bytes) {
-            VideoCommon::Nx2Perf::Add(Counter::ClearAliasValue);
-            return;
+        std::optional<u32> pattern;
+        if (r1_formats[static_cast<size_t>(image.format)]) {
+            pattern = R1Pattern(image.format, R1ClearValue(image.format, regs.clear_color));
         }
         using VideoCommon::ImageFlagBits;
         constexpr ImageFlagBits unusable = ImageFlagBits::Sparse | ImageFlagBits::NonContiguous |
                                            ImageFlagBits::Remapped | ImageFlagBits::Unbacked |
                                            ImageFlagBits::UnwrittenSparse |
-                                           ImageFlagBits::SparseLayers;
-        // The image must have the layout the target's registers describe now: the same address
-        // with the same format and size but another block height or layer stride covers other
-        // guest bytes.
+                                           ImageFlagBits::SparseLayers | ImageFlagBits::Converted;
+        // (A rescaled image is recorded too: the constant and the guest extent, which the
+        // checks below read from the image's info and the target's registers, do not depend on
+        // the host scale; `covers` is judged on the host render area by Clear)
         const VideoCommon::ImageInfo live(rt, regs.anti_alias_samples_mode);
         const VideoCommon::ImageInfo& held = *image.info;
-        const u64 live_size = VideoCommon::CalculateGuestSizeInBytes(live);
-        if (query_cache_runtime.HostConditionalRenderingSet() || regs.clear_surface.layer != 0 ||
-            layer_count == 0 || image.type != VideoCommon::ImageType::e2D || image.levels != 1 ||
-            image.layers != 1 || !format || image.format != *format ||
-            image.width != rt.width || image.height != rt.height ||
-            True(image.flags & unusable) || live.type != held.type ||
-            live.format != held.format || live.size.width != held.size.width ||
-            live.size.height != held.size.height || live.size.depth != held.size.depth ||
-            live.block.width != held.block.width || live.block.height != held.block.height ||
-            live.block.depth != held.block.depth ||
-            live.tile_width_spacing != held.tile_width_spacing ||
-            live.layer_stride != held.layer_stride || live.num_samples != held.num_samples ||
-            live.resources.layers != held.resources.layers || live_size != image.guest_size) {
-            VideoCommon::Nx2Perf::Add(Counter::ClearAliasOther);
-            return;
+        // The first reason that holds, the structural ones first: `Format` and `Value` count
+        // clears that would be recorded but for the encoder
+        const auto refuse = [&](R1Refusal reason) -> R1Plan {
+            R1Refuse(reason, image.cpu_addr, image.guest_size, image.width, image.height,
+                     static_cast<u32>(image.format), static_cast<u32>(image.flags));
+            return {};
+        };
+        if (query_cache_runtime.HostConditionalRenderingSet()) {
+            return refuse(R1Refusal::Predicated);
         }
-        // The game's rect: surface clip, the scissor when enabled and used, the target extent
-        // (not the host render area, which shrinks to the smallest attachment).
+        if (!covers) {
+            return refuse(R1Refusal::Partial);
+        }
+        if (image.type != VideoCommon::ImageType::e2D || image.levels != 1 || image.layers != 1) {
+            return refuse(R1Refusal::Shape);
+        }
+        if (image.width != rt.width || image.height != rt.height) {
+            return refuse(R1Refusal::NotTarget);
+        }
+        if (True(image.flags & unusable)) {
+            return refuse(True(image.flags & ImageFlagBits::Converted) ? R1Refusal::Converted
+                                                                       : R1Refusal::Sparse);
+        }
+        if (live.num_samples != 1 || held.num_samples != 1) {
+            return refuse(R1Refusal::Msaa);
+        }
+        if (live.format != held.format || live.block.height != held.block.height ||
+            live.tile_width_spacing != held.tile_width_spacing ||
+            VideoCommon::CalculateGuestSizeInBytes(live) != image.guest_size) {
+            return refuse(R1Refusal::Layout);
+        }
+        // gap-free (plan S4): the texels are every guest byte
+        if (image.guest_size !=
+            u64{image.width} * image.height * VideoCore::Surface::BytesPerBlock(image.format)) {
+            return refuse(R1Refusal::Gaps);
+        }
+        if (!pattern) {
+            return refuse(r1_formats[static_cast<size_t>(image.format)] ? R1Refusal::Value
+                                                                        : R1Refusal::Format);
+        }
+        // The game's rect covers the image (not the host render area, which shrinks to the
+        // smallest attachment)
         s64 x0 = regs.surface_clip.x, y0 = regs.surface_clip.y;
         s64 x1 = x0 + regs.surface_clip.width, y1 = y0 + regs.surface_clip.height;
         if (regs.clear_control.use_scissor && regs.scissor_test[0].enable) {
@@ -5155,57 +5603,1419 @@ void RasterizerVulkan::ClearAlias(u32 layer_count) noexcept {
         x1 = (std::min<s64>)(x1, rt.width);
         y1 = (std::min<s64>)(y1, rt.height);
         if (x0 > 0 || y0 > 0 || x1 < s64{image.width} || y1 < s64{image.height}) {
-            VideoCommon::Nx2Perf::Add(Counter::ClearAliasPartial);
-            return;
+            return refuse(R1Refusal::Rect);
         }
-        // The image's GPU range maps contiguously onto its device range, which one 4-byte
-        // aligned fill can cover.
-        if (image.guest_size > (std::numeric_limits<u32>::max)() ||
-            ((image.cpu_addr | image.guest_size) & 3) != 0 ||
-            gpu_memory->GpuToCpuAddress(rt.Address()) != std::optional<DAddr>{image.cpu_addr} ||
+        if (gpu_memory->GpuToCpuAddress(rt.Address()) != std::optional<DAddr>{image.cpu_addr} ||
             !gpu_memory->IsContinuousRange(rt.Address(), image.guest_size)) {
-            VideoCommon::Nx2Perf::Add(Counter::ClearAliasOther);
-            return;
+            return refuse(R1Refusal::Mapping);
         }
+        std::scoped_lock lock{buffer_cache.mutex}; // (texture cache -> buffer cache, as elsewhere)
+        // (under the buffer cache's lock: direct pages are marked by the binding thread under it)
         if (VideoCommon::Nx2Direct::Pages::AnyIn(image.cpu_addr, image.guest_size)) {
-            VideoCommon::Nx2Perf::Add(Counter::ClearAliasDirect);
-            return;
+            VideoCommon::Nx2Perf::Add(Counter::CohR1Direct);
+            return {};
         }
-        if (!buffer_cache.HasBufferOver(image.cpu_addr, image.guest_size)) {
-            VideoCommon::Nx2Perf::Add(Counter::ClearAliasNoBuffer);
-            return;
-        }
-        const u32 size = static_cast<u32>(live_size); // == the image's guest size (checked above)
-        // The buffer is marked written before the fill is recorded, which may submit.
-        SCOPE_EXIT {
-            scheduler.SubmitIfRequested(); // after the window closes, the fill recorded
-        };
-        scheduler.OpenRecordWindow();
-        SCOPE_EXIT {
-            scheduler.CloseRecordWindow();
-        };
-        const auto [buffer, offset] = buffer_cache.ObtainCPUBuffer(
-            image.cpu_addr, size, VideoCommon::ObtainBufferSynchronize::FullSynchronize,
-            VideoCommon::ObtainBufferOperation::MarkAsWritten);
-        buffer_cache_runtime.ClearBuffer(buffer->Handle(), offset, size, 0,
-                                         VideoCommon::Nx2Perf::BreakReason::Clear);
-        VideoCommon::Nx2Perf::Add(Counter::ClearAliasFills);
-        VideoCommon::Nx2Perf::Add(Counter::ClearAliasBytes, size);
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            LOG_INFO(Render_Vulkan,
-                     "Clear of render target {:#x} ({}x{}) mirrored into the storage buffer over "
-                     "its {:#x} guest bytes (EDEN_NX2_CLEAR_ALIAS)",
-                     rt.Address(), image.width, image.height, size);
+        const u64 begin = (image.cpu_addr + 4095) & ~u64{4095};
+        const u64 end = (image.cpu_addr + image.guest_size) & ~u64{4095};
+        if (begin >= end) return {};
+        return {image.cpu_addr, image.guest_size, begin, end, *pattern};
+    } catch (...) {
+        R1Refuse(R1Refusal::Exception, 0, 0, 0, 0, 0, 0);
+        return {};
+    }
+}
+
+void RasterizerVulkan::R1ClearReserve(const R1Plan& plan) noexcept {
+    if (!plan.size) return;
+    VideoCommon::CohDir::ReserveClear(plan.begin, plan.end);
+    if (VideoCommon::Coh::r1_excl) VideoCommon::Coh::R1Reserve(plan.begin, plan.end);
+}
+
+void RasterizerVulkan::ConstantClear(const R1Plan& plan) noexcept {
+    if (!plan.size) return;
+    try {
+        std::scoped_lock lock{buffer_cache.mutex};
+        if (!VideoCommon::Nx2Direct::Pages::AnyIn(plan.address, plan.size)) {
+            const auto [begin, end] = buffer_cache.R1Arm(plan.address, plan.size);
+            if (begin < end) {
+                VideoCommon::Coh::R1Record(begin, end, plan.pattern, plan.address,
+                                           plan.address + plan.size, VideoCommon::Coh::g_op.stamp);
+                return;
+            }
         }
     } catch (...) {
-        VideoCommon::Nx2Perf::Add(Counter::ClearAliasOther);
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            LOG_ERROR(Render_Vulkan, "EDEN_NX2_CLEAR_ALIAS: exception; this clear is not mirrored");
+        R1Refuse(R1Refusal::Exception, 0, 0, 0, 0, 0, 0);
+    }
+    // Never tear down a pre-existing obligation sharing a refused reservation.
+    VideoCommon::CohHold::ReleaseUnused(plan.begin, plan.end);
+}
+
+namespace {
+constexpr std::array<const char*, 14> R1RefusalNames{
+    "predicated", "partial", "shape", "not_target", "sparse", "converted", "msaa",
+    "layout",     "gaps",    "format", "value",     "rect",   "mapping",   "exception"};
+} // Anonymous namespace
+
+void RasterizerVulkan::R1Refuse(R1Refusal reason, u64 device_addr, u64 guest_size, u32 width,
+                                u32 height, u32 format, u32 flags) noexcept {
+    // Under Clear's texture cache lock (the tallies are its).
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CohR1Unsupported);
+    auto& tally = r1_refusals[static_cast<size_t>(reason)];
+    try {
+        // With the counters on: whether a buffer copy lies over the image (a consumer of its
+        // guest bytes on the buffer side may exist; without one the refusal costs nothing)
+        bool buffered = false;
+        if (VideoCommon::Nx2Perf::enabled && guest_size != 0) {
+            std::scoped_lock lock{buffer_cache.mutex}; // (texture cache -> buffer cache)
+            buffered = buffer_cache.IsRegionRegistered(device_addr, guest_size);
         }
+        if (tally[0]++ == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "EDEN_NX2_COH_R1: first clear not recorded for reason {}: image {:#x}+{:#x} "
+                     "{}x{} format {} flags {:#x} buffer over it {}",
+                     R1RefusalNames[static_cast<size_t>(reason)], device_addr, guest_size, width,
+                     height, format, flags, buffered);
+        }
+        tally[1] += buffered;
+    } catch (...) {
+    }
+}
+
+void RasterizerVulkan::R1LogRefusals() noexcept {
+    VideoCommon::Coh::R1LogCuts();
+    try {
+        std::string line;
+        for (size_t i = 0; i < r1_refusals.size(); ++i) {
+            if (r1_refusals[i][0] != 0) {
+                line += fmt::format(" {}={}/{}", R1RefusalNames[i], r1_refusals[i][0],
+                                    r1_refusals[i][1]);
+            }
+        }
+        if (!line.empty()) {
+            LOG_INFO(Render_Vulkan,
+                     "EDEN_NX2_COH_R1 clears not recorded, by reason (all / with a buffer over "
+                     "the image):{}",
+                     line);
+        }
+    } catch (...) {
+    }
+}
+
+void RasterizerVulkan::XferSelfTest() noexcept {
+    // Plan Stage 2C step 1, R0's private legs (no trigger uses them yet): host layout ->
+    // SwizzleImageToSpan -> guest layout -> UnswizzleImageFromSpan gives the host layout back,
+    // and guest bytes no texel covers keep their sentinel. With this address space's tiling.
+    if (xfer_selftest_done || !VideoCommon::Coh::xfer_on || gpu_memory == nullptr) {
+        return;
+    }
+    xfer_selftest_done = true;
+    using VideoCommon::ImageInfo;
+    using VideoCommon::ImageType;
+    using VideoCore::Surface::PixelFormat;
+    const bool native = gpu_memory->UsesNativeTiling();
+    u32 failed = 0;
+    u32 cases = 0;
+    std::string detail;
+    const auto leg = [&](const char* name, const ImageInfo& info, bool expect_padding) {
+        ++cases;
+        const size_t guest_size = VideoCommon::CalculateGuestSizeInBytes(info);
+        const size_t host_size = VideoCommon::CalculateUnswizzledSizeBytes(info);
+        std::vector<u8> guest(guest_size, 0xEE);
+        std::vector<u8> host(host_size);
+        std::vector<u8> back(host_size, 0);
+        for (size_t i = 0; i < host_size; ++i) {
+            host[i] = static_cast<u8>((i * 131 + 7) % 251); // (never the sentinel)
+        }
+        // The copies of this layout, from an unswizzle of the untouched guest bytes
+        const auto copies = VideoCommon::UnswizzleImageFromSpan(*gpu_memory, info, guest, back);
+        VideoCommon::SwizzleImageToSpan(info, copies, host, guest, native);
+        std::ranges::fill(back, u8{0});
+        (void)VideoCommon::UnswizzleImageFromSpan(*gpu_memory, info, guest, back);
+        // A pitch-linear host layout carries the row padding too: only the texel bytes of each
+        // row were written, so compare those
+        bool same = true;
+        if (info.type == ImageType::Linear) {
+            const u32 row = info.size.width * VideoCore::Surface::BytesPerBlock(info.format);
+            for (u32 y = 0; y < info.size.height && same; ++y) {
+                same = std::memcmp(host.data() + size_t{y} * info.pitch,
+                                   back.data() + size_t{y} * info.pitch, row) == 0;
+            }
+        } else {
+            same = host == back;
+        }
+        const size_t untouched = static_cast<size_t>(std::ranges::count(guest, u8{0xEE}));
+        if (!same || (expect_padding && untouched == 0)) {
+            ++failed;
+            detail += fmt::format("{}{} (round trip {}, untouched guest bytes {} of {})",
+                                  detail.empty() ? "" : ", ", name, same ? "ok" : "differs",
+                                  untouched, guest_size);
+        }
+    };
+    try {
+        ImageInfo rgba;
+        rgba.format = PixelFormat::A8B8G8R8_UNORM;
+        rgba.type = ImageType::e2D;
+        rgba.size = {37, 21, 1};
+        rgba.block = {0, 4, 0};
+        rgba.layer_stride = VideoCommon::CalculateLayerStride(rgba);
+        leg("block-linear 37x21 rgba8", rgba, true);
+        ImageInfo mips = rgba;
+        mips.size = {64, 64, 1};
+        mips.resources.levels = 3;
+        mips.resources.layers = 2;
+        mips.layer_stride = VideoCommon::CalculateLayerStride(mips); // (as a real image's info)
+        leg("block-linear 64x64 rgba8 3 levels 2 layers", mips, false);
+        ImageInfo bc;
+        bc.format = PixelFormat::BC1_RGBA_UNORM;
+        bc.type = ImageType::e2D;
+        bc.size = {40, 24, 1};
+        bc.block = {0, 3, 0};
+        bc.layer_stride = VideoCommon::CalculateLayerStride(bc);
+        leg("block-linear 40x24 bc1", bc, false);
+        ImageInfo linear;
+        linear.format = PixelFormat::A8B8G8R8_UNORM;
+        linear.type = ImageType::Linear;
+        linear.size = {40, 10, 1};
+        linear.pitch = 192;
+        leg("pitch-linear 40x10 rgba8 pitch 192", linear, true);
+    } catch (...) {
+        ++failed;
+        detail += "exception";
+    }
+    VideoCommon::Coh::SelftestFailed(failed);
+    xfer_selftest_failures += failed;
+    if (failed == 0) {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_COH_XFER span self-test: passed ({} layouts, {} tiling)",
+                 cases, native ? "native" : "classic");
+    } else {
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_XFER span self-test: {} of {} failed: {}", failed,
+                  cases, detail);
+    }
+    XferPassSelfTest(native);
+    // The image transfers are judged against the span legs and run the pass: with either one
+    // wrong nothing can be shown, and no format becomes eligible
+    if (xfer_selftest_failures == 0) {
+        XferImageSelfTest(native);
+    } else {
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_XFER image self-test: not run (its references "
+                                 "failed above); no format is eligible");
+    }
+    // One line for the whole boot (the frame counters do not show a failure made here)
+    const size_t eligible = texture_cache_runtime.xfer_formats.count();
+    if (xfer_selftest_failures == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "EDEN_NX2_COH_XFER self-tests: all passed ({} formats eligible for transfers)",
+                 eligible);
+    } else {
+        LOG_ERROR(Render_Vulkan,
+                  "EDEN_NX2_COH_XFER self-tests: {} FAILED ({} formats eligible for transfers)",
+                  xfer_selftest_failures, eligible);
+    }
+}
+
+void RasterizerVulkan::XferPassSelfTest(bool native) noexcept {
+    // Plan Stage 2C step 1b: the buffer-to-buffer pass (BlockLinearCopyPass) against the span
+    // legs, one level of an odd-sized image per block size, both directions, on staging
+    // buffers. Bytes of the guest side no block covers must keep their sentinel.
+    if (!texture_cache_runtime.bl_copy_pass) {
+        ++xfer_selftest_failures; // (built with the switch: not there, nothing can be shown)
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_XFER pass self-test: the pass is not built");
+        return;
+    }
+    using VideoCommon::ImageInfo;
+    using VideoCore::Surface::PixelFormat;
+    static constexpr std::array formats{
+        PixelFormat::R8_UNORM,           PixelFormat::R8G8_UNORM, PixelFormat::A8B8G8R8_UNORM,
+        PixelFormat::R16G16B16A16_FLOAT, PixelFormat::R32G32B32A32_FLOAT,
+    };
+    u32 failed = 0;
+    std::string detail;
+    try {
+        struct Case {
+            std::vector<u8> host;      // linear ramp
+            std::vector<u8> guest_cpu; // its swizzle by the span leg, over a sentinel
+            StagingBufferRef guest_down;
+            StagingBufferRef linear_down;
+            VkDeviceSize guest_down_at;
+            VkDeviceSize linear_down_at;
+            u32 bytes;
+        };
+        std::vector<Case> cases;
+        // (16 spare bytes: the pass wants offsets that are multiples of 16)
+        const auto at16 = [](const StagingBufferRef& ref) {
+            return Common::AlignUp(ref.offset, VkDeviceSize{16});
+        };
+        for (const PixelFormat format : formats) {
+            ImageInfo info;
+            info.format = format;
+            info.type = VideoCommon::ImageType::e2D;
+            info.size = {37, 21, 1};
+            info.block = {0, 4, 0};
+            info.native_tiling = native;
+            info.layer_stride = VideoCommon::CalculateLayerStride(info);
+            const size_t guest_size = VideoCommon::CalculateGuestSizeInBytes(info);
+            const size_t host_size = VideoCommon::CalculateUnswizzledSizeBytes(info);
+            Case test;
+            test.bytes = VideoCore::Surface::BytesPerBlock(format);
+            test.host.resize(host_size);
+            for (size_t i = 0; i < host_size; ++i) {
+                test.host[i] = static_cast<u8>((i * 131 + 7) % 251);
+            }
+            test.guest_cpu.assign(guest_size, 0xEE);
+            std::vector<u8> scratch(host_size);
+            const auto copies =
+                VideoCommon::UnswizzleImageFromSpan(*gpu_memory, info, test.guest_cpu, scratch);
+            VideoCommon::SwizzleImageToSpan(info, copies, test.host, test.guest_cpu, native);
+
+            const auto swizzles = VideoCommon::FullUploadSwizzles(info);
+            const auto params =
+                VideoCommon::Accelerated::MakeBlockLinearSwizzle2DParams(swizzles[0], info);
+            const BlockLinearCopyPass::Level level{
+                .blocks_x = swizzles[0].num_tiles.width,
+                .blocks_y = swizzles[0].num_tiles.height,
+                .row_blocks = swizzles[0].num_tiles.width,
+                .bytes_per_block_log2 = params.bytes_per_block_log2,
+                .block_size = params.block_size,
+                .x_shift = params.x_shift,
+                .block_height = params.block_height,
+                .block_height_mask = params.block_height_mask,
+                .native_tiling = native,
+            };
+            // linear -> guest
+            const auto linear_up = staging_pool.Request(host_size + 16, MemoryUsage::Upload);
+            const VkDeviceSize linear_up_at = at16(linear_up);
+            std::memcpy(linear_up.mapped_span.data() + (linear_up_at - linear_up.offset),
+                        test.host.data(), host_size);
+            test.guest_down = staging_pool.Request(guest_size + 16, MemoryUsage::Download);
+            test.guest_down_at = at16(test.guest_down);
+            std::memset(test.guest_down.mapped_span.data(), 0xEE,
+                        test.guest_down.mapped_span.size());
+            texture_cache_runtime.bl_copy_pass->Copy(linear_up.buffer, linear_up_at, host_size,
+                                                     test.guest_down.buffer, test.guest_down_at,
+                                                     guest_size, level, true);
+            // guest -> linear
+            const auto guest_up = staging_pool.Request(guest_size + 16, MemoryUsage::Upload);
+            const VkDeviceSize guest_up_at = at16(guest_up);
+            std::memcpy(guest_up.mapped_span.data() + (guest_up_at - guest_up.offset),
+                        test.guest_cpu.data(), guest_size);
+            test.linear_down = staging_pool.Request(host_size + 16, MemoryUsage::Download);
+            test.linear_down_at = at16(test.linear_down);
+            std::memset(test.linear_down.mapped_span.data(), 0,
+                        test.linear_down.mapped_span.size());
+            texture_cache_runtime.bl_copy_pass->Copy(test.linear_down.buffer,
+                                                     test.linear_down_at, host_size,
+                                                     guest_up.buffer, guest_up_at, guest_size,
+                                                     level, false);
+            cases.push_back(std::move(test));
+        }
+        if (!scheduler.Finish()) return;
+        for (const Case& test : cases) {
+            const u8* const guest_gpu = test.guest_down.mapped_span.data() +
+                                        (test.guest_down_at - test.guest_down.offset);
+            const u8* const linear_gpu = test.linear_down.mapped_span.data() +
+                                         (test.linear_down_at - test.linear_down.offset);
+            const bool to_guest =
+                std::memcmp(guest_gpu, test.guest_cpu.data(), test.guest_cpu.size()) == 0;
+            const bool to_linear =
+                std::memcmp(linear_gpu, test.host.data(), test.host.size()) == 0;
+            if (!to_guest || !to_linear) {
+                ++failed;
+                detail += fmt::format("{}{} B/block (to guest {}, to linear {})",
+                                      detail.empty() ? "" : ", ", test.bytes,
+                                      to_guest ? "ok" : "differs", to_linear ? "ok" : "differs");
+            }
+        }
+    } catch (...) {
+        ++failed;
+        detail += "exception";
+    }
+    VideoCommon::Coh::SelftestFailed(failed);
+    xfer_selftest_failures += failed;
+    if (failed == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "EDEN_NX2_COH_XFER pass self-test: passed ({} block sizes, both directions, {} "
+                 "tiling)",
+                 formats.size(), native ? "native" : "classic");
+    } else {
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_XFER pass self-test: {} failed: {}", failed, detail);
+    }
+}
+
+void RasterizerVulkan::XferImageSelfTest(bool native) noexcept {
+    // Plan Stage 2C step 1c. Per format, small images in each layout:
+    //   block-linear: 37 x 35 blocks, block height 4 gobs (32 rows: the level crosses a block
+    //                 row), two levels;
+    //   tail levels:  37 x 21 texels with six levels down to 1 x 1 (for a compressed format the
+    //                 size is no multiple of its block, and the tail is smaller than one);
+    //   pitch-linear: row padding, one level and layer, 1x1 colour formats.
+    // Two layers; four for depth and stencil formats, whose copies want every level's linear
+    // offset a multiple of 4. Per image:
+    //   R2: guest bytes -> image by XferGuestToImage, against the upload path (UnswizzleImage's
+    //       bytes, Image::UploadMemory): both images are downloaded and must be equal.
+    //   R3: image -> guest bytes by XferImageToGuest, against the download path
+    //       (Image::DownloadMemory, SwizzleImage's layout): every byte a texel covers equal,
+    //       every byte none covers (the padding mask, and the staging bytes around the range)
+    //       still the sentinel.
+    // Fail closed: a format is used by the transfers only if every layout passes and its guest
+    // bytes come back unchanged through the host image. Taken out with a reason, without being a
+    // failure: bytes that do not come back; a host download that leaves texel bytes unwritten
+    // (two downloads of one image over different fills differ: the CPU path's bytes are not
+    // defined either); a guest depth format on a float host image.
+    TextureCacheRuntime& runtime = texture_cache_runtime;
+    using VideoCommon::ImageInfo;
+    using VideoCommon::ImageType;
+    using VideoCore::Surface::PixelFormat;
+    using VideoCore::Surface::SurfaceType;
+    enum class Result { Ok, NotEligible, Refused, Failed };
+    // The fills below never hold this byte, so a padding byte that was written shows
+    constexpr u8 SENTINEL = 0xFF;
+    // A guest range that starts at a multiple of 16 which is no multiple of the pass's
+    // binding alignment (256): the remainder goes through its push constants
+    constexpr VkDeviceSize GUEST_LEAD = 48;
+    constexpr size_t GUEST_SLACK = 256 + GUEST_LEAD + 16;
+    const auto guest_at = [](const StagingBufferRef& ref) {
+        return Common::AlignUp(ref.offset, VkDeviceSize{256}) + GUEST_LEAD;
+    };
+    std::string failed;
+    std::string refused;
+    u32 failures = 0;
+    u64 padding_bytes = 0;
+    const auto fill = [](std::span<u8> bytes, bool float_depth) {
+        if (float_depth) {
+            // Legal depth values (VUID-vkCmdCopyBufferToImage-None-07931: within [0, 1]):
+            // m / 256 with m in 0..250, whose bytes are 0x00, 0x3B..0x3F or mantissa bits
+            // that are never all ones
+            for (size_t i = 0; i + sizeof(float) <= bytes.size(); i += sizeof(float)) {
+                const float value =
+                    static_cast<float>((i / sizeof(float) * 131 + 7) % 251) / 256.0f;
+                std::memcpy(bytes.data() + i, &value, sizeof(float));
+            }
+            return;
+        }
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<u8>((i * 131 + 7) % 251);
+        }
+    };
+    const auto run = [&](const ImageInfo& info, const char* layout, bool float_depth) -> Result {
+        const auto note = [&](std::string& list, std::string_view reason) {
+            list += fmt::format(" {}/{} ({})", info.format, layout, reason);
+        };
+        Image image_cpu{runtime, info, 0, 0};
+        Image image_gpu{runtime, info, 0, 0};
+        // Whatever is recorded below has run before the images go, on every way out (a
+        // refusal, a failure, an exception from an allocation)
+        bool finished = false;
+        SCOPE_EXIT {
+            try {
+                if (!finished) {
+                    (void)scheduler.Finish(); // self-test exit only, no result is consumed
+                }
+            } catch (...) {
+            }
+        };
+        if (!runtime.XferSupports(image_cpu)) {
+            return Result::NotEligible;
+        }
+        const size_t guest_size = image_cpu.guest_size_bytes;
+        const size_t host_size = image_cpu.unswizzled_size_bytes;
+        std::vector<u8> guest(guest_size);
+        fill(guest, float_depth);
+        std::vector<u8> host(host_size);
+        const auto up_copies = VideoCommon::UnswizzleImageFromSpan(*gpu_memory, info, guest, host);
+        const auto cpu_copies = VideoCommon::FullDownloadCopies(info); // (SwizzleImage's)
+        const auto down_copies = TextureCacheRuntime::XferCopies(info);
+        // All staging first, then the recording
+        const StagingBufferRef up_cpu = staging_pool.Request(host_size, MemoryUsage::Upload);
+        const StagingBufferRef up_gpu =
+            staging_pool.Request(guest_size + GUEST_SLACK, MemoryUsage::Upload);
+        const StagingBufferRef down_cpu = staging_pool.Request(host_size, MemoryUsage::Download);
+        const StagingBufferRef down_gpu = staging_pool.Request(host_size, MemoryUsage::Download);
+        const StagingBufferRef down_again = staging_pool.Request(host_size, MemoryUsage::Download);
+        const StagingBufferRef guest_gpu =
+            staging_pool.Request(guest_size + GUEST_SLACK, MemoryUsage::Download);
+        const VkDeviceSize up_gpu_at = guest_at(up_gpu);
+        const VkDeviceSize guest_gpu_at = guest_at(guest_gpu);
+        const size_t guest_gpu_lead = static_cast<size_t>(guest_gpu_at - guest_gpu.offset);
+        const std::span<u8> guest_gpu_all{guest_gpu.mapped_span.data(),
+                                          guest_gpu_lead + guest_size + 16};
+        const std::span<const u8> guest_gpu_bytes = guest_gpu_all.subspan(guest_gpu_lead, guest_size);
+        std::memcpy(up_cpu.mapped_span.data(), host.data(), host_size);
+        std::memcpy(up_gpu.mapped_span.data() + (up_gpu_at - up_gpu.offset), guest.data(),
+                    guest_size);
+        std::memset(down_cpu.mapped_span.data(), 0, host_size);
+        std::memset(down_gpu.mapped_span.data(), 0, host_size);
+        std::memset(down_again.mapped_span.data(), 0xFF, host_size);
+        std::memset(guest_gpu_all.data(), SENTINEL, guest_gpu_all.size());
+        // The upload path's image, and R2's; both by the download path; R3 of the upload
+        // path's image
+        image_cpu.UploadMemory(up_cpu, up_copies);
+        if (!runtime.XferGuestToImage(image_gpu, up_gpu.buffer, up_gpu_at, native)) {
+            note(failed, "R2 refused an image XferSupports took");
+            return Result::Failed;
+        }
+        image_cpu.DownloadMemory(down_cpu, down_copies);
+        image_gpu.DownloadMemory(down_gpu, down_copies);
+        image_cpu.DownloadMemory(down_again, down_copies);
+        if (!runtime.XferImageToGuest(image_cpu, guest_gpu.buffer, guest_gpu_at, native)) {
+            note(failed, "R3 refused an image XferSupports took");
+            return Result::Failed;
+        }
+        if (!scheduler.Finish()) return Result::Failed;
+        finished = true;
+
+        const std::span<const u8> image_bytes{down_cpu.mapped_span.data(), host_size};
+        std::vector<u8> guest_cpu(guest_size, SENTINEL);
+        VideoCommon::SwizzleImageToSpan(info, cpu_copies, image_bytes, guest_cpu, native);
+        std::vector<u8> guest_again(guest_size, SENTINEL);
+        VideoCommon::SwizzleImageToSpan(
+            info, cpu_copies, std::span<const u8>{down_again.mapped_span.data(), host_size},
+            guest_again, native);
+        if (guest_again != guest_cpu) {
+            note(refused, "the host download leaves texel bytes unwritten");
+            return Result::Refused;
+        }
+        // The padding mask: the bytes a swizzle of this image writes
+        std::vector<u8> covered(guest_size, 0);
+        const std::vector<u8> ones(host_size, 0xFF);
+        VideoCommon::SwizzleImageToSpan(info, cpu_copies, ones, covered, native);
+        size_t r3_differs = 0;
+        size_t padding_written = 0;
+        size_t inexact = 0;
+        size_t padding = 0;
+        for (size_t i = 0; i < guest_size; ++i) {
+            if (covered[i] == 0) {
+                ++padding;
+                padding_written += guest_gpu_bytes[i] != SENTINEL ? 1 : 0;
+            } else {
+                r3_differs += guest_gpu_bytes[i] != guest_cpu[i] ? 1 : 0;
+                inexact += guest_cpu[i] != guest[i] ? 1 : 0;
+            }
+        }
+        size_t outside_written = 0;
+        for (size_t i = 0; i < guest_gpu_all.size(); ++i) {
+            if (i < guest_gpu_lead || i >= guest_gpu_lead + guest_size) {
+                outside_written += guest_gpu_all[i] != SENTINEL ? 1 : 0;
+            }
+        }
+        const bool r2 =
+            std::memcmp(down_gpu.mapped_span.data(), image_bytes.data(), host_size) == 0;
+        if (!r2 || r3_differs != 0 || padding_written != 0 || outside_written != 0) {
+            note(failed, fmt::format("R2 {}, R3 {} bytes differ, {} of {} padding bytes written, "
+                                     "{} bytes written outside the range",
+                                     r2 ? "equal" : "differs", r3_differs, padding_written,
+                                     padding, outside_written));
+            return Result::Failed;
+        }
+        if (inexact != 0) {
+            note(refused, fmt::format("{} guest bytes do not come back through the host image",
+                                      inexact));
+            return Result::Refused;
+        }
+        padding_bytes += padding;
+        return Result::Ok;
+    };
+    u32 passed = 0;
+    u32 not_eligible = 0;
+    u32 refusals = 0;
+    u32 layouts = 0;
+    for (size_t index = 0; index < VideoCore::Surface::MaxPixelFormat; ++index) {
+        const PixelFormat format = static_cast<PixelFormat>(index);
+        const VideoCommon::Extent2D tile{VideoCore::Surface::DefaultBlockWidth(format),
+                                         VideoCore::Surface::DefaultBlockHeight(format)};
+        const SurfaceType type = VideoCore::Surface::GetFormatType(format);
+        runtime.xfer_formats[index] = true; // (XferSupports asks it; taken back below)
+        Result result = Result::NotEligible;
+        try {
+            // A format the host cannot make an image of is not tried (as the image's own
+            // create info asks: an unsupported format without alternative comes back as it is)
+            constexpr VkFormatFeatureFlags image_usage = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                                         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                                         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            const VkFormat host_format =
+                MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, format).format;
+            const bool float_depth = format == PixelFormat::D32_FLOAT;
+            const bool float_host = host_format == VK_FORMAT_D32_SFLOAT ||
+                                    host_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+            if (!device.IsFormatSupported(host_format, image_usage, FormatType::Optimal)) {
+                result = Result::NotEligible;
+            } else if (type == SurfaceType::Depth && float_host && !float_depth) {
+                // (its guest bytes are no floats: the copy would hand the host illegal depths)
+                refused += fmt::format(" {} (guest depth bytes on a float host image)", format);
+                result = Result::Refused;
+            } else {
+                const s32 layers = type == SurfaceType::ColorTexture ? 2 : 4;
+                ImageInfo info;
+                info.format = format;
+                info.type = ImageType::e2D;
+                info.size = {37 * tile.width, 35 * tile.height, 1};
+                info.block = {0, 2, 0};
+                info.resources.levels = 2;
+                info.resources.layers = layers;
+                info.native_tiling = native;
+                info.layer_stride = VideoCommon::CalculateLayerStride(info);
+                result = run(info, "block-linear", float_depth);
+                layouts += result == Result::Ok ? 1 : 0;
+                if (result == Result::Ok) {
+                    ImageInfo tail = info;
+                    tail.size = {37, 21, 1};
+                    tail.resources.levels = 6;
+                    tail.layer_stride = 0;
+                    tail.layer_stride = VideoCommon::CalculateLayerStride(tail);
+                    result = run(tail, "tail levels", float_depth);
+                    layouts += result == Result::Ok ? 1 : 0;
+                }
+                if (result == Result::Ok && tile.width == 1 && tile.height == 1 &&
+                    type == SurfaceType::ColorTexture) {
+                    ImageInfo linear;
+                    linear.format = format;
+                    linear.type = ImageType::Linear;
+                    linear.size = {40, 10, 1};
+                    linear.pitch = 48 * VideoCore::Surface::BytesPerBlock(format);
+                    result = run(linear, "pitch-linear", false);
+                    layouts += result == Result::Ok ? 1 : 0;
+                }
+            }
+        } catch (...) {
+            result = Result::Failed;
+            failed += fmt::format(" {} (exception)", format);
+        }
+        runtime.xfer_formats[index] = result == Result::Ok;
+        passed += result == Result::Ok ? 1 : 0;
+        not_eligible += result == Result::NotEligible ? 1 : 0;
+        refusals += result == Result::Refused ? 1 : 0;
+        failures += result == Result::Failed ? 1 : 0;
+    }
+    VideoCommon::Coh::SelftestFailed(failures);
+    xfer_selftest_failures += failures;
+    if (failures == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "EDEN_NX2_COH_XFER image self-test: passed ({} formats, {} layouts, {} tiling, "
+                 "{} padding bytes kept; {} formats not eligible; {} taken out:{})",
+                 passed, layouts, native ? "native" : "classic", padding_bytes, not_eligible,
+                 refusals, refused.empty() ? " none" : refused);
+    } else {
+        LOG_ERROR(Render_Vulkan,
+                  "EDEN_NX2_COH_XFER image self-test: {} formats failed:{}; {} passed, {} not "
+                  "eligible, {} taken out:{}",
+                  failures, failed, passed, not_eligible, refusals,
+                  refused.empty() ? " none" : refused);
+    }
+
+    // The upload path's 3D BCn pass (BlockLinearUnswizzle3DPass, TextureCacheRuntime::
+    // AccelerateImageUpload) with this tiling, against UnswizzleImage's bytes.
+    if (!runtime.bl3d_unswizzle_pass) {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_COH_XFER bcn 3d pass self-test: not run (the pass is "
+                                "built with the gpu_unswizzle_enabled setting only)");
+        return;
+    }
+    const char* bcn_failure = nullptr;
+    try {
+        ImageInfo info;
+        info.format = PixelFormat::BC1_RGBA_UNORM;
+        info.type = ImageType::e3D;
+        info.size = {64, 64, 16};
+        info.block = {0, 2, 2};
+        info.native_tiling = native;
+        Image image{runtime, info, 0, 0};
+        SCOPE_EXIT {
+            try {
+                (void)scheduler.Finish(); // self-test exit only, no result is consumed
+            } catch (...) {
+            }
+        };
+        if (False(image.flags & VideoCommon::ImageFlagBits::Converted)) {
+            const size_t guest_size = image.guest_size_bytes;
+            const size_t host_size = image.unswizzled_size_bytes;
+            std::vector<u8> guest(guest_size);
+            fill(guest, false);
+            std::vector<u8> host(host_size);
+            (void)VideoCommon::UnswizzleImageFromSpan(*gpu_memory, info, guest, host);
+            const StagingBufferRef up = staging_pool.Request(guest_size, MemoryUsage::Upload);
+            const StagingBufferRef down = staging_pool.Request(host_size, MemoryUsage::Download);
+            std::memcpy(up.mapped_span.data(), guest.data(), guest_size);
+            std::memset(down.mapped_span.data(), 0, host_size);
+            runtime.AccelerateImageUpload(image, up, VideoCommon::FullUploadSwizzles(info), 0,
+                                          info.size.depth);
+            image.DownloadMemory(down, VideoCommon::FullDownloadCopies(info));
+            if (!scheduler.Finish()) return;
+            if (std::memcmp(down.mapped_span.data(), host.data(), host_size) != 0) {
+                bcn_failure = "the image differs from UnswizzleImage's bytes";
+            }
+        }
+    } catch (...) {
+        bcn_failure = "exception";
+    }
+    if (bcn_failure == nullptr) {
+        LOG_INFO(Render_Vulkan,
+                 "EDEN_NX2_COH_XFER bcn 3d pass self-test: passed (64x64x16 bc1, {} tiling)",
+                 native ? "native" : "classic");
+    } else {
+        ++xfer_selftest_failures;
+        VideoCommon::Coh::SelftestFailed(1);
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_XFER bcn 3d pass self-test: {} ({} tiling)",
+                  bcn_failure, native ? "native" : "classic");
+    }
+}
+
+void RasterizerVulkan::R1SelfTest() noexcept {
+    if (!VideoCommon::Coh::r1_on) {
+        return;
+    }
+    // Each candidate format, as the texture cache creates it (MaxwellToVK, optimal tiling),
+    // cleared to a few values and read back: the format is used only if every value's bytes
+    // match the encoder's.
+    using PF = VideoCore::Surface::PixelFormat;
+    static constexpr std::array candidates{
+        PF::R32G32B32A32_FLOAT, PF::R32G32_FLOAT,  PF::R32_FLOAT,          PF::R16G16B16A16_FLOAT,
+        PF::R16G16_FLOAT,       PF::R16_FLOAT,     PF::A8B8G8R8_UNORM,     PF::B8G8R8A8_UNORM,
+        PF::R8G8_UNORM,         PF::R8_UNORM,      PF::R16G16B16A16_UNORM, PF::R16G16_UNORM,
+        PF::R16_UNORM,          PF::A2B10G10R10_UNORM,  PF::R32G32B32A32_UINT,
+        PF::R32G32_UINT,        PF::R32_UINT,       PF::R16G16B16A16_UINT,  PF::R16G16_UINT,
+        PF::R16_UINT,           PF::A8B8G8R8_UINT,  PF::R8G8_UINT,          PF::R8_UINT,
+    };
+    static constexpr std::array<std::array<f32, 4>, 5> values{{
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1.0f, 1.0f, 1.0f, 1.0f},
+        {0.5f, 0.5f, 0.5f, 0.5f},
+        {0.25f, 0.75f, 0.25f, 0.75f},
+        {0.1f, 0.2f, 0.3f, 0.4f},
+    }};
+    constexpr u32 extent = 4;
+    u32 passed = 0;
+    std::string failed;
+    try {
+        for (const PF format : candidates) {
+            const auto info = MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, format);
+            const u32 bpp = VideoCore::Surface::BytesPerBlock(format);
+            const VkImageCreateInfo ci{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = info.format,
+                .extent = {extent, extent, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .queueFamilyIndexCount = 0,
+                .pQueueFamilyIndices = nullptr,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            };
+            vk::Image image = memory_allocator.CreateImage(ci);
+            const u64 texels = u64{extent} * extent;
+            const auto staging =
+                staging_pool.Request(values.size() * texels * bpp, MemoryUsage::Download);
+            const VkImage handle = *image;
+            for (u32 v = 0; v < values.size(); ++v) {
+                const VkClearColorValue color = R1ClearValue(format, values[v]);
+                const VkDeviceSize offset = staging.offset + v * texels * bpp;
+                scheduler.RequestOutsideRenderPassOperationContext(
+                    VideoCommon::Nx2Perf::BreakReason::Clear);
+                scheduler.Record([handle, color, buffer = staging.buffer, offset](
+                                     vk::CommandBuffer cmdbuf) {
+                    constexpr VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    const VkImageMemoryBarrier to_dst{
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = handle,
+                        .subresourceRange = range,
+                    };
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, to_dst);
+                    cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, color,
+                                           range);
+                    VkImageMemoryBarrier to_src = to_dst;
+                    to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                    to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, to_src);
+                    const VkBufferImageCopy copy{
+                        .bufferOffset = offset,
+                        .bufferRowLength = 0,
+                        .bufferImageHeight = 0,
+                        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .imageOffset = {0, 0, 0},
+                        .imageExtent = {extent, extent, 1},
+                    };
+                    cmdbuf.CopyImageToBuffer(handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
+                                             copy);
+                    const VkMemoryBarrier to_host{
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                    };
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_HOST_BIT, 0, to_host);
+                });
+            }
+            if (!scheduler.Finish()) return;
+            bool ok = true;
+            for (u32 v = 0; v < values.size() && ok; ++v) {
+                const std::optional<u32> pattern = R1Pattern(format, R1ClearValue(format, values[v]));
+                const u8* const bytes = staging.mapped_span.data() + v * texels * bpp;
+                for (u64 at = 0; at < texels * bpp && ok; ++at) {
+                    if (pattern) {
+                        ok = bytes[at] == static_cast<u8>(*pattern >> (8 * (at % 4)));
+                    }
+                }
+                // a value with no pattern (period > 4) is not used; the texel bytes of the
+                // first texel must still be what the encoder gives for the periodic ones
+            }
+            // Keep the image alive until the GPU is done with it (Finish above waited)
+            image.reset();
+            if (ok) {
+                r1_formats[static_cast<size_t>(format)] = true;
+                ++passed;
+            } else {
+                failed += fmt::format(" {}", static_cast<u32>(format));
+                VideoCommon::Coh::SelftestFailed(1);
+            }
+        }
+    } catch (...) {
+        failed += " (exception)";
+    }
+    if (failed.empty()) {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_COH_R1 self-test: passed ({} formats)", passed);
+    } else {
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_R1 self-test: {} formats passed, failed:{}",
+                  passed, failed);
+    }
+}
+
+void RasterizerVulkan::ProvRecordClear(u32 layer_count) noexcept {
+    namespace Prov = VideoCommon::Prov;
+    if (!Prov::On()) {
+        return;
+    }
+    try {
+        const auto& regs = maxwell3d->regs;
+        const u32 slot = regs.clear_surface.RT;
+        const auto& rt = regs.rt[slot];
+        const auto& scissor = regs.scissor_test[0];
+        Prov::Rec("clr",
+                  R"("rt":"{:x}","slot":{},"rtw":{},"rth":{},"rtfmt":{},"zeta":"{:x}","mask":"{:x}",)"
+                  R"("layers":{},"color":[{},{},{},{}],"depth":{},"stencil":{},"use_scissor":{},)"
+                  R"("scissor":[{},{},{},{},{}])",
+                  rt.Address(), slot, rt.width, rt.height, static_cast<u32>(rt.format),
+                  regs.zeta.Address(), regs.clear_surface.raw, layer_count, regs.clear_color[0],
+                  regs.clear_color[1], regs.clear_color[2], regs.clear_color[3], regs.clear_depth,
+                  regs.clear_stencil, regs.clear_control.use_scissor ? 1 : 0, scissor.enable,
+                  scissor.min_x.Value(), scissor.max_x.Value(), scissor.min_y.Value(),
+                  scissor.max_y.Value());
+    } catch (...) {
+    }
+}
+
+namespace {
+// EDEN_NX2_HOSTDUMP=<dir> (diagnostic, off when unset): copies the HOST image or buffer behind
+// GPU addresses to files around chosen compute dispatches, read from the host resource (a
+// staging copy after the GPU finished), not from guest memory.
+//   EDEN_NX2_HOSTDUMP_PRESENTS=<first>-<last>[,<first>-<last>...]  (required) the guest present
+//       counts (Core::g_nx2_present_count when the dispatch is recorded) to dump in.
+//   EDEN_NX2_HOSTDUMP_AT=<rule>[;<rule>...], rule = <b|a><trigger>=<target>[,<target>...]
+//       b / a      before the dispatch is configured / after it is recorded
+//       trigger    <hex>: a compute shader hash (a prefix of its 16 hex digits); #<n>: the n-th
+//                  dispatch (0-based) since the present count changed; *: every dispatch
+//       target     i<va>: the image starting at va (level 0, linear rows); b<va>:<size>: the
+//                  buffer cache copies of the range (guest memory where no buffer covers a
+//                  page); g<va>:<size>: guest memory; a<va>:<size>: the image if one starts at
+//                  va, else b (hex numbers)
+// Every read waits for the GPU before its copy (the dispatch completed) and after it. Files:
+// <dir>/p<present>-o<ordinal>-<b|a>-<hash>-<target>.bin, one JSON line per file in
+// <dir>/index.jsonl (what was read: image size/format, buffer pieces, overlapping images).
+struct HostDumpTarget {
+    char kind;
+    u64 va;
+    u64 size;
+};
+struct HostDumpRule {
+    bool after;
+    std::string hash;  ///< hex prefix, or empty
+    s64 ordinal = -1;  ///< or -1
+    std::vector<HostDumpTarget> targets;
+};
+struct HostDumpConfig {
+    std::string dir;
+    std::vector<std::pair<u64, u64>> presents;
+    std::vector<HostDumpRule> rules;
+};
+
+std::vector<std::string> SplitText(std::string_view text, char separator) {
+    std::vector<std::string> parts;
+    size_t begin = 0;
+    while (begin <= text.size()) {
+        const size_t end = std::min(text.find(separator, begin), text.size());
+        if (end > begin) {
+            parts.emplace_back(text.substr(begin, end - begin));
+        }
+        begin = end + 1;
+    }
+    return parts;
+}
+
+const HostDumpConfig& GetHostDumpConfig() {
+    static const HostDumpConfig config = [] {
+        HostDumpConfig c;
+        const char* dir = std::getenv("EDEN_NX2_HOSTDUMP");
+        const char* presents = std::getenv("EDEN_NX2_HOSTDUMP_PRESENTS");
+        const char* at = std::getenv("EDEN_NX2_HOSTDUMP_AT");
+        if (dir == nullptr || *dir == '\0') {
+            return c;
+        }
+        if (presents == nullptr || at == nullptr) {
+            LOG_ERROR(Render_Vulkan, "EDEN_NX2_HOSTDUMP needs EDEN_NX2_HOSTDUMP_PRESENTS and "
+                                     "EDEN_NX2_HOSTDUMP_AT: off");
+            return c;
+        }
+        for (const std::string& range : SplitText(presents, ',')) {
+            char* end{};
+            const u64 first = std::strtoull(range.c_str(), &end, 10);
+            const u64 last = *end == '-' ? std::strtoull(end + 1, nullptr, 10) : first;
+            c.presents.emplace_back(first, last);
+        }
+        for (const std::string& text : SplitText(at, ';')) {
+            const size_t equals = text.find('=');
+            if (text.size() < 3 || (text[0] != 'a' && text[0] != 'b') ||
+                equals == std::string::npos) {
+                LOG_ERROR(Render_Vulkan, "EDEN_NX2_HOSTDUMP_AT: bad rule '{}'", text);
+                return HostDumpConfig{};
+            }
+            HostDumpRule rule{.after = text[0] == 'a'};
+            const std::string trigger = text.substr(1, equals - 1);
+            if (trigger.starts_with('#')) {
+                rule.ordinal = std::strtoll(trigger.c_str() + 1, nullptr, 10);
+            } else if (trigger != "*") {
+                rule.hash = trigger;
+            }
+            for (const std::string& target : SplitText(text.substr(equals + 1), ',')) {
+                char* end{};
+                HostDumpTarget t{.kind = target[0]};
+                t.va = std::strtoull(target.c_str() + 1, &end, 16);
+                t.size = *end == ':' ? std::strtoull(end + 1, nullptr, 16) : 0;
+                if (std::string_view{"ibga"}.find(t.kind) == std::string_view::npos ||
+                    (t.kind != 'i' && t.size == 0)) {
+                    LOG_ERROR(Render_Vulkan, "EDEN_NX2_HOSTDUMP_AT: bad target '{}'", target);
+                    return HostDumpConfig{};
+                }
+                rule.targets.push_back(t);
+            }
+            c.rules.push_back(std::move(rule));
+        }
+        std::error_code error;
+        std::filesystem::create_directories(dir, error);
+        c.dir = dir;
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_HOSTDUMP: {} rules, {} present ranges, into {}",
+                 c.rules.size(), c.presents.size(), c.dir);
+        return c;
+    }();
+    return config;
+}
+
+bool WriteHostDumpFile(const std::string& path, std::span<const u8> bytes) {
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr) {
+        return false;
+    }
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    return std::fclose(file) == 0 && ok;
+}
+} // Anonymous namespace
+
+std::string RasterizerVulkan::HostDumpRead(char kind, GPUVAddr va, u64 size,
+                                           std::vector<u8>& out) {
+    std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
+    if (!scheduler.Finish()) return {};
+    if (kind == 'i' || kind == 'a') {
+        const std::string fields = texture_cache.Nx2HostDumpImage(va, out);
+        if (!fields.empty()) {
+            return fmt::format(R"("src":"image",{},"overlaps":{})", fields,
+                               texture_cache.Nx2HostImages(va, std::max<u64>(size, 1)));
+        }
+        if (kind == 'i') {
+            out.clear();
+            return fmt::format(R"("src":"none","overlaps":{})",
+                               texture_cache.Nx2HostImages(va, 1));
+        }
+    }
+    const std::string fields = buffer_cache.Nx2HostDumpBuffer(va, size, kind == 'g', out);
+    return fmt::format(R"("src":"{}",{},"overlaps":{})", kind == 'g' ? "guest" : "buffer", fields,
+                       texture_cache.Nx2HostImages(va, size));
+}
+
+void RasterizerVulkan::Nx2HostDump(GPUVAddr va, u64 size, const std::string& path) {
+    std::vector<u8> bytes;
+    const std::string fields = HostDumpRead('a', va, size, bytes);
+    const bool written = WriteHostDumpFile(path, bytes);
+    if (std::FILE* file = std::fopen((path + ".txt").c_str(), "w")) {
+        fmt::print(file, R"({{"va":"{:x}","size":{},"written":{},{}}})" "\n", va, size,
+                   written ? 1 : 0, fields);
+        std::fclose(file);
+    }
+    LOG_INFO(Render_Vulkan, "nx2: host dump {:#x} ({:#x} bytes) to {}: {}", va, bytes.size(), path,
+             fields);
+}
+
+void RasterizerVulkan::HostDumpDispatch(u64 shader_hash, bool after) noexcept {
+    const HostDumpConfig& config = GetHostDumpConfig();
+    if (config.dir.empty()) [[likely]] {
+        return;
+    }
+    // The ordinal of the dispatch since the present count changed, taken before it (the after
+    // call of the same dispatch reuses it).
+    static u64 ordinal_present = ~0ULL;
+    static u32 next_ordinal = 0;
+    static u32 ordinal = 0;
+    const u64 present = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+    if (!after) {
+        if (present != ordinal_present) {
+            ordinal_present = present;
+            next_ordinal = 0;
+        }
+        ordinal = next_ordinal++;
+    }
+    if (std::ranges::none_of(config.presents, [present](const auto& range) {
+            return present >= range.first && present <= range.second;
+        })) {
+        return;
+    }
+    try {
+        const std::string hash = fmt::format("{:016x}", shader_hash);
+        for (const HostDumpRule& rule : config.rules) {
+            const bool match = rule.after == after &&
+                               (rule.ordinal >= 0 ? rule.ordinal == static_cast<s64>(ordinal)
+                                                  : hash.starts_with(rule.hash));
+            if (!match) {
+                continue;
+            }
+            for (const HostDumpTarget& target : rule.targets) {
+                std::vector<u8> bytes;
+                const std::string fields = HostDumpRead(target.kind, target.va, target.size, bytes);
+                const std::string name = fmt::format("p{:05}-o{:03}-{}-{}-{}{:x}.bin", present,
+                                                     ordinal, after ? 'a' : 'b', hash.substr(0, 8),
+                                                     target.kind, target.va);
+                const bool written =
+                    !bytes.empty() && WriteHostDumpFile(config.dir + "/" + name, bytes);
+                if (std::FILE* file = std::fopen((config.dir + "/index.jsonl").c_str(), "a")) {
+                    fmt::print(file,
+                               R"({{"p":{},"o":{},"ph":"{}","cs":"{}","kind":"{}","va":"{:x}",)"
+                               R"("size":{},"file":"{}","written":{},{}}})" "\n",
+                               present, ordinal, after ? 'a' : 'b', hash, target.kind, target.va,
+                               bytes.size(), written ? name : "", written ? 1 : 0, fields);
+                    std::fclose(file);
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_HOSTDUMP: {}", e.what());
+    } catch (...) {
+    }
+}
+
+void RasterizerVulkan::CohDrain() noexcept {
+    scheduler.CohDrain();
+}
+
+void RasterizerVulkan::CohBeforeClear() noexcept {
+    VideoCommon::Coh::BeginOp();
+    VideoCommon::CohCensus::NoteGuestOp(2); // a guest operation of its own for the oracle
+    scheduler.CohDrain();
+}
+
+void RasterizerVulkan::CohCommitDraw() noexcept {
+    namespace Coh = VideoCommon::Coh;
+    constexpr u32 ALL_BOUND = (1U << (Maxwell::NumRenderTargets + 1)) - 1;
+    // Plan amendment 6, ruling 3 (every mode): a draw that may write is accepted here and
+    // takes the operation's one sequence number
+    const bool writes = draw_emitted || coh_draw_possible;
+    if (writes) {
+        (void)Coh::StampOp();
+    }
+    if (Coh::mode == Coh::Mode::Off) {
+        if ((Coh::r1_on || VideoCommon::CohDir::on) && writes) {
+            // EDEN_NX2_COH_R1 alone: the targets this draw may write (CohImageWrite's drops)
+            const u32 slots = draw_emitted ? draw_pipeline->CertainWriteSlots()
+                                           : GraphicsPipeline::NoCertainWrites;
+            texture_cache.CohCommitWrites(
+                slots != GraphicsPipeline::NoCertainWrites ? slots : ALL_BOUND, false, true);
+            // (as below: a draw whose depth or stencil test never passes can still write the
+            // stencil by its fail operations)
+            constexpr u32 DEPTH_STENCIL_OFF = 1U << Maxwell::NumRenderTargets;
+            if (slots != GraphicsPipeline::NoCertainWrites && (slots & DEPTH_STENCIL_OFF) == 0 &&
+                maxwell3d->regs.rasterize_enable != 0 && WritesStencil(maxwell3d->regs)) {
+                texture_cache.CohCommitWrites(DEPTH_STENCIL_OFF, false, false);
+            }
+        }
+    } else if (draw_emitted) {
+        // The slots this draw writes (all bound ones when it may still be dropped), the
+        // written storage images; a predicated draw may not run
+        Coh::SetEmitClass(Coh::FaultDraw);
+        const u32 slots = draw_pipeline->CertainWriteSlots();
+        const bool known = slots != GraphicsPipeline::NoCertainWrites;
+        texture_cache.CohCommitWrites(
+            known ? slots : ALL_BOUND,
+            known && !query_cache_runtime.HostConditionalRenderingSet(), true);
+        // The slot mask counts a draw whose depth or stencil test never passes as writing
+        // nothing; with the stencil test on, its fail operations can still write the stencil
+        // (WritesStencil: the test on with an operation other than keep under a write mask
+        // that is not 0)
+        constexpr u32 DEPTH_STENCIL = 1U << Maxwell::NumRenderTargets;
+        if (known && (slots & DEPTH_STENCIL) == 0 && maxwell3d->regs.rasterize_enable != 0 &&
+            WritesStencil(maxwell3d->regs)) {
+            texture_cache.CohCommitWrites(DEPTH_STENCIL, false, false);
+        }
+    } else if (coh_draw_possible) {
+        // Recorded with a count only the GPU has (an indirect or hoisted draw): it may write
+        // every bound target
+        Coh::SetEmitClass(Coh::FaultDrawPossible);
+        texture_cache.CohCommitWrites(ALL_BOUND, false, true);
+    } else {
+        VideoCommon::CohCensus::NoteGuestOpEmpty(); // a count of zero: it writes nothing
+    }
+    // The binds the operation reserved, after its image writes. Their cut does not go by what
+    // is known of the count (the hook was reached: the draw was not dropped); only the mint
+    // does
+    if (Coh::g_op.reserved != 0) {
+        CohResolveReservations(writes);
+    }
+    Coh::CommitOp();
+}
+
+void RasterizerVulkan::CohCommitClear(const Framebuffer& framebuffer, u32 slot, bool color,
+                                      bool depth, bool stencil, bool covers) noexcept {
+    namespace Coh = VideoCommon::Coh;
+    const bool accepted = coh_clear_accepted != 0;
+    if (accepted) {
+        (void)Coh::StampOp(); // (every mode: the clear's one sequence number)
+    }
+    // The cleared targets: the clear is accepted here (it may be recorded later, with the next
+    // pass: that sends nothing). Accepted: what the guest asked to clear (a masked, scissored
+    // or layered clear writes its targets too). The arguments are the evidence that it covers
+    // them: `whole` only when it covers the target with every aspect.
+    const bool use_color = (coh_clear_accepted & 1) != 0;
+    const bool use_depth = (coh_clear_accepted & 2) != 0;
+    const bool use_stencil = (coh_clear_accepted & 4) != 0;
+    coh_clear_accepted = 0;
+    u32 cleared{};
+    bool whole = covers;
+    if (use_color && slot < Maxwell::NumRenderTargets && framebuffer.HasAspectColorBit(slot)) {
+        cleared |= 1U << slot;
+        whole = whole && color;
+    }
+    const bool has_depth = framebuffer.HasAspectDepthBit();
+    const bool has_stencil = framebuffer.HasAspectStencilBit();
+    if ((has_depth && use_depth) || (has_stencil && use_stencil)) {
+        cleared |= 1U << Maxwell::NumRenderTargets;
+        whole = whole && (!has_depth || depth) && (!has_stencil || stencil);
+    }
+    // Certain: it also runs (no host conditional rendering). The image stamps of this clear
+    // are an "is" only with that proof (CohImageWrite; an image of several levels or layers
+    // stays a "may" there)
+    const bool certain = whole && !query_cache_runtime.HostConditionalRenderingSet();
+    texture_cache.coh_stamp_may = certain ? 0 : 1;
+    if (Coh::mode == Coh::Mode::Off) {
+        if (Coh::r1_on || VideoCommon::CohDir::on) {
+            // EDEN_NX2_COH_R1 alone: the cleared targets (CohImageWrite's drops; ConstantClear
+            // records a constant afterwards)
+            texture_cache.CohCommitWrites(cleared, false, false, Coh::KindClear);
+        }
+    } else {
+        VideoCommon::CohCensus::NoteGuestClear(cleared); // (its deferred load ops name it)
+        Coh::SetEmitClass(whole ? Coh::FaultClear : Coh::FaultClearPartial);
+        texture_cache.CohCommitWrites(cleared, certain, false, Coh::KindClear);
+    }
+    texture_cache.coh_stamp_may = 1;
+    if (Coh::g_op.reserved != 0) [[unlikely]] {
+        // (a clear reserves nothing itself; binds found here were reserved under its window
+        // by something else: they are cut, not thrown away with the close below)
+        CohResolveReservations(accepted);
+    }
+    Coh::CommitOp();
+}
+
+void RasterizerVulkan::CohCommitDispatch(const ComputePipeline* pipeline,
+                                         const u32* dim) noexcept {
+    namespace Coh = VideoCommon::Coh;
+    // No pipeline: an indirect dispatch, whose grid only the GPU has (it may write). Else one
+    // that launches no workgroup writes nothing, and one still waiting for its build may be
+    // dropped.
+    // A direct dispatch's read capture can follow its commit. Its image
+    // writes must expose a pending claim until those observations finish.
+    texture_cache.coh_reads_after_commit = pipeline != nullptr;
+    const bool writes = pipeline == nullptr || (dim[0] != 0 && dim[1] != 0 && dim[2] != 0);
+    if (writes) {
+        (void)Coh::StampOp(); // (every mode: the dispatch's one sequence number)
+    }
+    if (Coh::mode == Coh::Mode::Off) {
+        if ((Coh::r1_on || VideoCommon::CohDir::on) && writes) {
+            texture_cache.CohCommitWrites(0, false, true); // EDEN_NX2_COH_R1 alone (drops)
+        }
+    } else {
+        Coh::SetEmitClass(Coh::FaultDispatch);
+        if (pipeline == nullptr) {
+            texture_cache.CohCommitWrites(0, false, true);
+        } else if (writes) {
+            texture_cache.CohCommitWrites(0, pipeline->IsBuiltAndBound(), true);
+        } else {
+            VideoCommon::CohCensus::NoteGuestOpEmpty(); // no workgroup: it writes nothing
+        }
+    }
+    texture_cache.coh_reads_after_commit = false;
+    // The binds it reserved, after its image writes: cut whenever the hook is reached, minted
+    // only when it may write
+    if (Coh::g_op.reserved != 0) {
+        CohResolveReservations(writes, pipeline != nullptr);
+    }
+    Coh::CommitOp();
+}
+
+void RasterizerVulkan::CohOwnershipTransfer(DAddr addr, u64 size, bool cpu_read) noexcept {
+    namespace Census = VideoCommon::CohCensus;
+    namespace Coh = VideoCommon::Coh;
+    // EDEN_NX2_COH_R1: the page goes to the CPU (its access retried natively): its record bytes
+    // go (page-granular), as for any CPU write
+    Coh::R1CpuTouch(addr, size, static_cast<u8>(Coh::R1FunnelTransferWrite + cpu_read));
+    if (!Census::on && Coh::mode == Coh::Mode::Off) {
+        return;
+    }
+    Census::NoteCpuStore(addr, size, cpu_read ? Census::StoreRead : Census::StoreTrap);
+    if (cpu_read) {
+        Coh::EmitRange(Coh::ViewRam, Coh::KindUnprotect, false, addr, size);
+    } else {
+        Coh::Invalidate(addr, size);
+    }
+}
+
+void RasterizerVulkan::CohDrawTexture() noexcept {
+    namespace Coh = VideoCommon::Coh;
+    Coh::DiscardOp(); // an operation of its own
+    (void)Coh::StampStandalone(); // (its number first: the image's stamp and its emit take it)
+    if (Coh::mode == Coh::Mode::Off) {
+        if (Coh::r1_on || VideoCommon::CohDir::on) {
+            texture_cache.CohCommitWrites(1, false, false, Coh::KindDma); // R1 alone (drops)
+        }
+        return;
+    }
+    Coh::SetEmitClass(Coh::FaultDrawTexture);
+    texture_cache.CohCommitWrites(1, !query_cache_runtime.HostConditionalRenderingSet(), false,
+                                  Coh::KindDma);
+    Coh::SetEmitClass(Coh::FaultNone);
+}
+
+void RasterizerVulkan::CohSnapshotCopy(
+    const std::shared_ptr<VideoCore::NativeIndirectBuffer>& snapshot,
+    GPUVAddr destination) noexcept {
+    namespace Census = VideoCommon::CohCensus;
+    if (!Census::on) {
+        return;
+    }
+    Census::NoteGuestOp(3);
+    // The copy is named by its source, the snapshot's staging range (the destination's sync
+    // may upload the same bytes from another staging buffer first)
+    if (const std::optional<DAddr> dst = gpu_memory->GpuToCpuAddress(destination);
+        dst && snapshot) {
+        const auto& staging = static_cast<const NativeIndirectBufferVulkan&>(*snapshot).staging;
+        Census::NoteGuestBytes(*dst, 12, reinterpret_cast<u64>(staging.buffer), staging.offset);
+    }
+}
+
+u64 RasterizerVulkan::CohImageEnd(DAddr device_addr) noexcept {
+    // Only under the texture cache's lock (the binds of a draw or dispatch being set up hold
+    // both cache locks; lock order texture -> buffer, so it is never taken here). Asked
+    // without it, the reach goes by R1's records alone
+    if (!texture_cache.mutex.HeldByThisThread()) [[unlikely]] {
+        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CohReachRecordsOnly);
+        return 0;
+    }
+    return texture_cache.CohImageEndAt(device_addr);
+}
+
+void RasterizerVulkan::CohResolveReservations(bool mint, bool defer) noexcept {
+    // The write binds the operation reserved: each is cut over its reach, and with the fabric
+    // on (`mint`: the operation may write) takes the operation's number over the same reach
+    namespace Coh = VideoCommon::Coh;
+    for (const Coh::Reservation& reservation : Coh::TakeReservations()) {
+        Coh::CommitReservation(reservation, mint, defer);
+    }
+}
+
+bool RasterizerVulkan::CohInlineWrite(GPUVAddr address, DAddr device, size_t copy_size,
+                                      std::span<const u8> memory) noexcept {
+    const u64 written = VideoCommon::CohDir::LandInline(*gpu_memory, address, copy_size,
+                                                        memory.data());
+    if (!VideoCommon::CohDir::settle) {
+        gpu_memory->WriteBlockUnsafe(address, memory.data(), copy_size);
+    }
+    return (!VideoCommon::CohDir::settle || written == copy_size) &&
+           buffer_cache.InlineMemory(device, copy_size, memory);
+}
+
+void RasterizerVulkan::CohInline(const std::optional<DAddr>& cpu_addr, size_t size) noexcept {
+    namespace Census = VideoCommon::CohCensus;
+    if (!Census::on || !cpu_addr) {
+        return;
+    }
+    Census::NoteGuestOp(3); // a guest operation of its own (with what other threads noted)
+    Census::NoteCpuStore(*cpu_addr, size, Census::StoreInline);
+}
+
+void RasterizerVulkan::CohInlineEmit(const std::optional<DAddr>& cpu_addr, size_t size,
+                                     bool direct) noexcept {
+    if (cpu_addr) {
+        VideoCommon::Coh::EmitRange(direct ? VideoCommon::Coh::ViewDirect
+                                           : VideoCommon::Coh::ViewRam,
+                                    VideoCommon::Coh::KindInline, true, *cpu_addr, size);
+    }
+}
+
+void RasterizerVulkan::CohBeforeOp(const GraphicsPipeline* graphics, u64 compute) noexcept {
+    namespace Census = VideoCommon::CohCensus;
+    VideoCommon::Coh::BeginOp();
+    if (!Census::on) {
+        return;
+    }
+    Census::CurrentOp op;
+    if (graphics != nullptr) {
+        // Stage n's shader is program n + 1 (vertex A and B share stage 0)
+        const std::array<u64, 6>& hashes = graphics->CacheKey().unique_hashes;
+        for (size_t stage = 0; stage + 1 < hashes.size(); ++stage) {
+            op.shader[stage] = hashes[stage + 1];
+        }
+        // What the draw writes, by the oracle's own reading of the registers: no target
+        // without rasterization, with a depth or stencil test that never passes, or with
+        // an empty scissor; a colour target when the draw has that many, its mask is not
+        // 0 and the fragment shader stores the output; depth and stencil by their tests
+        // and masks.
+        const auto& regs = maxwell3d->regs;
+        using CmpOp = Maxwell::ComparisonOp;
+        const auto never = [](CmpOp func) {
+            return func == CmpOp::Never_D3D || func == CmpOp::Never_GL;
+        };
+        const auto& scissor = regs.scissor_test[0];
+        const bool fragments =
+            regs.rasterize_enable != 0 &&
+            !(regs.depth_test_enable != 0 && never(regs.depth_test_func)) &&
+            !(regs.stencil_enable != 0 &&
+              (never(regs.stencil_front_op.func) ||
+               (regs.stencil_two_side_enable != 0 && never(regs.stencil_back_op.func)))) &&
+            !(scissor.enable != 0 &&
+              (scissor.max_x <= scissor.min_x || scissor.max_y <= scissor.min_y));
+        op.rasterizes = regs.rasterize_enable != 0;
+        op.writes_depth = fragments && WritesDepthStencil(regs);
+        if (fragments) {
+            const u32 outputs = graphics->FragmentColorOutputs();
+            const u32 count = (std::min<u32>)(regs.rt_control.count, 8U);
+            for (u32 index = 0; index < count; ++index) {
+                const auto& mask = regs.color_mask[regs.color_mask_common ? 0 : index];
+                if ((mask.raw & 0x1111) != 0 && ((outputs >> index) & 1) != 0) {
+                    op.color_slots |= static_cast<u8>(1U << index);
+                }
+            }
+        }
+    } else {
+        op.shader[5] = compute;
+        op.compute = true;
+    }
+    Census::NoteGuestOp(op.compute ? 1 : 0);
+    Census::SetCurrentOp(op);
+    scheduler.CohDrain();
+    if (const auto request = Census::TakeProbe(op)) {
+        CohProbe(*request);
+    }
+}
+
+void RasterizerVulkan::CohProbe(const VideoCommon::CohCensus::ProbeRequest& request) noexcept {
+    namespace Census = VideoCommon::CohCensus;
+    try {
+        std::vector<u8> host;
+        std::vector<u8> buffer;
+        std::vector<u8> guest;
+        std::string fields;
+        {
+            std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
+            if (!scheduler.Finish()) return;
+            u32 image_id = ~u32{0};
+            u32 other_id = ~u32{0};
+            const std::string image =
+                texture_cache.Nx2HostDumpImage(request.gpu_addr, host, request.image_id, &image_id);
+            if (image.empty()) {
+                fields = R"("cmp":"no image")";
+            } else if (request.other_gpu_addr != 0) {
+                // Two images of one shape: their host bytes (level 0)
+                const std::string other = texture_cache.Nx2HostDumpImage(
+                    request.other_gpu_addr, buffer, request.other_image_id, &other_id);
+                if (!other.empty() && other_id == image_id) {
+                    fields = fmt::format(R"({},"cmp":"same image","other":"{:x}")", image,
+                                         request.other_gpu_addr);
+                } else if (other.empty() || buffer.size() != host.size()) {
+                    fields = fmt::format(R"({},"cmp":"no other image","other":"{:x}")", image,
+                                         request.other_gpu_addr);
+                } else {
+                    u64 differ = 0;
+                    u64 nonzero = 0;
+                    u64 other_nonzero = 0;
+                    for (size_t i = 0; i < host.size(); ++i) {
+                        differ += host[i] != buffer[i];
+                        nonzero += host[i] != 0;
+                        other_nonzero += buffer[i] != 0;
+                    }
+                    fields = fmt::format(R"({},"cmp":"ii","other":"{:x}","other_id":{},)"
+                                         R"("cmp_bytes":{},"img_img":{},"nz_img":{},"nz_other":{})",
+                                         image, request.other_gpu_addr, other_id, host.size(),
+                                         differ, nonzero, other_nonzero);
+                }
+            } else {
+                const std::string copy =
+                    buffer_cache.Nx2HostDumpBuffer(request.gpu_addr, request.guest_size, false,
+                                                   buffer);
+                (void)buffer_cache.Nx2HostDumpBuffer(request.gpu_addr, request.guest_size, true,
+                                                     guest);
+                fields = fmt::format("{},{},{}", image, copy,
+                                     texture_cache.Nx2CohCompare(request.gpu_addr, image_id, host,
+                                                                 buffer, guest));
+                // A small image and a small binding: the bytes themselves (the image as the
+                // host holds it, the binding's range as the buffer copy and guest memory do)
+                const auto hex = [](std::span<const u8> bytes) {
+                    std::string text;
+                    text.reserve(bytes.size() * 2);
+                    for (const u8 byte : bytes) {
+                        fmt::format_to(std::back_inserter(text), "{:02x}", byte);
+                    }
+                    return text;
+                };
+                constexpr u64 SMALL = 4096;
+                if (host.size() <= SMALL) {
+                    fields += fmt::format(R"(,"hex_img":"{}")", hex(host));
+                }
+                if (request.link_bound != 0 && request.link_bound <= SMALL) {
+                    const GPUVAddr base = request.gpu_addr + request.link_offset;
+                    (void)buffer_cache.Nx2HostDumpBuffer(base, request.link_bound, false, buffer);
+                    (void)buffer_cache.Nx2HostDumpBuffer(base, request.link_bound, true, guest);
+                    fields += fmt::format(R"(,"bind_off":{},"bind_buf":"{}","bind_ram":"{}")",
+                                          request.link_offset, hex(buffer), hex(guest));
+                }
+            }
+        }
+        Census::WriteLine(fmt::format(
+            R"({{"t":"probe","pair":"{:012x}","i":{},"s":{},"c":{},"p":{},"asked":{},"va":"{:x}",)"
+            R"("sh":"{:016x}","at":"pre","want_id":{},{}}})",
+            request.pair, request.image, request.site, request.cls,
+            Core::g_nx2_present_count.load(std::memory_order_relaxed), request.present,
+            request.gpu_addr, request.shader, request.image_id, fields));
+    } catch (const std::exception& e) {
+        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_CENSUS: probe failed: {}", e.what());
+    } catch (...) {
     }
 }
 
@@ -5243,6 +7053,9 @@ void RasterizerVulkan::ProvPollArgs() {
 }
 
 void RasterizerVulkan::TickFrame() {
+    VideoCommon::Coh::FlushOpCounters(); // EDEN_NX2_COH: coh_ops, coh_reservations of the frame
+    VideoCommon::CohDir::TracePresent(); // EDEN_NX2_COH_DIR_TRACE (nothing without its hook)
+    VideoCommon::CohHold::Present();     // EDEN_NX2_COH_HOLD=trace (nothing otherwise)
     draw_counter = 0;
     TickPairLedger();
     query_cache_runtime.DrainHoistChecks();
@@ -5293,6 +7106,7 @@ bool RasterizerVulkan::HasDrawTransformFeedback() {
 bool RasterizerVulkan::AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
                                              const Tegra::Engines::Fermi2D::Surface& dst,
                                              const Tegra::Engines::Fermi2D::Config& copy_config) {
+    VideoCommon::CohCensus::NoteGuestOp(3); // EDEN_NX2_COH_CENSUS: a guest operation of its own
     std::scoped_lock lock{texture_cache.mutex};
     return texture_cache.BlitImage(dst, src, copy_config);
 }
@@ -5310,6 +7124,7 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
         VideoCommon::Nx2Inline::Add(VideoCommon::Nx2Inline::Stat::Bytes, copy_size);
     }
     auto cpu_addr = gpu_memory->GpuToCpuAddress(address);
+    CohInline(cpu_addr, copy_size); // EDEN_NX2_COH_CENSUS
     if (gpu_memory->UsesNativeTiling()) {
         u32 first_word{};
         if (memory.size() >= sizeof(first_word)) std::memcpy(&first_word, memory.data(), sizeof(first_word));
@@ -5355,10 +7170,13 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
             } else {
                 // Not one host range: written by the CPU below, once every GPU access recorded
                 // so far has run.
-                buffer_cache.runtime.Finish();
+                if (!buffer_cache.runtime.Finish()) [[unlikely]] {
+                    return;
+                }
             }
         }
         if (handled) {
+            CohInlineEmit(cpu_addr, copy_size, true); // EDEN_NX2_COH: into a direct window
             query_cache.InvalidateRegion(*cpu_addr, copy_size);
             {
                 std::scoped_lock lock{texture_cache.mutex};
@@ -5379,8 +7197,7 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
         // can land a download over the new bytes in between (the lock is recursive; Draw holds
         // it already).
         std::scoped_lock lock{buffer_cache.mutex};
-        gpu_memory->WriteBlockUnsafe(address, memory.data(), copy_size);
-        uploaded = buffer_cache.InlineMemory(*cpu_addr, copy_size, memory);
+        uploaded = CohInlineWrite(address, *cpu_addr, copy_size, memory);
     }
     // Pending query results must not land over the new words later: drop them now.
     query_cache.InvalidateRegion(*cpu_addr, copy_size);
@@ -5393,6 +7210,8 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
         gpu_memory->AccumulateInvalidation(address, copy_size);
         return;
     }
+    // EDEN_NX2_COH: uploaded in place (the path above is emitted with its FlushCaching batch)
+    CohInlineEmit(cpu_addr, copy_size, false);
     {
         std::scoped_lock lock{texture_cache.mutex};
         texture_cache.WriteMemory(*cpu_addr, copy_size);
@@ -5475,11 +7294,14 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
     : buffer_cache{buffer_cache_}, texture_cache{texture_cache_}, scheduler{scheduler_} {}
 
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
+    VideoCommon::Coh::DiscardOp(); // EDEN_NX2_COH: an operation of its own
+    VideoCommon::CohCensus::NoteGuestOp(3); // EDEN_NX2_COH_CENSUS: for the oracle too
     std::scoped_lock lock{buffer_cache.mutex};
     return buffer_cache.DMAClear(src_address, amount, value);
 }
 
 bool AccelerateDMA::BufferClearInPlace(GPUVAddr address, u64 amount, u32 value) {
+    VideoCommon::CohCensus::NoteGuestOp(3); // EDEN_NX2_COH_CENSUS: a guest operation of its own
     if (!VideoCommon::Nx2Direct::Pages::Any()) [[likely]] {
         return false;
     }
@@ -5510,14 +7332,21 @@ namespace {
 }
 } // Anonymous namespace
 
-bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {
+bool AccelerateDMA::WaitForRead(DAddr address, u64 size) {
+    std::scoped_lock lock{buffer_cache.mutex};
+    return buffer_cache.runtime.Direct().WaitWrites(address, size);
+}
+
+Tegra::DMA::CopyResult AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {
+    VideoCommon::Coh::DiscardOp(); // EDEN_NX2_COH: an operation of its own
+    VideoCommon::CohCensus::NoteGuestOp(3); // EDEN_NX2_COH_CENSUS: for the oracle too
     DAddr dest_device{};
-    bool copied;
+    Tegra::DMA::CopyResult copied;
     {
         std::scoped_lock lock{buffer_cache.mutex};
         copied = buffer_cache.DMACopy(src_address, dest_address, amount, &dest_device);
     }
-    CensusDmaCopy(copied, texture_cache, dest_device, amount);
+    CensusDmaCopy(copied == Tegra::DMA::CopyResult::Copied, texture_cache, dest_device, amount);
     return copied;
 }
 
@@ -5525,6 +7354,7 @@ template <bool IS_IMAGE_UPLOAD>
 bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                                        const Tegra::DMA::BufferOperand& buffer_operand,
                                        const Tegra::DMA::ImageOperand& image_operand) {
+    VideoCommon::CohCensus::NoteGuestOp(3); // EDEN_NX2_COH_CENSUS: a guest operation of its own
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     const auto image_id = texture_cache.DmaImageId(image_operand, IS_IMAGE_UPLOAD);
     if (image_id == VideoCommon::NULL_IMAGE_ID) {
@@ -5547,10 +7377,11 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         }
     }
     static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
-    const auto post_op = IS_IMAGE_UPLOAD ? VideoCommon::ObtainBufferOperation::DoNothing
-                                         : VideoCommon::ObtainBufferOperation::MarkAsWritten;
-    const auto [buffer, offset] =
-        buffer_cache.ObtainBuffer(buffer_operand.address, buffer_size, sync_info, post_op);
+    // The buffer is obtained without being marked written: an image -> buffer copy can still be
+    // refused below, and a destination is marked (its records cut, its sequence number taken)
+    // only once the copy is taken (plan amendment 6: behind acceptance)
+    const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+        buffer_operand.address, buffer_size, sync_info, VideoCommon::ObtainBufferOperation::DoNothing);
 
     const auto [image, copy] = texture_cache.DmaBufferImageCopy(
         copy_info, buffer_operand, image_operand, image_id, IS_IMAGE_UPLOAD);
@@ -5564,6 +7395,10 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         if (offset % BytesPerBlock(image->info.format)) {
             return false;
         }
+        // Accepted: the obtained buffer is marked written now, before the texture cache
+        // records the copy (which may submit). No second lookup: it could wait or replace the
+        // buffer between the obtain and the write
+        buffer_cache.AcceptObtainedWrite(buffer_operand.address, buffer_size);
         texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
                                               buffer_operand.address, buffer_size);
     }
@@ -5624,6 +7459,10 @@ bool AccelerateDMA::DmaImageToGuest(const Tegra::DMA::ImageCopy& copy_info,
     if (!written) {
         return false;
     }
+    // EDEN_NX2_COH: not certain over the range: rows write their length, not the pitch, so
+    // padding between them keeps its owner (gap-free coverage is not proven here)
+    VideoCommon::Coh::EmitRange(VideoCommon::Coh::ViewDirect, VideoCommon::Coh::KindDma, false,
+                                *dst, buffer_size);
     // ... and images over them are uploaded again at their next use.
     texture_cache.WriteMemory(*dst, buffer_size);
     VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DirectImageToGuest);
@@ -5736,6 +7575,7 @@ void RasterizerVulkan::UpdateOcclusionCounter() {
 }
 
 void RasterizerVulkan::CommitDrawWrites() noexcept {
+    CohCommitDraw(); // EDEN_NX2_COH: every accepted draw sends; the memo below skips bookkeeping
     // Mostly nothing to do: the bound targets were stamped by an earlier draw of this frame.
     if (!draw_emitted || texture_cache.DrawWritesNoted() ||
         query_cache_runtime.HostConditionalRenderingSet()) {
@@ -5749,6 +7589,7 @@ void RasterizerVulkan::CommitDrawWrites() noexcept {
 
 void RasterizerVulkan::CommitClearWrites(const Framebuffer& framebuffer, u32 slot, bool color,
                                          bool depth, bool stencil, bool covers) noexcept {
+    CohCommitClear(framebuffer, slot, color, depth, stencil, covers); // EDEN_NX2_COH
     if (!covers || query_cache_runtime.HostConditionalRenderingSet()) {
         return;
     }
@@ -5767,6 +7608,9 @@ void RasterizerVulkan::CommitClearWrites(const Framebuffer& framebuffer, u32 slo
 
 void RasterizerVulkan::CommitDispatchWrites(const ComputePipeline& pipeline,
                                             const std::array<u32, 3>& dim) noexcept {
+    // EDEN_NX2_COH: a dispatch that launches work writes its storage images (one that still
+    // waits for its build may be dropped)
+    CohCommitDispatch(&pipeline, dim.data());
     if (pipeline.IsBuiltAndBound() && dim[0] != 0 && dim[1] != 0 && dim[2] != 0) {
         texture_cache.NoteRecordedWrites(0, true);
     }
@@ -6595,6 +8439,7 @@ void RasterizerVulkan::BindChannel(Tegra::Control::ChannelState& channel) {
     query_cache.BindToChannel(channel_id);
     state_tracker.ChangeChannel(channel);
     state_tracker.InvalidateState();
+    XferSelfTest(); // EDEN_NX2_COH_XFER: once (it needs a channel's memory manager for its tiling)
 }
 
 void RasterizerVulkan::ReleaseChannel(s32 channel_id) {

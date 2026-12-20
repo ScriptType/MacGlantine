@@ -35,6 +35,8 @@ class RasterizerInterface;
 namespace Tegra {
 namespace DMA {
 
+enum class CopyResult { Fallback, Copied, Cancelled };
+
 union Origin {
     BitField<0, 16, u32> x;
     BitField<16, 16, u32> y;
@@ -84,8 +86,8 @@ namespace Tegra::Engines {
 
 class AccelerateDMAInterface {
 public:
-    /// Write the value to the register identified by method.
-    virtual bool BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) = 0;
+    /// Cancellation suppresses both the CPU fallback and the completion semaphore.
+    virtual DMA::CopyResult BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) = 0;
 
     virtual bool BufferClear(GPUVAddr src_address, u64 amount, u32 value) = 0;
 
@@ -101,6 +103,9 @@ public:
 
     virtual bool BufferToImage(const DMA::ImageCopy& copy_info, const DMA::BufferOperand& src,
                                const DMA::ImageOperand& dst) = 0;
+
+    /// CPU conversion reads require completion of direct GPU writes (Vulkan only).
+    [[nodiscard]] virtual bool WaitForRead(DAddr, u64) { return true; }
 };
 
 /**
@@ -268,11 +273,13 @@ private:
     /// registers.
     void Launch();
 
-    void CopyBlockLinearToPitch();
+    [[nodiscard]] bool AdmitRead(GPUVAddr address, u64 size);
 
-    void CopyPitchToBlockLinear();
+    [[nodiscard]] bool CopyBlockLinearToPitch();
 
-    void CopyBlockLinearToBlockLinear();
+    [[nodiscard]] bool CopyPitchToBlockLinear();
+
+    [[nodiscard]] bool CopyBlockLinearToBlockLinear();
 
     void ReleaseSemaphore();
 

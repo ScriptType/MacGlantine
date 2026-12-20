@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "common/logging.h"
-#include "common/scope_exit.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/program_metadata.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/loader/loader.h"
@@ -34,6 +34,7 @@ Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
         return Loader::ResultStatus::ErrorBadACIDHeader;
     }
 
+    is_switch2 = false;
     // Switch 2 ACID blocks have a 0x300-byte signature/key area instead of 0x200, so the
     // header starts 0x100 bytes later. Offsets inside the header are unchanged.
     if (std::memcmp(acid_header.magic.data(), "ACID", 4) != 0) {
@@ -119,11 +120,15 @@ Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
 
 Loader::ResultStatus ProgramMetadata::Reload(VirtualFile file) {
     const u64 original_program_id = aci_header.title_id;
-    SCOPE_EXIT {
+    const bool legacy = !IsSwitch2();
+    const auto status = Load(file);
+    // Ordinary ExeFS patches must not rename the process. A matching native Edition
+    // is a different executable; its indexed program ID is visible to the guest.
+    if (status != Loader::ResultStatus::Success || !legacy || !IsSwitch2() ||
+        !IsEditionPair(original_program_id, GetTitleID())) {
         aci_header.title_id = original_program_id;
-    };
-
-    return this->Load(file);
+    }
+    return status;
 }
 
 /*static*/ ProgramMetadata ProgramMetadata::GetDefault() {

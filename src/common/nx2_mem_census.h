@@ -40,6 +40,8 @@ enum class Gauge : u32 {
     ClearBytes,        ///< Bytes it zeroed (memset)
     VectorDecommits,   ///< SparseLargeVector pages decommitted (MADV_FREE + memset)
     VectorDecommitBytes,
+    PageTableCommittedBytes, ///< The application page table's committed entry storage (set at
+                             ///< each guest map/unmap; unmaps no longer decommit it)
     SparseBinds,       ///< vkQueueBindSparse calls (texture cache SparseLayers)
     StagingInFlight,     ///< Staging pool bytes the GPU may still read (its budget's measure)
     StagingInFlightPeak, ///< The most since the last 600-frame log

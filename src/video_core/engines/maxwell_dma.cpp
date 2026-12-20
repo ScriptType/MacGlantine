@@ -8,6 +8,7 @@
 #include "common/algorithm.h"
 #include "common/assert.h"
 #include "common/logging.h"
+#include "common/nx2_direct_hook.h"
 #include <ranges>
 #include "common/settings.h"
 #include "core/core.h"
@@ -20,6 +21,9 @@
 #include "video_core/nx2_prov.h"
 #include "video_core/renderer_base.h"
 #include "video_core/textures/decoders.h"
+#ifdef NX2_COH_DIAG
+#include "video_core/nx2_l5_diag.h"
+#endif
 
 namespace Tegra::Engines {
 
@@ -69,6 +73,21 @@ void MaxwellDMA::CallMultiMethod(Core::System& system, u32 method, const u32* ba
     for (u32 i = 0; i < amount; ++i) {
         CallMethod(system, method, base_start[i], methods_pending - i <= 1);
     }
+}
+
+bool MaxwellDMA::AdmitRead(GPUVAddr address, u64 size) {
+    if (!Common::Nx2Direct::g_pending_writes.load(std::memory_order_relaxed) || !size) [[likely]] {
+        return true;
+    }
+    // As in DMACopy's fallback, holes need no wait but later mapped runs still do.
+    auto& accelerate = rasterizer->AccessAccelerateDMA();
+    for (const auto& [gpu, bytes] : memory_manager.GetSubmappedRange(address, size)) {
+        const auto device = memory_manager.GpuToCpuAddress(gpu);
+        if (!device || !accelerate.WaitForRead(*device, bytes)) [[unlikely]] {
+            return false;
+        }
+    }
+    return true;
 }
 
 void MaxwellDMA::Launch() {
@@ -167,13 +186,19 @@ void MaxwellDMA::Launch() {
         const bool is_dst_pitch = launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH;
         memory_manager.FlushCaching();
         if (!is_src_pitch && !is_dst_pitch) {
-            // If both the source and the destination are in block layout, assert.
-            CopyBlockLinearToBlockLinear();
-            ReleaseSemaphore();
-            return;
-        }
-
-        if (is_src_pitch && is_dst_pitch) {
+            if (!CopyBlockLinearToBlockLinear()) return;
+        } else if (is_src_pitch && is_dst_pitch) {
+            // Admit all rows before the first store, including a descending pitch.
+            if (Common::Nx2Direct::g_pending_writes.load(std::memory_order_relaxed)) [[unlikely]] {
+                if (s64{regs.pitch_in} == regs.line_length_in) {
+                    if (!AdmitRead(regs.offset_in, u64{regs.line_count} * regs.line_length_in)) return;
+                } else {
+                    for (u32 line = 0; line < regs.line_count; ++line) {
+                        if (!AdmitRead(regs.offset_in + static_cast<size_t>(line) * regs.pitch_in,
+                                       regs.line_length_in)) return;
+                    }
+                }
+            }
             for (u32 line = 0; line < regs.line_count; ++line) {
                 const GPUVAddr source_line =
                     regs.offset_in + static_cast<size_t>(line) * regs.pitch_in;
@@ -181,12 +206,10 @@ void MaxwellDMA::Launch() {
                     regs.offset_out + static_cast<size_t>(line) * regs.pitch_out;
                 memory_manager.CopyBlock(dest_line, source_line, regs.line_length_in);
             }
+        } else if (is_dst_pitch) {
+            if (!CopyBlockLinearToPitch()) return;
         } else {
-            if (!is_src_pitch && is_dst_pitch) {
-                CopyBlockLinearToPitch();
-            } else {
-                CopyPitchToBlockLinear();
-            }
+            if (!CopyPitchToBlockLinear()) return;
         }
     } else {
         // TODO: allow multisized components.
@@ -228,7 +251,23 @@ void MaxwellDMA::Launch() {
             const auto dst_kind = memory_manager.GetPageKind(regs.offset_out);
             const bool is_src_pitch = IsPitchKind(src_kind);
             const bool is_dst_pitch = IsPitchKind(dst_kind);
+#ifdef NX2_COH_DIAG
+            if (is_src_pitch != is_dst_pitch) {
+                VideoCommon::L5::Note(VideoCommon::L5::Mixed, regs.offset_out,
+                                      regs.line_length_in, is_src_pitch);
+                if (regs.line_length_in % 16 != 0) {
+                    VideoCommon::L5::Note(VideoCommon::L5::Tail, regs.offset_out,
+                                          regs.line_length_in, is_src_pitch);
+                }
+            }
+#endif
             if (!is_src_pitch && is_dst_pitch) {
+                // The permutation changes bits 4..8 only. Cover each touched GOB
+                // before creating any scoped write, including a partial first GOB.
+                const GPUVAddr src = regs.offset_in;
+                const GPUVAddr first = src & ~0x1ffULL;
+                const GPUVAddr end = (src + regs.line_length_in + 511) & ~0x1ffULL;
+                if (regs.line_length_in && !AdmitRead(first, end - first + (src & 15))) return;
                 UNIMPLEMENTED_IF(regs.line_length_in % 16 != 0);
                 UNIMPLEMENTED_IF(regs.offset_in % 16 != 0);
                 UNIMPLEMENTED_IF(regs.offset_out % 16 != 0);
@@ -242,6 +281,7 @@ void MaxwellDMA::Launch() {
                     tmp_write_buffer.SetAddressAndSize(regs.offset_out + offset, 16);
                 }
             } else if (is_src_pitch && !is_dst_pitch) {
+                if (!AdmitRead(regs.offset_in, (u64{regs.line_length_in} + 15) & ~15ULL)) return;
                 UNIMPLEMENTED_IF(regs.line_length_in % 16 != 0);
                 UNIMPLEMENTED_IF(regs.offset_in % 16 != 0);
                 UNIMPLEMENTED_IF(regs.offset_out % 16 != 0);
@@ -254,7 +294,12 @@ void MaxwellDMA::Launch() {
                         convert_linear_2_blocklinear_addr(regs.offset_out + offset), 16);
                 }
             } else {
-                if (!accelerate.BufferCopy(regs.offset_in, regs.offset_out, regs.line_length_in)) {
+                const auto result = accelerate.BufferCopy(regs.offset_in, regs.offset_out,
+                                                          regs.line_length_in);
+                if (result == DMA::CopyResult::Cancelled) [[unlikely]] {
+                    return;
+                }
+                if (result == DMA::CopyResult::Fallback) {
                     Tegra::Memory::GpuGuestMemoryScoped<
                         u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
                         tmp_write_buffer(memory_manager, regs.offset_in, regs.line_length_in,
@@ -268,7 +313,7 @@ void MaxwellDMA::Launch() {
     ReleaseSemaphore();
 }
 
-void MaxwellDMA::CopyBlockLinearToPitch() {
+bool MaxwellDMA::CopyBlockLinearToPitch() {
    
 
     u32 bytes_per_pixel = 1;
@@ -287,7 +332,7 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
     copy_info.length_y = regs.line_count;
     auto& accelerate = rasterizer->AccessAccelerateDMA();
     if (accelerate.ImageToBuffer(copy_info, src_operand, dst_operand)) {
-        return;
+        return true;
     }
 
     UNIMPLEMENTED_IF(regs.src_params.block_size.width != 0);
@@ -327,6 +372,10 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
 
     const size_t dst_size = dst_operand.pitch * regs.line_count;
 
+    // The destination is read-modify-write: padding and untouched bytes survive.
+    if (!AdmitRead(src_operand.address, src_size) || !AdmitRead(dst_operand.address, dst_size)) {
+        return false;
+    }
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, src_operand.address, src_size, &read_buffer);
     Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
@@ -335,9 +384,10 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
     UnswizzleSubrect(tmp_write_buffer, tmp_read_buffer, bytes_per_pixel, width, height, depth,
                      x_offset, src_params.origin.y, x_elements, regs.line_count, block_height,
                      block_depth, dst_operand.pitch, memory_manager.UsesNativeTiling());
+    return true;
 }
 
-void MaxwellDMA::CopyPitchToBlockLinear() {
+bool MaxwellDMA::CopyPitchToBlockLinear() {
     UNIMPLEMENTED_IF_MSG(regs.dst_params.block_size.width != 0, "Block width is not one");
     UNIMPLEMENTED_IF(regs.dst_params.layer != 0);
 
@@ -360,7 +410,7 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
     copy_info.length_y = regs.line_count;
     auto& accelerate = rasterizer->AccessAccelerateDMA();
     if (accelerate.BufferToImage(copy_info, src_operand, dst_operand)) {
-        return;
+        return true;
     }
 
     const auto& dst_params = regs.dst_params;
@@ -391,6 +441,10 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
 
     GPUVAddr src_addr = regs.offset_in;
     GPUVAddr dst_addr = regs.offset_out;
+    // The destination is read-modify-write: padding and untouched bytes survive.
+    if (!AdmitRead(src_addr, src_size) || !AdmitRead(dst_addr, dst_size)) {
+        return false;
+    }
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, src_addr, src_size, &read_buffer);
     Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
@@ -400,9 +454,10 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
     SwizzleSubrect(tmp_write_buffer, tmp_read_buffer, bytes_per_pixel, width, height, depth,
                    x_offset, dst_params.origin.y, x_elements, regs.line_count, block_height,
                    block_depth, regs.pitch_in, memory_manager.UsesNativeTiling());
+    return true;
 }
 
-void MaxwellDMA::CopyBlockLinearToBlockLinear() {
+bool MaxwellDMA::CopyBlockLinearToBlockLinear() {
     UNIMPLEMENTED_IF(regs.src_params.block_size.width != 0);
 
     const bool is_remapping = regs.launch_dma.remap_enable != 0;
@@ -445,6 +500,10 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
 
     intermediate_buffer.resize_destructive(mid_buffer_size);
 
+    // The destination is read-modify-write: padding and untouched bytes survive.
+    if (!AdmitRead(regs.offset_in, src_size) || !AdmitRead(regs.offset_out, dst_size)) {
+        return false;
+    }
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, regs.offset_in, src_size, &read_buffer);
     Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
@@ -457,6 +516,7 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
     SwizzleSubrect(tmp_write_buffer, intermediate_buffer, bytes_per_pixel, dst_width, dst.height,
                    dst.depth, dst_x_offset, dst.origin.y, x_elements, regs.line_count,
                    dst.block_size.height, dst.block_size.depth, pitch, memory_manager.UsesNativeTiling());
+    return true;
 }
 
 void MaxwellDMA::ReleaseSemaphore() {

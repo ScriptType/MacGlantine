@@ -677,7 +677,7 @@ void PostProcessChain::PrepareImages(const Device& device, Scheduler& scheduler)
             }
         }
     });
-    scheduler.Finish();
+    (void)scheduler.Finish(); // Queue-ordered clears only; no host reuse or readback.
 
     m_images_ready = true;
 }

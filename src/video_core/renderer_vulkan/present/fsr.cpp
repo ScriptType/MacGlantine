@@ -138,7 +138,7 @@ void FSR::UploadImages(const Device& device, Scheduler& scheduler) {
                 ClearColorImage(cmdbuf, *image.images[Rcas]);
             }
         });
-        scheduler.Finish();
+        (void)scheduler.Finish(); // Queue-ordered clears only; no host reuse or readback.
     }
 }
 

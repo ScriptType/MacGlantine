@@ -28,6 +28,7 @@
 #include "core/core.h"
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/card_image.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
@@ -166,6 +167,28 @@ std::string StatsText(double fps, double frame_ms) {
 SH::Vault HistoryVault() {
     return SH::Vault{Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "sessions",
                      Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir)};
+}
+
+// A vault entry is validated against its actual save path. Do not relabel an Edition-only
+// snapshot as the library ID: open that namespace directly, even when the game is stopped.
+u64 HistoryStorageId(Core::System& system, const FrontendCommon::LibraryService& library, u64 id,
+                     u64 journal = 0) {
+    // These rows belong to the main thread. A queued library refresh can outlive the
+    // running process, so don't read the session identity as the core tears it down.
+    for (const auto& game : library.Games()) {
+        const auto& row = game.entry;
+        if (row.program_id == id && row.edition_program_id) {
+            // Recovery takes precedence over normal legacy-first selection until the
+            // journal is resolved, including when both trees exist.
+            if (journal == id || journal == row.edition_program_id) {
+                return journal;
+            }
+            const auto saves = system.GetFilesystem()->OpenDirectory(
+                Common::FS::GetEdenPathString(Common::FS::EdenPath::SaveDir), FileSys::OpenMode::Read);
+            return FileSys::SaveDataFactory::ResolveSaveId({id, row.edition_program_id}, saves);
+        }
+    }
+    return id;
 }
 
 s64 UnixNow() {
@@ -917,7 +940,9 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
 
     // An interrupted restore of this game's save that could not be undone: nothing writes the
     // save until the user has decided (Save History).
-    if (HistoryPending(title_id)) {
+    const auto edition = loader ? loader->GetEditionIdentity(*system, title_id)
+                                : FileSys::EditionIdentity{};
+    if (HistoryPending(title_id) || (edition.executable && HistoryPending(edition.executable))) {
         load_failure = NativeShell::LoadFailure{
             "Restoring this game's save was interrupted and could not be undone. Open its Save "
             "History to decide what to keep.",
@@ -1103,7 +1128,7 @@ void App::OnStartGame() {
     paused = false;
     auto_paused = false; // Whatever held the game, it runs now
 
-    play_time_manager->SetProgramId(system->GetApplicationProcessProgramID());
+    play_time_manager->SetProgramId(system->GetHostProgramId());
     play_time_manager->Start();
 
     game_window->UpdatePointer();
@@ -1510,6 +1535,7 @@ void App::OnApplicationChanged(u64 changed_program_id) {
     std::string title_name;
     std::string title_version;
 
+    changed_program_id = system->GetEditionIdentity().HostId(changed_program_id);
     const FileSys::PatchManager pm(changed_program_id, system->GetFileSystemController(),
                                    system->GetContentProvider());
     if (const auto metadata = pm.GetControlMetadata(); metadata.first != nullptr) {
@@ -1634,7 +1660,7 @@ void App::OnCaptureScreenshot() {
         return;
     }
 
-    const u64 title_id = system->GetApplicationProcessProgramID();
+    const u64 title_id = system->GetHostProgramId();
     const std::string dir = Common::FS::GetEdenPathString(Common::FS::EdenPath::ScreenshotsDir);
     if (!Common::FS::CreateDir(Common::FS::ToU8String(dir))) {
         return;
@@ -1659,7 +1685,7 @@ void App::OnCaptureCover() {
     }
     const auto path = std::filesystem::temp_directory_path() /
                       fmt::format("glantine-cover-{:016x}-{}.jpg",
-                                  system->GetApplicationProcessProgramID(),
+                                  system->GetHostProgramId(),
                                   std::chrono::steady_clock::now().time_since_epoch().count());
     const std::string file = Common::FS::PathToUTF8String(path);
     // `done` runs on the main thread.
@@ -1947,6 +1973,12 @@ bool App::AutoPause(NativeShell::PauseReason reason) {
 void App::OpenFolder(u64 for_program_id, bool mods, const std::string& game_path) {
     std::filesystem::path path;
     if (mods) {
+        if ((for_program_id & 0x800) != 0) {
+            const auto loader = Loader::GetLoader(*system, Core::GetGameFileFromPath(vfs, game_path));
+            if (loader && loader->GetEditionIdentity(*system, for_program_id).host) {
+                for_program_id = FileSys::GetProgramFromPatchId(for_program_id);
+            }
+        }
         path = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) /
                fmt::format("{:016X}", for_program_id);
     } else {
@@ -1966,7 +1998,11 @@ void App::OpenFolder(u64 for_program_id, bool mods, const std::string& game_path
             }
             return std::make_pair(nacp.GetDefaultNormalSaveSize(), nacp.GetDeviceSaveDataSize());
         }();
-        const bool has_user_save{user_save_size > 0};
+        const auto loader = Loader::GetLoader(*system, Core::GetGameFileFromPath(vfs, game_path),
+                                              for_program_id);
+        const auto edition = loader ? loader->GetEditionIdentity(*system, for_program_id)
+                                    : FileSys::EditionIdentity{};
+        const bool has_user_save{user_save_size > 0 || edition.host != 0};
         (void)device_save_size;
 
         const auto save_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
@@ -1987,11 +2023,22 @@ void App::OpenFolder(u64 for_program_id, bool mods, const std::string& game_path
                 return;
             }
         }
-        // The path rule the save history uses too (SaveHistory::SavePaths).
-        const auto save_data_path = SH::AccountSavePath(vfs_save_dir, for_program_id,
-                                                        has_user_save ? user.AsU128() : u128{});
+        // A folder created under the old ID can shadow existing progress. An Edition
+        // opens only existing data; a missing save is created by the game, not Finder.
+        if (edition.host) {
+            for_program_id = FileSys::SaveDataFactory::ResolveSaveId(edition, vfs_save_dir);
+        }
+        auto save_data_path = SH::AccountSavePath(vfs_save_dir, for_program_id,
+                                                   has_user_save ? user.AsU128() : u128{});
+        if (edition.host && vfs_save_dir && !vfs_save_dir->GetDirectoryRelative(save_data_path)) {
+            save_data_path = SH::DeviceSavePath(vfs_save_dir, for_program_id);
+        }
+        if (save_data_path.empty()) {
+            NativeShell::Message(1, "The save data folder does not exist.");
+            return;
+        }
         path = Common::FS::ConcatPathSafe(save_dir, save_data_path);
-        if (!Common::FS::CreateDirs(path)) {
+        if (!edition.host && !Common::FS::CreateDirs(path)) {
             LOG_ERROR(Frontend, "Unable to create the directories for save data");
         }
     }
@@ -2066,6 +2113,13 @@ void App::HistoryLatestChanged(u64 for_program_id) {
 }
 
 App::HistoryLatest App::HistoryLatestOf(u64 for_program_id) const {
+    // Avoid copying library rows for ordinary games with no possible Edition history.
+    const auto native_base = (FileSys::GetBaseTitleID(for_program_id) & 0x00FFFFFFFFFFFFFFULL) |
+                             0x0400000000000000ULL;
+    if ((for_program_id != native_base && history_latest.contains(native_base)) ||
+        (for_program_id != native_base + 1 && history_latest.contains(native_base + 1))) {
+        for_program_id = HistoryStorageId(*system, *library, for_program_id);
+    }
     const auto it = history_latest.find(for_program_id);
     return it == history_latest.end() ? HistoryLatest{} : it->second;
 }
@@ -2096,7 +2150,7 @@ void App::HistoryBoot(u64 title_id, const std::string& filename) {
         Settings::values.current_user.GetValue()));
     SH::Source source;
     source.kind = SH::Kind::Session;
-    source.program_id = title_id;
+    source.program_id = system->GetSaveProgramId(title_id);
     source.title = library->Title(filename);
     if (user) {
         source.user_uuid = user->FormattedString();
@@ -2109,10 +2163,10 @@ void App::HistoryBoot(u64 title_id, const std::string& filename) {
     const auto save_dir = vfs->OpenDirectory(
         Common::FS::PathToUTF8String(Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir)),
         FileSys::OpenMode::Read);
-    source.paths = SH::SavePaths(save_dir, title_id, user ? user->AsU128() : u128{});
+    source.paths = SH::SavePaths(save_dir, source.program_id, user ? user->AsU128() : u128{});
     source.started = UnixNow();
     source.app_version = Common::g_build_version;
-    history_play_id = system->GetApplicationProcessProgramID();
+    history_play_id = system->GetHostProgramId();
     history_play_before = play_time_manager->GetPlayTime(history_play_id);
     history_source = source;
     if (!ShellSettings::values.save_history.GetValue()) {
@@ -2125,7 +2179,7 @@ void App::HistoryBoot(u64 title_id, const std::string& filename) {
     at_boot.ended = at_boot.started;
     if (ShellSettings::values.save_history_pictures.GetValue()) {
         // A picture a session that then crashed left behind.
-        at_boot.picture = HistoryVault().PendingPicture(title_id);
+        at_boot.picture = HistoryVault().PendingPicture(source.program_id);
     }
     HistorySync([this, vault = HistoryVault(), at_boot]() mutable {
         if (vault.Snapshot(at_boot) == SH::SnapshotResult::Made) {
@@ -2161,6 +2215,10 @@ void App::HistoryStop() {
 }
 
 std::string App::HistoryJson(u64 for_program_id) {
+    const auto host_id = for_program_id;
+    u64 journal = ~u64{0};
+    HistorySync([&journal, vault = HistoryVault()] { journal = vault.Pending(); });
+    for_program_id = HistoryStorageId(*system, *library, for_program_id, journal);
     // Users of this Mac (a copy of a removed user's save is not restored).
     std::vector<std::string> users;
     auto& profiles = system->GetProfileManager();
@@ -2197,7 +2255,8 @@ std::string App::HistoryJson(u64 for_program_id) {
                         {"unclean", meta.unclean},
                         {"restorable", user_known}});
     }
-    const bool pending = HistoryPending(for_program_id);
+    const bool pending = journal != 0 &&
+                         (journal == ~u64{0} || journal == host_id || journal == for_program_id);
     const nlohmann::json out{
         {"sessions", list}, {"undo", undo}, {"bytes", bytes}, {"pending", pending}};
     return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
@@ -2248,6 +2307,7 @@ std::string App::HistoryRestoreEntry(u64 for_program_id, const std::string& want
     if (!NativeShell::GetHost().Idle()) {
         return "Stop the game to restore a save.";
     }
+    for_program_id = HistoryStorageId(*system, *library, for_program_id);
     // The copy (empty `wanted`: the undo), read first: its user decides where it goes.
     std::optional<SH::Entry> entry;
     if (!HistorySync([&, vault = HistoryVault()] {
@@ -2308,6 +2368,7 @@ bool App::HistoryPending(u64 for_program_id) {
 }
 
 std::string App::HistoryClear(u64 for_program_id) {
+    for_program_id = HistoryStorageId(*system, *library, for_program_id);
     std::string reason = "The save history could not be read.";
     HistorySync([&, vault = HistoryVault()]() mutable {
         reason = vault.Clear(for_program_id);

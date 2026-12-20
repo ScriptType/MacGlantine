@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <span>
 #include <type_traits>
 
 #include "common/common_funcs.h"
@@ -211,6 +213,9 @@ private:
     size_t m_mapped_insecure_memory{};
     size_t m_mapped_ipc_server_memory{};
     size_t m_alias_region_extra_size{};
+    // Incremented under m_general_lock after each map or unmap, including
+    // failed group maps. A VA->PA comparison alone cannot detect reuse.
+    std::atomic<u64> m_preserve_epoch{};
     mutable KLightLock m_general_lock;
     mutable KLightLock m_map_physical_memory_lock;
     KLightLock m_device_map_lock;
@@ -496,6 +501,15 @@ private:
     }
 
 public:
+    struct PreservePages {
+        KProcessAddress guest;
+        KPhysicalAddress physical;
+        size_t pages;
+    };
+    enum class PreserveResult { Opened, Contention, Drift, Unsupported };
+    u64 PreserveEpoch() const noexcept { return m_preserve_epoch.load(std::memory_order_acquire); }
+    [[nodiscard]] PreserveResult TryOpenPreserve(std::span<const PreservePages> ranges, u64 epoch);
+
     bool GetPhysicalAddress(KPhysicalAddress* out, KProcessAddress virt_addr) const {
         // Validate pre-conditions.
         ASSERT(!this->IsLockedByCurrentThread());

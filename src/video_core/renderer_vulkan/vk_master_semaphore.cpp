@@ -14,6 +14,7 @@
 #include <os/os_sync_wait_on_address.h>
 #endif
 #include "common/nx2_frame_timeline.h"
+#include "common/nx2_host_fault.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/gpu_split.h"
@@ -138,7 +139,7 @@ void MasterSemaphore::WaitSubmit(u64 seen, std::chrono::nanoseconds timeout) {
 #ifdef __APPLE__
     if (semaphore) {
         submit_sleepers.fetch_add(1, std::memory_order_seq_cst);
-        if (current_tick.load(std::memory_order_seq_cst) == seen) {
+        if (current_tick.load(std::memory_order_seq_cst) == seen && !Cancelled()) {
             // Woken, timed out, the tick moved before the kernel's look, or EINTR: the caller
             // looks again either way.
             os_sync_wait_on_address_with_deadline(static_cast<void*>(&current_tick), seen,
@@ -163,7 +164,7 @@ void MasterSemaphore::WaitGpu(u32 seen, std::chrono::steady_clock::time_point de
 #ifdef __APPLE__
     if (semaphore) {
         gpu_sleepers.fetch_add(1, std::memory_order_seq_cst);
-        if (gpu_generation.load(std::memory_order_seq_cst) == seen) {
+        if (gpu_generation.load(std::memory_order_seq_cst) == seen && !Cancelled()) {
             os_sync_wait_on_address_with_deadline(static_cast<void*>(&gpu_generation), seen,
                                                   sizeof(gpu_generation),
                                                   OS_SYNC_WAIT_ON_ADDRESS_NONE,
@@ -256,9 +257,14 @@ bool MasterSemaphore::ReleaseWaiters() noexcept {
     } catch (...) {
         finished = false; // the device is lost
     }
-    gpu_tick.store((std::numeric_limits<u64>::max)(), std::memory_order_seq_cst);
-    gpu_tick.notify_all();
+    // The closed queue cannot signal anything above last. Never credit unsubmitted
+    // work, even after a successful drain. On failure retain the last real sample.
+    if (finished && last != 0) {
+        gpu_tick.store(last, std::memory_order_seq_cst);
+    }
+    cancelled.store(true, std::memory_order_release);
     WakeGpuWaiters();
+    gpu_generation.notify_all(); // fallback fence waiters use atomic::wait, not os_sync
     return finished;
 }
 
@@ -275,34 +281,33 @@ void MasterSemaphore::WakeGpuWaiters() {
 #endif
 }
 
-void MasterSemaphore::Wait(u64 tick) {
+bool MasterSemaphore::Wait(u64 tick) try {
+    if (IsFree(tick)) {
+        return true;
+    }
     if (!semaphore) {
-        // Fast check: already reached the requested tick?
-        if (gpu_tick.load(std::memory_order_acquire) >= tick) {
-            return;
-        }
-
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SemWaits);
         VideoCommon::Nx2Perf::ScopedUs nx2_wait{VideoCommon::Nx2Perf::Counter::SemWaitUs};
         VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
-        u64 last_tick = gpu_tick.load(std::memory_order_relaxed);
-        while (gpu_tick.load(std::memory_order_acquire) < tick) {
-            gpu_tick.wait(last_tick, std::memory_order_acquire);
-            last_tick = gpu_tick.load(std::memory_order_relaxed);
+        for (;;) {
+            // Arm first. Both real fence completion and cancellation change this word.
+            const u32 seen = GpuGeneration();
+            if (IsFree(tick)) {
+                return true;
+            }
+            if (Cancelled()) {
+                return false;
+            }
+            gpu_generation.wait(seen, std::memory_order_acquire);
         }
-        return;
     }
 
-    // No need to wait if the GPU is ahead of the tick
-    if (IsFree(tick)) {
-        return;
+    if (Cancelled()) {
+        return false;
     }
-
-    // Update the GPU tick and try again
     Refresh();
-
     if (IsFree(tick)) {
-        return;
+        return true;
     }
 
     // If none of the above is hit, fallback to a regular wait
@@ -311,24 +316,33 @@ void MasterSemaphore::Wait(u64 tick) {
     VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
     namespace Tl = Common::FrameTimeline;
     Tl::Record(Tl::Ev::HostBlockBegin, static_cast<u64>(Tl::HostBlock::VkWait), tick);
-    // In slices, looking at the known tick in between: a host graphics fault raises it
-    // (ReleaseWaiters) for work that will never be signalled.
+    // A Vulkan wait cannot be woken by a host store. Recheck between bounded slices.
     constexpr u64 WaitSliceNs = 50'000'000;
-    while (!semaphore.Wait(tick, WaitSliceNs) && !IsFree(tick)) {
+    bool reached = false;
+    while (!Cancelled() && !(reached = semaphore.Wait(tick, WaitSliceNs)) && !IsFree(tick)) {
     }
     Tl::Record(Tl::Ev::HostBlockEnd, static_cast<u64>(Tl::HostBlock::VkWait), tick);
-
-    Refresh();
+    if (reached) {
+        Refresh();
+    }
+    return IsFree(tick);
+} catch (const vk::Exception& error) {
+    if (!Common::HostFault::ReportText(error.what())) {
+        Common::HostFault::Report(Common::HostFault::Kind::DriverError, error.what());
+    }
+    return false;
 }
 
 bool MasterSemaphore::WaitGpuTick(u64 tick, std::chrono::steady_clock::time_point deadline,
-                                  bool pumped) {
+                                  bool pumped) try {
     if (IsFree(tick)) {
         return true;
     }
+    if (Cancelled()) {
+        return false;
+    }
     if (!semaphore) {
-        Wait(tick); // the wait thread advances gpu_tick: no timeout to give
-        return true;
+        return Wait(tick); // only the fence thread can advance the real watermark
     }
     Refresh();
     if (IsFree(tick)) {
@@ -346,19 +360,29 @@ bool MasterSemaphore::WaitGpuTick(u64 tick, std::chrono::steady_clock::time_poin
                 return true;
             }
             const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
+            if (Cancelled() || now >= deadline) {
                 return false;
             }
             WaitGpu(seen, (std::min)(deadline, now + std::chrono::milliseconds{1}));
         }
     }
-    const auto left = deadline - std::chrono::steady_clock::now();
-    const bool reached =
-        left.count() > 0 &&
-        semaphore.Wait(tick, static_cast<u64>(
-                                 std::chrono::duration_cast<std::chrono::nanoseconds>(left).count()));
-    Refresh();
-    return reached;
+    while (!Cancelled()) {
+        const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            break;
+        }
+        if (semaphore.Wait(tick, (std::min)(static_cast<u64>(left.count()), u64{50'000'000}))) {
+            Refresh();
+            return true;
+        }
+    }
+    return IsFree(tick);
+} catch (const vk::Exception& error) {
+    if (!Common::HostFault::ReportText(error.what())) {
+        Common::HostFault::Report(Common::HostFault::Kind::DriverError, error.what());
+    }
+    return false;
 }
 
 VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
@@ -626,15 +650,37 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
             wait_queue.pop();
         }
 
-        fence.Wait();
-        fence.Reset();
+        VkResult result;
+        do {
+            result = fence.Wait(50'000'000);
+        } while (result == VK_TIMEOUT && !Cancelled() && !token.stop_requested());
+        if (result != VK_SUCCESS) {
+            // The fence can still be in use. Do not reset it or publish its tick.
+            quarantined_fence = std::move(fence);
+            if (result != VK_TIMEOUT) {
+                Common::HostFault::Report(result == VK_ERROR_DEVICE_LOST
+                                              ? Common::HostFault::Kind::DeviceLost
+                                              : Common::HostFault::Kind::DriverError,
+                                          "Vulkan fence wait failed");
+            }
+            return;
+        }
+        try {
+            fence.Reset();
+        } catch (const vk::Exception& error) {
+            if (!Common::HostFault::ReportText(error.what())) {
+                Common::HostFault::Report(Common::HostFault::Kind::DriverError, error.what());
+            }
+            return;
+        }
 
         {
             std::scoped_lock lock{free_mutex};
             free_queue.push_front(std::move(fence));
             gpu_tick.store(host_tick, std::memory_order_release);
         }
-        gpu_tick.notify_all();
+        WakeGpuWaiters();
+        gpu_generation.notify_all();
     }
 }
 

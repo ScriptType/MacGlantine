@@ -52,7 +52,7 @@ class AccelerateDMA : public Tegra::Engines::AccelerateDMAInterface {
 public:
     explicit AccelerateDMA(BufferCache& buffer_cache, TextureCache& texture_cache);
 
-    bool BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) override;
+    Tegra::DMA::CopyResult BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) override;
 
     bool BufferClear(GPUVAddr src_address, u64 amount, u32 value) override;
 

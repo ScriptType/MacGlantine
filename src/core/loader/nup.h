@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "core/file_sys/nup_container.h"
 #include "core/loader/loader.h"
@@ -18,8 +19,7 @@ class NupContainer;
 namespace Loader {
 
 /// Loads a NUP (NX Package) container: loose ExeFS/RomFS trees for a base
-/// program plus its updates in one file. The newest update package is layered
-/// over the base; add-on content packages are recognized but not yet mounted.
+/// program plus its updates, sibling programs and Edition upgrade data.
 class AppLoader_NUP final : public AppLoader {
 public:
     explicit AppLoader_NUP(FileSys::VirtualFile file_);
@@ -51,6 +51,13 @@ public:
     ResultStatus ReadControlData(FileSys::NACP& control) override;
     ResultStatus ReadNSOModules(Modules& modules) override;
 
+    const std::optional<FileSys::NupContainer::ProgramSelection>& GetProgram() const {
+        return selected;
+    }
+    bool HasEditionAlias() const;
+    bool IsEditionProgram() const;
+    void ReadSiblingRomFS(std::unordered_map<u64, FileSys::VirtualFile>& files);
+
     /// The parsed container, for the game library (package names and versions as stored).
     const FileSys::NupContainer& GetContainer() const {
         return *nup;
@@ -64,7 +71,7 @@ private:
     FileSys::VirtualFile icon_file;
     u64 base_title_id{};
     std::string display_version;
-    bool has_program{};
+    std::optional<FileSys::NupContainer::ProgramSelection> selected;
 };
 
 } // namespace Loader

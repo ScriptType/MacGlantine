@@ -24,6 +24,7 @@ constexpr const char* GetSaveDataSizeFileName() {
     return ".yuzu_save_size";
 }
 
+struct EditionIdentity;
 using ProgramId = u64;
 
 /// File system interface to the SaveData archive
@@ -38,6 +39,8 @@ public:
 
     VirtualDir GetSaveDataSpaceDirectory(SaveDataSpaceId space) const;
 
+    /// One namespace for account and device data, chosen before the first save is opened.
+    static u64 ResolveSaveId(EditionIdentity edition, const VirtualDir& dir);
     static std::string GetSaveDataSpaceIdPath(SaveDataSpaceId space);
     static std::string GetFullPath(ProgramId program_id, VirtualDir dir, SaveDataSpaceId space,
                                    SaveDataType type, u64 title_id, u128 user_id, u64 save_id);
@@ -50,6 +53,8 @@ public:
     void SetAutoCreate(bool state);
 
 private:
+    std::string ResolvePath(SaveDataSpaceId space, SaveDataType type, u64 title_id,
+                            u128 user_id, u64 save_id) const;
     Core::System& system;
     ProgramId program_id;
     VirtualDir dir;

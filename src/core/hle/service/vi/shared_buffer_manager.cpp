@@ -12,6 +12,7 @@
 #include "common/logging.h"
 #include "common/scratch_buffer.h"
 #include "core/core.h"
+#include "core/guest_memory.h"
 #include "core/hle/kernel/k_page_group.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_system_resource.h"
@@ -25,6 +26,7 @@
 #include "core/hle/service/vi/vi_results.h"
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
+#include "video_core/nx2_coh.h"
 
 namespace Service::VI {
 
@@ -243,10 +245,15 @@ void ForEachPoolChunk(Core::System& system, Kernel::KPageGroup& page_group, u64 
         u8* const dst =
             system.DeviceMemory().GetPointer<u8>(block.GetAddress()) + (chunk_begin - block_begin);
 
+        // The raw pool copy bypasses rasterizer stores. OnCacheInvalidation only announces
+        // it, so publish each device alias after the copy and before leaving exclusion.
+        const Core::Memory::BackingWriteScope backing_write;
         writer(dst, chunk_begin - offset, chunk_size);
-
-        system.GPU().Host1x().MemoryManager().ApplyOpOnPointer(
-            dst, scratch, [&](DAddr addr) { system.GPU().InvalidateRegion(addr, chunk_size); });
+        system.GPU().Host1x().MemoryManager().ApplyOpOnPointer(dst, scratch, [&](DAddr addr) {
+            system.GPU().InvalidateRegion(addr, chunk_size);
+            namespace Coh = VideoCommon::Coh;
+            Coh::EmitRange(Coh::ViewRam, Coh::KindCpu, true, addr, chunk_size);
+        });
     }
 }
 

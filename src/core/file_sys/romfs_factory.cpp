@@ -17,18 +17,31 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
+#include "core/loader/nup.h"
 
 namespace FileSys {
 
 RomFSFactory::RomFSFactory(Loader::AppLoader& app_loader, ContentProvider& provider,
-                           Service::FileSystem::FileSystemController& controller)
-    : content_provider{provider}, filesystem_controller{controller} {
+                           Service::FileSystem::FileSystemController& controller, u64 nca_source_id_)
+    : nca_source_id{nca_source_id_}, content_provider{provider}, filesystem_controller{controller} {
     // Load the RomFS from the app
     if (app_loader.ReadRomFS(file) != Loader::ResultStatus::Success) {
         LOG_WARNING(Service_FS, "Unable to read base RomFS");
     }
 
     updatable = app_loader.IsRomFSUpdatable();
+    if (!updatable && app_loader.GetFileType() == Loader::FileType::NUP) {
+        auto& loader = static_cast<Loader::AppLoader_NUP&>(app_loader);
+        if (const auto& program = loader.GetProgram(); program && loader.IsEditionProgram()) {
+            nup_program_id = program->program_id;
+            if (loader.HasEditionAlias()) {
+                // The native shell's mod folder and disabled list use the library ID.
+                loader.ReadProgramId(nup_mod_id);
+                nup_mod_id = GetProgramFromPatchId(nup_mod_id);
+            }
+            loader.ReadSiblingRomFS(sibling_romfs);
+        }
+    }
 }
 
 RomFSFactory::~RomFSFactory() = default;
@@ -43,11 +56,16 @@ VirtualFile RomFSFactory::OpenCurrentProcess(u64 current_process_title_id) const
         if (file == nullptr) {
             return file;
         }
-        const PatchManager patch_manager{current_process_title_id, filesystem_controller,
-                                         content_provider};
+        const PatchManager patch_manager{nup_mod_id ? nup_mod_id : current_process_title_id,
+                                         filesystem_controller, content_provider};
         return patch_manager.PatchLayeredFSOnly(file);
     }
 
+    // An Edition update's program is native, but the base and patch NCAs still belong
+    // to the original application. Indexed opens below use the actual guest ID.
+    if (IsEditionPair(nca_source_id, current_process_title_id)) {
+        current_process_title_id = nca_source_id;
+    }
     const auto type = ContentRecordType::Program;
     const auto nca = content_provider.GetEntry(current_process_title_id, type);
     const PatchManager patch_manager{current_process_title_id, filesystem_controller,
@@ -70,6 +88,30 @@ VirtualFile RomFSFactory::OpenPatchedRomFS(u64 title_id, ContentRecordType type)
 VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 program_index,
                                                            ContentRecordType type) const {
     const auto res_title_id = GetBaseTitleIDWithProgramIndex(title_id, program_index);
+
+    // A locally packed program takes precedence over an unrelated installed version. The
+    // running Edition can be program 1 even though its library row uses the original ID.
+    if (nup_program_id && type == ContentRecordType::Program) {
+        const auto id = GetBaseTitleIDWithProgramIndex(nup_program_id, program_index);
+        if (id == nup_program_id) {
+            return OpenCurrentProcess(title_id);
+        }
+        if (const auto it = sibling_romfs.find(id); it != sibling_romfs.end()) {
+            const PatchManager mods{id, filesystem_controller, content_provider};
+            return mods.PatchLayeredFSOnly(it->second);
+        }
+        // Missing program 0 is not the selected program 1's data.
+        return OpenPatchedRomFS(id, type);
+    }
+    if (type == ContentRecordType::Program && IsEditionPair(nca_source_id, title_id)) {
+        if (auto indexed = OpenPatchedRomFS(res_title_id, type)) {
+            return indexed;
+        }
+        if (res_title_id == title_id) {
+            return OpenCurrentProcess(title_id);
+        }
+        return OpenPatchedRomFS(GetBaseTitleIDWithProgramIndex(nca_source_id, program_index), type);
+    }
 
     // A NUP container or a loose dump carries its own data, which the content provider has no
     // entry for (or has another version's, when the title is installed too): its program 0 is

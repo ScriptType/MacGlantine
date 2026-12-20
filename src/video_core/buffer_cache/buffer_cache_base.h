@@ -43,6 +43,10 @@
 #include "video_core/buffer_cache/virtual_range_cache.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_coh.h"
+#include "video_core/nx2_ubo_tags.h"
+#include "video_core/nx2_coh_census.h"
+#include "video_core/nx2_coh_dir.h"
 #include "video_core/nx2_gpu_census.h"
 #include "video_core/nx2_inval_skip.h"
 #include "video_core/nx2_lc_census.h"
@@ -51,6 +55,7 @@
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/kepler_compute.h"
+#include "video_core/engines/maxwell_dma.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/memory_manager.h"
 #include "video_core/surface.h"
@@ -413,6 +418,11 @@ public:
     /// trap on its pages (ForgetReadTraps would drop it). @pre mutex is locked
     [[nodiscard]] u8 InvalSkipBlocked(DAddr device_addr, u64 size);
 
+#ifndef NX2_COH_LEGACY_BATCH
+    [[nodiscard]] u8 ReceiveBatchStore(std::span<const std::pair<DAddr, size_t>> ranges,
+                                       size_t ordinal, u64 seq, u8 flags) const noexcept;
+#endif
+
     /// EDEN_NX2_INVAL_SKIP=verify and its re-checks: WriteMemory(device_addr, size) with change
     /// detection. nullptr when it changed nothing (no GPU-modified range and no read trap met,
     /// the tracker's page bits the same, no tracker notification), else what changed.
@@ -420,6 +430,41 @@ public:
     [[nodiscard]] const char* InvalSkipCheckedWrite(DAddr device_addr, u64 size);
 
     void CachedWriteMemory(DAddr device_addr, u64 size);
+    /// EDEN_NX2_EXACT_STORES: the page's store lock with WriteBackDownload's protocol, timed.
+    [[gnu::noinline]] std::unique_lock<std::mutex> LockGuestPage(DAddr page) noexcept;
+    /// EDEN_NX2_EXACT_STORES, RasterizerVulkan::OnCachedWrite after the caches: when
+    /// CachedWriteMemory applied the range without the exact inline, the gathering collector's
+    /// entries there are applied (under the page's store lock).
+    [[gnu::noinline]] void CachedWriteConsumeRest(DAddr device_addr, u64 size) noexcept;
+    /// CachedWriteMemory's inline (out of line: EDEN_NX2_EXACT_STORES decides there).
+    [[gnu::noinline]] void CachedWriteInline(DAddr device_addr, u64 size);
+    /// EDEN_NX2_EXACT_STORES, WriteBackDownload under the page's store lock: in the page's
+    /// collected chunks (`mask`) with a known fragment, the GPU bytes around the fragment go to
+    /// guest memory (the main loop skips those chunks, as before).
+    [[gnu::noinline]] void LandExact(DAddr page, DAddr begin, DAddr stop, const u8* data,
+                                     DAddr device_addr, u64 mask,
+                                     const CohDir::Ticket& ticket) noexcept;
+    /// EDEN_NX2_EXACT_STORES, TransferGpuOwnership: a pending chunk with a known fragment keeps
+    /// only the fragment's bytes (`differ` loses the fragment; the chunk's bit leaves the
+    /// pending mask returned).
+    [[gnu::noinline]] u64 TransferExact(DAddr device_addr, u64 pending, u64* differ) noexcept;
+    /// EDEN_NX2_EXACT_STORES verify, TransferGpuOwnership after its copy-back: the owed bytes
+    /// hold the GPU's values (coh_exact_checked_xfer / coh_exact_fail_xfer).
+    [[gnu::noinline]] void TransferExactCheck(const u64* differ, const u8* gpu_bytes,
+                                              const u8* guest, const u8* predicted) noexcept;
+    /// EDEN_NX2_EXACT_STORES verify: TransferExact's inputs and guest memory before the copy-back
+    struct XferVerify {
+        bool valid = false;
+        u64 pending = 0;
+        u64 present = 0;
+        std::array<u64, 64> differ{};
+        std::array<u64, 64> frags{};
+        std::array<u8, 4096> guest{};
+    };
+    XferVerify xfer_verify;
+    /// EDEN_NX2_EXACT_STORES: CachedWriteMemory's inline of the stores' exact bytes.
+    [[gnu::noinline]] void CachedWriteExact(DAddr device_addr, u64 size);
+    [[gnu::noinline]] void InlineGather(DAddr at, DAddr end, DAddr base, const u64* stored);
 
     bool OnCPUWrite(DAddr device_addr, u64 size);
 
@@ -580,6 +625,11 @@ public:
 
     void UnbindGraphicsStorageBuffers(size_t stage);
 
+    bool BindGraphicsRootStorageBuffer(size_t stage, size_t index,
+                                       const Shader::StorageBufferDescriptor& desc,
+                                       u64 shader_hash, std::atomic<u64>* small_reported,
+                                       bool host_base);
+
     bool BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
                                    bool is_written, u64 shader_hash = 0, u32 static_size = 0,
                                    std::atomic<u64>* small_reported = nullptr,
@@ -624,32 +674,107 @@ public:
                                                        ObtainBufferSynchronize sync_info,
                                                        ObtainBufferOperation post_op);
 
-    /// EDEN_NX2_CLEAR_ALIAS: whether a storage binding based in [begin, begin + size) was made
-    /// in the last `max_age` presents. Only the 64 KiB device pages wholly inside the range
-    /// count: a base on a boundary page may lie outside it.
-    [[nodiscard]] bool RecentStorageBaseIn(DAddr begin, u64 size, u32 max_age) const noexcept {
-        const u32 present =
-            static_cast<u32>(Core::g_nx2_present_count.load(std::memory_order_relaxed));
-        const u64 first = (begin + 0xffff) >> 16;
-        const u64 end = (begin + size) >> 16;
-        for (u64 page = first; page < end; ++page) {
-            const u32 bound = storage_base_present[page & STORAGE_BASE_MASK];
-            if (bound != 0 && present - bound <= max_age) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// EDEN_NX2_CLEAR_ALIAS: one existing buffer holds all of [device_addr, device_addr + size).
-    [[nodiscard]] bool HasBufferOver(DAddr device_addr, u64 size) const noexcept {
-        const u64 page = device_addr >> CACHING_PAGEBITS;
-        if (device_addr == 0 || page >= page_table.size()) {
+    /// EDEN_NX2_COH_R1 (called by RasterizerVulkan::ConstantClear under both caches' locks): a
+    /// constant clear of [device_addr, device_addr + size) is recorded over the whole pages
+    /// there (returned; the edges are not: counted): they owe a repair (the coherence word) and
+    /// are tracked again (their CPU-modified state is older than the clear: stores trap and cut
+    /// the record from now on, a buffer or not). Their direct use is demoted (it would read
+    /// guest memory).
+    std::pair<DAddr, DAddr> R1Arm(DAddr device_addr, u64 size);
+    /// Drain image write-back bytes only over the requested part of this buffer.
+    [[gnu::noinline]] void RepairImageBytes(Buffer* target, DAddr device_addr, u64 size) noexcept;
+    /// EDEN_NX2_COH_R1, the consumers' entry (SynchronizeBuffer, TryShadowBinding; `buffer`
+    /// null: none, nothing is repaired): the recorded constants over [device_addr, device_addr +
+    /// size) are filled into the buffer copy (marked used and written), by
+    /// the reach rule (Coh::t_sync_reach); pages left with no record bytes stop owing a repair.
+    [[gnu::noinline]] void R1Repair(Buffer* buffer, DAddr device_addr, u64 size) noexcept;
+    /// 2C-c point 2, R1Repair's take: Coh::R1Take under the store locks of the pages its
+    /// candidates lie on (Coh::R1Peek names them), every distinct stripe, in address order,
+    /// after this cache's lock and before the record list's. A store section holds its page's
+    /// lock from before the store to after its cut of the record: the take then sees a section
+    /// either wholly before it (the record is cut) or wholly after. No GPU wait under them.
+    [[gnu::noinline]] u32 R1TakeLocked(DAddr device_addr, u64 size, bool guessed,
+                                       Coh::R1Piece* out, u32 max) noexcept;
+    /// ... by buffer id (NULL_BUFFER_ID: none).
+    [[gnu::noinline]] void R1Repair(BufferId buffer_id, DAddr device_addr, u64 size) noexcept;
+    /// Plan amendment 6, ruling 3: a write bind with its reach class (`source`: the binding's
+    /// SizeSource, `bounded`: a proven write bound gave `size`). In this order: the reach is
+    /// decided (exact or bounded: the size; guessed: Coh::R1GuessedLimit); for a bind of an
+    /// operation the buffer copy inherits over that reach (every record's bytes in it are
+    /// filled, the exact repair); the bind goes to Coh::EmitBindReach, which reserves it with
+    /// the reach for the commit's cut and mint. `buffer_id` NULL_BUFFER_ID or `view`
+    /// Coh::ViewDirect: no buffer copy to fill.
+    [[gnu::noinline]] void CohBindWritten(BufferId buffer_id, u8 view, DAddr device_addr, u64 size,
+                                          u8 source, bool bounded, bool in_op) noexcept;
+    /// MarkWrittenBuffer's: a write through the buffer copy with the caller's note
+    /// (coh_bind_source, coh_bind_bounded, coh_bind_op), which it takes back.
+    [[gnu::noinline]] void CohMarkWritten(BufferId buffer_id, DAddr device_addr,
+                                          u64 size) noexcept;
+    /// Pages owing a repair (the quick answer of R1Repair). Under the buffer cache's lock.
+    u64 r1_coh_pages = 0;
+    /// EDEN_NX2_COH_R1, under the buffer cache's lock: pages that owe no repair any more (a final
+    /// cut, drop or CPU touch) lose their coherence word. Called first at the tracker's users
+    /// here (R1Repair, R1Arm, OnCPUWrite, WriteMemory).
+    [[gnu::noinline]] void R1ApplyPending() noexcept;
+    /// EDEN_NX2_COH_R1: a CPU-side give-up of [device_addr, device_addr + size) (the buffer GC
+    /// untracks it): its pages' record bytes go, as for a CPU write.
+    [[gnu::noinline]] void R1CpuCut(DAddr device_addr, u64 size) noexcept;
+    /// EDEN_NX2_COH_R1: a consumer reading guest memory over a page that owes a repair: counted.
+    [[gnu::noinline]] void R1NoteBypass(DAddr device_addr, u64 size) noexcept;
+    /// EDEN_NX2_COH_R1: a live record holds bytes of the range (the front/back flush queries
+    /// and the readers: guest memory lacks those bytes for the buffer copy's readers).
+    [[gnu::noinline]] bool R1Owes(DAddr device_addr, u64 size) noexcept;
+    /// ... for the readers that choose guest memory over the buffer copy on every call (a
+    /// uniform word, the flush question): in line, no call while no page owes a repair or the
+    /// cached extents of the live records (R1MayHold) are current and none meets the range.
+    /// A reader that gets true takes its buffer path, whose sync repairs. Under the buffer
+    /// cache's lock. The cached extents are exact for up to 8 live records; past that they are
+    /// the records' hull, so the pre-check then calls out of line more often. The answer stays
+    /// exact either way: R1Owes decides on the records' bytes.
+    [[nodiscard, gnu::always_inline]] bool R1OwesInline(DAddr device_addr, u64 size) noexcept {
+        if (r1_coh_pages == 0) [[likely]] {
             return false;
         }
-        const BufferId id = page_table[page];
-        return id && slot_buffers[id].IsInBounds(device_addr, size);
+        bool near = Coh::r1_epoch.load(std::memory_order_acquire) != r1_extents_epoch;
+        const DAddr end = device_addr + size;
+        for (u32 i = 0; i < r1_extent_count; ++i) {
+            near |= r1_extents[i].first < end && device_addr < r1_extents[i].second;
+        }
+        return near && R1MayHold(device_addr, size) && R1Owes(device_addr, size);
     }
+    /// EDEN_NX2_COH_R1, DownloadMemory's first step: the recorded constants over [device_addr,
+    /// device_addr + size) are filled into the buffer copies there (R1Repair per buffer), so
+    /// the download lands them. Counted: a download that met an owed page
+    /// (coh_r1_download_owed) and one that left pages owed (coh_r1_download_unfilled: no buffer
+    /// copy over them).
+    [[gnu::noinline]] void R1RepairRange(DAddr device_addr, u64 size) noexcept;
+    /// EDEN_NX2_COH_R1 boot self-test of the buffer side (synthetic pages, no buffer): a CPU write
+    /// gives a page up (no repair owed), the other page still owes; the front bit stays while a
+    /// record owes the page; the GC cut.
+    void R1SelfTest() noexcept;
+    std::vector<Coh::R1PendingRun> r1_pending_scratch;
+    /// EDEN_NX2_COH_R1 sync pre-filter, under the buffer cache's lock: whether a live record may
+    /// hold a byte of [device_addr, device_addr + size). Exact (R1Repair repairs only what
+    /// R1Take finds in the records): the extents are a snapshot of the records' (Coh::R1Extents,
+    /// taken again whenever Coh::r1_epoch moved; records are made only under this lock, so the
+    /// snapshot holds every record while the epoch stays).
+    [[gnu::noinline]] bool R1MayHold(DAddr device_addr, u64 size) noexcept;
+    std::array<std::pair<u64, u64>, 8> r1_extents{};
+    u32 r1_extent_count = 0;
+    u64 r1_extents_epoch = ~u64{0};
+    /// Syncs that met no owed page (R1 on), that the extents filtered, that queried the tracker
+    /// (the census: coh_r1_sync_*; drained at each frame, R1DrainSyncCounts).
+    u64 r1_sync_zero = 0;
+    u64 r1_sync_filtered = 0;
+    u64 r1_sync_queried = 0;
+    [[gnu::noinline]] void R1DrainSyncCounts() noexcept;
+
+    /// EDEN_NX2_HOSTDUMP / EDEN_NX2_DUMP (diagnostic): the bytes the host holds for
+    /// [gpu_addr, gpu_addr + size) into `out`: the buffer cache copy where a buffer covers a 4 KiB
+    /// piece, guest memory where none does or `guest_only`, zeros where unmapped. Waits for the
+    /// GPU; creates or synchronizes nothing. Returns per-source byte counts as JSON fields.
+    [[nodiscard]] std::string Nx2HostDumpBuffer(GPUVAddr gpu_addr, u64 size, bool guest_only,
+                                                std::vector<u8>& out);
 
     /// `may_write`: the caller's GPU use may write the range (false: it only reads it).
     [[nodiscard]] std::pair<Buffer*, u32> ObtainCPUBuffer(DAddr gpu_addr, u32 size,
@@ -675,10 +800,18 @@ public:
     void PopAsyncBuffers();
 
     /// dest_device: the destination's device address, when it translates.
-    bool DMACopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount,
-                 DAddr* dest_device = nullptr);
+    Tegra::DMA::CopyResult DMACopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount,
+                                   DAddr* dest_device = nullptr);
 
     bool DMAClear(GPUVAddr src_address, u64 amount, u32 value);
+    /// The buffer ObtainBuffer found for this range with DoNothing is written after all: marked
+    /// written now that its writer is accepted (ObtainBuffer's MarkAsWritten, without a second
+    /// lookup: nothing is created, joined or waited for between the obtain and the write).
+    void AcceptObtainedWrite(GPUVAddr gpu_addr, u32 size);
+    /// ... at its device address, `size` bytes. False, and nothing changed (no record of R1's
+    /// cut either), when no buffer copy holds the range: the fill then goes through guest
+    /// memory, a CPU write that cuts by its own funnel.
+    bool DMAClearAt(DAddr device_addr, u64 size, u32 value);
 
     /// Return true when a CPU region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(DAddr addr, size_t size);
@@ -1072,10 +1205,17 @@ private:
         u64 host{};
         u32 written{};
         bool shader_bound{};
+        /// EDEN_NX2_COH: coh_bound_proven as AdmitDirectStorage found it (meaningful for a
+        /// written compute binding: ComputeWrittenSize ran just before)
+        bool bound_proven{};
         u64 pass{};
     };
     std::array<std::array<DirectAdmission, NUM_COMPUTE_STORAGE_BUFFERS>, NUM_STAGES + 1>
         direct_admissions{};
+    /// EDEN_NX2_COH: a direct window bound for writing, with its reach class from the binding
+    /// and its admission (CohBindWritten, no buffer copy to inherit into).
+    [[gnu::noinline]] void CohBindDirect(const Binding& binding, u64 written_bytes,
+                                         const DirectAdmission& admission, u32 stage) noexcept;
     /// Compute slots whose admission was refused: routed legacy until the next fresh update.
     u64 compute_reroute_slots{};
     /// Resolves and leases a direct storage binding (G over DirectWrittenBytes(written), R over
@@ -1170,6 +1310,20 @@ private:
     void DownloadBufferMemory(Buffer& buffer_id);
 
     void DownloadBufferMemory(Buffer& buffer_id, DAddr device_addr, u64 size);
+    /// The part of a download request [device_addr, device_addr + size) that is the buffer
+    /// [buffer_begin, buffer_end)'s: the pages the request touches, inside the buffer.
+    [[nodiscard]] static constexpr std::pair<DAddr, DAddr> DownloadDemand(
+        DAddr buffer_begin, DAddr buffer_end, DAddr device_addr, u64 size) noexcept {
+        return {(std::max)(buffer_begin, Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE)),
+                (std::min)(buffer_end,
+                           Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE))};
+    }
+    /// The GPU-written bytes of the pages of [query_addr, query_addr + query_size) as copies out
+    /// of the buffer at `buffer_addr` (offsets from it), taken out of the GPU-modified state.
+    /// The query must lie inside that buffer.
+    void CollectDownloadRanges(DAddr buffer_addr, DAddr query_addr, u64 query_size,
+                               boost::container::small_vector<BufferCopy, 1>& copies,
+                               u64& total_size_bytes, u64& largest_copy);
 
     /// Downloads the GPU-written data of several buffers with one wait for the GPU.
     void DownloadBuffersMemory(std::span<const BufferId> buffer_ids);
@@ -1184,10 +1338,33 @@ private:
     /// CPU writes not applied yet: those keep the CPU's bytes, as if the writes had been applied
     /// (inlined over the GPU's, CPU wins) before the download. `pop`: an async download's pop
     /// (pop_pages, pop_masked_chunks instead of rb_masked_chunks).
-    void WriteBackDownload(DAddr device_addr, const u8* data, u64 size, bool pop = false);
+    void WriteBackDownload(DAddr device_addr, const u8* data, u64 size,
+                           const CohDir::Ticket& ticket, bool pop = false);
 
     void DeleteBuffer(BufferId buffer_id, bool do_not_mark = false);
 
+    /// EDEN_NX2_COH: the reach class of the storage binding about to be marked written
+    /// (MarkWrittenBuffer takes and clears them): Binding::size_source, and whether the shader's
+    /// own write bound gave the size. Other callers mark exact sizes (the defaults).
+    u8 coh_bind_source = 0;
+    bool coh_bind_bounded = false;
+    /// ... and whether it is a bind of the draw or dispatch being set up (reserved, minted at
+    /// its commit) or a standalone write (a copy's destination: minted at once).
+    bool coh_bind_op = false;
+    /// EDEN_NX2_COH: ComputeWrittenSize's last call evaluated the shader's write bound (the
+    /// size it returned is a proven reach, shortened or not).
+    bool coh_bound_proven = false;
+
+    /// EDEN_NX2_COH_CENSUS: the read-only shadow's compare found the copy equal to guest memory
+    /// over [ro_begin, ro_end) outside the GPU-modified ranges (which it skips).
+    [[gnu::noinline]] void CohNoteCompared(const Buffer& buffer, DAddr ro_begin,
+                                           DAddr ro_end) noexcept;
+
+    bool EnableGraphicsStorage(size_t stage, size_t ssbo_index, bool is_written);
+    struct RootDescriptor {
+        GPUVAddr address;
+        u64 size;
+    };
     /// `pointer`, when given, receives the pointer the binding was made from (0: none).
     /// `deferred`, when given with site.defer: filled when the pointer word was read before a
     /// pending direct GPU write of it had run (binding.deferred).
@@ -1195,7 +1372,8 @@ private:
     /// a native pointer's).
     /// `decode_memo`, when given (EDEN_NX2_SSBO_BIND_MEMO): the slot's last decode, reused for
     /// the same words (still read here) and kept for the next bind.
-    [[nodiscard]] Binding StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
+    template <typename Descriptor = GPUVAddr>
+    [[nodiscard]] Binding StorageBufferBinding(Descriptor descriptor, u32 cbuf_index,
                                                bool is_written, bool native_pointer,
                                                StorageBindingSite site,
                                                GPUVAddr* pointer = nullptr,
@@ -1227,7 +1405,7 @@ private:
     void ClearDownload(DAddr base_addr, u64 size);
 
     void InlineMemoryImplementation(DAddr dest_address, size_t copy_size,
-                                    std::span<const u8> inlined_buffer);
+                                    std::span<const u8> inlined_buffer, bool stored = true);
 
     Tegra::MaxwellDeviceMemoryManager& device_memory;
 
@@ -1359,8 +1537,11 @@ private:
                 if (removes) {
                     clears.fetch_add(1, std::memory_order_release);
                 }
+                // (a page a recorded constant owes stays published: EDEN_NX2_COH_R1; a bitwise
+                // or, no branch)
                 Tegra::Nx2UnmarkGpuModified(addr, size, [this](DAddr page, u64 bytes) {
-                    return set.Intersects(page, static_cast<size_t>(bytes));
+                    return set.Intersects(page, static_cast<size_t>(bytes)) |
+                           Coh::R1Overlaps(page, bytes);
                 });
             }
         }
@@ -1719,7 +1900,20 @@ private:
     // Async Buffers
     Common::OverlapRangeSet<DAddr> async_downloads;
     std::deque<std::optional<Async_Buffer>> async_buffers;
-    std::deque<boost::container::small_vector<BufferCopy, 4>> pending_downloads;
+#ifdef NX2_COH_DIAG
+    struct RefreshRead {
+        Async_Buffer staging;
+        u64 tick;
+        size_t size;
+        std::shared_ptr<CohDir::DiscardSample> sample;
+    };
+    std::vector<RefreshRead> refresh_reads;
+#endif
+    struct PendingCopy {
+        BufferCopy copy;
+        CohDir::Ticket ticket;
+    };
+    std::deque<boost::container::small_vector<PendingCopy, 4>> pending_downloads;
     /// Per pending_downloads entry: the ranges it still owes guest memory (its copies, less what
     /// ClearDownload dropped since): the pop lands and subtracts only these, not whatever
     /// async_downloads holds for its copies (an entry a later fence added after a DeleteAll).
@@ -1752,11 +1946,6 @@ private:
     // Covers the device address space (MaxwellDeviceTraits::device_virtual_bits).
     std::array<BufferId, ((1ULL << 36) >> CACHING_PAGEBITS)> page_table;
 
-    /// EDEN_NX2_CLEAR_ALIAS: the present count at the last storage binding based in each 64 KiB
-    /// device page (0: never, or in present 0), a plain store at every binding (the index wraps
-    /// at 2^36). RasterizerVulkan::ClearAlias reads it.
-    static constexpr u64 STORAGE_BASE_MASK = (1ULL << 20) - 1;
-    std::vector<u32> storage_base_present = std::vector<u32>(STORAGE_BASE_MASK + 1);
     Common::ScratchBuffer<u8> tmp_buffer;
 
     /// EDEN_NX2_DRAWPREP_STATS: the last uniform buffer copy of each stage and slot.

@@ -29,6 +29,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_coh.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/query_cache/bank_base.h"
@@ -222,12 +223,18 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
         } else if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
             u64 timestamp = gpu.GetTicks();
             Common::Nx2Direct::DeviceWriteScope guard{cpu_addr, 16};
+            if (!guard) [[unlikely]] {
+                return;
+            }
             Core::Memory::BackingWriteScope backing_write;
             std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
             std::memcpy(pointer, &reported, sizeof(reported));
         } else {
             u32 value = static_cast<u32>(reported);
             Common::Nx2Direct::DeviceWriteScope guard{cpu_addr, sizeof(value)};
+            if (!guard) [[unlikely]] {
+                return;
+            }
             Core::Memory::BackingWriteScope backing_write;
             std::memcpy(pointer, &value, sizeof(value));
         }
@@ -453,6 +460,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         return;
     }
     DAddr cpu_addr = *cpu_addr_opt;
+    // EDEN_NX2_COH: the report is the guest write (not the semaphore mirror's synthetic copy)
+    Coh::EmitReport(cpu_addr, has_timestamp, True(flags & QueryPropertiesFlags::Nx2Mirror));
     const size_t new_query_id = streamer->WriteCounter(cpu_addr, has_timestamp, payload, subreport);
     auto* query = streamer->GetQuery(new_query_id);
     if (is_fence) {
@@ -557,11 +566,17 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                 u64 timestamp = impl->gpu.GetTicks();
                 u64 value = static_cast<u64>(payload);
                 Common::Nx2Direct::DeviceWriteScope guard{cpu_addr, 16};
+                if (!guard) [[unlikely]] {
+                    return;
+                }
                 Core::Memory::BackingWriteScope backing_write;
                 std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
                 std::memcpy(pointer, &value, sizeof(value));
             } else {
                 Common::Nx2Direct::DeviceWriteScope guard{cpu_addr, sizeof(payload)};
+                if (!guard) [[unlikely]] {
+                    return;
+                }
                 Core::Memory::BackingWriteScope backing_write;
                 std::memcpy(pointer, &payload, sizeof(payload));
             }

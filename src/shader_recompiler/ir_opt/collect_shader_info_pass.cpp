@@ -921,7 +921,7 @@ void Visit(Info& info, IR::Inst& inst) {
     VisitCbufs(info, inst);
 }
 
-void GatherInfoFromHeader(Environment& env, Info& info) {
+void GatherInfoFromHeader(Environment& env, Info& info, const VaryingState& direct_stores) {
     Stage stage{env.ShaderStage()};
     if (stage == Stage::Compute) {
         return;
@@ -942,6 +942,14 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
         return;
     }
     if (info.loads_indexed_attributes) {
+        // These system inputs have no fallback in the SPIR-V backend: an instruction that reads
+        // one directly needs it declared. The header lists what an indexed load can reach; it
+        // must not clear a direct read it leaves out, as a program without an indexed load keeps
+        // it. Generics are left to the header: the backends read an undeclared generic as a
+        // constant.
+        const auto set_system_input{[&info](IR::Attribute attribute, bool listed) {
+            info.loads.Set(attribute, listed || info.loads[attribute]);
+        }};
         for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
             const IR::Attribute attribute{IR::Attribute::Generic0X + index * 4};
             const auto mask = header.vtg.InputGeneric(index);
@@ -953,26 +961,29 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
             const u16 mask{header.vtg.clip_distances};
             info.loads.Set(IR::Attribute::ClipDistance0 + index, ((mask >> index) & 1) != 0);
         }
-        info.loads.Set(IR::Attribute::PrimitiveId, header.vtg.imap_systemb.primitive_array_id != 0);
-        info.loads.Set(IR::Attribute::Layer, header.vtg.imap_systemb.rt_array_index != 0);
+        set_system_input(IR::Attribute::PrimitiveId, header.vtg.imap_systemb.primitive_array_id != 0);
+        set_system_input(IR::Attribute::Layer, header.vtg.imap_systemb.rt_array_index != 0);
         info.loads.Set(IR::Attribute::ViewportIndex, header.vtg.imap_systemb.viewport_index != 0);
         info.loads.Set(IR::Attribute::PointSize, header.vtg.imap_systemb.point_size != 0);
-        info.loads.Set(IR::Attribute::PositionX, header.vtg.imap_systemb.position_x != 0);
-        info.loads.Set(IR::Attribute::PositionY, header.vtg.imap_systemb.position_y != 0);
-        info.loads.Set(IR::Attribute::PositionZ, header.vtg.imap_systemb.position_z != 0);
-        info.loads.Set(IR::Attribute::PositionW, header.vtg.imap_systemb.position_w != 0);
-        info.loads.Set(IR::Attribute::PointSpriteS, header.vtg.point_sprite_s != 0);
-        info.loads.Set(IR::Attribute::PointSpriteT, header.vtg.point_sprite_t != 0);
+        set_system_input(IR::Attribute::PositionX, header.vtg.imap_systemb.position_x != 0);
+        set_system_input(IR::Attribute::PositionY, header.vtg.imap_systemb.position_y != 0);
+        set_system_input(IR::Attribute::PositionZ, header.vtg.imap_systemb.position_z != 0);
+        set_system_input(IR::Attribute::PositionW, header.vtg.imap_systemb.position_w != 0);
+        set_system_input(IR::Attribute::PointSpriteS, header.vtg.point_sprite_s != 0);
+        set_system_input(IR::Attribute::PointSpriteT, header.vtg.point_sprite_t != 0);
         info.loads.Set(IR::Attribute::FogCoordinate, header.vtg.fog_coordinate != 0);
-        info.loads.Set(IR::Attribute::TessellationEvaluationPointU,
-                       header.vtg.tessellation_eval_point_u != 0);
-        info.loads.Set(IR::Attribute::TessellationEvaluationPointV,
-                       header.vtg.tessellation_eval_point_v != 0);
-        info.loads.Set(IR::Attribute::InstanceId, header.vtg.instance_id != 0);
-        info.loads.Set(IR::Attribute::VertexId, header.vtg.vertex_id != 0);
+        set_system_input(IR::Attribute::TessellationEvaluationPointU,
+                         header.vtg.tessellation_eval_point_u != 0);
+        set_system_input(IR::Attribute::TessellationEvaluationPointV,
+                         header.vtg.tessellation_eval_point_v != 0);
+        set_system_input(IR::Attribute::InstanceId, header.vtg.instance_id != 0);
+        set_system_input(IR::Attribute::VertexId, header.vtg.vertex_id != 0);
         // TODO: Legacy varyings
     }
     if (info.stores_indexed_attributes) {
+        // The header lists the outputs indexed stores may write. Attributes the program stores
+        // directly stay outputs even when the header leaves them out: the backends emit those
+        // stores to the output they declare from this info, and have none to store to otherwise.
         for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
             const IR::Attribute attribute{IR::Attribute::Generic0X + index * 4};
             const auto mask{header.vtg.OutputGeneric(index)};
@@ -1007,8 +1018,30 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
         info.stores.Set(IR::Attribute::InstanceId, header.vtg.omap_systemc.instance_id != 0);
         info.stores.Set(IR::Attribute::VertexId, header.vtg.omap_systemc.vertex_id != 0);
         // TODO: Legacy varyings
+        info.indexed_stores = info.stores;
+        info.stores.mask |= direct_stores.mask;
     }
 }
+// Patch variables exist only in the tessellation stages: evaluation programs read them, control
+// programs write them and read them back. No backend declares one for any other access, which
+// comes from a program no stage can run.
+void RejectPatchAccessOutsideTessellation(Stage stage, const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::GetPatch:
+        if (stage != Stage::TessellationControl && stage != Stage::TessellationEval) {
+            throw NotImplementedException("Patch load outside tessellation programs");
+        }
+        break;
+    case IR::Opcode::SetPatch:
+        if (stage != Stage::TessellationControl) {
+            throw NotImplementedException("Patch store outside tessellation control programs");
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 } // Anonymous namespace
 
 void CollectShaderInfoPass(Environment& env, IR::Program& program) {
@@ -1040,12 +1073,18 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
         info.uses_local_invocation_id = true;
     }
 
+    // Header outputs carried by a merged Vertex A are not direct stores.
+    VaryingState direct_stores;
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
+            RejectPatchAccessOutsideTessellation(program.stage, inst);
             Visit(info, inst);
+            if (inst.GetOpcode() == IR::Opcode::SetAttribute) {
+                direct_stores.Set(inst.Arg(0).Attribute());
+            }
         }
     }
-    GatherInfoFromHeader(env, info);
+    GatherInfoFromHeader(env, info, direct_stores);
 }
 
 } // namespace Shader::Optimization

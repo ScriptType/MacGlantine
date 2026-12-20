@@ -1053,6 +1053,7 @@ struct Job {
     // Native programs: the raw instructions to lower first (with subjects[0]).
     std::vector<Shader::Ampere::Instruction> native;
     bool native_geometry{};
+    Shader::Ampere::TessellationStage tessellation_stage{};
     const NativeDump* dump{};
 };
 
@@ -1064,6 +1065,7 @@ struct Options {
     unsigned timeout{120};
     std::string title;
     fs::path pairs;
+    fs::path stages;
     size_t limit{~size_t{0}};
     /// Direct guest memory (storage buffer host bases), the emulator's default translation
     /// (direct storage buffers, on with the hypervisor); --no-direct: the legacy one.
@@ -1151,6 +1153,25 @@ public:
         }
     }
 
+    // An extraction manifest describes the binding, not a graphics environment.
+    // Reject incomplete/ambiguous stage inputs instead of quietly testing None.
+    bool LoadStages() {
+        if (options.stages.empty()) return true;
+        std::ifstream file(options.stages);
+        std::string title, key, stage;
+        while (file >> title) {
+            if (!(file >> key >> stage) || !stages[title].emplace(key, stage).second) return false;
+        }
+        if (!file.eof() || file.bad()) return false;
+        for (const NativeDump& dump : natives) {
+            const auto& name = stages[dump.title][Hex16(dump.key)];
+            if (dump.compute ? name != "compute"
+                             : name != "tess_ctl" && name != "tess_eval" && name != "vertex" &&
+                                   name != "pixel" && name != "geometry") return false;
+        }
+        return true;
+    }
+
     // Body hash and unique hash -> (pipeline, env), per title.
     void BuildIndex() {
         for (size_t p = 0; p < pipelines.size(); ++p) {
@@ -1181,6 +1202,15 @@ public:
                 .Str("key", Hex16(dump.key))
                 .Str("stage", dump.compute ? "compute" : "graphics")
                 .Num("instructions", job.native.size());
+            if (!options.stages.empty()) {
+                const auto& name = stages.at(dump.title).at(Hex16(dump.key));
+                base.Str("manifest_stage", name);
+                if (name == "tess_ctl") {
+                    job.tessellation_stage = Shader::Ampere::TessellationStage::Control;
+                } else if (name == "tess_eval") {
+                    job.tessellation_stage = Shader::Ampere::TessellationStage::Evaluation;
+                }
+            }
             job.subjects.push_back({.env_index = 0, .base = std::move(base)});
             jobs.push_back(std::move(job));
         }
@@ -1352,6 +1382,7 @@ private:
     std::map<std::string, std::set<u64>> seen_hashes;
     std::map<std::string, std::set<u64>> seen_native_keys;
     std::map<std::string, std::unordered_map<u64, u64>> pairs;
+    std::map<std::string, std::unordered_map<std::string, std::string>> stages;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1439,8 +1470,22 @@ void Corpus::RunJob(const Job& job_in, int fd) {
     Pipeline* pipeline = job.pipeline == ~size_t{0} ? nullptr : &pipelines[job.pipeline];
     if (!job.native.empty()) {
         Progress(fd, 0, "lower");
-        const auto lowered = Shader::Ampere::LowerToMaxwell(
-            job.native, {.geometry = job.native_geometry, .tensor = options.tensor});
+        // An SPH names a slot, not the live MeshControl bit. Preserve the existing
+        // lowering (including mesh-in-eval); try the declared tessellation stage
+        // only for a rejected dump. Runtime has the registers and needs no retry.
+        Shader::Ampere::LoweringOptions lowering{.geometry = job.native_geometry,
+                                                .tensor = options.tensor};
+        auto lowered = Shader::Ampere::LowerToMaxwell(job.native, lowering);
+        if (!lowered && job.tessellation_stage != Shader::Ampere::TessellationStage::None) {
+            lowering.tessellation_stage = job.tessellation_stage;
+            auto tess = Shader::Ampere::LowerToMaxwell(job.native, lowering);
+            if (tess) {
+                results[0].Str("tess_retry", "ok");
+                lowered = std::move(tess);
+            } else {
+                results[0].Str("tess_error", tess.error);
+            }
+        }
         if (!lowered) {
             const size_t index = lowered.error_offset / sizeof(Shader::Ampere::Instruction);
             const auto words = index < job.native.size() ? job.native[index].words
@@ -1867,6 +1912,7 @@ void Usage() {
                "  --title ID         title id for inputs whose path has none\n"
                "  --pairs FILE       '<title> <native key> <cache hash>' lines pairing native dumps\n"
                "                     with cached environments when the lowering changed\n"
+               "  --stages FILE      '<title> <native key> <stage>' rows from extraction manifests\n"
                "  --limit N          run only the first N jobs\n"
                "  --no-direct        legacy translation: no direct memory (storage buffer host\n"
                "                     bases), as without the hypervisor; --direct (default) is\n"
@@ -1909,6 +1955,8 @@ int main(int argc, char** argv) {
             options.title = value();
         } else if (arg == "--pairs") {
             options.pairs = value();
+        } else if (arg == "--stages") {
+            options.stages = value();
         } else if (arg == "--direct") {
             options.direct = true;
         } else if (arg == "--no-direct") {
@@ -1937,6 +1985,10 @@ int main(int argc, char** argv) {
     fmt::print(stderr, "translation: {}\n", options.direct ? "direct" : "legacy");
     Corpus corpus{options};
     for (const auto& input : inputs) corpus.AddPath(input);
+    if (!corpus.LoadStages()) {
+        fmt::print(stderr, "missing, duplicate or invalid native stage mapping\n");
+        return 2;
+    }
     corpus.LoadPairs();
     corpus.BuildIndex();
     // Native dumps first: the cache shaders they pair with are not reported again.

@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,9 @@
 #include "common/range_mutex.h"
 #include "common/scratch_buffer.h"
 #include "common/sparse_large_vector.h"
+#include "video_core/texture_cache/nx2_preserve.h"
+
+namespace Kernel { class KProcess; }
 
 namespace Core {
 
@@ -29,6 +33,7 @@ constexpr size_t DEVICE_PAGESIZE = 1ULL << DEVICE_PAGEBITS;
 constexpr size_t DEVICE_PAGEMASK = DEVICE_PAGESIZE - 1ULL;
 
 class DeviceMemory;
+class System;
 
 namespace Memory {
 class Memory;
@@ -88,6 +93,26 @@ public:
     void Map(DAddr address, VAddr virtual_address, size_t size, Asid asid, bool track = false);
 
     void Unmap(DAddr address, size_t size);
+
+    VideoCommon::Preserve::Backings preserves;
+    void PreserveDevice(DAddr address, size_t size, bool release);
+    void ObservePreserve(const VideoCommon::Preserve::Run& run, bool add);
+    struct PreserveOrigin {
+        std::shared_ptr<Kernel::KProcess> process;
+        u64 epoch;
+    };
+    [[nodiscard]] PreserveOrigin SamplePreserve(Core::System& system);
+    [[nodiscard]] VideoCommon::Preserve::Admission AdmitPreserve(
+        const std::shared_ptr<VideoCommon::Preserve::Batch>& batch, u64 generation,
+        Core::System& system, const PreserveOrigin& origin);
+
+    // Unmap has to drop mapping_guard for invalidation callbacks. Reject a pin
+    // through that interval too, starting before BeginRetire.
+    [[nodiscard]] std::unique_lock<std::mutex> TryPinInline() noexcept {
+        std::unique_lock lock{mapping_guard, std::try_to_lock};
+        if (!lock || retiring_mappings != 0) return {};
+        return lock;
+    }
 
     void TrackContinuityImpl(DAddr address, VAddr virtual_address, size_t size, Asid asid);
     void TrackContinuity(DAddr address, VAddr virtual_address, size_t size, Asid asid) {
@@ -221,7 +246,7 @@ public:
     void ReadBlock(DAddr address, void* dest_pointer, size_t size);
     void ReadBlockUnsafe(DAddr address, void* dest_pointer, size_t size);
     void WriteBlock(DAddr address, const void* src_pointer, size_t size);
-    void WriteBlockUnsafe(DAddr address, const void* src_pointer, size_t size);
+    bool WriteBlockUnsafe(DAddr address, const void* src_pointer, size_t size);
 
     /// A process whose page table the hypervisor runs becomes the one leases protect, under the
     /// lease domain of its attachment, with a fresh ASID (never one given out before: device
@@ -234,6 +259,11 @@ public:
     }
 
     void UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta);
+    // Cover a borrowed PTE from shadow sampling through membership publication.
+    // Every ordinary zero edge and direct fault clear takes this same lock.
+    std::mutex& HoldAliasGuard() noexcept { return alias_guard; }
+    [[nodiscard]] bool GuestCachedLocked(PAddr offset, VAddr guest, Memory::Memory* owner,
+                                         size_t skip_page = 0);
 
     // New batch API to update multiple ranges with a single lock acquisition.
     void UpdatePagesCachedBatch(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
@@ -250,6 +280,10 @@ public:
 
     /// Traps the next guest CPU read of these pages, to learn which GPU writes the CPU reads.
     void ArmReadTraps(DAddr addr, size_t size);
+
+    /// EDEN_NX2_COH_HOLD: the guest virtual page that backs the device page of `addr` (0:
+    /// unmapped)
+    [[nodiscard]] VAddr GuestPageOf(DAddr addr);
 
     /// EDEN_NX2_DIRECT_AUDIT: of the device pages set in `word(0 .. num_words - 1)` (64 pages a
     /// word), the mapped ones whose owner no lease protects; `first_bad` gets the first one's
@@ -495,8 +529,22 @@ private:
         (1ULL << (device_virtual_bits - page_bits)) / subentries;
     using CachedPages = std::array<CounterEntry, num_counter_entries>;
     std::unique_ptr<CachedPages> cached_pages;
+    /// Diagnostic (cache_alias_uncache): device pages counted cached per backing physical page
+    /// (their 0 <-> 1 transitions; saturating): an uncache while another device page backed by
+    /// the same physical page still counts it cached is counted.
+    /// Zeroed pages from calloc (untouched pages cost nothing; no initialisation loop at boot),
+    /// accessed through std::atomic_ref. Allocated and freed out of line (AllocPhysCached,
+    /// FreePhysCached: the constructor and destructor keep their shape).
+    u8* phys_cached = nullptr;
+    size_t phys_cached_pages = 0;
+    [[gnu::noinline]] void AllocPhysCached() noexcept;
+    [[gnu::noinline]] void FreePhysCached() noexcept;
+    [[gnu::noinline]] void NoteCachedTransition(size_t page, bool cached) noexcept;
+    std::mutex alias_guard;
+    /// Locked over whole device pages (the counters are per page; UpdatePagesCachedCount/Batch)
     Common::RangeMutex counter_guard;
     std::mutex mapping_guard;
+    size_t retiring_mappings{}; // under mapping_guard
 
 
 };

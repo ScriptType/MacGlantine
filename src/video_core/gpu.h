@@ -285,6 +285,8 @@ public:
     void RunInOrder(std::function<void()>&& func);
     /// RunInOrder that never blocks: false when it could not be queued now (try again later).
     bool TryRunInOrder(std::function<void()>&& func);
+    // Only from the existing ordered GPU callback, before it forgets the old tiles.
+    void PreserveTiles(GPUVAddr address, u64 size, bool destroy = false);
     /// RunInOrder for func's change to `memory`'s page tables over [addr, addr + size) (draw
     /// prep's worker makes it on the GPU thread, which reads them, not after the queued work).
     void RunPageTableChange(MemoryManager& memory, GPUVAddr addr, u64 size,
@@ -309,6 +311,9 @@ public:
     /// CollectedChunks). Always answers. `page_locked`: the caller holds the page's
     /// CachedWriteLock, so managers with nothing collected may be skipped (AnyCollected).
     void CollectedCpuChunks(DAddr page, u64& mask, bool page_locked);
+
+    /// CachedWriteLock held. A busy manager or gather is not a negative answer.
+    [[nodiscard]] bool TryNoCpuChunks(DAddr page);
 
     /// Runs `action` on the GPU thread between its commands and waits for it (debug checks).
     void RunSynchronized(std::function<void()>&& action);

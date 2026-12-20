@@ -109,6 +109,9 @@ void TranslatorVisitor::AST(u64 insn) {
         BitField<47, 2, Size> size;
     } const ast{insn};
 
+    if (ast.index_reg != IR::Reg::RZ && env.ShaderStage() == Stage::TessellationControl) {
+        throw NotImplementedException("Indexed tessellation control store");
+    }
     const s64 offset{ast.index_reg == IR::Reg::RZ
                          ? static_cast<s64>(ast.absolute_offset.Value())
                          : ast.relative_offset.Value()};

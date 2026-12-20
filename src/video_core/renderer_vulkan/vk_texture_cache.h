@@ -12,6 +12,7 @@
 #include <deque>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <span>
 
 #include "video_core/texture_cache/texture_cache_base.h"
@@ -56,7 +57,7 @@ public:
                                  DescriptorPool& descriptor_pool,
                                  ComputePassDescriptorQueue& compute_pass_descriptor_queue);
 
-    void Finish();
+    [[nodiscard]] bool Finish();
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
@@ -264,6 +265,34 @@ public:
     std::deque<PendingTranscode> pending_transcodes;
 
     std::optional<BlockLinearUnswizzle3DPass> bl3d_unswizzle_pass;
+    /// Plan Stage 2C (built with EDEN_NX2_COH_XFER): guest layout <-> linear on raw buffer bytes.
+    std::optional<BlockLinearCopyPass> bl_copy_pass;
+    /// Plan Stage 2C, the transfers between an image and its guest layout in a buffer without
+    /// the CPU. The image <-> linear leg is Image::DownloadMemory / UploadMemory with the copies
+    /// of the CPU paths, so the bytes are theirs for every format; the layout leg is
+    /// bl_copy_pass (a pitch-linear image needs none: its rows are copied with the pitch as row
+    /// length). `guest` holds the image's guest_size_bytes from `guest_offset` on, a multiple
+    /// of 16. False, and nothing done, for an image XferSupports refuses.
+    [[nodiscard]] bool XferSupports(const Image& image) const noexcept;
+    /// The image <-> linear copies of both transfers: VideoCommon::FullDownloadCopies with a
+    /// level's row length and row count rounded up to whole blocks, as a copy of a compressed
+    /// format must name them (a tail level smaller than a block; the bytes are the same).
+    [[nodiscard]] static boost::container::small_vector<VideoCommon::BufferImageCopy, 16>
+    XferCopies(const VideoCommon::ImageInfo& info);
+    /// R3's transfer: the image's bytes into the buffer. Bytes no texel covers are not written.
+    bool XferImageToGuest(Image& image, VkBuffer guest, VkDeviceSize guest_offset,
+                          bool native_tiling);
+    /// R2's transfer: the buffer's bytes into the image, all levels and layers.
+    bool XferGuestToImage(Image& image, VkBuffer guest, VkDeviceSize guest_offset,
+                          bool native_tiling);
+    /// ... their layout leg: every layer of every level between `linear` (the layout of the
+    /// copies) and `guest`.
+    void XferLayout(const VideoCommon::ImageInfo& info, VkBuffer linear, VkDeviceSize linear_offset,
+                    VkBuffer guest, VkDeviceSize guest_offset, VkDeviceSize guest_size,
+                    bool native_tiling, bool to_guest);
+    /// The formats whose transfers gave the CPU paths' bytes in the boot self-test
+    /// (RasterizerVulkan::XferImageSelfTest); XferSupports refuses the others.
+    std::bitset<VideoCore::Surface::MaxPixelFormat> xfer_formats;
     const Settings::ResolutionScalingInfo& resolution;
     std::array<std::vector<VkFormat>, VideoCore::Surface::MaxPixelFormat> view_formats;
 
@@ -1052,5 +1081,21 @@ struct TextureCacheParams {
 };
 
 using TextureCache = VideoCommon::TextureCache<TextureCacheParams>;
+
+/// Provenance (EDEN_NX2_PROV, nx2_prov.h): notes the sampled views (textures, texture and image
+/// buffers) and storage images of one shader stage (5 = compute) of the draw/dispatch being
+/// configured, `views` pointing at that stage's first view (FillImageViews order: texture
+/// buffers, image buffers, textures, images). Out of line and called unconditionally (no branch
+/// in the caller): Configure keeps its PGO profile. `images`: note the storage images too
+/// (compute notes its own). No-op while no window is open.
+[[gnu::noinline]] void ProvNoteStageViews(u32 stage, const Shader::Info& info,
+                                          const VideoCommon::ImageViewInOut* views,
+                                          TextureCache& texture_cache, bool images) noexcept;
+
+/// ProvNoteStageViews for each stage in `stage_mask` (bit n: stage n) of a draw, `views` the
+/// draw's views (FillImageViews order, stage by stage).
+[[gnu::noinline]] void ProvNoteGraphicsViews(const Shader::Info* stage_infos, u32 stage_mask,
+                                             const VideoCommon::ImageViewInOut* views,
+                                             TextureCache& texture_cache) noexcept;
 
 } // namespace Vulkan

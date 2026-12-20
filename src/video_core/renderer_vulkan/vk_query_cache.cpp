@@ -2473,8 +2473,11 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareReports(DAddr first, DAdd
     bool second_in_cache = second_in_stream;
     {
         std::scoped_lock lk(impl->buffer_cache.mutex);
-        first_in_cache = first_in_cache || impl->buffer_cache.IsRegionGpuModified(first, 8);
-        second_in_cache = second_in_cache || impl->buffer_cache.IsRegionGpuModified(second, 8);
+        // (EDEN_NX2_COH_R1: or a recorded constant not filled yet: the cache path's sync fills)
+        first_in_cache = first_in_cache || impl->buffer_cache.IsRegionGpuModified(first, 8) ||
+                         impl->buffer_cache.R1OwesInline(first, 8);
+        second_in_cache = second_in_cache || impl->buffer_cache.IsRegionGpuModified(second, 8) ||
+                          impl->buffer_cache.R1OwesInline(second, 8);
     }
     if (first_in_cache && second_in_cache) {
         if (second != first + 16) [[unlikely]] {
@@ -2734,6 +2737,8 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
                     continue;
                 }
                 impl->buffer_cache.WriteMemory(values[i].address, bytes);
+                // EDEN_NX2_COH_CENSUS: this copy is the deferred report's write
+                VideoCommon::CohCensus::NoteReportCopy(values[i].address, bytes);
                 values[i].direct = true;
                 stamp_count += values[i].timestamp ? 1 : 0;
                 VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DirectQueryCopies);

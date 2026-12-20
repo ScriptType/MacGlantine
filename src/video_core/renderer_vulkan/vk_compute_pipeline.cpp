@@ -59,6 +59,34 @@ namespace {
 
 } // Anonymous namespace
 
+void ProvNoteStageViews(u32 stage, const Shader::Info& info,
+                        const VideoCommon::ImageViewInOut* views, TextureCache& texture_cache,
+                        bool images) noexcept {
+    if (!VideoCommon::Prov::On()) {
+        return;
+    }
+    try {
+        const auto note = [&](u32 count, u32 kind) {
+            for (u32 i = 0; i < count; ++i, ++views) {
+                VideoCommon::Prov::NoteTexture(stage, texture_cache.GetImageView(views->id).GpuAddr(),
+                                               kind);
+            }
+        };
+        note(Shader::NumDescriptors(info.texture_buffer_descriptors), 1);
+        note(Shader::NumDescriptors(info.image_buffer_descriptors), 2);
+        note(Shader::NumDescriptors(info.texture_descriptors), 0);
+        if (images) {
+            for (const auto& desc : info.image_descriptors) {
+                for (u32 i = 0; i < desc.count; ++i, ++views) {
+                    VideoCommon::Prov::NoteImage(texture_cache.GetImageView(views->id).GpuAddr(),
+                                                 desc.is_written);
+                }
+            }
+        }
+    } catch (...) {
+    }
+}
+
 using Shader::ImageBufferDescriptor;
 using Shader::Backend::SPIRV::RESCALING_LAYOUT_WORDS_OFFSET;
 using Tegra::Texture::TexturePair;
@@ -153,7 +181,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
     }
     // The build is over: wake the scheduler thread and finish the log record.
     const auto mark_built = [this] {
-        // Copied first: once is_built is set the pipeline may go away.
+        // Only the copies may be used after the notify and build_mutex unlock (BuildOver).
         const std::shared_ptr<VideoCommon::PipelineLog::Build> log{build_log};
         std::function<void()> built_callback;
         {
@@ -237,6 +265,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             }
             spv_module.reset();
             build_failed.store(true, std::memory_order::release);
+            check_dispatch.store(true, std::memory_order::release);
             mark_built();
             if (shader_notify) {
                 shader_notify->MarkShaderComplete();
@@ -268,6 +297,23 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
     }
 }
 
+const VideoCommon::CohCensus::SiteTable* ComputePipeline::CohSites() noexcept {
+    namespace Census = VideoCommon::CohCensus;
+    if (!Census::on) {
+        return nullptr;
+    }
+    if (coh_sites == nullptr) {
+        try {
+            Census::SiteTable* const table = Census::NewSiteTable();
+            table->shader[5] = shader_hash;
+            Census::AppendStageSites(*table, info, 5);
+            coh_sites = table;
+        } catch (...) {
+        }
+    }
+    return coh_sites;
+}
+
 void ComputePipeline::OnBuilt(std::function<void()> callback) {
     {
         std::scoped_lock lock{build_mutex};
@@ -277,6 +323,25 @@ void ComputePipeline::OnBuilt(std::function<void()> callback) {
         }
     }
     callback();
+}
+
+void ProvNoteGraphicsViews(const Shader::Info* stage_infos, u32 stage_mask,
+                           const VideoCommon::ImageViewInOut* views,
+                           TextureCache& texture_cache) noexcept {
+    if (!VideoCommon::Prov::On()) {
+        return;
+    }
+    for (u32 stage = 0; stage < 5; ++stage) {
+        if (((stage_mask >> stage) & 1) == 0) {
+            continue;
+        }
+        const Shader::Info& info{stage_infos[stage]};
+        ProvNoteStageViews(stage, info, views, texture_cache, true);
+        views += Shader::NumDescriptors(info.texture_buffer_descriptors) +
+                 Shader::NumDescriptors(info.image_buffer_descriptors) +
+                 Shader::NumDescriptors(info.texture_descriptors) +
+                 Shader::NumDescriptors(info.image_descriptors);
+    }
 }
 
 bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
@@ -436,6 +501,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             }
         }
     }
+    ProvNoteStageViews(5, info, views.data(), texture_cache, false);
 
     buffer_cache.UnbindComputeTextureBuffers();
     size_t index{};
@@ -547,6 +613,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             slots = static_cast<u32>(std::clamp<u64>(*groups, 1, slots));
         } else if (const auto device_addr = gpu_memory.GpuToCpuAddress(*indirect);
                    device_addr && !buffer_cache.IsRegionGpuModified(*device_addr, 12) &&
+                   !buffer_cache.R1OwesInline(*device_addr, 12) &&
                    !buffer_cache.IsDirectWritePending(*device_addr, 12)) {
             std::array<u32, 3> dim{};
             gpu_memory.ReadBlockUnsafe(*indirect, dim.data(), sizeof(dim));

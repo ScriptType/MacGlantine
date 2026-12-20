@@ -157,17 +157,14 @@ NvResult nvhost_as_gpu::Ioctl3(DeviceFD fd, Ioctl command, std::span<const u8> i
 }
 
 namespace {
-bool PrepWorker() {
-    return VideoCommon::GetPrepMode() == VideoCommon::PrepMode::Worker;
-}
-
 // A device (SMMU) range keeps the host pages that backed its CPU range when it was mapped, and
 // the ranges are reused by CPU address. When the game unmaps memory the GPU could reach and maps
 // new pages at the same address, a reused device range still shows the old pages, which the
 // kernel may already have given to other data (upstream 9d90f25bfe: Ocarina of Time meshes whose
 // index and vertex bytes were an actor pack, white areas after area changes). Points the range at
 // the pages the CPU range has now. EDEN_NX2_REFRESH_BACKING=0: not checked, as before.
-void Nx2RefreshBacking(Tegra::MaxwellDeviceMemoryManager& smmu, Core::Memory::Memory& memory,
+[[gnu::noinline]] bool Nx2RefreshBacking(Tegra::MaxwellDeviceMemoryManager& smmu,
+                       Core::Memory::Memory& memory,
                        Core::Asid asid, DAddr device_address, u64 cpu_address, u64 size) {
     static const bool enabled = [] {
         const char* const value = std::getenv("EDEN_NX2_REFRESH_BACKING");
@@ -177,7 +174,7 @@ void Nx2RefreshBacking(Tegra::MaxwellDeviceMemoryManager& smmu, Core::Memory::Me
     constexpr uintptr_t PageMask = static_cast<uintptr_t>(Core::Memory::YUZU_PAGEMASK);
     if (!enabled || (cpu_address & Core::Memory::YUZU_PAGEMASK) != 0 ||
         (device_address & Core::Memory::YUZU_PAGEMASK) != 0) {
-        return;
+        return true;
     }
     u64 stale_pages = 0;
     u64 first_stale = 0;
@@ -194,7 +191,7 @@ void Nx2RefreshBacking(Tegra::MaxwellDeviceMemoryManager& smmu, Core::Memory::Me
     }
     Tegra::UpCensus::Add(Tegra::UpCensus::C::BackingCheckPages, (size + PageSize - 1) / PageSize);
     if (stale_pages == 0) {
-        return;
+        return true;
     }
     Tegra::UpCensus::Add(Tegra::UpCensus::C::BackingRefreshes);
     static std::atomic<u32> reports{};
@@ -209,36 +206,33 @@ void Nx2RefreshBacking(Tegra::MaxwellDeviceMemoryManager& smmu, Core::Memory::Me
     // On the split's back, once it ran the packets queued so far: they may read the range through
     // another GPU address, and the caches are the back's. The session may have closed meanwhile
     // (its ASID gone or given to another process): then nothing maps the range any more.
-    const auto remap = [&smmu, &memory, asid, device_address, cpu_address, size] {
-        if (!smmu.IsProcess(asid, &memory)) {
-            return;
-        }
+    bool accepted = false;
+    const auto remap = [&smmu, &memory, &accepted, asid, device_address, cpu_address, size] {
+        if (!smmu.IsProcess(asid, &memory)) return;
+        smmu.PreserveDevice(device_address, size, false);
+        if (!smmu.IsProcess(asid, &memory)) return;
         smmu.Unmap(device_address, size);
         smmu.Map(device_address, cpu_address, size, asid, true);
+        accepted = true;
     };
-    if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
+    if (auto& split = VideoCommon::GpuSplit::Get(); !VideoCommon::GpuSplit::IsBackThread() && split.Active()) {
         split.Drain();
         split.Defer(remap);
         split.Drain();
     } else {
         remap();
     }
+    return accepted;
 }
 } // Anonymous namespace
 
 void nvhost_as_gpu::Nx2GmmuChange(u64 gpu_address, u64 size, std::function<void()>&& func) {
-    if (!PrepWorker()) {
-        func();
-        return;
-    }
+    // Inline still records on the GPU thread, never the caller's ioctl lock.
     std::scoped_lock lock(nx2_legacy_mutex);
     nx2_legacy_changes.push_back({gmmu.get(), gpu_address, size, std::move(func)});
 }
 
 void nvhost_as_gpu::Nx2QueueLegacyChanges() {
-    if (!PrepWorker()) {
-        return;
-    }
     // Only ioctl threads take these: RunPageTableChange may wait for the GPU thread here.
     std::scoped_lock queue_lock(nx2_legacy_queue_mutex);
     std::vector<Nx2LegacyChange> changes;
@@ -366,8 +360,8 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
         [target, &smmu = system.Host1x().MemoryManager(), process = std::move(process), asid,
          gpu_address, cpu_address, device_address, size] {
             if (process) {
-                Nx2RefreshBacking(smmu, process->GetPointerUnsafe()->GetMemory(), asid,
-                                  device_address, cpu_address, size);
+                if (!Nx2RefreshBacking(smmu, process->GetPointerUnsafe()->GetMemory(), asid,
+                                       device_address, cpu_address, size)) return;
             }
             target->Map(gpu_address, device_address, size, Tegra::PTEKind::PITCH, false);
         });
@@ -417,16 +411,19 @@ void nvhost_as_gpu::Nx2Release(u64 cpu_address, u64 size) {
             const DAddr free_address =
                 range.shared ? range.address - (start - range.shared_cpu) : range.address;
             const u64 free_size = range.shared ? range.shared_size : length;
-            releases.push_back([&smmu, mapper = std::move(mapper), range, start, length,
-                                free_address, free_size] {
-                if (range.heap) {
-                    if (mapper != nullptr) {
-                        mapper->Unmap(start, length);
-                    }
-                    return;
-                }
-                smmu.Unmap(free_address, free_size);
-                smmu.Free(free_address, Common::AlignUp(free_size, 0x20000));
+            releases.push_back([&smmu, mapper = std::move(mapper), range,
+                                start, length, free_address, free_size] {
+                smmu.PreserveDevice(free_address, free_size, true);
+                const u64 cpu = range.shared ? range.shared_cpu : start;
+                smmu.preserves.Retire({free_address, free_size}, {cpu, free_size},
+                    [&smmu, mapper, range, start, length, free_address, free_size] {
+                        if (range.heap) {
+                            if (mapper) mapper->Unmap(start, length);
+                        } else {
+                            smmu.Unmap(free_address, free_size);
+                            smmu.Free(free_address, Common::AlignUp(free_size, 0x20000));
+                        }
+                    });
             });
             return true;
         });
@@ -461,9 +458,12 @@ void nvhost_as_gpu::Nx2Sparse(u64 gpu_address, u64 size, bool create) {
                                         [target, gpu_address, region_size] {
             target->Unmap(gpu_address, region_size);
         });
-        system.GPU().RunInOrder([&smmu, device_address, region_size] {
-            smmu.Unmap(device_address, region_size);
-            smmu.Free(device_address, Common::AlignUp(region_size, 0x20000));
+        system.GPU().RunInOrder([&smmu, device_address, gpu_address, region_size] {
+            smmu.PreserveDevice(device_address, region_size, true);
+            smmu.preserves.Retire({device_address, region_size}, {}, [&smmu, device_address, region_size] {
+                smmu.Unmap(device_address, region_size);
+                smmu.Free(device_address, Common::AlignUp(region_size, 0x20000));
+            }, {gpu_address, region_size});
         });
         return;
     }
@@ -530,7 +530,11 @@ void nvhost_as_gpu::Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size) {
     // Unmapping first keeps the SMMU's reverse map right and invalidates the caches over the
     // tile, whose contents are now what the game's memory holds there.
     auto& smmu = system.Host1x().MemoryManager();
-    system.GPU().RunInOrder([&smmu, device, cpu_address, size, asid] {
+    system.GPU().RunInOrder([&smmu, &gpu = system.GPU(), gpu_address, device, cpu_address, size, asid] {
+        // StartTiles also uses this packet to detach each previously backed
+        // block. Service bookkeeping has changed, but the GPU mapping has not.
+        gpu.PreserveTiles(gpu_address, size, true);
+        smmu.PreserveDevice(device, size, false);
         smmu.Unmap(device, size);
         if (cpu_address != 0) {
             smmu.Map(device, cpu_address, size, asid, true);

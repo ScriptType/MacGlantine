@@ -198,6 +198,39 @@ private:
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
 
+/// Plan Stage 2C: one layer of one mip level between a linear buffer and a block-linear
+/// (guest layout) buffer, on raw bytes (host_shaders/block_linear_copy.comp). No image and no
+/// format: the callers copy between an image and the linear buffer themselves.
+class BlockLinearCopyPass final : public ComputePass {
+public:
+    struct Level {
+        u32 blocks_x;             ///< the level's size in blocks
+        u32 blocks_y;
+        u32 row_blocks;           ///< blocks in a row of the linear buffer (>= blocks_x)
+        u32 bytes_per_block_log2; ///< 0..4
+        u32 block_size;           ///< as VideoCommon::Accelerated::BlockLinearSwizzle2DParams
+        u32 x_shift;
+        u32 block_height;
+        u32 block_height_mask;
+        bool native_tiling;
+    };
+    explicit BlockLinearCopyPass(const Device& device_, Scheduler& scheduler_,
+                                 DescriptorPool& descriptor_pool_,
+                                 ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
+    ~BlockLinearCopyPass();
+
+    /// `to_guest`: linear -> block-linear, else block-linear -> linear. The offsets are those
+    /// of this layer and level in their buffers, multiples of the block's bytes; the sizes are
+    /// bound from there.
+    void Copy(VkBuffer linear, VkDeviceSize linear_offset, VkDeviceSize linear_size,
+              VkBuffer guest, VkDeviceSize guest_offset, VkDeviceSize guest_size,
+              const Level& level, bool to_guest);
+
+private:
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+};
+
 class BlockLinearUnswizzle3DPass final : public ComputePass {
 public:
     explicit BlockLinearUnswizzle3DPass(const Device& device_, Scheduler& scheduler_,

@@ -22,6 +22,7 @@
 #include "core/core.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hardware_properties.h"
+#include "video_core/nx2_coh.h"
 #include "video_core/control/scheduler.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/draw_prep.h"
@@ -408,6 +409,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                             *rasterizer_ptr, *this, state, command.addr, command.size, sequence,
                             command.diagnostic, command.defer_wait);
                         if (command.invalidate && command.result->wait_tick == 0) {
+                            // EDEN_NX2_COH: as below, a read fault's unprotect
+                            VideoCommon::Coh::t_read_fault = command.addr;
                             rasterizer_ptr->OnCacheInvalidation(command.addr, command.size);
                         }
                     });
@@ -455,6 +458,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                                                     next.published_work_sequence, read->diagnostic,
                                                     read->defer_wait);
                 if (read->invalidate && read->result->wait_tick == 0) {
+                    // EDEN_NX2_COH: a read fault's invalidation is an unprotect, not a write
+                    // (OnCacheInvalidation takes the flag)
+                    VideoCommon::Coh::t_read_fault = read->addr;
                     renderer.ReadRasterizer()->OnCacheInvalidation(read->addr, read->size);
                 }
             } else if (const auto* flush = std::get_if<FlushRegionCommand>(&next.data)) {

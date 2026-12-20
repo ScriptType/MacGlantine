@@ -64,6 +64,10 @@ public:
 
     [[nodiscard]] u64 GetTitleID() const;
 
+    /// The enabled installed update, using the same provider and version rules as PatchExeFS.
+    [[nodiscard]] VirtualDir GetEnabledUpdateExeFS() const;
+    [[nodiscard]] std::optional<bool> GetUpdatePlatform(u64* edition_id = nullptr) const;
+
     // Currently tracked ExeFS patches:
     // - Game Updates
     // (game updates unless apply_update is false, LayeredExeFS)

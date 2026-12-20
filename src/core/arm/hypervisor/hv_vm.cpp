@@ -24,6 +24,8 @@
 #include "common/nx2_env.h"
 #include "core/arm/hypervisor/hv_vm.h"
 #include "core/device_memory.h"
+#include "video_core/nx2_coh.h"
+#include "video_core/nx2_coh_hold.h"
 #include "video_core/nx2_perf_counters.h"
 
 namespace Core::Hv {
@@ -64,11 +66,11 @@ constexpr u64 SwMask = SwRead | SwWrite | SwExecute | SwCachedNoWrite | SwCached
                        SwTraceRead | SwLeaseNoWrite | SwLeaseNoRead;
 
 // The access a descriptor grants EL0, from its software bits (Descriptor derives AP from them).
-bool Readable(u64 desc) {
+constexpr bool Readable(u64 desc) {
     return (desc & SwRead) && !(desc & SwCachedNoRead) && !(desc & SwTraceRead) &&
            !(desc & SwLeaseNoRead);
 }
-bool Writable(u64 desc) {
+constexpr bool Writable(u64 desc) {
     return Readable(desc) && (desc & SwWrite) && !(desc & SwCachedNoWrite) &&
            !(desc & SwLeaseNoWrite);
 }
@@ -301,6 +303,11 @@ Vm::Vm() {
             VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::LcKickBatched);
             vm.KickRunning(KickSource::Cached);
         }
+        // EDEN_NX2_COH: the revocation is in effect, so the write epochs of the pages this
+        // thread protected again meanwhile close
+        VideoCommon::Coh::CloseDeferred();
+        // EDEN_NX2_COH_HOLD: ... and the holds this thread set under its debt are certified
+        VideoCommon::CohHold::CertifyOwed();
     };
     // Another thread owes one: its range is unknown here, so everything (api) or a kick.
     Common::Nx2Direct::g_kick_cross = [] {
@@ -1439,6 +1446,109 @@ void Vm::Protect(u64 vaddr, u64 size, Common::MemoryPermission perms) {
     }
 }
 
+namespace {
+constexpr u64 CachedPermission(bool block_reads) {
+    return SwCachedNoWrite | (block_reads ? SwCachedNoRead : 0);
+}
+constexpr u64 AfterHeldRead(u64 software, u64 token, u64 current, bool completed) {
+    return completed && token == current && (software & SwCachedNoWrite)
+               ? software & ~SwCachedNoRead : software;
+}
+// Refused transfer: no access before the ordered flush, then read-only. Re-arming a
+// read, deferring it or blocking a lease must never be undone by this completion.
+constexpr u64 HeldFault = SwRead | SwWrite | SwCachedNoRead | SwCachedNoWrite;
+static_assert(!Readable(AfterHeldRead(HeldFault, 1, 1, false)));
+static_assert(!Readable(AfterHeldRead(HeldFault, 1, 2, true)));
+static_assert(!Readable(AfterHeldRead(HeldFault | SwLeaseNoRead, 1, 1, true)));
+static_assert(Readable(AfterHeldRead(HeldFault, 1, 1, true)) &&
+              !Writable(AfterHeldRead(HeldFault, 1, 1, true)));
+} // Anonymous namespace
+
+void Vm::NoteReadArm(u64 begin, u64 end, bool cached, bool block) noexcept {
+    if (cached && block && VideoCommon::CohHold::live.load(std::memory_order_acquire)) {
+        for (u64 page = begin; page < end; page += PageSize) {
+            ++read_arms[(page >> 12) % read_arms.size()];
+        }
+    }
+}
+
+u64 Vm::BeginHeldRead(u64 page) noexcept {
+    if (!VideoCommon::CohHold::HeldGuest(page)) {
+        return 0;
+    }
+    std::scoped_lock lk{mutex};
+    return 1 + read_arms[(page >> 12) % read_arms.size()];
+}
+
+void Vm::FinishHeldRead(u64 page, u64 physical, u64 token) noexcept {
+    if (!VideoCommon::CohHold::HeldGuest(page)) {
+        return;
+    }
+    std::scoped_lock lk{mutex};
+    GrantHeldRead(TableFor(page, false), physical, token, 1 + read_arms[(page >> 12) % read_arms.size()]);
+}
+
+void Vm::GrantHeldRead(u64* entry, u64 physical, u64 token, u64 current) {
+    if (!entry || (*entry & (DescValid | DescAddressMask)) != (DescValid | physical)) {
+        return;
+    }
+    const u64 old = *entry & SwMask;
+    const u64 next = AfterHeldRead(old, token, current, true);
+    if (old != next) {
+        StoreEntry(entry, Descriptor(physical, next)); // gained access: fault return flushes this page
+    }
+}
+
+// Option A: real hold lifecycle, permission encoding, slow-read ordering and PTE grant.
+// Only the mapping and the GPU producer are synthetic: no guest mapping or vCPU is touched.
+void Vm::HeldReadSelfTest() {
+    constexpr u64 page = 0x4000;
+    struct Probe {
+        u64 pte = Descriptor(page, SwRead | SwWrite);
+        u64 ram = 0x1111111111111111ULL;
+        u64 gpu = 0x9ca54e670d2bb6f1ULL;
+        u32 deferred = 0, grants = 0, reads = 0, mismatch = 0, trapped = 0;
+    } probe;
+    const bool passed = VideoCommon::CohHold::TestHeldRead({
+        .count = [](void* context, u64, s32 delta) {
+            auto& p = *static_cast<Probe*>(context);
+            StoreEntry(&p.pte, Descriptor(page, SwRead | SwWrite |
+                (delta > 0 ? CachedPermission(true) : 0)));
+        },
+        .guest_page = [](void*, u64 addr) { return addr; },
+        .owes = [](void*) { return false; },
+        .context = &probe,
+    }, [](void* context) {
+        auto& p = *static_cast<Probe*>(context);
+        const auto grant = [&](u64 token) {
+            GrantHeldRead(&p.pte, page, token, 1);
+            ++p.grants;
+            // Observe the bytes at the instant access is granted, not after a later copy.
+            if (Readable(p.pte)) {
+                ++p.reads;
+                p.mismatch += p.ram != p.gpu;
+            }
+            p.trapped += !Writable(p.pte) && ((p.pte >> DescApShift) & 3) == 3;
+        };
+        ReadAfterRefusal(1, [] { return false; }, grant); // deferred: GPU still owns the bytes
+        if (!Readable(p.pte) && !Writable(p.pte) && p.ram != p.gpu && !p.grants) {
+            ++p.deferred;
+        }
+        ReadAfterRefusal(1, [&] {
+            if (Readable(p.pte) || p.ram == p.gpu) {
+                return false;
+            }
+            std::memcpy(&p.ram, &p.gpu, sizeof(p.ram)); // ordered GPU readback completes
+            return true;
+        }, grant);
+        return p.deferred == 1 && p.grants == 1 && p.reads == 1 && !p.mismatch && p.trapped == 1;
+    }, page) && Writable(probe.pte);
+    VideoCommon::Coh::SelftestFailed(!passed);
+    LOG_INFO(Core_ARM, "EDEN_NX2_COH_HOLD read_proof A: {} deferred={} grants={} reads={} "
+             "mismatch={} write_trapped={}", passed ? "passed" : "FAILED", probe.deferred,
+             probe.grants, probe.reads, probe.mismatch, probe.trapped);
+}
+
 void Vm::MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads) {
     const u64 begin = Common::AlignDown(vaddr, PageSize);
     const u64 end = Common::AlignUp(vaddr + size, PageSize);
@@ -1454,6 +1564,7 @@ void Vm::MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads) {
         Common::Nx2Direct::t_kick_defer != 0 && (!api || VideoCommon::Nx2Perf::hv_tlbi_batch);
     {
         std::scoped_lock lk{mutex};
+        NoteReadArm(begin, end, cached, block_reads);
         if (!ready.load(std::memory_order_relaxed)) {
             return;
         }
@@ -1466,7 +1577,7 @@ void Vm::MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads) {
             u64 software = old & SwMask;
             software &= ~(SwCachedNoWrite | SwCachedNoRead);
             if (cached) {
-                software |= SwCachedNoWrite | (block_reads ? SwCachedNoRead : 0);
+                software |= CachedPermission(block_reads);
             }
             const u64 value = Descriptor(old & DescAddressMask, software);
             if (value == old) {
@@ -1646,6 +1757,14 @@ const u8* Vm::BackingPointer(u64 paddr, u64 size) const {
 
 // Without the lock: entries are read atomically, and a table, once linked, stays (Unmap clears
 // only level 3 entries; the pool is reset only by Attach, which clears `ready` first).
+bool Vm::WriteProtected(u64 vaddr) const {
+    if (!ready.load(std::memory_order_acquire)) return false;
+    auto* entry = const_cast<Vm*>(this)->TableFor(vaddr, false);
+    if (!entry) return false;
+    const u64 value = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+    return (value & (DescValid | SwCachedNoWrite)) == (DescValid | SwCachedNoWrite);
+}
+
 Vm::PageState Vm::Query(u64 vaddr) const {
     PageState state{};
     if (!ready.load(std::memory_order_acquire)) {

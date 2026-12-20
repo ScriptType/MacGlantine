@@ -9,7 +9,7 @@
 namespace Shader::Backend::SPIRV {
 void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program) {
     std::array<bool, 2> needed{};
-    for (const auto* block : program.blocks) {
+    for (const auto* block : program.post_order_blocks) {
         for (const auto& inst : block->Instructions()) {
             if (inst.GetOpcode() != IR::Opcode::TensorMulAdd || inst.Flags<u32>() == 0) continue;
             const u32 depth = inst.Flags<u32>();
@@ -141,7 +141,12 @@ Id EmitTensorMulAdd(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
     if (depth != 8 && depth != 16) {
         throw NotImplementedException("Unsupported matrix multiply depth");
     }
-    return ctx.OpFunctionCall(ctx.U32[2], ctx.software_matrix_functions[depth == 16], a, b, c);
+    const Id function{ctx.software_matrix_functions[depth == 16]};
+    if (function.value == 0) {
+        // DefineSoftwareMatrixFunctions defines one for every reached HMMA.
+        throw LogicError("HMMA without a software matrix function");
+    }
+    return ctx.OpFunctionCall(ctx.U32[2], function, a, b, c);
 }
 
 } // namespace Shader::Backend::SPIRV

@@ -575,14 +575,73 @@ static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
 
 
 std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
+
+// One search for a handle: from an outermost TrackCached call, through the TrackCached calls the
+// Or32, shift-by-immediate and And32 cases make for their operands.
+struct TrackSearch {
+    std::vector<const IR::Inst*> resolving; // the keys being tracked, outermost first
+    std::vector<const IR::Inst*> cached;    // the keys this search added to the cache
+    // A miss can be visited again by the enclosing breadth-first walk. Keep negative answers
+    // only within this search: another block can resolve the same phi differently.
+    std::unordered_set<const IR::Inst*> misses;
+    bool cut{};
+};
+thread_local TrackSearch* g_track_search{};
+
 static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
-    if (const IR::Inst* key = v.TryInstRecursive()) {
-        if (auto it = env.track_cache.find(key); it != env.track_cache.end()) return it->second;
-        auto found = Track(v, env, host_info, block);
-        if (found) env.track_cache.emplace(key, *found);
+    const IR::Inst* const key{v.TryInstRecursive()};
+    if (!key) {
+        return Track(v, env, host_info, block);
+    }
+    if (auto it = env.track_cache.find(key); it != env.track_cache.end()) return it->second;
+    // A value carried around a loop through one of those operations (shifted or masked each time
+    // round) brings the search back to a key it is still resolving. A result is cached only once
+    // found, so the search would recurse until the stack ran out; answering the re-entry with
+    // nothing would leave a guess (the loop's entry word with one application of the operation).
+    // A re-entry cuts the whole search instead: nothing more is tracked, nothing it found is kept,
+    // and the outermost call answers that it cannot track, as for any other value computed in a
+    // way it can't follow. A search that never comes back to a key is not changed.
+    if (g_track_search) {
+        TrackSearch& search{*g_track_search};
+        if (search.misses.contains(key)) {
+            return std::nullopt;
+        }
+        if (search.cut || search.resolving.size() >= 256 ||
+            std::ranges::find(search.resolving, key) != search.resolving.end()) {
+            search.cut = true;
+            return std::nullopt;
+        }
+        search.resolving.push_back(key);
+        const std::optional found{Track(v, env, host_info, block)};
+        search.resolving.pop_back();
+        if (search.cut) {
+            return std::nullopt;
+        }
+        if (found) {
+            env.track_cache.emplace(key, *found);
+            search.cached.push_back(key);
+        } else {
+            search.misses.insert(key);
+        }
         return found;
     }
-    return Track(v, env, host_info, block);
+    TrackSearch search;
+    search.resolving.push_back(key);
+    g_track_search = &search;
+    struct EndSearch {
+        ~EndSearch() {
+            g_track_search = nullptr;
+        }
+    } const end_search;
+    const std::optional found{Track(v, env, host_info, block)};
+    if (search.cut) {
+        for (const IR::Inst* const inner : search.cached) {
+            env.track_cache.erase(inner);
+        }
+        return std::nullopt;
+    }
+    if (found) env.track_cache.emplace(key, *found);
+    return found;
 }
 
 std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
@@ -666,6 +725,10 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
     queue.push(start.InstRecursive());
     visited.insert(start.InstRecursive());
     while (!queue.empty()) {
+        // A cut search's answer is discarded (TrackCached): don't walk on for it.
+        if (g_track_search && g_track_search->cut) {
+            return std::nullopt;
+        }
         const IR::Inst* const inst{queue.front()};
         queue.pop();
         if (const std::optional result = TryGetConstBuffer(inst, env, host_info, block)) {
@@ -714,6 +777,10 @@ bool IsUndefined(IR::Opcode opcode) {
 thread_local std::unordered_map<const IR::Inst*, u32> g_handle_slots;
 thread_local u32 g_handle_slot_count{};
 thread_local int g_handle_depth{};
+// Set when the build went past MaxHandleDepth. Not every path consults the budget (a value
+// already built is loaded from its slot, and a load whose address does not build may become the
+// index word), so the caller drops a build that went too deep even when it returned a program.
+thread_local bool g_handle_too_deep{};
 
 // A handle read from a table at an index each invocation reads for itself (a light index from a
 // per-pixel light list, say) has no single value for a draw. With g_handle_index_allowed, the
@@ -737,11 +804,25 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
                      const IR::Block* block);
 std::optional<IR::Value> SpilledWord(const IR::Inst& load);
 
+// How deep BuildHandleProgram calls may nest. The build recurses once per operation on the way to
+// a handle's sources, so a long chain of dependent operations nests as deep as the budget allows
+// (4096), several stack frames a level, and overflowed the stack of a thread with less than a few
+// MiB. Games' handles nest a few dozen levels at most. A pass whose build goes deeper, failed
+// branches included, is given up whole (g_handle_too_deep); the handle takes the earlier search
+// unless MakeInst's index-allowed pass builds it within the bound.
+constexpr int MaxHandleDepth = 256;
+
 bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& budget,
                         const IR::Block* block) {
     using Op = HandleOp;
     if (value.IsImmediate()) {
         return BuildHandleNode(value, code, budget, block);
+    }
+    if (g_handle_depth >= MaxHandleDepth) {
+        g_handle_failure = value.InstRecursive()->GetOpcode();
+        g_handle_too_deep = true;
+        budget = -1;
+        return false;
     }
     const bool outermost = g_handle_depth++ == 0;
     if (outermost) {
@@ -1435,7 +1516,11 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
     }
     case IR::Opcode::ShiftLeftLogical32: {
         const IR::Value shift{inst->Arg(1)};
-        if (!shift.IsImmediate()) {
+        // A shift by 32 or more is undefined in the IR. The SHL translation emits one only on the
+        // arm of a select that discards it, and constant propagation removes that arm for an
+        // immediate count (FoldSelect), so no handle is computed through one; this keeps the
+        // shift below 32 all the same. The search can still find the word behind it.
+        if (!shift.IsImmediate() || shift.U32() >= 32) {
             return std::nullopt;
         }
         std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
@@ -1468,7 +1553,13 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         }
         std::optional lhs{TrackCached(op1, env, host_info, block)};
         if (lhs) {
-            lhs->shift_left = static_cast<u32>(std::countr_zero(op2.U32()));
+            // A zero mask has no lowest set bit: the shift came out as 32, which shifted the word
+            // by its width when the handle was read. x86 and ARM hosts executed that as a shift by
+            // 0, which binds the word itself; keep that. The mask is often a constant buffer word
+            // read at translation, where zero can be transient (a buffer not yet filled), so a
+            // zero here is not taken to mean the handle is zero.
+            const u32 mask{op2.U32()};
+            lhs->shift_left = mask == 0 ? 0U : static_cast<u32>(std::countr_zero(mask));
         }
         return lhs;
         break;
@@ -1546,7 +1637,10 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
             std::vector<u32> code;
             int budget = 4096;
             g_handle_failure = IR::Opcode::Void;
-            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block)};
+            g_handle_too_deep = false;
+            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block) &&
+                       !g_handle_too_deep};
+            bool too_deep{g_handle_too_deep};
             IR::Value index{};
             // Only sampled textures: an array of storage images would have every element taken
             // as written.
@@ -1559,7 +1653,9 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 budget = 4096;
                 g_handle_index = IR::Value{};
                 g_handle_index_allowed = true;
-                built = BuildHandleProgram(inst.Arg(0), code, budget, block);
+                g_handle_too_deep = false;
+                built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
+                too_deep = too_deep || g_handle_too_deep;
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
                 g_handle_index = IR::Value{};
@@ -1586,8 +1682,9 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                         return found;
                     }, [&](IR::Value operand) { return ResolveConditionalPhi(operand, block); })};
                 if (!legacy) {
-                    throw NotImplementedException("Failed to track bindless texture constant buffer (stopped at {}, budget {})",
-                                                  g_handle_failure, budget);
+                    throw NotImplementedException("Failed to track bindless texture constant buffer (stopped at {}, budget {}{})",
+                                                  g_handle_failure, budget,
+                                                  too_deep ? ", nested too deep" : "");
                 }
                 if (!g_light_tables) {
                     return TextureInst{.cbuf = *legacy, .inst = &inst, .block = block};
@@ -1634,8 +1731,14 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
             };
         }
     } else {
+        // The bound buffer is the bank a guest register names, and a stage has 18 constant
+        // buffers: its handles and the descriptor read at draw time index the 18 with it.
+        const u32 bound_buffer{env.TextureBoundBuffer()};
+        if (bound_buffer >= Info::MAX_CBUFS) {
+            throw NotImplementedException("Out of bounds texture bound buffer {}", bound_buffer);
+        }
         addr = ConstBufferAddr{
-            .index = env.TextureBoundBuffer(),
+            .index = bound_buffer,
             .offset = inst.Arg(0).U32(),
             .shift_left = 0,
             .secondary_index = 0,

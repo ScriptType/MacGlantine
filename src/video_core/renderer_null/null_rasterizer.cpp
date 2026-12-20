@@ -11,8 +11,8 @@ namespace Null {
 
 AccelerateDMA::AccelerateDMA() = default;
 
-bool AccelerateDMA::BufferCopy(GPUVAddr start_address, GPUVAddr end_address, u64 amount) {
-    return true;
+Tegra::DMA::CopyResult AccelerateDMA::BufferCopy(GPUVAddr start_address, GPUVAddr end_address, u64 amount) {
+    return Tegra::DMA::CopyResult::Copied;
 }
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
     return true;

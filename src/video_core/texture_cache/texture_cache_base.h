@@ -41,6 +41,9 @@
 #include "video_core/compatible_formats.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
+#include "video_core/nx2_coh.h"
+#include "video_core/nx2_coh_census.h"
+#include "video_core/nx2_coh_dir.h"
 #include "video_core/nx2_inval_skip.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/surface.h"
@@ -63,6 +66,8 @@ enum class TextureType : u32;
 }
 
 namespace VideoCommon {
+
+struct ImageRowPlan;
 
 using Tegra::Texture::TICEntry;
 using Tegra::Texture::TSCEntry;
@@ -812,7 +817,7 @@ public:
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
 
-    /// EDEN_NX2_CLEAR_ALIAS: the guest backing and shape of the image whose GPU address is
+    /// The guest backing and shape of the image whose GPU address is
     /// gpu_addr (the most recently modified one when several start there). Caller holds `mutex`.
     struct GuestImageFacts {
         bool found{};
@@ -825,6 +830,68 @@ public:
         const ImageInfo* info{}; ///< the image's info (valid while `mutex` is held)
     };
     [[nodiscard]] GuestImageFacts GuestImageAt(GPUVAddr gpu_addr);
+    /// EDEN_NX2_COH_R1: the image of the bound colour target `slot` (render_targets, as the
+    /// clear just bound them). Caller holds `mutex`.
+    [[nodiscard]] GuestImageFacts ColorTargetImage(u32 slot);
+
+    /// EDEN_NX2_COH_CENSUS (nx2_coh_census.h): the GPU-modified images over
+    /// [cpu_addr, cpu_addr + size) as a JSON array (the direct_tex_conflict logger). Caller
+    /// holds `mutex`.
+    [[nodiscard]] std::string CohGpuModifiedIn(DAddr cpu_addr, u64 size);
+
+    /// EDEN_NX2_COH: the commit of an accepted guest operation (plan, amendment 3): the bound
+    /// render targets in `slot_mask` (bit NUM_RT: depth and stencil) and, with
+    /// `storage_images`, the images bound as written storage images since the last recorded
+    /// write are emitted. `certain`: the operation runs and writes them (else it may).
+    /// Caller holds `mutex`.
+    /// EDEN_NX2_COH: the end of the registered image that holds `cpu_addr` in one piece (the
+    /// nearest when several do), 0 when none does: a reserved write of guessed size mints up
+    /// to there.
+    /// Caller holds `mutex`.
+    [[nodiscard]] u64 CohImageEndAt(DAddr cpu_addr) noexcept;
+    /// `kind`: Coh::Kind (a clear's command may follow its emit).
+    [[gnu::noinline]] void CohCommitWrites(u32 slot_mask, bool certain, bool storage_images,
+                                           u8 kind = Coh::KindRecorded) noexcept;
+    /// The class bit CohImageWrite gives an image's stamp: 1 ("may"). The rasterizer sets it to
+    /// 0 ("is") around the CohCommitWrites of a write proven to cover its target whole (a full
+    /// clear with every aspect that runs for certain) and back to 1. A target is one level and
+    /// one layer: whoever reads the stamp of an image with more takes an "is" as a "may"
+    /// (CohStampIs).
+    u64 coh_stamp_may = 1;
+    bool coh_reads_after_commit = false;
+    /// Whether `image`'s last accepted write is proven to cover all of it.
+    [[nodiscard]] static bool CohStampIs(const ImageBase& image) noexcept {
+        return image.coh_stamp != 0 && (image.coh_stamp & 1) == 0 &&
+               image.info.resources.levels == 1 && image.info.resources.layers == 1;
+    }
+
+    /// EDEN_NX2_COH (nx2_coh.h, the reach policy): of the GPU-modified images over
+    /// [cpu_addr, cpu_addr + size), whether one holds cpu_addr itself (first) and how many bytes
+    /// of the others the range covers (second). Caller holds `mutex`.
+    [[nodiscard]] std::pair<bool, u64> CohConflictReach(DAddr cpu_addr, u64 size);
+
+    /// EDEN_NX2_COH_CENSUS content probe: compares level 0 of the host image at gpu_addr
+    /// (`host`: Nx2HostDumpImage's bytes) with the buffer cache copy and guest memory of its
+    /// guest range (`buffer`, `guest`: guest layout, Nx2HostDumpBuffer), both brought into the
+    /// host layout. Returns the differing byte counts as JSON fields.
+    /// `image_id`: the image the host bytes came from. Formats whose host bytes are not the
+    /// guest's, and a host level 0 of another size than the unswizzled one, are "unsupported".
+    [[nodiscard]] std::string Nx2CohCompare(GPUVAddr gpu_addr, u32 image_id,
+                                            std::span<const u8> host, std::span<const u8> buffer,
+                                            std::span<const u8> guest);
+
+    /// EDEN_NX2_HOSTDUMP / EDEN_NX2_DUMP (diagnostic): the images overlapping
+    /// [gpu_addr, gpu_addr + size) as a JSON array [[gpu_addr,w,h,depth,format,guest_bytes,
+    /// modification_tick,flags],...].
+    [[nodiscard]] std::string Nx2HostImages(GPUVAddr gpu_addr, u64 size);
+
+    /// EDEN_NX2_HOSTDUMP / EDEN_NX2_DUMP (diagnostic): level 0 (all layers) of the host image
+    /// whose GPU address is gpu_addr (the most recently modified one when several start there),
+    /// downloaded unswizzled into `out`; waits for the GPU. Returns its description as JSON
+    /// fields, or "" when no image starts there.
+    /// `want_id`: that image when it starts there; `chosen_id`: the one taken.
+    [[nodiscard]] std::string Nx2HostDumpImage(GPUVAddr gpu_addr, std::vector<u8>& out,
+                                               u32 want_id = ~u32{0}, u32* chosen_id = nullptr);
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
 
@@ -894,9 +961,15 @@ public:
     void PrepareImage(ImageId image_id, bool is_modification, bool invalidate,
                       s32 written_base_layer = 0, s32 written_layers = -1, bool lru_touch = true);
 
+    // With the cache locked. A nonempty batch needs immediate fence submission
+    // by the scheduler owner after dropping the lock.
+    bool GatherPreserves(const Preserve::Change& change, std::shared_ptr<Preserve::Batch>& batch,
+                         Core::System& system);
     Common::SpinRecursiveMutex mutex;
 
 private:
+    bool LandPreserve(Image& image, const PreservedDownload& download,
+                      std::span<const BufferImageCopy> copies, std::span<const u8> data);
     /// Iterate over all page indices in a range
     template <typename Func>
     static void ForEachCPUPage(DAddr addr, size_t size, Func&& func) {
@@ -949,7 +1022,8 @@ private:
     /// Find or create a framebuffer with the given render target parameters
     FramebufferId GetFramebufferId(const RenderTargets& key);
 
-    /// Refresh the contents (pixel data) of an image
+    /// Layout support alone does not establish ownership of the downloaded bytes.
+    [[nodiscard]] bool CanDownloadLayout(const ImageBase& image) const noexcept;
     [[nodiscard]] bool IsDownloadable(const ImageBase& image) const noexcept;
 
     void RefreshContents(Image& image, ImageId image_id);
@@ -1046,8 +1120,10 @@ private:
                                           std::shared_ptr<Tegra::MemoryManager>& hold);
     /// Swizzles a downloaded image into guest memory through WriteBackMemory's memory manager.
     /// False, writing nothing, when there is none.
-    bool WriteBackImage(const ImageBase& image, std::span<const BufferImageCopy> copies,
-                        std::span<const u8> data);
+    void MarkCpuImage(ImageId id, Image& image, DAddr cpu_addr, size_t size);
+    void FinishQueuedImage(ImageId id, Image& image, bool retained);
+    bool WriteBackImage(ImageBase& image, std::span<const BufferImageCopy> copies,
+                        std::span<const u8> data, const CohDir::Ticket& ticket);
 
     /// EDEN_NX2_TC_STALE_SKIP: zero the bound render targets that wait for it (rt_zero_pending)
     /// through `framebuffer`'s next pass, or with a clear where that is not possible.
@@ -1151,6 +1227,28 @@ private:
     /// Register image in the page table
     void RegisterImage(ImageId image);
 
+    /// EDEN_NX2_COH_CENSUS (nx2_coh_census.h): tells the oracle of a registered image. Out of
+    /// line; a no-op when the variable is unset.
+    [[gnu::noinline]] void CohImageBorn(ImageId image) noexcept;
+    void CohCaptureDiscard(Image& image);
+    /// EDEN_NX2_COH_DIR: the birth for the directory's production feed (without the census)
+    [[gnu::noinline]] void CohDirImageBorn(ImageId image) noexcept;
+    /// EDEN_NX2_COH (nx2_coh.h): the fabric's emit of a guest write through an image
+    /// (`certain`: recorded for certain; else bound for writing). Out of line.
+    [[gnu::noinline]] void CohImageWrite(ImageBase& image, bool certain,
+                                         u8 kind = Coh::KindRecorded) noexcept;
+    [[gnu::noinline]] void CohDmaImageWrite(ImageBase& image, bool modifies_image) noexcept;
+    /// `successor` got bytes of `source` by a copy (JoinImages, SynchronizeAliases): its stamp
+    /// is at least the source's (ImageBase::coh_stamp; no new number: a copy between images of
+    /// the same bytes is no guest write). Only for a copy that carries the bytes as they are
+    /// (CopyImage skips a pair of different block class and converts between format types; a
+    /// multisample resolve changes the texels): else nothing is inherited. A "may" unless the
+    /// source covers the whole successor.
+    [[gnu::noinline]] void CohInheritStamp(ImageBase& successor, const ImageBase& source,
+                                          std::span<const ImageCopy> copies, bool block_units) noexcept;
+    /// ... and of a direct write over GPU-modified images (DirectWriteMemory's conflict).
+    [[gnu::noinline]] void CohDirectWriteConflict(DAddr cpu_addr, u64 size) noexcept;
+
     /// Unregister image from the page table
     void UnregisterImage(ImageId image);
 
@@ -1163,6 +1261,12 @@ private:
     /// Records a CPU write into a large 2D image page by page instead of untracking it whole.
     /// Returns false when the image does not qualify (the caller marks it modified as usual).
     bool MarkPartialWrite(ImageBase& image, DAddr cpu_addr, size_t size);
+
+    /// One already selected tile or chunk batch. Keep staging allocation and the subsequent
+    /// guest reads together, outside the two profiled batch loops.
+    [[gnu::noinline]] auto StageImageRows(Image& image, const ImageRowPlan& plan,
+                                          const Common::ScratchBuffer<u8>& scratch)
+        -> decltype(std::declval<Runtime&>().UploadStagingBuffer(size_t{}));
 
     /// Uploads a large plain 2D image in chunks; false if it does not qualify.
     bool UploadInChunks(Image& image);
@@ -1354,6 +1458,18 @@ private:
     struct BufferDownload {
         GPUVAddr address;
         size_t size;
+        struct Piece {
+            size_t offset;
+            size_t bytes;
+            CohDir::Ticket ticket;
+        };
+        std::vector<Piece> pieces{};
+        struct Diagnostic {
+            ImageInfo info;
+            bool native;
+            std::shared_ptr<CohDir::DiscardSample> sample;
+        };
+        std::unique_ptr<Diagnostic> discarded{};
     };
 
     using PendingDownload = PendingImageDownload<Image>;

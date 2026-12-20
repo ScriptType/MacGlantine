@@ -258,7 +258,8 @@ static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
 
     if (Settings::values.use_disk_shader_cache.GetValue()) {
         state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            state->system.GetApplicationProcessProgramID(), std::stop_token{},
+            state->system.GetShaderRecordId(state->system.GetApplicationProcessProgramID()),
+            std::stop_token{},
             [](VideoCore::LoadCallbackStage, size_t value, size_t total) {});
     }
 
@@ -281,7 +282,7 @@ static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
         state->system.GPU().ObtainContext();
 
         state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            changed_program_id, std::stop_token{},
+            state->system.GetShaderRecordId(changed_program_id), std::stop_token{},
             [](VideoCore::LoadCallbackStage, size_t, size_t) {});
 
         state->system.GPU().ReleaseContext();

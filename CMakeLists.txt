@@ -95,6 +95,18 @@ option(ENABLE_UPDATE_CHECKER "Enable update checker" OFF)
 # written by tools/macos/package.sh). Forks leave it off or ship their own feed and key.
 option(GLANTINE_UPDATER "Official builds: in-app updates (Sparkle)" OFF)
 
+option(NX2_COH_DIAG "Compile coherence census, witnesses, fault controls and verification sinks" OFF)
+if (NX2_COH_DIAG)
+    add_compile_definitions(NX2_COH_DIAG=1)
+endif()
+# Separate from NX2_COH_DIAG: measure the ordinary feed without verification or witness work.
+option(NX2_COH_MEASURE "Diagnostic GPUBack coherence path probes and bounded event trace" OFF)
+if (NX2_COH_MEASURE)
+    if (NOT APPLE OR NX2_COH_DIAG)
+        message(FATAL_ERROR "NX2_COH_MEASURE requires Apple thread counters and NX2_COH_DIAG=OFF")
+    endif()
+    add_compile_definitions(NX2_COH_MEASURE=1)
+endif()
 option(ENABLE_DEBUG_TOOLS "Enable debugging tools (maxwell disassembler, SPIRV translator, etc)" OFF)
 option(ENABLE_WERROR "Enable -Werror diagnostics" ON)
 

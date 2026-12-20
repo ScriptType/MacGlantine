@@ -94,6 +94,7 @@ void AlphaTest(EmitContext& ctx) {
 } // Anonymous namespace
 
 void EmitPrologue(EmitContext& ctx) {
+    ctx.WitnessPrologue(); // EDEN_NX2_COH_WITNESS
     if (ctx.shared_spill) {
         ctx.InitSharedSpillBase();
     }

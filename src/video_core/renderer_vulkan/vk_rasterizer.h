@@ -26,9 +26,11 @@
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/nx2_coh_witness_gfx.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
@@ -72,7 +74,9 @@ public:
     explicit AccelerateDMA(BufferCache& buffer_cache, TextureCache& texture_cache,
                            Scheduler& scheduler);
 
-    bool BufferCopy(GPUVAddr start_address, GPUVAddr end_address, u64 amount) override;
+    Tegra::DMA::CopyResult BufferCopy(GPUVAddr start_address, GPUVAddr end_address, u64 amount) override;
+
+    bool WaitForRead(DAddr address, u64 size) override;
 
     bool BufferClear(GPUVAddr src_address, u64 amount, u32 value) override;
 
@@ -144,8 +148,11 @@ public:
     void BindGraphicsUniformBuffer(size_t stage, u32 index, GPUVAddr gpu_addr, u32 size) override;
     void DisableGraphicsUniformBuffer(size_t stage, u32 index) override;
     void FlushAll() override;
+    void Nx2HostDump(GPUVAddr va, u64 size, const std::string& path) override;
     void FlushRegion(DAddr addr, u64 size,
                      VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
+    /// EDEN_NX2_COH_R1 (draw prep's lock-timeout back query): BufferCache::R1Owes.
+    [[nodiscard]] bool R1Owes(DAddr addr, u64 size) override;
     bool MustFlushRegion(DAddr addr, u64 size,
                          VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override;
@@ -169,6 +176,7 @@ public:
     }
     void InvalidateGPUCache() override;
     void AcknowledgeDirectLeases() override;
+    void PreserveImages(const VideoCommon::Preserve::Change& change) override;
     void UnmapMemory(DAddr addr, u64 size) override;
     void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) override;
     std::optional<u32> SignalFence(std::function<void()>&& func) override;
@@ -352,11 +360,104 @@ private:
                             bool split);
     void ProvPollArgs();
 
-    /// EDEN_NX2_CLEAR_ALIAS (default on): a zero colour clear of an image a storage binding
-    /// is based in is also recorded as a fill of the buffer cache copy of the image's guest
-    /// bytes (the clear itself reaches only the texture cache's image). Out of line and called
-    /// unconditionally: Clear keeps its PGO profile.
-    [[gnu::noinline]] void ClearAlias(u32 layer_count) noexcept;
+    struct R1Plan {
+        u64 address{}, size{}, begin{}, end{};
+        u32 pattern{};
+    };
+    [[gnu::noinline]] R1Plan R1Qualify(u32 slot, bool color, bool covers) noexcept;
+    [[gnu::noinline]] void R1ClearReserve(const R1Plan& plan) noexcept;
+    [[gnu::noinline]] void ConstantClear(const R1Plan& plan) noexcept;
+    /// EDEN_NX2_COH_R1: why an accepted full-channel colour clear was not recorded
+    /// (coh_r1_unsupported by reason; R1RefusalNames in the same order).
+    enum class R1Refusal : u8 {
+        Predicated, Partial, Shape, NotTarget, Sparse, Converted, Msaa,
+        Layout, Gaps, Format, Value, Rect, Mapping, Exception, Count,
+    };
+    /// Counts one (and, with the counters on, whether a buffer copy lies over the image); the
+    /// first of each reason is logged with the image. Under Clear's texture cache lock.
+    [[gnu::noinline]] void R1Refuse(R1Refusal reason, u64 device_addr, u64 guest_size, u32 width,
+                                    u32 height, u32 format, u32 flags) noexcept;
+    /// The totals by reason, one log line (when the rasterizer goes).
+    void R1LogRefusals() noexcept;
+    std::array<std::array<u64, 2>, static_cast<size_t>(R1Refusal::Count)> r1_refusals{};
+    /// EDEN_NX2_COH_R1 boot self-test: each candidate format cleared on the GPU and read back
+    /// against the encoder (r1_formats: those that match).
+    void R1SelfTest() noexcept;
+    /// Plan Stage 2C step 1 (EDEN_NX2_COH_XFER; once, at the first channel): the private
+    /// guest-layout legs (VideoCommon::SwizzleImageToSpan / UnswizzleImageFromSpan) round-trip a
+    /// host layout.
+    void XferSelfTest() noexcept;
+    /// ... step 1b: the buffer-to-buffer block-linear pass against those legs, on staging buffers.
+    void XferPassSelfTest(bool native) noexcept;
+    /// ... step 1c: the image transfers (TextureCacheRuntime::XferImageToGuest /
+    /// XferGuestToImage) against the CPU paths, per format; fills the runtime's xfer_formats.
+    /// And the upload path's 3D BCn unswizzle pass with this tiling.
+    void XferImageSelfTest(bool native) noexcept;
+    bool xfer_selftest_done = false;
+    /// Failed cases of the self-tests above, for the boot's one summary line.
+    u32 xfer_selftest_failures = 0;
+    std::array<bool, VideoCore::Surface::MaxPixelFormat> r1_formats{};
+
+    /// A clr record per 3D clear (render target, zeta, mask, values, scissor). Out of line and
+    /// called unconditionally: Clear keeps its PGO profile.
+    [[gnu::noinline]] void ProvRecordClear(u32 layer_count) noexcept;
+
+    // EDEN_NX2_COH_CENSUS (nx2_coh_census.h). Out of line and called unconditionally (no
+    // branch in the callers); no-ops when the variable is unset.
+    /// Before a draw (`graphics`: its pipeline's program hashes) or dispatch (`compute`: its
+    /// shader hash) is configured, no cache lock held: names it for the oracle's loggers,
+    /// records the events noted so far and runs a content probe that waits for this reader.
+    [[gnu::noinline]] void CohBeforeOp(const GraphicsPipeline* graphics, u64 compute) noexcept;
+    /// EDEN_NX2_COH_CENSUS: the indirect dimensions copy begins (CopyNativeIndirectDimensions):
+    /// a guest operation of its own, whose copy out of the snapshot writes 12 guest bytes.
+    [[gnu::noinline]] void CohSnapshotCopy(
+        const std::shared_ptr<VideoCore::NativeIndirectBuffer>& snapshot,
+        GPUVAddr destination) noexcept;
+    /// Records the events noted so far (before other recorded work: clears, DMA, blits).
+    [[gnu::noinline]] void CohDrain() noexcept;
+    /// EDEN_NX2_COH (plan, amendment 3): the image emits of an accepted draw, clear or dispatch,
+    /// at its commit (the first statement of Commit*Writes), and the end of the operation.
+    [[gnu::noinline]] void CohCommitDraw() noexcept;
+    [[gnu::noinline]] void CohCommitClear(const Framebuffer& framebuffer, u32 slot, bool color,
+                                          bool depth, bool stencil, bool covers) noexcept;
+    [[gnu::noinline]] void CohCommitDispatch(const ComputePipeline* pipeline,
+                                             const u32* dim) noexcept;
+    [[gnu::noinline]] void CohResolveReservations(bool mint, bool defer = false) noexcept;
+    /// Coh::image_end_query: TextureCache::CohImageEndAt, answered only while this thread holds
+    /// the texture cache's lock (else 0, counted).
+    [[gnu::noinline]] u64 CohImageEnd(DAddr device_addr) noexcept;
+    [[gnu::noinline]] void CohDrawTexture() noexcept;
+    /// EDEN_NX2_COH: the hypervisor's ownership transfer of a page to the CPU (a store or a
+    /// read fault that is retried natively).
+    [[gnu::noinline]] void CohOwnershipTransfer(DAddr addr, u64 size, bool cpu_read) noexcept;
+    /// EDEN_NX2_COH: the draw being set up may write although draw_emitted is false (its count
+    /// is the GPU's); and what the clear being committed was accepted for (bit 0 colour, 1
+    /// depth, 2 stencil).
+    bool coh_draw_possible{};
+    u8 coh_clear_accepted{};
+    [[gnu::noinline]] void CohBeforeClear() noexcept;
+    /// An inline write of `size` bytes to `cpu_addr` (none: unmapped), noted before what it
+    /// records.
+    [[gnu::noinline]] bool CohInlineWrite(GPUVAddr address, DAddr device, size_t copy_size,
+                                         std::span<const u8> memory) noexcept;
+    [[gnu::noinline]] void CohInline(const std::optional<DAddr>& cpu_addr, size_t size) noexcept;
+    /// EDEN_NX2_COH (nx2_coh.h): the fabric's emit of that write, on the paths that do not
+    /// hand it to the next FlushCaching batch (`direct`: into a direct window).
+    [[gnu::noinline]] void CohInlineEmit(const std::optional<DAddr>& cpu_addr, size_t size,
+                                         bool direct) noexcept;
+    /// The content probe: waits for the GPU, reads the image at the request's address, the
+    /// buffer cache copy and guest memory of its range, and writes their comparison.
+    void CohProbe(const VideoCommon::CohCensus::ProbeRequest& request) noexcept;
+
+    // Host readback (EDEN_NX2_HOSTDUMP, diagnostic; see HostDumpDispatch in vk_rasterizer.cpp):
+    // copies the host image or buffer behind GPU addresses to files around chosen dispatches.
+    // Out of line and called unconditionally (no branch in DispatchCompute); no-ops when unset.
+    [[gnu::noinline]] void HostDumpDispatch(u64 shader_hash, bool after) noexcept;
+    /// Reads the host bytes behind `va`: kind 'i' the image starting there (level 0, linear),
+    /// 'b' the buffer cache copies of [va, va + size) (guest memory where no buffer covers a
+    /// page), 'g' guest memory, 'a' the image if one starts there, else 'b'. Waits for the GPU
+    /// before and after the copy. Returns the record fields describing what was read.
+    std::string HostDumpRead(char kind, GPUVAddr va, u64 size, std::vector<u8>& out);
     u64 prov_draw_seq{};
     u32 prov_draw_instances{};
     const GraphicsPipeline* prov_draw_pipeline{};
@@ -458,6 +559,8 @@ private:
     TextureCacheRuntime texture_cache_runtime;
     TextureCache texture_cache;
     BufferCacheRuntime buffer_cache_runtime;
+    // Reverse member destruction: after pipeline_cache workers, before the runtime and device.
+    WitnessGfx::Owner graphics_witness;
     BufferCache buffer_cache;
     QueryCacheRuntime query_cache_runtime;
     QueryCache query_cache;

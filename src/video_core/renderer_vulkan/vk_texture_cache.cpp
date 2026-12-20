@@ -31,6 +31,8 @@
 #include "video_core/gpu_split.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_coh_census.h"
+#include "video_core/nx2_coh_dir.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 
 #include "video_core/engines/fermi_2d.h"
@@ -48,6 +50,10 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/textures/decoders.h"
+#ifdef NX2_COH_DIAG
+#include "common/scope_exit.h"
+#include "video_core/nx2_l5_diag.h"
+#endif
 
 namespace Vulkan {
 
@@ -1364,14 +1370,28 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
         bl3d_unswizzle_pass.emplace(device, scheduler, descriptor_pool,
                                    staging_buffer_pool, compute_pass_descriptor_queue);
     }
+    if (VideoCommon::Coh::xfer_on) {
+        bl_copy_pass.emplace(device, scheduler, descriptor_pool, compute_pass_descriptor_queue);
+    }
 }
 
-void TextureCacheRuntime::Finish() {
-    scheduler.Finish();
+bool TextureCacheRuntime::Finish() {
+    return scheduler.Finish();
 }
 
 StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
+#ifdef NX2_COH_DIAG
+    bool returned{};
+    SCOPE_EXIT {
+        if (!returned) VideoCommon::L5::Note(VideoCommon::L5::StageException, VideoCommon::L5::site, size);
+    };
+    const auto map = staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+    returned = true;
+    VideoCommon::L5::Stage(size, map.mapped_span.size(), map.buffer && map.mapped_span.data());
+    return map;
+#else
     return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+#endif
 }
 
 StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
@@ -2649,6 +2669,16 @@ void Image::AllocateComputeUnswizzleBuffer(u32 max_slices) {
 
 void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
                          std::span<const VideoCommon::BufferImageCopy> copies) {
+#ifdef NX2_COH_DIAG
+    namespace L5 = VideoCommon::L5;
+    L5::Timer l5_record{L5::Record};
+    L5::Note(L5::ImageUpload, gpu_addr, copies.size(), L5::site);
+    if (copies.empty()) L5::Note(L5::EmptyCopies, gpu_addr, 0, L5::site);
+    bool l5_recorded{};
+    SCOPE_EXIT {
+        if (!l5_recorded) L5::Note(L5::NoRecord, gpu_addr, copies.size(), L5::site);
+    };
+#endif
     u64 bytes = 0;
     if (VideoCommon::Nx2Perf::enabled) {
         for (const auto& copy : copies) {
@@ -2728,6 +2758,10 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         }
         initialized = true;
         runtime->ReleaseMsaaScratchImage(temp_vk_image);
+#ifdef NX2_COH_DIAG
+        l5_recorded = true;
+        L5::Recorded(this, bytes, !copies.empty());
+#endif
 
         if (is_rescaled) {
             ScaleUp();
@@ -2753,6 +2787,10 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
                        vk_copies](vk::CommandBuffer cmdbuf) {
         CopyBufferToImage(cmdbuf, src_buffer, vk_image, vk_aspect_mask, was_initialized, vk_copies);
     });
+#ifdef NX2_COH_DIAG
+    l5_recorded = true;
+    L5::Recorded(this, bytes, !copies.empty());
+#endif
 
     if (is_rescaled) {
         ScaleUp();
@@ -3312,8 +3350,9 @@ std::vector<VideoCommon::ImageRect> Image::HoldTileRemaps(
     constexpr u32 RemapStallTicks = 4;
     if (t.refresh_first && t.held_tick != 0 && t.remap_stalls >= RemapStallTicks) {
         const u64 recorded = scheduler->RecordedTick(t.held_tick);
-        if (recorded < now) {
-            scheduler->Wait(recorded); // submitted already: no flush
+        // A cancelled wait leaves the stall count and holds intact. HoldRemap
+        // still checks the real tick before changing any individual mapping.
+        if (recorded < now && scheduler->Wait(recorded)) {
             t.remap_stalls = 0;
         }
     }
@@ -3849,7 +3888,9 @@ bool Image::BindTiles(std::span<const VideoCommon::ImageRect> rects) {
                     // in the current tick reads the new slot; it cannot be submitted here.)
                     if (const u64 used = scheduler->RecordedTick(t.remap_tick[index]);
                         used < scheduler->CurrentTick()) {
-                        scheduler->Wait(used);
+                        if (!scheduler->Wait(used)) [[unlikely]] {
+                            return false; // keep the old slot and its remap tick
+                        }
                     }
                     Common::MemCensus::Add(Common::MemCensus::Gauge::TileHeldMoves, 1);
                     t.remap_tick[index] = 0;
@@ -4363,6 +4404,11 @@ bool Image::ScaleUp(bool ignore) {
         scaled_info.size.height = scaled_height;
         scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
                                  runtime->ViewFormats(info.format));
+        // EDEN_NX2_COH_CENSUS: the oracle knows the image by the handle it was born with
+        VideoCommon::CohDir::ProdImageAlias(reinterpret_cast<u64>(*original_image),
+                                           reinterpret_cast<u64>(*scaled_image));
+        VideoCommon::CohCensus::ImageAlias(reinterpret_cast<u64>(*original_image),
+                                           reinterpret_cast<u64>(*scaled_image));
         ignore = false;
     }
     current_image = &Image::scaled_image;
@@ -5210,6 +5256,149 @@ VkRenderPass Framebuffer::RenderPassVariant(u32 color_clear_mask, bool depth_ste
         ++num_memoized_variants;
     }
     return variant;
+}
+
+bool TextureCacheRuntime::XferSupports(const Image& image) const noexcept {
+    const ImageInfo& info = image.info;
+    constexpr ImageFlagBits refused =
+        ImageFlagBits::Converted | ImageFlagBits::AcceleratedUpload | ImageFlagBits::Rescaled |
+        ImageFlagBits::Sparse | ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels |
+        ImageFlagBits::UnwrittenSparse | ImageFlagBits::SparseLayers |
+        ImageFlagBits::AsynchronousDecode | ImageFlagBits::NonContiguous |
+        ImageFlagBits::Remapped;
+    // A combined depth-stencil format is refused: the image <-> buffer copies of both aspects
+    // take one buffer offset (TransformBufferImageCopies), so the stencil bytes lie over the
+    // depth's. Until the aspects are packed apart there is no defined byte layout to transfer.
+    const SurfaceType type = VideoCore::Surface::GetFormatType(info.format);
+    if (!bl_copy_pass || !xfer_formats[static_cast<size_t>(info.format)] ||
+        True(image.flags & refused) || info.num_samples != 1 || info.size.depth != 1 ||
+        type == SurfaceType::DepthStencil || type == SurfaceType::Invalid) {
+        return false;
+    }
+    const u32 bytes_per_block = BytesPerBlock(info.format);
+    const VideoCommon::Extent2D tile{VideoCore::Surface::DefaultBlockWidth(info.format),
+                                     VideoCore::Surface::DefaultBlockHeight(info.format)};
+    if (info.type == ImageType::Linear) {
+        // (one level and one layer: the pitch describes nothing else)
+        return type == SurfaceType::ColorTexture && tile.width == 1 && tile.height == 1 &&
+               info.resources.levels == 1 && info.resources.layers == 1 &&
+               info.pitch % bytes_per_block == 0 &&
+               info.pitch >= info.size.width * bytes_per_block;
+    }
+    if (info.type != ImageType::e2D || info.block.depth != 0 ||
+        !std::has_single_bit(bytes_per_block) || bytes_per_block > 16) {
+        return false;
+    }
+    if (type != SurfaceType::ColorTexture) {
+        // A depth or stencil copy takes buffer offsets that are multiples of 4
+        // (VUID-vkCmdCopyBufferToImage-srcImage-07978): every level's offset in the linear
+        // layout must be one (the staging offsets are multiples of 16)
+        try {
+            for (const BufferImageCopy& copy : VideoCommon::FullDownloadCopies(info)) {
+                if (copy.buffer_offset % 4 != 0) {
+                    return false;
+                }
+            }
+        } catch (...) {
+            return false;
+        }
+    }
+    return true;
+}
+
+boost::container::small_vector<BufferImageCopy, 16> TextureCacheRuntime::XferCopies(
+    const ImageInfo& info) {
+    auto copies = VideoCommon::FullDownloadCopies(info);
+    if (info.type != ImageType::Linear) {
+        const VideoCommon::Extent2D tile{VideoCore::Surface::DefaultBlockWidth(info.format),
+                                         VideoCore::Surface::DefaultBlockHeight(info.format)};
+        for (BufferImageCopy& copy : copies) {
+            copy.buffer_row_length = Common::AlignUp(copy.buffer_row_length, tile.width);
+            copy.buffer_image_height = Common::AlignUp(copy.buffer_image_height, tile.height);
+        }
+    }
+    return copies;
+}
+
+void TextureCacheRuntime::XferLayout(const ImageInfo& info, VkBuffer linear,
+                                     VkDeviceSize linear_offset, VkBuffer guest,
+                                     VkDeviceSize guest_offset, VkDeviceSize guest_size,
+                                     bool native_tiling, bool to_guest) {
+    // One dispatch per layer of a level, with the layout SwizzleBlockLinearLayers and
+    // UnswizzleImage give that level (texture_cache/util.cpp, textures/decoders.cpp SwizzleImpl)
+    using Tegra::Texture::GOB_SIZE_SHIFT;
+    using Tegra::Texture::GOB_SIZE_X_SHIFT;
+    const u32 bytes_log2 = static_cast<u32>(std::countr_zero(BytesPerBlock(info.format)));
+    const u32 layer_stride =
+        info.layer_stride != 0 ? info.layer_stride : VideoCommon::CalculateLayerStride(info);
+    VkDeviceSize host = linear_offset;
+    for (const VideoCommon::SwizzleParameters& swizzle : VideoCommon::FullUploadSwizzles(info)) {
+        const u32 stride_alignment =
+            VideoCommon::CalculateSwizzleStrideAlignment(info, swizzle.level);
+        const u32 stride = Common::AlignUpLog2(swizzle.num_tiles.width, stride_alignment)
+                           << bytes_log2;
+        const u32 x_shift = GOB_SIZE_SHIFT + swizzle.block.height;
+        const BlockLinearCopyPass::Level level{
+            .blocks_x = swizzle.num_tiles.width,
+            .blocks_y = swizzle.num_tiles.height,
+            .row_blocks = swizzle.num_tiles.width,
+            .bytes_per_block_log2 = bytes_log2,
+            .block_size = Common::DivCeilLog2(stride, GOB_SIZE_X_SHIFT) << x_shift,
+            .x_shift = x_shift,
+            .block_height = swizzle.block.height,
+            .block_height_mask = (1U << swizzle.block.height) - 1,
+            .native_tiling = native_tiling,
+        };
+        const VkDeviceSize layer_bytes =
+            (VkDeviceSize{swizzle.num_tiles.width} * swizzle.num_tiles.height) << bytes_log2;
+        for (s32 layer = 0; layer < info.resources.layers; ++layer) {
+            const VkDeviceSize at =
+                VkDeviceSize{static_cast<u32>(layer)} * layer_stride + swizzle.buffer_offset;
+            bl_copy_pass->Copy(linear, host, layer_bytes, guest, guest_offset + at,
+                               guest_size - at, level, to_guest);
+            host += layer_bytes;
+        }
+    }
+}
+
+bool TextureCacheRuntime::XferImageToGuest(Image& image, VkBuffer guest,
+                                           VkDeviceSize guest_offset, bool native_tiling) {
+    if (!XferSupports(image)) {
+        return false;
+    }
+    const ImageInfo& info = image.info;
+    const auto copies = XferCopies(info);
+    if (info.type == ImageType::Linear) {
+        image.DownloadMemory(guest, guest_offset, copies);
+        return true;
+    }
+    const StagingBufferRef linear =
+        staging_buffer_pool.Request(image.unswizzled_size_bytes + 16, MemoryUsage::DeviceLocal);
+    const VkDeviceSize linear_offset = Common::AlignUp(linear.offset, VkDeviceSize{16});
+    image.DownloadMemory(linear.buffer, linear_offset, copies);
+    XferLayout(info, linear.buffer, linear_offset, guest, guest_offset, image.guest_size_bytes,
+               native_tiling, true);
+    return true;
+}
+
+bool TextureCacheRuntime::XferGuestToImage(Image& image, VkBuffer guest,
+                                           VkDeviceSize guest_offset, bool native_tiling) {
+    if (!XferSupports(image)) {
+        return false;
+    }
+    const ImageInfo& info = image.info;
+    const auto copies = XferCopies(info);
+    if (info.type == ImageType::Linear) {
+        image.UploadMemory(guest, guest_offset, copies);
+        return true;
+    }
+    const StagingBufferRef linear =
+        staging_buffer_pool.Request(image.unswizzled_size_bytes + 16, MemoryUsage::DeviceLocal);
+    const VkDeviceSize linear_offset = Common::AlignUp(linear.offset, VkDeviceSize{16});
+    XferLayout(info, linear.buffer, linear_offset, guest, guest_offset, image.guest_size_bytes,
+               native_tiling, false);
+    image.UploadMemory(linear.buffer, linear_offset, copies);
+    return true;
 }
 
 void TextureCacheRuntime::AccelerateImageUpload(

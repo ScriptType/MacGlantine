@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <iosfwd>
 #include <limits>
@@ -29,6 +30,20 @@ class Memorymanager;
 }
 
 namespace VideoCommon {
+
+/// Root-table words are engine state, not guest addresses. The caller first checks that
+/// bank 17 is unbound. Slots are word-aligned, not necessarily qword-aligned.
+template <typename T>
+[[nodiscard]] std::optional<T> ReadRootTable(const Tegra::Engines::Maxwell3D::RootTables& tables,
+                                             u32 offset) noexcept {
+    static_assert(std::is_same_v<T, u32> || std::is_same_v<T, u64>);
+    if (!tables.loaded || offset % sizeof(u32) || offset > sizeof(tables.words) - sizeof(T)) {
+        return std::nullopt;
+    }
+    T value;
+    std::memcpy(&value, tables.words.data() + offset / sizeof(u32), sizeof(value));
+    return value;
+}
 
 /// A native (Switch 2) program after capture and lowering to Maxwell code. The shader cache keeps
 /// it so the environments built for the program's pipelines don't capture and lower it again.
@@ -77,9 +92,12 @@ public:
 
     ~GenericEnvironment() override;
 
-    [[nodiscard]] u32 TextureBoundBuffer() const final;
+    [[nodiscard]] u32 TextureBoundBuffer() const override;
 
     [[nodiscard]] u32 LocalMemorySize() const final;
+    [[nodiscard]] std::optional<u32> LocalMemoryHighSize() const final {
+        return local_memory_high_size;
+    }
 
     [[nodiscard]] u32 SharedMemorySize() const final;
 
@@ -171,6 +189,7 @@ protected:
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
 
     u32 local_memory_size{};
+    u32 local_memory_high_size{};
     u32 texture_bound{};
     u32 shared_memory_size{};
     std::array<u32, 3> workgroup_size{};
@@ -261,6 +280,11 @@ public:
 
     ~ComputeEnvironment() override = default;
 
+    [[nodiscard]] u32 TextureBoundBuffer() const override;
+    [[nodiscard]] std::optional<u32> RefusedBoundBuffer() const {
+        return refused_bound_buffer;
+    }
+
     u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
 
     Shader::TextureType ReadTextureType(u32 handle) override;
@@ -278,7 +302,14 @@ public:
 
 private:
     Tegra::Engines::KeplerCompute* kepler_compute{};
+    // Set only by a bound handle read, never by a bindless or secondary descriptor.
+    mutable std::optional<u32> refused_bound_buffer;
 };
+
+/// Refuse descriptor banks outside compute's smaller set before dispatch reads their handles.
+void CheckComputeHandleBanks(const Shader::Info& info);
+
+[[nodiscard]] bool RetryComputeHandleBankRefusal(u32 refused, u32 current, u32 retries);
 
 class FileEnvironment final : public Shader::Environment {
 public:
@@ -323,6 +354,9 @@ public:
     [[nodiscard]] u32 ReadViewportTransformState() override;
 
     [[nodiscard]] u32 LocalMemorySize() const override;
+    [[nodiscard]] std::optional<u32> LocalMemoryHighSize() const override {
+        return IsNativeProgram() ? local_memory_high_size : std::optional<u32>{0};
+    }
 
     [[nodiscard]] u32 SharedMemorySize() const override;
 
@@ -348,6 +382,7 @@ private:
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
     std::array<u32, 3> workgroup_size{};
     u32 local_memory_size{};
+    std::optional<u32> local_memory_high_size;
     u32 shared_memory_size{};
     u32 texture_bound{};
     u32 read_lowest{};

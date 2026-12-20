@@ -2152,7 +2152,12 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         // and every access based on it: Bananza's append counters and the records stored after
         // them were unmapped when their pipelines were first built. The binding reads the pointer
         // again for every dispatch.
-        if (!paired_pointer || !info.atomic_pointers.contains(*paired_pointer)) {
+        // Graphics translations are cached across root-table uploads. Keep a unique aligned
+        // low/high pair proven by TrackPointerAddend even if its first draw saw a null slot.
+        // Do not promote speculative candidates or an out-of-range pair.
+        const bool root_pair = paired_pointer && env.ShaderStage() != Stage::Compute &&
+                               paired_pointer->index == 17 && paired_pointer->offset <= 8 * 256 - 8;
+        if (!paired_pointer || (!root_pair && !info.atomic_pointers.contains(*paired_pointer))) {
             untracked();
             return;
         }

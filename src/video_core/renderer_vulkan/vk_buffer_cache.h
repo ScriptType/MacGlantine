@@ -258,6 +258,11 @@ public:
         scheduler.SetDispatchReach(reach);
     }
 
+    /// EDEN_NX2_DEP_CENSUS: the device address the next bound storage buffer begins at.
+    void SetDispatchDevice(u64 device_addr) noexcept {
+        scheduler.SetDispatchDevice(device_addr);
+    }
+
     /// EDEN_NX2_DEP_CENSUS: the census capture runs (the dump window, EDEN_NX2_DEP_VERIFY):
     /// the provable reaches of guessed storage sizes are worked out for it.
     [[nodiscard]] bool DepCensusCapture() const noexcept {
@@ -320,9 +325,9 @@ public:
         scheduler.SubmitIfRequested();
     }
 
-    void Wait(u64 tick);
+    [[nodiscard]] bool Wait(u64 tick);
 
-    void Finish();
+    [[nodiscard]] bool Finish();
 
     /// The buffer's coherent mapping once the GPU work up to `tick` (the latest that writes the
     /// bytes to be read, BufferCache::ReadbackTick) is done and visible to the host; empty for a

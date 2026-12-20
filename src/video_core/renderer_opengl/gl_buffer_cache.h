@@ -107,7 +107,7 @@ public:
     void PostCopyBarrier(VideoCommon::Nx2Perf::BreakReason) {
         PostCopyBarrier();
     }
-    void Finish();
+    [[nodiscard]] bool Finish();
 
     void TickFrame(Common::SlotVector<Buffer>&) noexcept {}
 

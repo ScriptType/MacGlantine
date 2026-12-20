@@ -49,6 +49,9 @@ constexpr size_t INST_SIZE = sizeof(u64);
 
 using Maxwell = Tegra::Engines::Maxwell3D::Regs;
 
+// Reserved constant-buffer metadata, so the record header and serialized pipeline key stay put.
+constexpr u64 LocalMemoryHighKey = (u64{0xffffffff} << 32) | 3;
+
 static u64 MakeCbufKey(u32 index, u32 offset) {
     return (static_cast<u64>(index) << 32) | offset;
 }
@@ -441,7 +444,8 @@ void GenericEnvironment::Serialize(std::ofstream& file) const {
     const u64 code_size{static_cast<u64>(CachedSizeBytes())};
     const u64 num_texture_types{static_cast<u64>(texture_types.size())};
     const u64 num_texture_pixel_formats{static_cast<u64>(texture_pixel_formats.size())};
-    const u64 num_cbuf_values{static_cast<u64>(cbuf_values.size())};
+    const bool record_layout = stage == Shader::Stage::Compute && IsNativeProgram();
+    const u64 num_cbuf_values{static_cast<u64>(cbuf_values.size()) + record_layout};
     const u64 num_storage_pointer_types{static_cast<u64>(storage_pointer_types.size())};
     const u64 num_cbuf_replacement_values{static_cast<u64>(cbuf_replacements.size())};
 
@@ -474,6 +478,10 @@ void GenericEnvironment::Serialize(std::ofstream& file) const {
     for (const auto& [key, type] : cbuf_values) {
         file.write(reinterpret_cast<const char*>(&key), sizeof(key))
             .write(reinterpret_cast<const char*>(&type), sizeof(type));
+    }
+    if (record_layout) {
+        file.write(reinterpret_cast<const char*>(&LocalMemoryHighKey), sizeof(LocalMemoryHighKey))
+            .write(reinterpret_cast<const char*>(&local_memory_high_size), sizeof(local_memory_high_size));
     }
     for (const auto& [key, type] : storage_pointer_types) {
         file.write(reinterpret_cast<const char*>(&key), sizeof(key))
@@ -695,11 +703,19 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     // .root_tables: graphics stages get NVN2's root tables 1-7 streamed behind table 0 in bank 17
     // (EDEN_NX2_ROOT_TABLES); compute dispatches bind no root tables, so compute programs that read
     // them stay rejected.
+    // Use the resolved stage: a native mesh shader can occupy the tessellation slot.
+    using Shader::Ampere::TessellationStage;
+    const auto tessellation_stage = stage == Shader::Stage::TessellationControl
+                                        ? TessellationStage::Control
+                                    : stage == Shader::Stage::TessellationEval
+                                        ? TessellationStage::Evaluation
+                                        : TessellationStage::None;
     auto lowered = Shader::Ampere::LowerToMaxwell(
         native, {.geometry = stage == Shader::Stage::Geometry,
                  .tensor = true,
                  .root_tables = stage != Shader::Stage::Compute && Tegra::Nx2RootTables::on,
-                 .native_code_address = program_base + native_header_size});
+                 .native_code_address = program_base + native_header_size,
+                 .tessellation_stage = tessellation_stage});
     // EDEN_NX2_REJECT=<hex address>,...: treat these programs as rejected (to find which newly
     // lowered program changes a game's behaviour without rebuilding).
     if (static const std::string reject_list = [] {
@@ -937,8 +953,11 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
         }
     }
     if (native) {
+        const bool tessellation = (program == Maxwell::ShaderType::TessellationInit ||
+                                   program == Maxwell::ShaderType::Tessellation) &&
+                                  sph.common0.shader_type == static_cast<u32>(program);
         if (program != Maxwell::ShaderType::VertexB && program != Maxwell::ShaderType::Geometry &&
-            program != Maxwell::ShaderType::Pixel && !mesh_slot) {
+            program != Maxwell::ShaderType::Pixel && !mesh_slot && !tessellation) {
             if (std::getenv("EDEN_NX2_SHADER_DUMP")) {
                 InitializeNativeCode(nullptr);
             }
@@ -1035,17 +1054,35 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
 }
 
 u32 GraphicsEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
-    // Root tables 1-7 (banks 25-31) are read from an unbound bank 17 at byte 256 and up, which only
-    // the buffer cache streams: a pointer or handle there can't be resolved at translation, so the
-    // program is rejected (upstream ac09e5120c).
-    const bool bank_enabled = snapshot
-                                  ? snapshot->const_buffers[cbuf_index].enabled
-                                  : maxwell3d->state.shader_stages[stage_index]
-                                        .const_buffers[cbuf_index]
-                                        .enabled;
-    if (cbuf_index == 17 && !bank_enabled && cbuf_offset >= 256) {
-        throw Shader::RuntimeError("Root table {} offset {:#x} resolves a resource (unsupported)",
-                                   cbuf_offset / 256, cbuf_offset % 256);
+    using RootTables = Tegra::Engines::Maxwell3D::RootTables;
+    if (cbuf_index == RootTables::Bank &&
+        !(snapshot ? snapshot->const_buffers[cbuf_index].enabled
+                   : maxwell3d->state.shader_stages[stage_index].const_buffers[cbuf_index].enabled)) {
+        // A detached stage owns the same table bytes the draw streams, never a live engine.
+        std::optional<u32> word;
+        if (snapshot) {
+            const auto& bytes = snapshot->const_buffers[cbuf_index].bytes;
+            if (!bytes.empty() && cbuf_offset % 4 == 0 && cbuf_offset <= bytes.size() - 4) {
+                std::memcpy(&word.emplace(), bytes.data() + cbuf_offset, sizeof(u32));
+            }
+        } else if (Tegra::Nx2RootTables::on) {
+            word = ReadRootTable<u32>(maxwell3d->root_tables, cbuf_offset);
+        }
+        // Before the first upload (or with root tables off), table 0 translated as the
+        // ordinary disabled bank: an empty detached copy, or its prior live word in range.
+        if (!word && cbuf_offset < RootTables::TableBytes) {
+            if (snapshot && snapshot->const_buffers[cbuf_index].bytes.empty()) {
+                word = 0;
+            } else if (!snapshot && (!Tegra::Nx2RootTables::on || !maxwell3d->root_tables.loaded)) {
+                const auto& cbuf = maxwell3d->state.shader_stages[stage_index].const_buffers[cbuf_index];
+                word = cbuf_offset < cbuf.size ? gpu_memory->Read<u32>(cbuf.address + cbuf_offset) : 0;
+            }
+        }
+        if (!word) {
+            throw Shader::RuntimeError("Unloaded or invalid root-table word at {:#x}", cbuf_offset);
+        }
+        cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), *word);
+        return *word;
     }
     u32 value{};
     if (snapshot) {
@@ -1181,6 +1218,12 @@ bool GraphicsEnvironment::Detach() {
         copied.bytes.resize(copied.size + sizeof(u32));
         gpu_memory->ReadBlockUnsafe(live.address, copied.bytes.data(), copied.bytes.size());
     }
+    auto& bank = copy.const_buffers[Tegra::Engines::Maxwell3D::RootTables::Bank];
+    if (!bank.enabled && Tegra::Nx2RootTables::on && maxwell3d->root_tables.loaded) {
+        const auto& words = maxwell3d->root_tables.words;
+        bank.bytes.resize(sizeof(words));
+        std::memcpy(bank.bytes.data(), words.data(), sizeof(words));
+    }
     copy.via_header_index = regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding;
     copy.viewport_scale_offset_enabled = regs.viewport_scale_offset_enabled;
     if (has_hle_engine_state) {
@@ -1217,10 +1260,57 @@ ComputeEnvironment::ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_com
     workgroup_size = {qmd.block_dim_x, qmd.block_dim_y, qmd.block_dim_z};
     if (kepler_compute->IsNativeMode()) {
         initial_offset = sizeof(sph);
+        // QMD word 50 is native high local allocation, not the Maxwell call/return stack.
+        local_memory_high_size = qmd.local_crs_alloc;
         is_proprietary_driver = true;
         InitializeNativeCode(std::move(lowered_native_), 0);
         start_address = sizeof(sph);
     }
+}
+
+void CheckComputeHandleBanks(const Shader::Info& info) {
+    constexpr u32 banks{static_cast<u32>(Tegra::Engines::KeplerCompute::NumConstBuffers)};
+    const auto check{[](const auto& descriptors) {
+        for (const auto& desc : descriptors) {
+            // A handle program reads its words through the bounded constant buffer addresses.
+            if (desc.handle_program != ~0U) {
+                continue;
+            }
+            u32 bank{desc.cbuf_index};
+            if constexpr (requires { desc.has_secondary; }) {
+                if (desc.has_secondary) {
+                    bank = (std::max)(bank, desc.secondary_cbuf_index);
+                }
+            }
+            if (bank >= banks) {
+                throw Shader::RuntimeError("Compute program reads a handle from constant buffer {}",
+                                           bank);
+            }
+        }
+    }};
+    check(info.texture_buffer_descriptors);
+    check(info.image_buffer_descriptors);
+    check(info.texture_descriptors);
+    check(info.image_descriptors);
+}
+
+u32 ComputeEnvironment::TextureBoundBuffer() const {
+    // This accessor is used only for a bound texture, before the descriptor can be folded.
+    // An explicit native bank is part of the program and cannot change with the register.
+    const u32 bank{GenericEnvironment::TextureBoundBuffer()};
+    if (bank >= Tegra::Engines::KeplerCompute::NumConstBuffers) {
+        if (!lowered_native || lowered_native->texture_bound == ~0U) {
+            refused_bound_buffer = bank;
+        }
+        throw Shader::RuntimeError("Compute program reads a bound handle from bank {}", bank);
+    }
+    return bank;
+}
+
+bool RetryComputeHandleBankRefusal(u32 refused, u32 current, u32 retries) {
+    constexpr u32 MaxRetries = 4;
+    return current != refused && current < Tegra::Engines::KeplerCompute::NumConstBuffers &&
+           retries < MaxRetries;
 }
 
 u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
@@ -1327,7 +1417,15 @@ void FileEnvironment::Deserialize(std::ifstream& file, std::streamoff end) {
         u32 value;
         file.read(reinterpret_cast<char*>(&key), sizeof(key))
             .read(reinterpret_cast<char*>(&value), sizeof(value));
-        cbuf_values.emplace(key, value);
+        if (key == LocalMemoryHighKey) {
+            if (local_memory_high_size || value > local_memory_size || value >= (1U << 20) ||
+                local_memory_size - value >= (1U << 20)) {
+                throw std::ios_base::failure("Invalid native local memory layout");
+            }
+            local_memory_high_size = value;
+        } else {
+            cbuf_values.emplace(key, value);
+        }
     }
     for (size_t i = 0; i < num_storage_pointer_types; ++i) {
         u64 key;

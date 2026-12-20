@@ -351,18 +351,35 @@ private:
         ShaderPools& pools, const ShaderTranslationKey& key,
         std::span<Shader::Environment* const> pipeline_envs, u64 pipeline_hash);
 
+    struct ComputeSlot {
+        std::unique_ptr<ComputePipeline> pipeline;
+        std::optional<u32> refused_bound_buffer{};
+        u32 handle_bank_retries{};
+    };
+    struct ComputeEntry {
+        // The common case uses exactly the original lookup, without reading the local layout.
+        std::unique_ptr<ComputePipeline> pipeline;
+        std::unordered_map<u64, ComputeSlot> layouts;
+
+        [[nodiscard]] bool Contains(u64 layout) const;
+        void Install(std::unique_ptr<ComputePipeline> built);
+    };
+    ComputePipeline* LookupComputeLayout(const ComputePipelineCacheKey& key, const ShaderInfo* shader,
+                                        ComputeEntry& entry);
+
     /// keep_pointers: bound as storage buffer pointers whatever their slots hold now (a rebuild
     /// keeps every pointer the translation it replaces binds).
     std::unique_ptr<ComputePipeline> CreateComputePipeline(
         const ComputePipelineCacheKey& key, const ShaderInfo* shader,
         const std::shared_ptr<VideoCommon::PipelineLog::Build>& build_log,
-        std::span<const u64> keep_pointers = {});
+        std::span<const u64> keep_pointers = {}, std::optional<u32>* refused_bank = nullptr);
 
     /// A native compute pipeline translated while some of its pointer slots were unbound (null or
     /// unmapped plain slots, pointer-table entries): rebuilds it once such a slot points at mapped
     /// memory (upstream 6645721f2c, 0e4bed82a9). The dispatch's pipeline.
     [[nodiscard]] ComputePipeline* RebuildIfUnboundSlotFilled(const ComputePipelineCacheKey& key,
                                                               const ShaderInfo* shader,
+                                                              ComputeEntry& entry,
                                                               std::unique_ptr<ComputePipeline>& slot);
 
     std::unique_ptr<ComputePipeline> CreateComputePipeline(ShaderPools& pools,
@@ -370,7 +387,8 @@ private:
                                                            Shader::Environment& env,
                                                            PipelineStatistics* statistics,
                                                            bool build_in_parallel,
-                                                           std::shared_ptr<VideoCommon::PipelineLog::Build> build_log = {});
+                                                           std::shared_ptr<VideoCommon::PipelineLog::Build> build_log = {},
+                                                           bool* missing_layout = nullptr);
 
     void SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                       const vk::PipelineCache& pipeline_cache, u32 cache_version);
@@ -407,9 +425,8 @@ private:
     u64 vertex_attribute_types{};
     GraphicsPipeline* current_pipeline{};
 
-    /// Never erased while the session lasts: draw prep (EDEN_NX2_CS_PUBLISH_SKIP) takes a
-    /// pipeline's Shader::Info address for its contents.
-    ::Common::unordered_map<ComputePipelineCacheKey, std::unique_ptr<ComputePipeline>> compute_cache;
+    /// Kept dispatch signatures are invalidated before a retired pipeline is reclaimed.
+    ::Common::unordered_map<ComputePipelineCacheKey, ComputeEntry> compute_cache;
     /// Compute pipelines a rebuild replaced, destroyed once the GPU passed their tick and their
     /// build ran (tick, pipeline)
     std::deque<std::pair<u64, std::unique_ptr<ComputePipeline>>> retired_compute_pipelines;

@@ -87,7 +87,11 @@ inline bool (*g_lease_wait)(u64 backing_offset, bool is_write, void (*clear)(u64
 /// doesn't fault as a vCPU's does: waits for the GPU work owning it, then reserves it (no new GPU
 /// ownership of it) until g_host_access_end on this thread. Returns 0 when nothing was reserved
 /// (no end call), 1 reserved, 2 (only without `wait`) GPU work owns it now: nothing reserved, wait
-/// with `wait` outside any lock the GPU thread takes, then retry. Set by the renderer.
+/// with `wait` outside any lock the GPU thread takes, then retry. A blocking call can instead
+/// return HostCancelled (no access or retry) or HostStopped (normal shutdown abandoned
+/// an unsubmitted tick: access once without a reservation). Set by the renderer.
+inline constexpr int HostCancelled = -1;
+inline constexpr int HostStopped = 3;
 inline int (*g_host_access_begin)(u64 backing_offset, u64 size, bool is_write, bool wait) = nullptr;
 inline void (*g_host_access_end)() = nullptr;
 
@@ -212,13 +216,13 @@ inline u64 ResetMapRefs(u32* active = nullptr) noexcept {
 ///   mapped already). A MappingAlias first takes the direct device pages over it out of direct.
 ///   With GPU work in flight over the range it waits for that tick (under the page-table lock),
 ///   bounded: 10 s, or on the recording thread, is a fatal lifetime fault (nothing is
-///   published). During shutdown (g_gpu_stopping) it returns.
+///   published). A cancelled wait refuses the mapping; normal shutdown may proceed.
 /// g_backing_tick_done(tick): whether GPU work up to `tick` completed (null: done).
 /// Callers raise g_backing_users (seq_cst) before loading a hook and lower it after the call; the
 /// renderer clears the hooks and waits for 0 before it goes.
 enum class BackingChange : u8 { Unmapped, Mapping, MappingAlias };
 using BackingInFlightFn = void (*)(void* ctx, u64 offset, u64 size, u64 tick);
-using BackingChangedFn = void (*)(u64 offset, u64 size, BackingChange change,
+using BackingChangedFn = bool (*)(u64 offset, u64 size, BackingChange change,
                                   BackingInFlightFn in_flight, void* ctx);
 inline std::atomic<BackingChangedFn> g_backing_changed{nullptr};
 inline std::atomic<bool (*)(u64 tick)> g_backing_tick_done{nullptr};
@@ -254,11 +258,12 @@ struct InFlightRun {
 };
 using InFlightList = std::vector<InFlightRun>;
 /// One g_backing_changed call (none when no renderer listens).
-inline void NotifyBackingChanged(u64 offset, u64 size, BackingChange change,
+[[nodiscard]] inline bool NotifyBackingChanged(u64 offset, u64 size, BackingChange change,
                                  InFlightList* in_flight) {
+    bool allowed = true;
     g_backing_users.fetch_add(1, std::memory_order_seq_cst);
     if (const BackingChangedFn hook = g_backing_changed.load(std::memory_order_seq_cst)) {
-        hook(offset, size, change,
+        allowed = hook(offset, size, change,
              [](void* ctx, u64 run_offset, u64 run_size, u64 tick) {
                  if (ctx != nullptr) {
                      static_cast<InFlightList*>(ctx)->push_back({run_offset, run_size, tick});
@@ -267,6 +272,7 @@ inline void NotifyBackingChanged(u64 offset, u64 size, BackingChange change,
              in_flight);
     }
     g_backing_users.fetch_sub(1, std::memory_order_seq_cst);
+    return allowed;
 }
 /// Whether GPU work up to `tick` completed (true when no renderer listens).
 [[nodiscard]] inline bool BackingTickDone(u64 tick) {
@@ -448,14 +454,20 @@ struct DirectTest {
 
 /// A CPU write by the recording thread into [device_addr, device_addr + size): waits for the GPU
 /// work that reads or writes it in direct memory.
-inline void (*g_wait_owned_write)(u64 device_addr, u64 size) = nullptr;
+inline bool (*g_wait_owned_write)(u64 device_addr, u64 size) = nullptr;
+
+/// Recorder only. A successful probe retains exclusion of non-recorder stamps
+/// in `owner` through the copy. A refusal has not attempted a wait.
+inline bool (*g_try_inline_write)(const u8* host, std::unique_lock<std::mutex>& owner) = nullptr;
 
 /// Before a CPU write of device memory [device_addr, device_addr + size).
-inline void BeforeGuestWrite(u64 device_addr, u64 size) {
+/// False cancels the store; it does not mean the bytes are unowned.
+[[nodiscard]] inline bool BeforeGuestWrite(u64 device_addr, u64 size) {
     if (g_owned_any.load(std::memory_order_relaxed) &&
         t_reader_mode == ReaderMode::Recorder) [[unlikely]] {
-        g_wait_owned_write(device_addr, size);
+        return g_wait_owned_write(device_addr, size);
     }
+    return true;
 }
 
 /// A report or semaphore write into device memory [device_addr, device_addr + size) by a thread
@@ -475,10 +487,13 @@ public:
             return;
         }
         if (t_reader_mode == ReaderMode::Recorder) {
-            g_wait_owned_write(device_addr, size);
+            allowed = g_wait_owned_write(device_addr, size);
         } else if (t_reader_mode == ReaderMode::None && g_device_write_begin != nullptr) {
             reserved = g_device_write_begin(device_addr, size);
         }
+    }
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return allowed;
     }
     ~DeviceWriteScope() {
         if (reserved) [[unlikely]] {
@@ -489,6 +504,7 @@ public:
     DeviceWriteScope& operator=(const DeviceWriteScope&) = delete;
 
 private:
+    bool allowed{true}; // Independent of the fencing thread's optional reservation.
     bool reserved{};
 };
 

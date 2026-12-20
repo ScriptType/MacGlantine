@@ -86,7 +86,7 @@ public:
     }
 
     /// Sends the current execution context to the GPU and waits for it to complete.
-    void Finish(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {});
+    [[nodiscard]] bool Finish(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {});
 
     /// Waits for the worker thread to finish executing everything. After this function returns it's
     /// safe to touch worker resources.
@@ -266,6 +266,12 @@ public:
         dispatch_reach_set = true;
     }
 
+    /// EDEN_NX2_DEP_CENSUS: the next noted buffer access begins at this device address (a
+    /// guessed size's binding; Capture::devices).
+    void SetDispatchDevice(u64 device_addr) noexcept {
+        dispatch_device = device_addr;
+    }
+
     /// The dispatch accesses `image` (any part of it). EDEN_NX2_DEP_CENSUS: the view's mip
     /// levels and layers (the dispatch capture keeps the whole image).
     [[gnu::always_inline]] void NoteDispatchImage(VkImage image, bool write, u32 level = 0,
@@ -364,6 +370,15 @@ public:
     /// Hands the last dep capture to the worker for the next draw (compute: the next dispatch;
     /// `sticky`: for every dispatch call until other work, a split first-workgroup dispatch).
     void DepAttach(bool compute, bool sticky = false);
+
+    /// EDEN_NX2_COH_CENSUS (nx2_coh_census.h): the pipeline's descriptors by note ordinal, for
+    /// the capture being made.
+    [[gnu::noinline]] void DepSetSites(const VideoCommon::CohCensus::SiteTable* sites) noexcept;
+
+    /// EDEN_NX2_COH_CENSUS: records the events noted since the last call (CPU stores, write-back
+    /// landings, resource deaths, presents) for the worker, in order with the commands around
+    /// them. Recording thread; a no-op when the variable is unset or nothing waits.
+    [[gnu::noinline]] void CohDrain() noexcept;
 
     /// EDEN_NX2_DEP_CENSUS: a helper dispatch's buffers ([begin, end) bytes, written) for the next
     /// dispatch call (no-op unless the window is open).
@@ -689,7 +704,7 @@ public:
     [[nodiscard]] bool WaitForSubmission(u64 tick) const {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{20};
         while (tick >= master_semaphore->CurrentTick()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (master_semaphore->Cancelled() || std::chrono::steady_clock::now() >= deadline) {
                 return false;
             }
             std::this_thread::sleep_for(std::chrono::microseconds{100});
@@ -712,12 +727,16 @@ public:
     /// into the current chunk while that thread does (corrupt command buffers, crashes). They
     /// wait for the recording thread to submit the tick instead, and give up after 20 ms (it may
     /// be waiting for them).
-    void Wait(u64 tick, double target_fps = 0.0, bool may_flush = true) {
+    [[nodiscard]] bool Wait(u64 tick, double target_fps = 0.0, bool may_flush = true) {
+        bool reached = tick == 0;
         if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
             if (tick >= master_semaphore->CurrentTick()) {
+                if (master_semaphore->Cancelled()) {
+                    return false;
+                }
                 Flush();
             }
-            master_semaphore->Wait(tick);
+            reached = master_semaphore->Wait(tick);
         }
         if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
             auto now = std::chrono::steady_clock::now();
@@ -744,6 +763,7 @@ public:
                 start_time = now;
             }
         }
+        return reached;
     }
 
     /// Returns the master timeline semaphore.
@@ -1068,6 +1088,9 @@ private:
         std::array<VkClearValue, 8> color_values{};
         bool depth_stencil = false;
         VkClearValue depth_stencil_value{};
+        /// EDEN_NX2_COH_CENSUS: per target (8: depth and stencil) the guest operation whose
+        /// clear this is, 0 when the cache zeroes a new image (CohCensus::GuestClearOp)
+        std::array<u32, 9> coh_op{};
     };
 
     /// Begins a render pass for the given framebuffer, optionally with clear values, over the
@@ -1165,6 +1188,8 @@ private:
     u64 dispatch_reach = 0;
     bool dispatch_reach_set = false;
     bool dispatch_reach_unproven = false;
+    /// SetDispatchDevice for the next noted buffer access (0: none)
+    u64 dispatch_device = 0;
     /// EDEN_NX2_DEP_CENSUS: the window is open (recording thread), and the draw's or dispatch's
     /// descriptor capture (nx2_dep_census.h).
     bool dep_recording = false;
@@ -1194,6 +1219,20 @@ private:
     void DepCensusTick();
     /// The render pass about to begin: its attachments for the worker.
     void DepPassAttach(const Framebuffer& framebuffer);
+    /// EDEN_NX2_COH_CENSUS: records each attachment's slot and load-op clear and the render
+    /// area for the oracle, as a command before the pass's attachments. Out of line; a no-op
+    /// when the variable is unset.
+    [[gnu::noinline]] void CohPassMeta(const Framebuffer& framebuffer) noexcept;
+    /// EDEN_NX2_COH_CENSUS: sets the two masks below for the pass RealizeDeferredClear begins.
+    [[gnu::noinline]] void CohClearMasks(const DeferredClear& dc) noexcept;
+    /// EDEN_NX2_COH_CENSUS: the attachments (by image index) the next pass's load ops clear,
+    /// and those cleared with an all-zero colour (RealizeDeferredClear, taken by DepPassAttach).
+    u32 coh_clear_mask = 0;
+    u32 coh_clear_zero_mask = 0;
+    /// ... and per attachment the guest operation that accepted its clear
+    std::array<u32, 9> coh_clear_ops{};
+    /// ... and per colour attachment the clear's value as the pass takes it (raw words)
+    std::array<std::array<u32, 4>, 8> coh_clear_values{};
     /// Census: the site the next work belongs to, and the last one handed to the driver.
     u8 census_want = 0;
     u8 census_marked = 0;

@@ -3100,6 +3100,41 @@ Result KPageTableBase::UnmapPageGroup(KProcessAddress address, const KPageGroup&
     R_SUCCEED();
 }
 
+// The guest can hold the PT lock while waiting for the recorder. Never wait
+// for it here. Validate ALL pages before the first Open; no partial reference
+// list escapes, and no device lock, callback or GPU wait occurs under this lock.
+KPageTableBase::PreserveResult KPageTableBase::TryOpenPreserve(
+    std::span<const PreservePages> ranges, u64 epoch) {
+    if (!m_general_lock.TryLock()) return PreserveResult::Contention;
+    SCOPE_EXIT { m_general_lock.Unlock(); };
+    if (PreserveEpoch() != epoch) return PreserveResult::Drift;
+    for (const auto& range : ranges) {
+        if (!range.pages || !this->ContainsPages(range.guest, range.pages) ||
+            !Common::IsAligned(GetInteger(range.guest), PageSize) ||
+            !Common::IsAligned(GetInteger(range.physical), PageSize)) return PreserveResult::Drift;
+        for (size_t i = 0; i < range.pages; ++i) {
+            const auto guest = range.guest + i * PageSize;
+            const auto physical = range.physical + i * PageSize;
+            const auto* host = m_memory->GetPointerSilent(guest);
+            if (!host || m_system.DeviceMemory().GetPhysicalAddr(host) != physical) {
+                return PreserveResult::Drift;
+            }
+            const auto* block = m_memory_block_manager.FindBlock(guest);
+            // Graphics-server IoMemory is mapped with MapPageGroup on heap
+            // pages: like an ordinary memory block it owns an open reference.
+            if (!block || !this->IsHeapPhysicalAddress(physical) ||
+                (block->GetState() != KMemoryState::IoMemory &&
+                 (block->GetState() & KMemoryState::FlagReferenceCounted) == KMemoryState::None)) {
+                return PreserveResult::Unsupported;
+            }
+        }
+    }
+    for (const auto& range : ranges) {
+        m_system.Kernel().MemoryManager().Open(range.physical, range.pages);
+    }
+    return PreserveResult::Opened;
+}
+
 Result KPageTableBase::MakeAndOpenPageGroup(KPageGroup* out, KProcessAddress address,
                                             size_t num_pages, KMemoryState state_mask,
                                             KMemoryState state, KMemoryPermission perm_mask,
@@ -5843,6 +5878,7 @@ Result KPageTableBase::Operate(PageLinkedList* page_list, KProcessAddress virt_a
         // closed once its tick is done) before the mapping's references close below.
         Common::Nx2Direct::InFlightList in_flight;
         m_memory->UnmapRegion(m_impl, virt_addr, num_pages * PageSize, separate_heap, &in_flight);
+        m_preserve_epoch.fetch_add(1, std::memory_order_release);
         this->HoldInFlight(in_flight);
 
         R_SUCCEED();
@@ -5850,9 +5886,13 @@ Result KPageTableBase::Operate(PageLinkedList* page_list, KProcessAddress virt_a
     case OperationType::Map: {
         ASSERT(virt_addr != 0);
         ASSERT(Common::IsAligned(GetInteger(virt_addr), PageSize));
-        m_memory->MapMemoryRegion(m_impl, virt_addr, num_pages * PageSize, phys_addr,
-                                  ConvertToMemoryPermission(properties.perm), false);
+        R_UNLESS(m_memory->MapMemoryRegion(m_impl, virt_addr, num_pages * PageSize, phys_addr,
+                                           ConvertToMemoryPermission(properties.perm), false),
+                 ResultInvalidCurrentMemory);
 
+        // A sample may have observed a stale device run while this VA was
+        // absent. Publish maps too, including direct backing replacements.
+        m_preserve_epoch.fetch_add(1, std::memory_order_release);
         // Open references to pages, if we should.
         if (this->IsHeapPhysicalAddress(phys_addr)) {
             m_system.Kernel().MemoryManager().Open(phys_addr, num_pages);
@@ -5896,14 +5936,27 @@ Result KPageTableBase::Operate(PageLinkedList* page_list, KProcessAddress virt_a
 
         // We want to maintain a new reference to every page in the group.
         KScopedPageGroup spg(m_system.Kernel(), page_group, operation == OperationType::MapGroup);
+        const KProcessAddress start = virt_addr;
 
         for (const auto& node : page_group) {
             const size_t size{node.GetNumPages() * PageSize};
 
             // Map the pages.
-            m_memory->MapMemoryRegion(m_impl, virt_addr, size, node.GetAddress(),
-                                      ConvertToMemoryPermission(properties.perm), separate_heap);
+            if (!m_memory->MapMemoryRegion(m_impl, virt_addr, size, node.GetAddress(),
+                                           ConvertToMemoryPermission(properties.perm), separate_heap))
+                [[unlikely]] {
+                // Only the prefix was published. Hold its in-flight backing before spg
+                // closes the whole group once; Operate(Unmap) would close the prefix twice.
+                if (virt_addr != start) {
+                    Common::Nx2Direct::InFlightList in_flight;
+                    m_memory->UnmapRegion(m_impl, start, virt_addr - start, separate_heap, &in_flight);
+                    m_preserve_epoch.fetch_add(1, std::memory_order_release);
+                    this->HoldInFlight(in_flight);
+                }
+                R_THROW(ResultInvalidCurrentMemory);
+            }
 
+            m_preserve_epoch.fetch_add(1, std::memory_order_release);
             virt_addr += size;
         }
 

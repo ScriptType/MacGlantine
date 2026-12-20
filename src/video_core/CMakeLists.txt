@@ -128,6 +128,14 @@ add_library(video_core STATIC
     nx2_ubo_tags.h
     nx2_pipeline_log.h
     nx2_profile.h
+    nx2_coh.cpp
+    nx2_coh.h
+    $<$<BOOL:${NX2_COH_DIAG}>:nx2_coh_census.cpp>
+    nx2_coh_census.h
+    nx2_coh_dir.cpp
+    nx2_coh_dir.h
+    nx2_coh_hold.cpp
+    nx2_coh_hold.h
     nx2_dep_census.cpp
     nx2_dep_census.h
     nx2_gpu_census.cpp
@@ -188,6 +196,8 @@ add_library(video_core STATIC
     renderer_vulkan/maxwell_to_vk.h
     renderer_vulkan/nx2_prov_mesh.cpp
     renderer_vulkan/nx2_prov_mesh.h
+    renderer_vulkan/nx2_coh_witness_gfx.cpp
+    renderer_vulkan/nx2_coh_witness_gfx.h
     renderer_vulkan/nx2_write_bound_check.cpp
     renderer_vulkan/nx2_write_bound_check.h
     renderer_vulkan/pipeline_helper.h

@@ -109,7 +109,7 @@ void FXAA::UploadImages(const Device& device, Scheduler& scheduler) {
             ClearColorImage(cmdbuf, *image.image);
         }
     });
-    scheduler.Finish();
+    (void)scheduler.Finish(); // Queue-ordered clears only; no host reuse or readback.
 
     m_images_ready = true;
 }

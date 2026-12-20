@@ -146,7 +146,7 @@ public:
     [[nodiscard]] std::optional<bool> FrontWritePending(DAddr addr, u64 size, u32& why) const;
 
     /// Waits until every recorded GPU write into the range has run (submitting if needed).
-    void WaitWrites(DAddr addr, u64 size);
+    [[nodiscard]] bool WaitWrites(DAddr addr, u64 size);
 
     /// The parts [begin, end) of [addr, addr + size) that recorded GPU writes which may not
     /// have run yet cover.
@@ -231,13 +231,13 @@ public:
     /// flight ones made orphans and queued (retire_orphaned_kib); for Unmapped each run of them is
     /// reported with its newest tick through `in_flight` (the kernel holds them; never waits).
     /// A Mapping onto in-flight backing then waits for the newest tick (WaitBacking).
-    void BackingChanged(u64 offset, u64 size, Common::Nx2Direct::BackingChange change,
+    [[nodiscard]] bool BackingChanged(u64 offset, u64 size, Common::Nx2Direct::BackingChange change,
                         Common::Nx2Direct::BackingInFlightFn in_flight, void* ctx);
     /// Waits for `tick` before a mapping is published, under the caller's page-table lock:
     /// polled, a submit requested when needed (retire_waits, retire_wait_us); ERROR at 100 ms and
     /// every second after; a fatal lifetime fault after 10 s or on the recording thread; returns
-    /// during shutdown (g_gpu_stopping).
-    void WaitBacking(u64 offset, u64 size, u64 tick);
+    /// true during normal shutdown, false on cancellation (no publication).
+    [[nodiscard]] bool WaitBacking(u64 offset, u64 size, u64 tick);
 
     /// D3.3: CPU-hot pages, from real conflict events only (a guest or kernel/HLE write into a
     /// range a GPU read was still pending on), by device address (the routers' key: no backing
@@ -268,7 +268,7 @@ public:
 
     /// A CPU write by this (the recording) thread into device memory [addr, addr + size): waits
     /// for the GPU work that reads or writes it there.
-    void WaitOwnedWrite(DAddr addr, u64 size);
+    [[nodiscard]] bool WaitOwnedWrite(DAddr addr, u64 size);
 
     /// Recording thread, from loops that wait for the guest without returning to the GPU
     /// thread's queue (semaphore acquires): submits the tick a guest CPU thread waits for
@@ -451,7 +451,7 @@ private:
     void RetireLeastRecent(u64 wanted);
     void DestroyRetired(bool all);
     /// WaitWrites for a known pending tick.
-    void WaitWriteTick(DAddr addr, u64 size, u64 tick);
+    [[nodiscard]] bool WaitWriteTick(DAddr addr, u64 size, u64 tick);
     // Ownership by backing page (under owned_mutex unless noted).
     static constexpr u8 MODE_MASK = 3; ///< Protection installed: 0 none (not owned), 1 writes, 2 all
     /// The device range was remapped while the page was in flight: its protection is left as it
@@ -596,6 +596,12 @@ private:
     void SetKept(u64 p);
     /// Hands written (or, without sticky leases, any) backing pages to the releaser.
     void QueueRelease(u64 first, u64 count, u64 tick);
+    /// NoteGpuAccess's QueueRelease of an admitted GPU access. EDEN_NX2_DIRECT_LAZY_DONE: with
+    /// sticky leases and guest reads not waiting (every write arms mode 1), a write's entry is
+    /// not queued: its completion would only keep the page as it is (Keep/LazyKeep), which a
+    /// guest fault on the page does itself (WaitOwnership's ReleaseRange). Every orphan-producing
+    /// path queues its own entry (OrphanRun, BackingChanged, the revalidation).
+    [[gnu::noinline]] void QueueWriteRelease(u64 first, u64 count, u64 tick);
     /// Adds (key, tick) entries to release_queue (identical ranges keep the earliest tick) and
     /// wakes the releaser when the queue was empty.
     void Enqueue(std::span<const std::pair<u64, u64>> entries);
@@ -814,6 +820,14 @@ private:
     std::atomic<u64> lost_revalidated{};
     /// Mode-1 bytes before EvictSticky lifts settled ones (EDEN_NX2_DIRECT_STICKY_MB, 1024).
     u64 sticky_cap{};
+    /// EDEN_NX2_DIRECT_LAZY_DONE (default on since gate 6; =off: a release entry for every
+    /// write, as before): no release entry for ordinary sticky writes (QueueWriteRelease).
+    bool lazy_done{true};
+    /// ReleaseRange: a read-only page (no write since it was owned or kept) is left as it is
+    /// when bit (flags & STALE) is set: bit 0 for a page not stale, bit STALE for a stale one.
+    /// With sticky leases, both; with lazy_done, not a STALE one (an orphan re-armed by a read:
+    /// possibly uncertain installed protection, released at its orphan entry's completion).
+    u64 skip_read_only{};
     /// With sticky leases a written page stays armed as it is when its write completes (no
     /// downgrade, no release; KEPT); a guest fault lowers it (WaitOwnership: a read to 1, a write
     /// to 0). KEPT pages (count) and their mode-2 bytes.

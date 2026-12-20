@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -214,23 +215,24 @@ public:
             if (!force) {
                 return;
             }
-            std::mutex wait_mutex;
-            std::condition_variable wait_cv;
-            std::atomic<bool> wait_finished{};
-            std::function<void()> func([&] {
-                std::scoped_lock lk(wait_mutex);
-                wait_finished.store(true, std::memory_order_relaxed);
-                wait_cv.notify_all();
+            // The worker can stop with the callback still queued. Keep its state alive
+            // independently of the caller; never run guest operations to wake a waiter.
+            auto finished = std::make_shared<std::atomic<bool>>(false);
+            std::function<void()> func([this, finished] {
+                std::scoped_lock lk(forced_guard);
+                finished->store(true, std::memory_order_relaxed);
+                forced_cv.notify_all();
             });
             SignalFenceImpl(std::move(func), ForcedWaitDelays());
             // Not waited for: this fence if it is a real one, and the real ones still queued.
             Tegra::UpCensus::ForcedWait(
-                wait_finished.load(std::memory_order_relaxed),
+                finished->load(std::memory_order_relaxed),
                 last_fence_real ||
                     census_real_made != census_real_released.load(std::memory_order_relaxed));
-            std::unique_lock lk(wait_mutex);
-            wait_cv.wait(
-                lk, [&wait_finished] { return wait_finished.load(std::memory_order_relaxed); });
+            std::unique_lock lk(forced_guard);
+            forced_cv.wait(lk, [&] {
+                return worker_stopped || finished->load(std::memory_order_relaxed);
+            });
         }
     }
 
@@ -239,7 +241,8 @@ protected:
                           TTextureCache& texture_cache_, TBufferCache& buffer_cache_,
                           TQueryCache& query_cache_)
         : rasterizer{rasterizer_}, gpu{gpu_}, syncpoint_manager{gpu.Host1x().GetSyncpointManager()},
-          texture_cache{texture_cache_}, buffer_cache{buffer_cache_}, query_cache{query_cache_} {
+          preserves{gpu.Host1x().MemoryManager().preserves}, texture_cache{texture_cache_},
+          buffer_cache{buffer_cache_}, query_cache{query_cache_} {
         if constexpr (can_async_check) {
             fence_thread =
                 std::jthread([this](std::stop_token token) { ReleaseThreadFunc(token); });
@@ -286,11 +289,13 @@ protected:
     /// Notifies that the backend fence has been signaled/reached in host GPU.
     virtual bool IsFenceSignaled(TFence& fence) const = 0;
     /// Waits until a fence has been signalled by the host GPU.
-    virtual void WaitFence(TFence& fence) = 0;
+    virtual bool WaitFence(TFence& fence) = 0;
 
     VideoCore::RasterizerInterface& rasterizer;
     Tegra::GPU& gpu;
     Tegra::Host1x::SyncpointManager& syncpoint_manager;
+    // Host1x outlives the GPU, but GPU::impl is already cleared when the renderer joins us.
+    Preserve::Backings& preserves;
     TTextureCache& texture_cache;
     TBufferCache& buffer_cache;
     TQueryCache& query_cache;
@@ -302,7 +307,9 @@ private:
             TFence& current_fence = fences.front();
             if (ShouldWait() && !IsFenceSignaled(current_fence)) {
                 if constexpr (force_wait) {
-                    WaitFence(current_fence);
+                    if (!WaitFence(current_fence)) [[unlikely]] {
+                        return;
+                    }
                 } else {
                     return;
                 }
@@ -352,7 +359,14 @@ private:
             pending_operations.pop_front();
             pending_flushes.pop_front();
         };
+        SCOPE_EXIT {
+            std::scoped_lock lock{forced_guard};
+            worker_stopped = true;
+            preserves.Cancel();
+            forced_cv.notify_all();
+        };
         while (!stop_token.stop_requested()) {
+            TFence* first;
             {
                 std::unique_lock lock(guard);
                 // EDEN_NX2_WAKE_STAMPS: a wait from the first check that found no fence.
@@ -370,14 +384,19 @@ private:
                 if (stop_token.stop_requested()) [[unlikely]] {
                     return;
                 }
-                take_front();
+                // Only this thread pops. Pushes at the back preserve deque references.
+                // Leave the head and its operations queued until completion is proven.
+                first = &fences.front();
             }
-            if (!batch.front().fence->IsStubbed()) {
+            if (!(*first)->IsStubbed()) {
                 Nx2Perf::ScopedUs wait_us{Nx2Perf::Counter::FenceWaitUs};
-                WaitFence(batch.front().fence);
+                if (!WaitFence(*first)) [[unlikely]] {
+                    return;
+                }
             }
             {
                 std::unique_lock lock(guard);
+                take_front();
                 while (batch.size() < MaxBatch && !fences.empty() &&
                        (fences.front()->IsStubbed() || IsFenceSignaled(fences.front()))) {
                     take_front();
@@ -548,6 +567,9 @@ private:
     std::mutex uncommitted_guard; ///< Guards uncommitted_operations
     std::condition_variable cv;
 
+    std::mutex forced_guard;
+    std::condition_variable forced_cv;
+    bool worker_stopped{}; // forced_guard; independent of the pending operations
     std::jthread fence_thread;
 
     DelayedDestructionRing<TFence, 8> delayed_destruction_ring;

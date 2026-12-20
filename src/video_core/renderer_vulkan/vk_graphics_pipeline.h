@@ -21,6 +21,7 @@
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_pipeline_log.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -268,6 +269,10 @@ public:
     /// into a set of targets), so Configure itself does nothing for it.
     static constexpr u32 NoCertainWrites = ~0U;
     [[nodiscard]] u32 CertainWriteSlots() const noexcept;
+    /// EDEN_NX2_COH_CENSUS: the colour outputs the fragment shader stores (bit n: output n;
+    /// with dual-source blending only output 0), for the oracle's own account of what a draw
+    /// writes.
+    [[nodiscard]] u32 FragmentColorOutputs() const noexcept;
 
     /// The pipeline log's rej= column: why CanSkipUnbuiltNativeDraw kept a draw of the unbuilt
     /// pipeline waiting (GPU thread; all such draws' reasons).
@@ -378,6 +383,15 @@ private:
     /// Nx2Diag: storage bindings already reported smaller than the shader reaches (bit = index).
     std::array<std::atomic<u64>, NUM_STAGES> small_ssbo_reported{};
     u32 num_descriptor_entries{};
+    /// EDEN_NX2_COH_CENSUS (nx2_coh_census.h): the pipeline's descriptors in the order Configure
+    /// notes them (made at the first call; null when the variable is unset).
+    [[nodiscard, gnu::noinline]] const VideoCommon::CohCensus::SiteTable* CohSites() noexcept;
+    const VideoCommon::CohCensus::SiteTable* coh_sites{};
+    /// EDEN_NX2_COH_WITNESS: the pipeline layout has the witness row's set (set 1); every
+    /// configured draw binds it right after its configure command (nx2_coh_witness_gfx.h).
+    /// Out of line; returns at once without the set.
+    [[gnu::noinline]] void CohWitnessBindRow() noexcept;
+    bool coh_witness_row{};
     /// EDEN_NX2_DEP_EDGES: what each entry of a draw's descriptor payload is
     /// (DepCensus::PAYLOAD_*, for the worker), and whether that table holds (else the
     /// pipeline's draws make their passes unknown).

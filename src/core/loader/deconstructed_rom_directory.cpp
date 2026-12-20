@@ -14,6 +14,7 @@
 #include "common/random.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
@@ -295,11 +296,12 @@ AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys
 }
 
 AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(
-    FileSys::VirtualDir directory, bool override_update_, bool apply_installed_update_)
+    FileSys::VirtualDir directory, bool override_update_, bool apply_installed_update_, u64 mod_program_id_)
     : AppLoader(directory->GetFile("main"))
     , dir(std::move(directory))
     , override_update(override_update_)
     , apply_installed_update(apply_installed_update_)
+    , mod_program_id(mod_program_id_)
 {
     romfs_search_dir = dir;
 }
@@ -346,7 +348,8 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
 
     if (override_update) {
         const FileSys::PatchManager patch_manager(
-            metadata.GetTitleID(), system.GetFileSystemController(), system.GetContentProvider());
+            mod_program_id ? mod_program_id : metadata.GetTitleID(), system.GetFileSystemController(),
+            system.GetContentProvider());
         dir = patch_manager.PatchExeFS(dir, apply_installed_update);
     }
 
@@ -356,9 +359,16 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
         return {ResultStatus::ErrorMissingNPDM, {}};
     }
 
+    const u64 previous_id = metadata.GetTitleID();
     const ResultStatus result2 = metadata.Reload(npdm);
     if (result2 != ResultStatus::Success) {
         return {result2, {}};
+    }
+    // PatchExeFS selected the installed Edition under the original ID. Keep looking for
+    // its IPS patches in that same folder after the replacement NPDM changes the guest ID.
+    if (apply_installed_update && metadata.IsSwitch2() &&
+        FileSys::IsEditionPair(previous_id, metadata.GetTitleID())) {
+        mod_program_id = previous_id;
     }
     metadata.Print();
 
@@ -441,7 +451,8 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
     modules.clear();
     const VAddr base_address{GetInteger(process.GetEntryPoint())};
     VAddr next_load_addr{base_address};
-    const FileSys::PatchManager pm{metadata.GetTitleID(), system.GetFileSystemController(),
+    const FileSys::PatchManager pm{mod_program_id ? mod_program_id : metadata.GetTitleID(),
+                                   system.GetFileSystemController(),
                                    system.GetContentProvider()};
     for (size_t i = 0; i < static_modules.size(); i++) {
         const auto& module = static_modules[i];

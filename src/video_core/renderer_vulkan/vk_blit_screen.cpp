@@ -33,13 +33,13 @@ BlitScreen::BlitScreen(Tegra::MaxwellDeviceMemoryManager& device_memory_, const 
 
 BlitScreen::~BlitScreen() = default;
 
-void BlitScreen::WaitIdle(const Device& device) {
+bool BlitScreen::WaitIdle(const Device& device) {
     present_manager.WaitPresent();
-    scheduler.Finish();
-    device.GetLogical().WaitIdle();
+    return scheduler.Finish() && device.GetLogical().WaitIdle() == VK_SUCCESS;
 }
 
 void BlitScreen::SetWindowAdaptPass(const Device& device) {
+    // Caller established full queue retirement via WaitIdle.
     layers.clear();
     scaling_filter = filters.get_scaling_filter();
 
@@ -102,22 +102,23 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
     }
 }
 
-void BlitScreen::PrepareFrame(const Device& device, Frame* frame,
+bool BlitScreen::PrepareFrame(const Device& device, Frame* frame,
                               const Layout::FramebufferLayout& layout) {
     if (!window_adapt) {
-        return;
+        return false;
     }
 
     if (frame->width != layout.width || frame->height != layout.height ||
         frame->format != swapchain_view_format ||
         frame->image_format != present_manager.GetFrameImageFormat(swapchain_view_format)) {
-        WaitIdle(device);
+        if (!WaitIdle(device)) return false;
     } else if (!present_manager.NeedsStorage(frame, true)) {
-        return;
+        return true;
     }
 
     present_manager.RecreateFrame(frame, layout.width, layout.height, swapchain_view_format,
                                   FrameRenderPass(), true);
+    return true;
 }
 
 void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer, Frame* frame,
@@ -148,7 +149,9 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
 
     const bool storage_required = Settings::values.frame_gen.GetValue();
     if (resource_update_required) {
-        WaitIdle(device);
+        if (!WaitIdle(device)) [[unlikely]] {
+            return;
+        }
         SetWindowAdaptPass(device);
 
         if (presentation_recreate_required) {
@@ -168,6 +171,13 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
     };
 
     if (layers.size() != framebuffers.size()) {
+        // A failed destructor cannot retain its members. Check the entire list before
+        // any owner (including a cancelled SMAA upload) can be destroyed.
+        for (auto& layer : layers) {
+            if (!layer.WaitForResources()) [[unlikely]] {
+                return;
+            }
+        }
         layers.clear();
         for (size_t i = 0; i < framebuffers.size(); ++i) {
             layers.emplace_back(device, memory_allocator, scheduler, device_memory, image_count,
@@ -194,7 +204,9 @@ vk::Framebuffer BlitScreen::CreateFramebuffer(const Device& device, const Layout
     swapchain_view_format = current_view_format;
 
     if (!window_adapt || scaling_filter != filters.get_scaling_filter() || format_updated) {
-        WaitIdle(device);
+        if (!WaitIdle(device)) [[unlikely]] {
+            return {};
+        }
         SetWindowAdaptPass(device);
         image_index = 0;
     }
@@ -218,7 +230,9 @@ void BlitScreen::DrawHdr10(const Device& device, RasterizerVulkan& rasterizer, F
     if (hdr10_composite.size() != image_count || hdr10_composite_extent.width != extent.width ||
         hdr10_composite_extent.height != extent.height) {
         for (const auto& composite : hdr10_composite) {
-            scheduler.Wait(composite.tick);
+            if (!scheduler.Wait(composite.tick)) [[unlikely]] {
+                return;
+            }
         }
         hdr10_composite.clear();
         hdr10_composite_extent = extent;
@@ -233,12 +247,16 @@ void BlitScreen::DrawHdr10(const Device& device, RasterizerVulkan& rasterizer, F
         }
     }
     auto& composite = hdr10_composite[image_index];
-    scheduler.Wait(composite.tick);
+    if (!scheduler.Wait(composite.tick)) [[unlikely]] {
+        return;
+    }
 
     HdrPresent linear{output};
     linear.color_space = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
-    window_adapt->Draw(device, rasterizer, scheduler, image_index, layers, framebuffers, layout,
-                       *composite.framebuffer, extent, linear);
+    if (!window_adapt->Draw(device, rasterizer, scheduler, image_index, layers, framebuffers, layout,
+                            *composite.framebuffer, extent, linear)) [[unlikely]] {
+        return;
+    }
     hdr10_encode->Record(device, scheduler, image_index,
                          {
                              .input = HdrEncoding::Scrgb,

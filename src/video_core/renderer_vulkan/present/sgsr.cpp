@@ -84,7 +84,7 @@ void SGSR::UploadImages(const Device& device, Scheduler& scheduler) {
             for (auto& image : m_dynamic_images)
                 ClearColorImage(cmdbuf, *image.image);
         });
-        scheduler.Finish();
+        (void)scheduler.Finish(); // Queue-ordered clears only; no host reuse or readback.
         m_images_ready = true;
     }
 }

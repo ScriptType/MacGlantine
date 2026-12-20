@@ -292,16 +292,25 @@ public:
             .offset = 0,
             .size = size,
         };
+        // EDEN_NX2_COH_WITNESS: a graphics pipeline's witness row as a second set, behind the
+        // first (bitwise: the function's shape is the profile's)
+        const std::array<VkDescriptorSetLayout, 2> set_layouts{descriptor_set_layout,
+                                                               witness_set_layout};
+        const u32 witness_sets = static_cast<u32>(descriptor_set_layout != VK_NULL_HANDLE) &
+                                 static_cast<u32>(witness_set_layout != VK_NULL_HANDLE);
         return device->GetLogical().CreatePipelineLayout({
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
-            .setLayoutCount = descriptor_set_layout ? 1U : 0U,
-            .pSetLayouts = bindings.empty() ? nullptr : &descriptor_set_layout,
+            .setLayoutCount = (descriptor_set_layout ? 1U : 0U) + witness_sets,
+            .pSetLayouts = bindings.empty() ? nullptr : set_layouts.data(),
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &range,
         });
     }
+
+    /// EDEN_NX2_COH_WITNESS: the second set layout of the pipeline layout to create (null: none)
+    VkDescriptorSetLayout witness_set_layout{};
 
     /// The stages the push constant range covers (ALL_GRAPHICS lacks task and mesh).
     VkShaderStageFlags PushConstantStages() const {

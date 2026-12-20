@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 
 #include "common/common_types.h"
 #include "core/file_sys/vfs/vfs_types.h"
@@ -37,7 +38,8 @@ enum class StorageId : u8 {
 class RomFSFactory {
 public:
     explicit RomFSFactory(Loader::AppLoader& app_loader, ContentProvider& provider,
-                          Service::FileSystem::FileSystemController& controller);
+                          Service::FileSystem::FileSystemController& controller,
+                          u64 nca_source_id_ = 0);
     ~RomFSFactory();
 
     void SetPackedUpdate(VirtualFile packed_update_raw);
@@ -53,7 +55,10 @@ private:
     VirtualFile file;
     VirtualFile packed_update_raw;
 
-    VirtualFile base;
+    u64 nca_source_id{};
+    u64 nup_program_id{};
+    u64 nup_mod_id{};
+    std::unordered_map<u64, VirtualFile> sibling_romfs;
 
     bool updatable;
 

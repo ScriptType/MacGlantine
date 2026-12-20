@@ -70,19 +70,20 @@ public:
     /// releaser has new work that does not wait for a completion. Call after making it visible.
     void WakeGpuWaiters();
 
-    /// After a host graphics fault (Common::HostFault), in this order: SubmitQueue submits
-    /// nothing more; what was submitted is waited for (the timeline itself, for ReleaseBound at
-    /// most); then every tick counts as reached, so no wait hangs on work that was cancelled or
-    /// may never be signalled. Returns whether the submitted work finished: then a reached
-    /// tick still means the GPU is done with what it used (nothing is in flight, nothing
-    /// follows). False: a lost or hung device, or no timeline semaphore.
+    /// An outstanding wait may abort. Never substitute this for a real tick comparison.
+    [[nodiscard]] bool Cancelled() const noexcept {
+        return cancelled.load(std::memory_order_acquire);
+    }
+
+    /// Close submissions, drain the last submitted tick for a bounded time, then wake
+    /// waiters even on failure. Returns whether all submitted work finished.
     [[nodiscard]] bool ReleaseWaiters() noexcept;
 
     /// Refresh the known GPU tick
     void Refresh();
 
-    /// Waits for a tick to be hit on the GPU
-    void Wait(u64 tick);
+    /// True only for actual GPU completion. False cancels the caller, not the resource.
+    [[nodiscard]] bool Wait(u64 tick);
 
     /// Waits for the GPU to reach `tick` on the timeline semaphore itself, not counted as a
     /// semaphore wait, until `deadline` (false). MME DMA reads of report values (diagnostics
@@ -118,7 +119,8 @@ private:
     vk::Semaphore semaphore;          ///< Timeline semaphore.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::mutex release_mutex;         ///< A submit against ReleaseWaiters' cancel
-    bool released{};                  ///< Cancelled: SubmitQueue submits nothing (release_mutex)
+    bool released{};                  ///< SubmitQueue is closed (release_mutex)
+    std::atomic<bool> cancelled{};    ///< Drain ended; abort waits for outstanding work
     u64 submitted_tick{};             ///< The last tick handed to the queue (release_mutex)
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
     std::atomic<u32> submit_sleepers{}; ///< WaitSubmit address waiters (NextTick wakes them).
@@ -129,6 +131,7 @@ private:
     std::condition_variable_any wait_cv;
     std::queue<Waitable> wait_queue;  ///< Queue for the fences to be waited on by the wait thread.
     std::deque<vk::Fence> free_queue; ///< Holds available fences for submission.
+    vk::Fence quarantined_fence;     ///< Failed wait: retain until teardown, never recycle.
     std::jthread debug_thread;        ///< Debug thread to workaround validation layer bugs.
     std::jthread timeline_thread;     ///< EDEN_NX2_FRAME_TIMELINE tick completion stamps.
     std::jthread wait_thread;         ///< Helper thread that waits for submitted fences.

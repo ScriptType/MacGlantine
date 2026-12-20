@@ -206,8 +206,9 @@ void BufferCacheRuntime::PostCopyBarrier() {
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
 }
 
-void BufferCacheRuntime::Finish() {
+bool BufferCacheRuntime::Finish() {
     glFinish();
+    return true;
 }
 
 void BufferCacheRuntime::ClearBuffer(Buffer& dest_buffer, u32 offset, size_t size, u32 value) {

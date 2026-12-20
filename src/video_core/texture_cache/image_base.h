@@ -18,6 +18,7 @@
 #include "video_core/texture_cache/types.h"
 
 namespace VideoCommon {
+namespace CohDir { struct ImageSlot; }
 
 enum class ImageFlagBits : u32 {
     AcceleratedUpload = 1 << 0, ///< Upload can be accelerated in the GPU
@@ -167,6 +168,21 @@ struct ImageBase {
     VAddr cpu_addr_end = 0;
 
     u64 modification_tick = 0;
+    /// EDEN_NX2_COH (plan amendment 6, stage 2C-b; kept on every boot): the sequence number of
+    /// the last accepted guest write into the image, times two, plus one when that write may
+    /// not have happened or may not cover the image ("may"; even: "is"). 0: never written. A
+    /// view that appears later over the same bytes is ordered against this. An image made by a
+    /// join starts with the largest stamp of its sources (TextureCache::CohInheritStamp).
+    u64 coh_stamp = 0;
+    CohDir::ImageSlot* coh_slot = nullptr;
+    u64 coh_birth{};
+    // Queue membership follows the image when it is retained across slot recycling.
+    bool coh_open_download = false;
+    u32 coh_download_batches = 0;
+#ifdef NX2_COH_DIAG
+    u64 diag_download_stamp{}; // Last committed batch (FIFO), not the bind that queued it.
+#endif
+    std::vector<std::pair<u64, u64>> coh_deferred_marks;
     /// Its modification_tick when a write into it was last recorded for certain (a draw,
     /// full clear or dispatch that executes; TextureCache::NoteRecordedWrites); 0: never, and
     /// always for an image of several levels or layers.

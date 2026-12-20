@@ -33,6 +33,7 @@ struct ChannelState;
 } // namespace Tegra
 
 namespace VideoCommon {
+namespace Preserve { struct Change; }
 class PrepChannel;
 }
 
@@ -259,11 +260,22 @@ public:
     /// Notify rasterizer that all caches should be flushed to Switch memory
     virtual void FlushAll() = 0;
 
+    /// EDEN_NX2_DUMP (diagnostic): saves the host bytes behind GPU address `va` to `path` (the
+    /// host image starting there, else the host buffer copies of [va, va + size)) and their
+    /// description to `path`.txt. Waits for the GPU. Rasterizers without it write nothing.
+    virtual void Nx2HostDump([[maybe_unused]] GPUVAddr va, [[maybe_unused]] u64 size,
+                             [[maybe_unused]] const std::string& path) {}
+
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     virtual void FlushRegion(DAddr addr, u64 size,
                              VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
 
     /// Check if the the specified memory area requires flushing to CPU Memory.
+    /// EDEN_NX2_COH_R1: a page of the range owes a recorded constant (the buffer copy's bytes
+    /// there are not guest memory's yet).
+    [[nodiscard]] virtual bool R1Owes([[maybe_unused]] DAddr addr, [[maybe_unused]] u64 size) {
+        return false;
+    }
     virtual bool MustFlushRegion(DAddr addr, u64 size,
                                  VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
 
@@ -371,6 +383,9 @@ public:
 
     /// Sync memory between guest and host.
     virtual void InvalidateGPUCache() = 0;
+
+    /// Record threatened GPU-owned bytes before the old translation is lost.
+    virtual void PreserveImages(const VideoCommon::Preserve::Change&) {}
 
     /// Unmap memory range
     virtual void UnmapMemory(DAddr addr, u64 size) = 0;

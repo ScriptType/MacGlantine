@@ -87,6 +87,19 @@ public:
     /// Pages the GPU caches track: writes (and reads, with reactive flushing) fault so the
     /// caches see them, as fastmem's protections do.
     void MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads);
+    // A held page can become readable, not writable, after an ordered read flush. A cache
+    // acquisition during the flush invalidates its token even if the PTE did not change.
+    u64 BeginHeldRead(u64 page) noexcept;
+    void FinishHeldRead(u64 page, u64 physical, u64 token) noexcept;
+    // Always perform the slow read, even without a hold. A deferred command has not yet
+    // supplied its bytes: only an ordered completion can grant access.
+    template <typename Flush, typename Grant>
+    static void ReadAfterRefusal(u64 token, Flush&& flush, Grant&& grant) {
+        if (flush() && token) {
+            grant(token);
+        }
+    }
+    static void HeldReadSelfTest();
 
     /// Provenance read census (EDEN_NX2_PROV): the next EL0 access of an armed page faults once
     /// (Readable/Writable exclude it), independent of the kernel permissions and the cache
@@ -127,6 +140,7 @@ public:
         u64 paddr;
     };
     PageState Query(u64 vaddr) const;
+    [[nodiscard]] bool WriteProtected(u64 vaddr) const;
     /// Query after any mapping change in progress (a break-before-make in Map) finished.
     PageState QuerySettled(u64 vaddr) const;
 
@@ -193,7 +207,7 @@ public:
 
     /// Bumped when mappings lose permissions: vCPUs flush their TLBs before running again.
     u64 TlbGeneration() const {
-        return tlb_generation.load(std::memory_order_acquire);
+        return tlb_generation.load(std::memory_order_seq_cst);
     }
     u64 CodeGeneration() const {
         return code_generation.load(std::memory_order_acquire);
@@ -239,7 +253,8 @@ private:
     u64* TableFor(u64 vaddr, bool create);
     u64 AllocateTable();
     u64* HostPointer(u64 ipa) const;
-    void StoreEntry(u64* entry, u64 value);
+    static void StoreEntry(u64* entry, u64 value);
+    static void GrantHeldRead(u64* entry, u64 physical, u64 token, u64 current);
     static u64 Descriptor(u64 paddr, u64 software);
     void Rebuild(u64* entry);
     /// Why vCPUs are kicked (the hv_kicks_* counters, in this order).
@@ -293,6 +308,8 @@ private:
     u64 trace_hi{};
 
     mutable std::mutex mutex;
+    [[gnu::noinline]] void NoteReadArm(u64 begin, u64 end, bool cached, bool block) noexcept;
+    std::array<u64, 4096> read_arms{}; // under mutex; collisions only retry an ordered read
     std::atomic<bool> ready{};
     bool vm_created{};
     std::atomic<Common::PageTable*> attached_table{};

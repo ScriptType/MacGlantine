@@ -550,8 +550,9 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, ProgramManager& 
 
 TextureCacheRuntime::~TextureCacheRuntime() = default;
 
-void TextureCacheRuntime::Finish() {
+bool TextureCacheRuntime::Finish() {
     glFinish();
+    return true;
 }
 
 StagingBufferMap TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {

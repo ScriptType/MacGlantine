@@ -72,6 +72,7 @@ public:
 
             auto denom = HostPageSize * 64;
             committed_pages = std::vector<std::atomic<u64>>((alloc_size + denom - 1) / denom);
+            committed_count.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -107,34 +108,27 @@ public:
             base_ptr[index] = value;
     }
 
-    void ZeroRegion(std::size_t start, std::size_t end_) noexcept {
-        u64 base = reinterpret_cast<u64>(&base_ptr[start]);
-        const u64 end = reinterpret_cast<u64>(&base_ptr[end_]);
-
-        const u64 end_page = AlignUp(base, HostPageSize);
-        const u64 first_size = (std::min)(end_page, end) - base;
-
-        if (IsCommittedPage(start)) {
-            std::memset(reinterpret_cast<void*>(base), 0, first_size);
-        }
-
-        if (end <= end_page)
-            return;
-
-        base = end_page;
-
-        for (u64 page = base; page < end; page += HostPageSize) {
-            auto index = (page - reinterpret_cast<u64>(base_ptr)) / sizeof(T);
-            if (!IsCommittedPage(index)) {
-                continue;
+    /// Calls `f(index)` for each index in [start, end_) whose storage is committed (uncommitted
+    /// host pages are skipped whole). Nothing is decommitted or bulk-written: the caller stores
+    /// per element (an element other threads update atomically, e.g. page-table entries).
+    template <typename F>
+    void ForEachCommitted(std::size_t start, std::size_t end_, F&& f) {
+        const std::size_t per_page = HostPageSize / sizeof(T);
+        std::size_t index = start;
+        while (index < end_) {
+            const std::size_t page_end = (std::min)((index / per_page + 1) * per_page, end_);
+            if (IsCommittedPage(index)) {
+                for (; index < page_end; ++index) {
+                    f(index);
+                }
             }
-
-            if (end - page >= HostPageSize) {
-                DecommitPage(index);
-            } else {
-                std::memset(reinterpret_cast<void*>(page), 0, end - page);
-            }
+            index = page_end;
         }
+    }
+
+    /// Bytes of storage committed now (host pages marked committed).
+    [[nodiscard]] u64 CommittedBytes() const noexcept {
+        return committed_count.load(std::memory_order_relaxed) * HostPageSize;
     }
 
     constexpr void CommitRegion(size_t index, size_t end_) {
@@ -190,7 +184,10 @@ private:
         }
 #endif
 
-        committed_pages[page_index >> 6].fetch_or(1ULL << (page_index & 63), std::memory_order_release);
+        const u64 bit = 1ULL << (page_index & 63);
+        if ((committed_pages[page_index >> 6].fetch_or(bit, std::memory_order_release) & bit) == 0) {
+            committed_count.fetch_add(1, std::memory_order_relaxed);
+        }
         return true;
     }
 
@@ -198,7 +195,10 @@ private:
         auto page_index = (index * sizeof(T)) >> HostPageBits;
         auto page = reinterpret_cast<uintptr_t>(base_ptr + index) & HostPageMask;
 
-        committed_pages[page_index >> 6].fetch_and(~(1ULL << (page_index & 63)), std::memory_order_release);
+        const u64 bit = 1ULL << (page_index & 63);
+        if ((committed_pages[page_index >> 6].fetch_and(~bit, std::memory_order_release) & bit) != 0) {
+            committed_count.fetch_sub(1, std::memory_order_relaxed);
+        }
         DecommitVectorPage(page);
     }
 
@@ -206,6 +206,7 @@ private:
     T* base_ptr{};
 
     std::vector<std::atomic<u64>> committed_pages{};
+    std::atomic<u64> committed_count{}; ///< Host pages committed now
 #ifdef _WIN32
     const std::array<u8, sizeof(T)> default_val{};
 #endif

@@ -106,9 +106,9 @@ public:
      *                   `size`.
      * @param perms      The permissions to map the memory with.
      */
-    void MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
-                         Common::PhysicalAddress target, Common::MemoryPermission perms,
-                         bool separate_heap);
+    [[nodiscard]] bool MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base,
+                                       u64 size, Common::PhysicalAddress target,
+                                       Common::MemoryPermission perms, bool separate_heap);
 
     /**
      * Unmaps a region of the emulated process address space.
@@ -553,7 +553,8 @@ public:
     /// as a coherent CPU read does (GPU::OnCPURead over every cache) and invalidates the page, in
     /// one ordered GPU-thread command. InvalidateNCE alone treats the access as a write. A page
     /// inside `area`, with no GPU work published since that flush, skips the round trip.
-    void ReadInvalidateNCE(Common::ProcessAddress vaddr, size_t size, ReadFaultArea& area);
+    /// False if no mapped alias was visited or the ordered read was deferred.
+    bool ReadInvalidateNCE(Common::ProcessAddress vaddr, size_t size, ReadFaultArea& area);
 
     bool InvalidateSeparateHeap(void* fault_address);
 

@@ -208,7 +208,9 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
 
     if (unavailable || !Settings::values.frame_gen.GetValue()) {
         if (chain || fsr3_chain) {
-            scheduler.Finish();
+            if (!scheduler.Finish()) [[unlikely]] {
+                return;
+            }
             chain.reset();
             fsr3_chain.reset();
         }
@@ -233,7 +235,9 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
     const f32 flow_scale = ConfiguredFlowScale(peak_guest_extent, extent);
     if ((!chain && !fsr3_chain) || built_extent.width != extent.width || built_extent.height != extent.height ||
         built_format != format || built_flow_scale != flow_scale) {
-        Rebuild(device, extent, format, flow_scale);
+        if (!Rebuild(device, extent, format, flow_scale)) [[unlikely]] {
+            return;
+        }
     }
 
     const u64 count = frame_count++;
@@ -317,8 +321,10 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
     }
 }
 
-void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format, f32 flow_scale) {
-    scheduler.Finish();
+bool FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format, f32 flow_scale) {
+    if (!scheduler.Finish()) [[unlikely]] {
+        return false;
+    }
     chain.reset();
     fsr3_chain.reset();
 
@@ -334,6 +340,7 @@ void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format,
     frame_count = 0;
     warm_streak = 0;
     generated = false;
+    return true;
 }
 
 void FrameGen::DumpDebugImages(u64 count) {
@@ -344,6 +351,9 @@ void FrameGen::DumpDebugImages(u64 count) {
     }
 
     const auto dump = [&](const std::string& name, LsfgImage& image) {
+        if (cancelled_dump) [[unlikely]] {
+            return;
+        }
         const VkExtent2D extent = image.Extent();
         const VkFormat format = image.Format();
         const VkDeviceSize texel_size = BytesPerTexel(format);
@@ -359,7 +369,11 @@ void FrameGen::DumpDebugImages(u64 count) {
                     cmdbuf, handle, dst,
                     VkExtent3D{.width = extent.width, .height = extent.height, .depth = 1});
             });
-        scheduler.Finish();
+        if (!scheduler.Finish()) [[unlikely]] {
+            cancelled_dump = std::move(buffer);
+            generated = false;
+            return;
+        }
 
         buffer.Invalidate();
         const std::span<u8> mapped = buffer.Mapped();

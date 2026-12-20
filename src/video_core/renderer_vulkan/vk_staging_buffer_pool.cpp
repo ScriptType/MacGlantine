@@ -232,10 +232,8 @@ void StagingBufferPool::ReleaseDone(u64 done_tick) {
 }
 
 void StagingBufferPool::Quarantine() noexcept {
-    // After a fault the GPU did not finish its work after (Common::HostFault::GpuUnfinished) a
-    // reached tick no longer says a buffer is free: the buffers there are take no request any
-    // more (size 0 holds none; TryGetReservedBuffer's test is profiled and stays as it is) and
-    // are not freed before the teardown. Buffers made from now on are never submitted.
+    // A cancelled budget wait cannot retire its entry. Exclude all existing buffers
+    // until teardown; new allocations will never reach the closed submission queue.
     quarantined = true;
     for (StagingBuffersCache* const cache : {&device_local_cache, &upload_cache, &download_cache}) {
         for (StagingBuffers& staging : *cache) {
@@ -274,7 +272,10 @@ bool StagingBufferPool::Reserve(size_t size, bool may_flush) {
         if (tick >= current_tick) {
             break; // not submitted (a draw is being set up): this request goes over the budget
         }
-        scheduler.Wait(tick); // submitted already: no flush
+        if (!scheduler.Wait(tick)) [[unlikely]] {
+            Quarantine();
+            return false;
+        }
         MC::Add(MC::Gauge::StagingWaits, 1);
         ReleaseDone(tick);
     }
@@ -288,7 +289,10 @@ void StagingBufferPool::WaitSubmitted() {
         if (tick >= current_tick) {
             break;
         }
-        scheduler.Wait(tick);
+        if (!scheduler.Wait(tick)) [[unlikely]] {
+            Quarantine();
+            return;
+        }
         ReleaseDone(tick);
     }
 }

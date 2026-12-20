@@ -56,10 +56,11 @@ public:
                    VkExtent2D output_size, VkDescriptorSetLayout layout,
                    const PresentFilters& filters);
     ~Layer();
+    [[nodiscard]] bool WaitForResources();
 
     /// Prepares layer descriptors and push constants. The layer is converted to the frame's
     /// encoding (output); an HDR frame bypasses anti-aliasing, post-processing and upscaling.
-    void ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
+    bool ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
                        VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                        VkSampler sampler, size_t image_index,
                        const Tegra::FramebufferConfig& framebuffer,
@@ -71,12 +72,12 @@ private:
     void CreateStagingBuffer(const Device& device, const Tegra::FramebufferConfig& framebuffer);
     void CreateRawImages(const Device& device, const Tegra::FramebufferConfig& framebuffer);
 
-    void RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer);
-    void SetAntiAliasPass(const Device& device);
+    bool RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer);
+    bool SetAntiAliasPass(const Device& device);
 #ifdef HAS_RESHADE
-    void SetPostProcessPass(const Device& device, bool is_applet);
+    bool SetPostProcessPass(const Device& device, bool is_applet);
 #endif
-    void ReleaseRawImages();
+    bool ReleaseRawImages();
 
     u64 CalculateBufferSize(const Tegra::FramebufferConfig& framebuffer) const;
     u64 GetRawImageOffset(const Tegra::FramebufferConfig& framebuffer, size_t image_index) const;

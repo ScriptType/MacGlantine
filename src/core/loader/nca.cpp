@@ -11,6 +11,7 @@
 #include "common/hex_util.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/nca_metadata.h"
@@ -75,14 +76,9 @@ AppLoader_NCA::LoadResult AppLoader_NCA::Load(Kernel::KProcess& process, Core::S
     if (exefs == nullptr) {
         LOG_INFO(Loader, "No ExeFS found in NCA, looking for ExeFS from update");
 
-        const auto& installed = system.GetContentProvider();
-        const auto update_nca = installed.GetEntry(FileSys::GetUpdateTitleID(nca->GetTitleId()),
-                                                   FileSys::ContentRecordType::Program);
-
-        if (update_nca) {
-            exefs = update_nca->GetExeFS();
-        }
-
+        const FileSys::PatchManager patches{GetProgramId(), system.GetFileSystemController(),
+                                             system.GetContentProvider()};
+        exefs = patches.GetEnabledUpdateExeFS();
         if (exefs == nullptr) {
             return {ResultStatus::ErrorNoExeFS, {}};
         }
@@ -132,9 +128,10 @@ AppLoader_NCA::LoadResult AppLoader_NCA::Load(Kernel::KProcess& process, Core::S
 
     // Register the process in the file system controller
     system.GetFileSystemController().RegisterProcess(
-        process.GetProcessId(), GetProgramId(),
+        process.GetProcessId(), process.IsSwitch2() && FileSys::IsEditionPair(GetProgramId(), process.GetProgramId())
+                                    ? process.GetProgramId() : GetProgramId(),
         std::make_shared<FileSys::RomFSFactory>(*this, system.GetContentProvider(),
-                                                system.GetFileSystemController()));
+                                                system.GetFileSystemController(), GetProgramId()));
 
     is_loaded = true;
     return load_result;

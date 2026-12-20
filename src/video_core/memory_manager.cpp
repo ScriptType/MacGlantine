@@ -30,6 +30,9 @@
 #include "video_core/gpu_split.h"
 #include "video_core/guest_memory.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_coh.h"
+#include "video_core/nx2_coh_census.h"
+#include "video_core/nx2_coh_dir.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/invalidation_accumulator.h"
@@ -40,6 +43,9 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "video_core/texture_cache/util.h"
+#ifdef NX2_COH_DIAG
+#include "video_core/texture_cache/nx2_sparse_tile_diag.h"
+#endif
 
 namespace {
 /// The rasterizer a cache flush, query or invalidation goes to: draw prep's worker front asks
@@ -159,6 +165,35 @@ inline void MemoryManager::SetBigPageContinuous(size_t big_page_index, bool valu
         (~(1ULL << sub_index) & continuous_mask) | (value ? 1ULL << sub_index : 0);
 }
 
+// The split front already proves the common all-free case before dispatch.
+// A replacement checks both the old and prospective entries before the first
+// write: otherwise earlier holes in the request would appear to be backed.
+namespace {
+thread_local const MemoryManager* t_fresh_owner{};
+thread_local VideoCommon::Preserve::Range t_fresh_range{};
+} // Anonymous namespace
+void MemoryManager::PreserveChanged(GPUVAddr gpu, DAddr device, size_t size,
+                                    EntryType entry, bool big) {
+    if (!size || !IsWithinGPUAddressRange(gpu) || size > address_space_size - gpu) return;
+    using namespace VideoCommon::Preserve;
+    std::vector<Range> changed;
+    const auto step = big ? big_page_size : page_size;
+    for (u64 offset = 0; offset < size; offset += step) {
+        const auto at = gpu + offset;
+        if (GetEntry(at, big) != EntryType::Mapped) continue;
+        const auto index = PageEntryIndex(at, big);
+        if (entry == EntryType::Mapped &&
+            (big ? big_page_table_dev[index] : page_table[index]) ==
+                static_cast<u32>((device + offset) >> cpu_page_bits)) continue;
+        if (!changed.empty() && changed.back().address + changed.back().size == at) {
+            changed.back().size += step;
+        } else {
+            changed.push_back({at, step});
+        }
+    }
+    if (!changed.empty()) PreserveOld({Change::Kind::Pages, unique_identifier, changed});
+}
+
 /// Maps, reserves or frees small pages in [gpu_addr, +size). A range not entirely in the address
 /// space is left unchanged (it indexed past the end of entries[]).
 GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr, size_t size, PTEKind kind, MemoryManager::EntryType entry_type) {
@@ -195,6 +230,9 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr de
                               current_entry_type == EntryType::Mapped &&
                               page_table[index] != sub_value;
         if (current_entry_type != entry_type || remapped) {
+#ifdef NX2_COH_DIAG
+            VideoCommon::RemapDiag::Page(false, entry_type == EntryType::Mapped, remapped);
+#endif
             if (modified_size == 0) {
                 modified_start = current_gpu_addr;
             }
@@ -250,6 +288,9 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
                               current_entry_type == EntryType::Mapped &&
                               big_page_table_dev[index] != sub_value;
         if (current_entry_type != entry_type || remapped) {
+#ifdef NX2_COH_DIAG
+            VideoCommon::RemapDiag::Page(true, entry_type == EntryType::Mapped, remapped);
+#endif
             if (modified_size == 0) {
                 modified_start = current_gpu_addr;
             }
@@ -303,18 +344,46 @@ MemoryManager::DeferCacheNotices::DeferCacheNotices() {
 }
 
 MemoryManager::DeferCacheNotices::~DeferCacheNotices() {
+    t_fresh_owner = nullptr;
     t_defer_cache_notices = false;
+}
+
+void MemoryManager::PreserveOld(const VideoCommon::Preserve::Change& change) {
+    if (!rasterizer) return;
+    const u64 generation = MappingGeneration();
+    const auto record = [&] { rasterizer->PreserveImages(change); };
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (t_defer_cache_notices && !VideoCommon::GpuSplit::IsBackThread() && split.Active()) {
+        split.Defer(record);
+        split.Drain(); // only the record, never a delayed GPU completion
+    } else {
+        record();
+    }
+    if (generation != MappingGeneration()) {
+        VideoCommon::Preserve::LegacyFallback(VideoCommon::Preserve::Admission::Drift);
+    }
 }
 
 void MemoryManager::NotifyModified(GPUVAddr gpu_addr, u64 size) {
     if (t_defer_cache_notices) {
         VideoCommon::GpuSplit::Get().Defer(
+#ifdef NX2_COH_DIAG
+            [target = rasterizer, id = unique_identifier, gpu_addr, size,
+             mask = std::exchange(VideoCommon::RemapDiag::changes, 0U)] {
+                const auto save = std::exchange(VideoCommon::RemapDiag::changes, mask);
+                target->ModifyGPUMemory(id, gpu_addr, size);
+                VideoCommon::RemapDiag::changes = save;
+#else
             [target = rasterizer, id = unique_identifier, gpu_addr, size] {
                 target->ModifyGPUMemory(id, gpu_addr, size);
+#endif
             });
         return;
     }
     rasterizer->ModifyGPUMemory(unique_identifier, gpu_addr, size);
+#ifdef NX2_COH_DIAG
+    VideoCommon::RemapDiag::changes = 0;
+#endif
 }
 
 void MemoryManager::NotifyUnmapped(DAddr dev_addr, u64 size) {
@@ -327,6 +396,7 @@ void MemoryManager::NotifyUnmapped(DAddr dev_addr, u64 size) {
 }
 
 bool MemoryManager::IsRangeFree(GPUVAddr gpu_addr, std::size_t size) const {
+    t_fresh_owner = nullptr;
     if (size == 0) {
         return true;
     }
@@ -342,19 +412,31 @@ bool MemoryManager::IsRangeFree(GPUVAddr gpu_addr, std::size_t size) const {
             return false;
         }
     }
+    // Consumed once by this exact front command, never shared across owners.
+    t_fresh_owner = this;
+    t_fresh_range = {gpu_addr, size};
     return true;
+}
+
+GPUVAddr MemoryManager::MapChecked(GPUVAddr gpu, DAddr device, size_t size, PTEKind kind,
+                                   EntryType entry, bool big) {
+    const bool fresh = t_defer_cache_notices && std::exchange(t_fresh_owner, nullptr) == this &&
+                       t_fresh_range == VideoCommon::Preserve::Range{gpu, size};
+    if (!fresh) PreserveChanged(gpu, device, size, entry, big);
+    return big ? BigPageTableOp(gpu, device, size, kind, entry)
+               : PageTableOp(gpu, device, size, kind, entry);
 }
 
 GPUVAddr MemoryManager::Map(GPUVAddr gpu_addr, DAddr dev_addr, std::size_t size, PTEKind kind, bool is_big_pages) {
     if (is_big_pages)
-        return BigPageTableOp(gpu_addr, dev_addr, size, kind, EntryType::Mapped);
-    return PageTableOp(gpu_addr, dev_addr, size, kind, EntryType::Mapped);
+        return MapChecked(gpu_addr, dev_addr, size, kind, EntryType::Mapped, true);
+    return MapChecked(gpu_addr, dev_addr, size, kind, EntryType::Mapped, false);
 }
 
 GPUVAddr MemoryManager::MapSparse(GPUVAddr gpu_addr, std::size_t size, bool is_big_pages) {
     if (is_big_pages)
-        return BigPageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved);
-    return PageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved);
+        return MapChecked(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved, true);
+    return MapChecked(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved, false);
 }
 
 void MemoryManager::Unmap(GPUVAddr gpu_addr, std::size_t size) {
@@ -362,6 +444,11 @@ void MemoryManager::Unmap(GPUVAddr gpu_addr, std::size_t size) {
         return;
     }
     GetSubmappedRangeImpl<false>(gpu_addr, size, page_stash);
+    if (!page_stash.empty()) {
+        using namespace VideoCommon::Preserve;
+        const Range range{gpu_addr, size};
+        PreserveOld({Change::Kind::Unmap, unique_identifier, {&range, 1}, page_stash});
+    }
 
     for (const auto& [map_addr, map_size] : page_stash) {
         NotifyUnmapped(map_addr, map_size);
@@ -536,7 +623,9 @@ void MemoryManager::Write(GPUVAddr addr, T data) {
     Core::Memory::BackingWriteScope backing_write;
     if (Common::Nx2Direct::g_owned_any.load(std::memory_order_relaxed)) [[unlikely]] {
         if (const auto device_addr = GpuToCpuAddress(addr)) {
-            Common::Nx2Direct::BeforeGuestWrite(*device_addr, sizeof(T));
+            if (!Common::Nx2Direct::BeforeGuestWrite(*device_addr, sizeof(T))) [[unlikely]] {
+                return;
+            }
         }
     }
     if (auto page_pointer{GetPointerUnprobed(addr)}; page_pointer) {
@@ -698,6 +787,10 @@ void MemoryManager::ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std:
         // A device page without memory (a sparse block nobody wrote yet) reads zero.
         if (const u8* physical = memory.GetPointer<u8>(dev_addr_base)) [[likely]] {
             std::memcpy(dest_buffer, physical, copy_amount);
+            if (VideoCommon::CohCensus::on && VideoCommon::CohDir::settle) {
+                VideoCommon::CohDir::WitnessRead(dev_addr_base, copy_amount,
+                                                  static_cast<const u8*>(dest_buffer));
+            }
         } else {
             std::memset(dest_buffer, 0, copy_amount);
         }
@@ -715,6 +808,10 @@ void MemoryManager::ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std:
         if (physical != nullptr) {
             Common::Nx2Direct::BeforeGuestRead(dev_addr_base, copy_amount);
             std::memcpy(dest_buffer, physical, copy_amount);
+            if (VideoCommon::CohCensus::on && VideoCommon::CohDir::settle) {
+                VideoCommon::CohDir::WitnessRead(dev_addr_base, copy_amount,
+                                                  static_cast<const u8*>(dest_buffer));
+            }
         } else {
             memory.ReadBlockUnsafe(dev_addr_base, dest_buffer, copy_amount);
         }
@@ -807,7 +904,11 @@ void MemoryManager::ReadWordsUnsafe(GPUVAddr gpu_src_addr, u32* dest, u32 count)
     ReadBlockUnsafeFrom(gpu_src_addr, dest, size, __builtin_return_address(0));
 }
 
-void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, [[maybe_unused]] VideoCommon::CacheType which, bool unsafe, bool scoped) {
+bool MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, [[maybe_unused]] VideoCommon::CacheType which, bool unsafe, bool scoped) {
+    // EDEN_NX2_COH: the invalidation before each copy only announces the write; it is
+    // published when the copies are in guest memory (EndBlockWrite below)
+    VideoCommon::Coh::BeginBlockWrite();
+    bool cancelled = false;
     std::optional<Core::Memory::BackingWriteScope> backing_write;
     if (scoped) {
         backing_write.emplace();
@@ -818,17 +919,26 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
     };
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
+        if (cancelled) [[unlikely]] {
+            return;
+        }
         const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
         if (!unsafe) {
             FrontOr(rasterizer)->InvalidateRegion(dev_addr_base, copy_amount, which);
         }
-        Common::Nx2Direct::BeforeGuestWrite(dev_addr_base, copy_amount);
+        if (!Common::Nx2Direct::BeforeGuestWrite(dev_addr_base, copy_amount)) [[unlikely]] {
+            cancelled = true;
+            return;
+        }
         if (u8* physical = memory.GetPointer<u8>(dev_addr_base)) [[likely]] {
             std::memcpy(physical, src_buffer, copy_amount);
         }
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
     };
     auto mapped_big = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
+        if (cancelled) [[unlikely]] {
+            return;
+        }
         const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
         if (!unsafe) {
             FrontOr(rasterizer)->InvalidateRegion(dev_addr_base, copy_amount, which);
@@ -837,10 +947,13 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
         u8* const physical =
             IsBigPageContinuous(page_index) ? memory.GetPointer<u8>(dev_addr_base) : nullptr;
         if (physical != nullptr) {
-            Common::Nx2Direct::BeforeGuestWrite(dev_addr_base, copy_amount);
+            if (!Common::Nx2Direct::BeforeGuestWrite(dev_addr_base, copy_amount)) [[unlikely]] {
+                cancelled = true;
+                return;
+            }
             std::memcpy(physical, src_buffer, copy_amount);
         } else {
-            memory.WriteBlockUnsafe(dev_addr_base, src_buffer, copy_amount);
+            cancelled = !memory.WriteBlockUnsafe(dev_addr_base, src_buffer, copy_amount);
         }
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
     };
@@ -849,6 +962,12 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
         MemoryOperation(base, copy_amount, false, mapped_normal, just_advance, just_advance);
     };
     MemoryOperation(gpu_dest_addr, size, true, mapped_big, just_advance, write_short_pages);
+    if (cancelled) [[unlikely]] {
+        VideoCommon::Coh::CancelBlockWrite();
+        return false;
+    }
+    VideoCommon::Coh::EndBlockWrite();
+    return true;
 }
 
 void MemoryManager::WriteBlock(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which) {
@@ -876,7 +995,9 @@ void MemoryManager::WriteBlockCached(GPUVAddr gpu_dest_addr, const void* src_buf
          gpu_dest_addr >= Tegra::g_nx2_sparse_high.load(std::memory_order_relaxed))) {
         if (const auto device_addr = GpuToCpuAddress(gpu_dest_addr)) {
             if (u8* const physical = memory.GetPointer<u8>(*device_addr)) [[likely]] {
-                Common::Nx2Direct::BeforeGuestWrite(*device_addr, size);
+                if (!Common::Nx2Direct::BeforeGuestWrite(*device_addr, size)) [[unlikely]] {
+                    return;
+                }
                 std::memcpy(physical, src_buffer, size);
                 done = true;
                 if (VideoCommon::Nx2Perf::DrawPrepStats()) [[unlikely]] {
@@ -885,9 +1006,9 @@ void MemoryManager::WriteBlockCached(GPUVAddr gpu_dest_addr, const void* src_buf
             }
         }
     }
-    if (!done) {
-        WriteBlockImpl(gpu_dest_addr, src_buffer, size, VideoCommon::CacheType::None, true,
-                       false);
+    if (!done && !WriteBlockImpl(gpu_dest_addr, src_buffer, size, VideoCommon::CacheType::None,
+                                 true, false)) [[unlikely]] {
+        return;
     }
     accumulator.Add(gpu_dest_addr, size);
 }

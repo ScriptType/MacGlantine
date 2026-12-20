@@ -47,7 +47,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr int StoreVersion = 2; // 2: loose dump sidecar icons and folder names
+constexpr int StoreVersion = 3; // 3: selected NUP platform and installed update eligibility
 
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
@@ -194,8 +194,9 @@ Platform PlatformFromNpdm(const FileSys::VirtualFile& npdm) {
 }
 
 FileSys::VirtualFile ProgramNpdm(const FileSys::VirtualFile& file, Loader::FileType type,
-                                 u64 program_id) {
-    const auto from_nca = [](const std::shared_ptr<FileSys::NCA>& nca) -> FileSys::VirtualFile {
+                                 u64 program_id, bool& boots_update) {
+    const auto from_nca = [&](const std::shared_ptr<FileSys::NCA>& nca) -> FileSys::VirtualFile {
+        boots_update = true;
         if (nca == nullptr || nca->GetStatus() != Loader::ResultStatus::Success) {
             return nullptr;
         }
@@ -236,40 +237,19 @@ FileSys::VirtualFile ProgramNpdm(const FileSys::VirtualFile& file, Loader::FileT
     }
 }
 
-// The NUP package the loader boots: the base when it has an ExeFS, else the update.
-const FileSys::NupContainer::PackageInfo* NupProgramPackage(const FileSys::NupContainer& nup,
-                                                            std::size_t* index_out) {
-    constexpr u32 NoDir = 0xFFFFFFFF;
-    const auto& packages = nup.GetPackages();
-    std::optional<std::size_t> index;
-    if (const auto base = nup.FindBasePackage(); base && packages[*base].exefs_dir != NoDir) {
-        index = base;
-    } else if (const auto update = nup.FindBestUpdatePackage();
-               update && packages[*update].exefs_dir != NoDir) {
-        index = update;
-    }
-    if (!index) {
-        return nullptr;
-    }
-    if (index_out != nullptr) {
-        *index_out = *index;
-    }
-    return &packages[*index];
-}
-
-void FillNupFields(GameEntry& entry, const FileSys::NupContainer& nup) {
-    std::size_t program_index{};
-    const auto* program = NupProgramPackage(nup, &program_index);
-    if (program == nullptr) {
+void FillNupFields(GameEntry& entry, const Loader::AppLoader_NUP& loader) {
+    const auto& selected = loader.GetProgram();
+    if (!selected) {
         return;
     }
-    const auto& packages = nup.GetPackages();
-    const auto base_index = nup.FindBasePackage();
-    const auto update_index = nup.FindBestUpdatePackage();
-
-    if (!program->npdm.empty()) {
-        entry.platform =
-            PlatformFromNpdm(std::make_shared<FileSys::VectorVfsFile>(program->npdm, "main.npdm"));
+    const auto& packages = loader.GetContainer().GetPackages();
+    entry.edition_program_id = loader.HasEditionAlias() ? selected->program_id : 0;
+    const auto program_index = selected->identity_package;
+    const auto* program = &packages[program_index];
+    const auto base_index = selected->base;
+    const auto update_index = selected->update;
+    if (selected->switch2) {
+        entry.platform = *selected->switch2 ? Platform::Switch2 : Platform::Switch;
     }
 
     // Only versions the packer wrote: the package's own version field is a title version, not
@@ -301,7 +281,7 @@ void FillNupFields(GameEntry& entry, const FileSys::NupContainer& nup) {
     }
     for (const auto& package : packages) {
         if (package.kind == FileSys::NupContainer::PackageKind::Addon) {
-            // Not mounted by the loader yet.
+            // Ordinary add-ons are not mounted as separate storage.
             entry.addons.push_back({.kind = AddOnKind::DLC,
                                     .name = fmt::format("Add-on {:016X}", package.title_id),
                                     .version = {},
@@ -344,13 +324,14 @@ GameEntry ExtractProgram(Loader::AppLoader& loader, Loader::FileType type,
     }
 
     if (type == Loader::FileType::NUP) {
-        FillNupFields(entry, static_cast<Loader::AppLoader_NUP&>(loader).GetContainer());
+        FillNupFields(entry, static_cast<Loader::AppLoader_NUP&>(loader));
     } else {
         if (std::string version; loader.ReadDisplayVersion(version) ==
                                      Loader::ResultStatus::Success) {
             entry.display_version = version;
         }
-        entry.platform = PlatformFromNpdm(ProgramNpdm(file, type, program_id));
+        entry.platform = PlatformFromNpdm(
+            ProgramNpdm(file, type, program_id, entry.boots_installed_update));
     }
 
     if (entry.title.empty()) {
@@ -503,6 +484,8 @@ nlohmann::json EntryToJson(const GameEntry& entry) {
             {"publisher", entry.publisher},
             {"display_version", entry.display_version},
             {"platform", PlatformName(entry.platform)},
+            {"boots_update", entry.boots_installed_update},
+            {"edition_program_id", fmt::format("{:016X}", entry.edition_program_id)},
             {"format", entry.format},
             {"size", entry.size},
             {"icon", entry.icon_key},
@@ -528,6 +511,8 @@ GameEntry EntryFromJson(const nlohmann::json& json, const std::string& path) {
     entry.publisher = json.value("publisher", std::string{});
     entry.display_version = json.value("display_version", std::string{});
     entry.platform = FromName(json.value("platform", std::string{}), Platforms, &PlatformName);
+    entry.boots_installed_update = json.value("boots_update", false);
+    entry.edition_program_id = ParseTitleId(json.value("edition_program_id", std::string{"0"}));
     entry.format = json.value("format", std::string{});
     entry.size = json.value("size", u64{});
     entry.icon_key = json.value("icon", std::string{});
@@ -1228,7 +1213,8 @@ GameEntry ExtractInstalledTitle(Core::System& system, const FileSys::VirtualFile
         entry.title = fmt::format("{:016X}", program_id);
         entry.title_source = TitleSource::FileName;
     }
-    entry.platform = PlatformFromNpdm(ProgramNpdm(program_file, Loader::FileType::NCA, program_id));
+    entry.platform = PlatformFromNpdm(ProgramNpdm(program_file, Loader::FileType::NCA, program_id,
+                                                   entry.boots_installed_update));
     return entry;
 }
 
@@ -1241,6 +1227,14 @@ void RefreshLiveFields(GameEntry& entry, Core::System& system,
 
     const FileSys::PatchManager patch_manager{entry.program_id, system.GetFileSystemController(),
                                               system.GetContentProvider()};
+    // The cached entry describes the base. Updates can be installed, removed or disabled
+    // without changing its fingerprint; classify the display copy on every refresh.
+    if (entry.boots_installed_update) {
+        entry.edition_program_id = 0;
+        if (const auto platform = patch_manager.GetUpdatePlatform(&entry.edition_program_id)) {
+            entry.platform = *platform ? Platform::Switch2 : Platform::Switch;
+        }
+    }
     for (const auto& patch : patch_manager.GetPatches()) {
         AddOn addon{.name = patch.name, .version = patch.version, .enabled = patch.enabled};
         switch (patch.type) {

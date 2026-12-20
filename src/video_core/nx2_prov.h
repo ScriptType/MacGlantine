@@ -131,10 +131,15 @@ void SetCurrentDrawSeq(u64 seq);
 void ClearBindings();
 void NoteSsbo(u32 stage, u64 va, u64 daddr, u64 size, bool written);
 void NoteImage(u64 va, bool written);
+/// A sampled view (`kind` 0 = texture, 1 = texture buffer, 2 = image buffer) of shader stage
+/// `stage` (5 = compute): drw/dsp "tex".
+void NoteTexture(u32 stage, u64 va, u32 kind);
 /// [[stage,va,size,written,last_writer_seq,device_address],...]
 std::string TakeSsbos();
 /// [[va,written],...]
 std::string TakeImages();
+/// [[stage,va,kind],...]
+std::string TakeTextures();
 
 /// Listeners (e.g. the HV read census arms its traps): called with true at window begin and
 /// false at window end; present listeners for every present while Recording() (the drain

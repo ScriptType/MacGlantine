@@ -52,7 +52,7 @@ protected:
     Fence CreateFence(bool is_stubbed) override;
     void QueueFence(Fence& fence) override;
     bool IsFenceSignaled(Fence& fence) const override;
-    void WaitFence(Fence& fence) override;
+    bool WaitFence(Fence& fence) override;
 };
 
 } // namespace OpenGL
