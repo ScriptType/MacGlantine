@@ -219,6 +219,12 @@ private:
 class QuadArrayIndexBuffer;
 class QuadStripIndexBuffer;
 
+/// Whether guest indices of `format` hold the index type's maximum, the index the host restarts
+/// on while restart is on (perf-v031 P1: a list draw without one draws the same with restart
+/// off). `indices` holds whole indices; NEON block compare on AArch64.
+[[nodiscard]] bool HasListRestartMarker(std::span<const u8> indices,
+                                        Tegra::Engines::Maxwell3D::Regs::IndexFormat format);
+
 class BufferCacheRuntime {
     friend Buffer;
 
@@ -398,6 +404,12 @@ public:
     /// provoking in place of the guest's last-vertex one. Returns the index count to draw.
     u32 BindFlatRotatedIndexBuffer(IndexFormat index_format, bool strip, bool restart,
                                    std::span<const u8> indices);
+
+    /// Binds CPU-current guest quad (list or strip) indices expanded to a 32-bit triangle list
+    /// in the upload ring, as QuadIndexedPass writes it for a draw whose first index is 0.
+    /// `indices` holds at least 4 whole indices.
+    void BindExpandedQuadIndexBuffer(IndexFormat index_format, bool strip,
+                                     std::span<const u8> indices);
 
     void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count);
 

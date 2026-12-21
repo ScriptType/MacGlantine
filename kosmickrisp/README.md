@@ -14,7 +14,7 @@ as an overlay: whole files that replace or add to a pinned Mesa release.
 ## Build
 
 ```sh
-brew install meson ninja pkg-config llvm spirv-llvm-translator spirv-tools glslang python
+brew install meson ninja pkg-config bison llvm spirv-llvm-translator spirv-tools glslang python
 sh kosmickrisp/build.sh
 ```
 

@@ -32,8 +32,20 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     const auto operand = [&](u32 bit, u32 count = 1) { operands.push_back({bit, count}); };
     const u32 opcode = input.Bits(0, 12);
     switch (opcode) {
+    case 0xc3e: // F2FP.PACK_AB with a uniform: the result in Rd, the high half from Ra (or RZ).
+        operand(16);
+        operand(24);
+        break;
+    case 0xb66: // TLD 1D at level zero: up to two channels in Rd, Rd+1, the coordinate in Ra.
+        if (input.Bits(61, 3) != 0 || input.Bits(76, 5) || input.Bits(87, 3) != 1 ||
+            input.Bits(64, 8) != 255 || std::popcount(input.Bits(72, 4)) > 2) {
+            result.valid = false;
+            return result;
+        }
+        operand(16, static_cast<u32>(std::popcount(input.Bits(72, 4))));
+        operand(24);
+        break;
     case 0xa02:
-    case 0xc3e:
     case 0x802:
     case 0xb08:
     case 0xd08:

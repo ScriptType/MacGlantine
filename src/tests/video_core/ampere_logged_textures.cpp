@@ -663,15 +663,20 @@ TEST_CASE("Half per-tap gathers prove offsets across an unrelated LEA.HI",
     const auto lowered = Shader::Ampere::LowerToMaxwell(code);
     INFO(lowered.error);
     REQUIRE(lowered);
+    // A LEA.HI that writes an offset register: both registers are passed as they are.
     code[2].words[0] = 0x08017211;
-    CHECK(Shader::Ampere::LowerToMaxwell(code).error ==
-          "native per-tap gather nonconstant offsets");
+    const auto passed = Shader::Ampere::LowerToMaxwell(code);
+    REQUIRE(passed);
+    const auto start = passed.source_instruction_offsets[3];
+    CHECK(passed.instructions[start] == 0x5c980780000700f8ULL);     // MOV R248, R0
+    CHECK(passed.instructions[start + 1] == 0x5c980780001700f9ULL); // MOV R249, R1
 }
 
 TEST_CASE("Per-tap gathers with runtime offsets gather each tap at its own offset",
           "[video_core][ampere][gather][logged_textures]") {
     // The guarded per-tap gather above, with its packed offsets read from a constant buffer
-    // instead of immediates: SPIR-V's ConstOffsets must be constant, so each tap is its own gather.
+    // instead of immediates: SPIR-V's ConstOffsets must be constant, so each tap is its own gather,
+    // aimed at its footprint by its coordinate and not by an offset operand.
     const std::array native{
         Instruction{{0x000e7919, 0, 0x2100, 0}},
         Instruction{{0x0e00720c, 0xff, 0x03f25070, 0}},
@@ -716,17 +721,16 @@ TEST_CASE("Per-tap gathers with runtime offsets gather each tap at its own offse
     const auto spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, program);
     REQUIRE(spirv.size() > 5);
     constexpr u32 OpImageGather = 96;
-    constexpr u32 OffsetMask = 0x10, ConstOffsetsMask = 0x20;
-    u32 offset_gathers = 0;
+    u32 plain_gathers = 0;
     for (size_t i = 5; i < spirv.size();) {
         const u32 count = spirv[i] >> 16;
         REQUIRE(count > 0);
         if ((spirv[i] & 0xffff) == OpImageGather) {
-            REQUIRE(count > 6);
-            CHECK((spirv[i + 6] & ConstOffsetsMask) == 0);
-            if ((spirv[i + 6] & OffsetMask) != 0) ++offset_gathers;
+            // Result type, result, sampled image, coordinate and component: no image operands.
+            CHECK(count == 6);
+            ++plain_gathers;
         }
         i += count;
     }
-    CHECK(offset_gathers == 4);
+    CHECK(plain_gathers == 4);
 }

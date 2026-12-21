@@ -13,12 +13,13 @@
 #   MESA_TARBALL        a local copy of the pinned Mesa tarball (its checksum is checked)
 #   KK_AIR_LLVM_CONFIG  llvm-config of the static LLVM 15 (default: built by build-llvm15.sh)
 #   LLVM_CONFIG         llvm-config of the LLVM for the host tools (default Homebrew's llvm)
+#   BISON_DIR           folder of a GNU Bison >= 3.7 (default Homebrew's bison)
 #   MESA_VENV           a Python (>= 3.10) venv with mako, packaging and pyyaml (default: made in
 #                       KK_WORK_DIR/venv from PYTHON or the newest python3.1x on PATH)
 #   PYTHON              the Python >= 3.10 to make that venv from
 #   KK_BUILDTYPE        release (default) | debugoptimized | debug
 #
-# Needs: Xcode command line tools, Homebrew meson ninja pkg-config llvm spirv-llvm-translator
+# Needs: Xcode command line tools, Homebrew meson ninja pkg-config bison llvm spirv-llvm-translator
 # spirv-tools glslang python (Python >= 3.10; mako, packaging and pyyaml are installed into a venv).
 
 set -eu
@@ -34,6 +35,11 @@ export MACOSX_DEPLOYMENT_TARGET=27.0
 command -v meson > /dev/null || die "meson not found"
 command -v ninja > /dev/null || die "ninja not found"
 [ -x "$llvm_config" ] || die "llvm-config not found at $llvm_config"
+# Mesa's SPIR-V assembler grammar needs GNU Bison >= 3.7. macOS's own bison is 2.3, and Homebrew's
+# is not on PATH (BISON_DIR names another folder with a newer bison).
+bison_dir=${BISON_DIR:-$(brew --prefix bison)/bin}
+[ -x "$bison_dir/bison" ] || die "bison >= 3.7 not found in $bison_dir (brew install bison)"
+PATH="$bison_dir:$PATH"
 
 # Mesa's generators need Python >= 3.10 with mako, packaging and pyyaml. MESA_VENV names a venv that
 # has them; otherwise one is made in the work folder from PYTHON, or the newest python3.1x on PATH

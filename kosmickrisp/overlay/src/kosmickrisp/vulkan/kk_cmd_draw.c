@@ -975,7 +975,7 @@ kk_flush_sample_locations(struct kk_cmd_buffer *cmd)
       const enum mesa_prim prim =
          cmd->state.shaders[MESA_SHADER_MESH]
             ? kk_rast_prim(cmd)
-            : u_reduced_prim(dyn->ia.primitive_topology);
+            : u_reduced_prim(vk_topology_to_mesa(dyn->ia.primitive_topology));
       render->ms_bresenham_lines =
          prim == MESA_PRIM_LINES &&
          dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM &&

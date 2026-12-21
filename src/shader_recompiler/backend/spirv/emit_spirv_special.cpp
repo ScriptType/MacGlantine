@@ -27,6 +27,17 @@ void SetFixedPipelinePointSize(EmitContext& ctx) {
     }
 }
 
+// A geometry shader's unwritten position components read as VertexB's default (0,0,0,1).
+// The outputs are undefined after each EmitVertex, so this runs again after every vertex.
+void SetDefaultGeometryPosition(EmitContext& ctx) {
+    if (ctx.stage != Stage::Geometry || !Sirit::ValidId(ctx.output_position)) {
+        return;
+    }
+    const Id zero{ctx.Const(0.0f)};
+    ctx.OpStore(ctx.output_position,
+                ctx.ConstantComposite(ctx.F32[4], zero, zero, zero, ctx.Const(1.0f)));
+}
+
 Id DefaultVarying(EmitContext& ctx, u32 num_components, u32 element, Id zero, Id one,
                   Id default_vector) {
     switch (num_components) {
@@ -136,6 +147,7 @@ void EmitPrologue(EmitContext& ctx) {
             }
         }
     }
+    SetDefaultGeometryPosition(ctx);
     if (ctx.stage == Stage::VertexB || ctx.stage == Stage::Geometry) {
         SetFixedPipelinePointSize(ctx);
     }
@@ -173,7 +185,8 @@ void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream) {
         LOG_WARNING(Shader_SPIRV, "Stream is not immediate");
         ctx.OpEmitStreamVertex(ctx.u32_zero_value);
     }
-    // Restore fixed pipeline point size after emitting the vertex
+    // Restore the default position and the fixed pipeline point size after emitting the vertex
+    SetDefaultGeometryPosition(ctx);
     SetFixedPipelinePointSize(ctx);
 }
 

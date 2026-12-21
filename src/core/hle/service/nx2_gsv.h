@@ -2284,7 +2284,11 @@ inline void Nx2PerfOnPresent(u64 present) {
                       static_cast<u32>(Perf::Counter::CohBlockOverflow));
         static_assert(static_cast<u32>(Perf::Counter::CohCloseCross) + 1 ==
                       static_cast<u32>(Perf::Counter::CohExactFragments));
+        // The perf-v031 lr_* (list restart proof) and quad_* (CPU quad expansion) blocks always,
+        // last.
         static_assert(static_cast<u32>(Perf::Counter::CacheAliasUncache) + 1 ==
+                      static_cast<u32>(Perf::Counter::LrDraws));
+        static_assert(static_cast<u32>(Perf::Counter::LrSplitClean) + 1 ==
                       static_cast<u32>(Perf::Counter::Count));
         if (!Perf::DrawPrepStats() &&
             i == static_cast<size_t>(Perf::Counter::SsboBindGfxDirectResolved)) {

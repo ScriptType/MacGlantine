@@ -150,7 +150,6 @@ char *msl_hmma_probe_source(void);
 bool msl_nir_lower_mesh(nir_shader *nir, bool clip_halfz);
 
 static const nir_shader_compiler_options kk_nir_options = {
-   .lower_fdph = true,
    .has_fsub = true,
    .has_isub = true,
    .float_mul_add16 = nir_float_muladd_support_has_ffma,

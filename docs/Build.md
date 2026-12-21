@@ -13,7 +13,7 @@ MacGlantine builds on, and for, Apple Silicon Macs with macOS 27 or newer.
 brew install autoconf automake boost catch2 cmake ffmpeg fmt glslang hidapi libtool libusb lz4 \
     ninja nlohmann-json openssl pkg-config sdl3 speexdsp spirv-tools vulkan-loader \
     vulkan-utility-libraries zlib zstd
-brew install meson llvm spirv-llvm-translator python   # for the graphics driver (kosmickrisp/)
+brew install meson bison llvm spirv-llvm-translator python   # for the graphics driver (kosmickrisp/)
 ```
 
 Dependencies that are not installed are downloaded and built by CPM into `.cache/cpm`

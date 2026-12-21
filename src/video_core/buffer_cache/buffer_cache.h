@@ -3077,6 +3077,54 @@ void BufferCache<P>::BindHostIndexBuffer() {
                 return;
             }
         }
+        if (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
+            draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip) {
+            // perf-v031 P2, EDEN_NX2_QUAD_CPU=1|0 (default 1): the U8 branch's gates and read for
+            // quads, expanded as QuadIndexedPass would (no compute pass breaking the render
+            // pass). Only for first index 0: the pass adds first as a base but reads from element
+            // 0, which the CPU path does not copy. Everything else keeps the pass.
+            static const bool quad_cpu = [] {
+                const char* const value = std::getenv("EDEN_NX2_QUAD_CPU");
+                const bool on = value == nullptr || value[0] != '0';
+                LOG_INFO(HW_GPU, "EDEN_NX2_QUAD_CPU: {}", on ? "on" : "off");
+                return on;
+            }();
+            if (draw_state.base_index != 0) {
+                Nx2Perf::Add(Nx2Perf::Counter::QuadBaseIndexNonzero);
+            }
+            if (quad_cpu) {
+                const DAddr device_addr = channel_state->index_buffer.device_addr;
+                const u32 count = draw_state.index_buffer.count;
+                const u32 bytes = count * u32(draw_state.index_buffer.FormatSizeInBytes());
+                Nx2Perf::Counter fallback;
+                if (current_draw_indirect) {
+                    fallback = Nx2Perf::Counter::QuadFbIndirect;
+                } else if (!draw_state.inline_index_draw_indexes.empty()) {
+                    fallback = Nx2Perf::Counter::QuadFbInline;
+                } else if (draw_state.index_buffer.first != 0) {
+                    fallback = Nx2Perf::Counter::QuadFbFirstNonzero;
+                } else if (count < 4 || size < bytes) {
+                    fallback = Nx2Perf::Counter::QuadFbShort;
+                } else if (IsRegionGpuModified(device_addr, bytes)) {
+                    fallback = Nx2Perf::Counter::QuadFbGpuModified;
+                } else if (R1OwesInline(device_addr, bytes)) {
+                    fallback = Nx2Perf::Counter::QuadFbR1;
+                } else if (IsDirectWritePending(device_addr, bytes)) {
+                    // The read below would wait for that GPU write; the pass stays GPU-ordered.
+                    fallback = Nx2Perf::Counter::QuadFbDirectPending;
+                } else {
+                    const Nx2Perf::ScopedNs quad_ns{Nx2Perf::Counter::QuadCpuNs, Nx2Perf::enabled};
+                    R1NoteBypass(device_addr, bytes); // EDEN_NX2_COH_R1: the expansion reads RAM
+                    Nx2Perf::Add(Nx2Perf::Counter::CcQuadExpandBytes, bytes); // copycensus
+                    runtime.BindExpandedQuadIndexBuffer(
+                        draw_state.index_buffer.format,
+                        draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip,
+                        ImmediateBufferWithData(device_addr, bytes));
+                    return;
+                }
+                Nx2Perf::Add(fallback);
+            }
+        }
     }
     if (draw_state.inline_index_draw_indexes.empty()) {
         bool synced = false;

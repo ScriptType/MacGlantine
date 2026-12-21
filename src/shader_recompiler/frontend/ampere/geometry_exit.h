@@ -127,12 +127,12 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
         };
         read_predicate(guard & 7);
         if (is_exit(index)) {
-            if (guard != 7)
-                return fail(index, "native instruction before exit setup state is dead");
             // The handler finalizes the output through R0; the rest of the setup state may stay
-            // live when the body ends without reading it.
+            // live when the body ends without reading it. A predicated exit gets the same check,
+            // and the body goes on where it does not exit.
             if ((live_registers & 1) || (read_predicates & live_predicates))
                 return fail(index, "native exit handler reads exit setup state");
+            if (guard != 7) continue;
             break;
         }
         if (opcode == 0x919 || opcode == 0x920 || opcode == 0x923) {
@@ -164,6 +164,18 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
         } else if ((family == 0x024 || family == 0x016) && form != 0) {
             read_sources(true);
             if (family == 0x024 && bits(index, 74, 1)) read_predicate(bits(index, 87, 3));
+            write_register(bits(index, 16, 8));
+        } else if (family == 0x010 && form != 0) {
+            // IADD3, with carry-in predicates and two carry-out predicates.
+            read_sources(true);
+            read_predicate(bits(index, 87, 3));
+            read_predicate(bits(index, 77, 3));
+            write_register(bits(index, 16, 8));
+            write_predicate(bits(index, 81, 3));
+            write_predicate(bits(index, 84, 3));
+        } else if (family == 0x045 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+            // I2FP: register, immediate, constant buffer or uniform source in operand b.
+            if (form == 1) read_register(bits(index, 32, 8));
             write_register(bits(index, 16, 8));
         } else if (family == 0x105 && (form == 1 || form == 5 || form == 6)) {
             // F2I: register, constant buffer or uniform source in operand b; a is unused.

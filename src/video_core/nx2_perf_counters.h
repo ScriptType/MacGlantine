@@ -2238,6 +2238,31 @@ enum class Counter : u32 {
     // A device page's cache count 1 -> 0 while another device page backed by the same physical
     // page still counts it cached (DeviceMemoryManager, keyed by physical page: over-reports)
     CacheAliasUncache,
+    // perf-v031 P1, EDEN_NX2_LIST_RESTART_PROOF (RasterizerVulkan::PrepareDraw): indexed list
+    // draws with guest restart on that the proof looked at (lr_draws = lr_clean + lr_marker + the
+    // lr_unprov_*), drawn with restart off (no index-type maximum in their indices), holding one,
+    // and kept exact unproven by reason (short: the host index binding, cut at the index limit,
+    // ends before the draw's last index); bytes scanned and the proof's time (gates and scan);
+    // eligible draws an `alt` exact block left alone (not in lr_draws)
+    LrDraws, LrClean, LrMarker,
+    LrUnprovIndirect, LrUnprovInline, LrUnprovGpuModified, LrUnprovDirectPending, LrUnprovR1,
+    LrUnprovNoSpan, LrUnprovShort,
+    LrScanBytes, LrScanNs, LrExact,
+    // perf-v031 P2, EDEN_NX2_QUAD_CPU (BufferCache::BindHostIndexBuffer): indexed quad draws
+    // expanded on the CPU into the upload ring, the guest bytes read for it (copy census) and the
+    // time; quad draws left to QuadIndexedPass by reason (short: under 4 indices or a range the
+    // mapping cuts; direct pending: a direct GPU write may still change the bytes, whose read
+    // would wait for it); observed only: indexed quad draws with a nonzero guest base index
+    QuadCpu, CcQuadExpandBytes, QuadCpuNs,
+    QuadFbIndirect, QuadFbInline, QuadFbGpuModified, QuadFbR1, QuadFbFirstNonzero, QuadFbShort,
+    QuadFbDirectPending,
+    QuadBaseIndexNonzero,
+    // perf-v031 P1b: where the bound device range came from or how it was read: no device
+    // address or a page without one (both lr_unprov_no_span), a start that is not index-aligned
+    // (lr_unprov_no_span), GPU-VA view split over several device ranges (informational: proven
+    // over the bound bytes), host backing split (read page by page: pieces, proven clean)
+    LrNospanUnmapped, LrNospanMisaligned, LrNospanGpuSplit, LrNospanHostSplit, LrSplitPieces,
+    LrSplitClean,
     Count,
 };
 
@@ -2891,6 +2916,16 @@ inline constexpr std::array<const char*, static_cast<size_t>(Counter::Count)> co
     "pt_cas_lost_cache_unmapped", "pt_cas_lost_cache_repointed", "pt_cas_lost_cache_other",
     "pt_cas_lost_uncache_unmapped", "pt_cas_lost_uncache_repointed", "pt_cas_lost_uncache_other",
     "cache_alias_uncache",
+    "lr_draws", "lr_clean", "lr_marker",
+    "lr_unprov_indirect", "lr_unprov_inline", "lr_unprov_gpu_modified", "lr_unprov_direct_pending",
+    "lr_unprov_r1", "lr_unprov_no_span", "lr_unprov_short",
+    "lr_scan_bytes", "lr_scan_ns", "lr_exact",
+    "quad_cpu", "cc_quad_expand_bytes", "quad_cpu_ns",
+    "quad_fb_indirect", "quad_fb_inline", "quad_fb_gpu_modified", "quad_fb_r1",
+    "quad_fb_first_nonzero", "quad_fb_short", "quad_fb_direct_pending",
+    "quad_base_index_nonzero",
+    "lr_nospan_unmapped", "lr_nospan_misaligned", "lr_nospan_gpu_split", "lr_nospan_host_split",
+    "lr_split_pieces", "lr_split_clean",
 };
 static_assert(static_cast<u32>(Counter::ArrayGroupEndDrawWrite) -
                   static_cast<u32>(Counter::ArrayGroupEndUpload) ==

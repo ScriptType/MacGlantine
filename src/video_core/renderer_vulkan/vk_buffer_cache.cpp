@@ -13,6 +13,10 @@
 #include <string_view>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "video_core/nx2_upcensus.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -112,6 +116,78 @@ u32 RotateFlatIndices(std::span<const u8> src, u8* dst, bool strip, bool restart
     return written;
 }
 
+/// QuadIndexedPass on the CPU (vulkan_quad_indexed.comp, base 0): each quad (4 indices) becomes
+/// triangles (0, 1, 2) and (0, 2, 3), each quad strip step (2 indices) (0, 3, 1) and (0, 2, 3), as
+/// 32-bit indices, the guest values unchanged (no restart index mapping, as the shader). Indices
+/// past the last whole primitive are not read. Returns indices written.
+template <typename In>
+u32 ExpandQuadIndices(std::span<const u8> src, u8* dst, bool strip) {
+    static constexpr std::array<size_t, 6> quads{0, 1, 2, 0, 2, 3};
+    static constexpr std::array<size_t, 6> quad_strip{0, 3, 1, 0, 2, 3};
+    const size_t count = src.size() / sizeof(In);
+    const size_t primitives = strip ? (count >= 2 ? (count - 2) / 2 : 0) : count / 4;
+    const auto& swizzle = strip ? quad_strip : quads;
+    const size_t step = strip ? 2 : 4;
+    for (size_t primitive = 0; primitive < primitives; ++primitive) {
+        std::array<u32, 6> out;
+        for (size_t vertex = 0; vertex < out.size(); ++vertex) {
+            In index;
+            std::memcpy(&index, src.data() + (primitive * step + swizzle[vertex]) * sizeof(In),
+                        sizeof(In));
+            out[vertex] = index;
+        }
+        std::memcpy(dst + primitive * sizeof(out), out.data(), sizeof(out));
+    }
+    return static_cast<u32>(primitives * 6);
+}
+
+#if defined(__aarch64__)
+/// Lanes of 16 index bytes whose sizeof(T)-wide index is all ones: all ones, else zero.
+template <typename T>
+uint8x16_t EqualsMaxIndex(uint8x16_t bytes) {
+    if constexpr (sizeof(T) == 1) {
+        return vceqq_u8(bytes, vdupq_n_u8(0xFF));
+    } else if constexpr (sizeof(T) == 2) {
+        return vreinterpretq_u8_u16(vceqq_u16(vreinterpretq_u16_u8(bytes), vdupq_n_u16(0xFFFF)));
+    } else {
+        return vreinterpretq_u8_u32(
+            vceqq_u32(vreinterpretq_u32_u8(bytes), vdupq_n_u32(0xFFFFFFFFU)));
+    }
+}
+#endif
+
+/// Whether [data, data + size) holds T's maximum at an index boundary (offsets from data, which
+/// need no alignment). 64 bytes per NEON step, a horizontal max per step for the early exit.
+template <typename T>
+bool HasMaxIndex(const u8* data, size_t size) {
+    size_t offset = 0;
+#if defined(__aarch64__)
+    for (; offset + 64 <= size; offset += 64) {
+        const uint8x16_t a = EqualsMaxIndex<T>(vld1q_u8(data + offset));
+        const uint8x16_t b = EqualsMaxIndex<T>(vld1q_u8(data + offset + 16));
+        const uint8x16_t c = EqualsMaxIndex<T>(vld1q_u8(data + offset + 32));
+        const uint8x16_t d = EqualsMaxIndex<T>(vld1q_u8(data + offset + 48));
+        const uint8x16_t any = vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d));
+        if (vmaxvq_u32(vreinterpretq_u32_u8(any)) != 0) {
+            return true;
+        }
+    }
+    for (; offset + 16 <= size; offset += 16) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(EqualsMaxIndex<T>(vld1q_u8(data + offset)))) != 0) {
+            return true;
+        }
+    }
+#endif
+    for (; offset + sizeof(T) <= size; offset += sizeof(T)) {
+        T index;
+        std::memcpy(&index, data + offset, sizeof(T));
+        if (index == (std::numeric_limits<T>::max)()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allocator, u64 size,
                         VkDeviceSize sparse_alignment) {
     VkBufferUsageFlags flags =
@@ -149,6 +225,20 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
     return memory_allocator.CreateBuffer(buffer_ci, usage);
 }
 } // Anonymous namespace
+
+bool HasListRestartMarker(std::span<const u8> indices,
+                          Tegra::Engines::Maxwell3D::Regs::IndexFormat format) {
+    using IndexFormat = Tegra::Engines::Maxwell3D::Regs::IndexFormat;
+    switch (format) {
+    case IndexFormat::UnsignedByte:
+        return HasMaxIndex<u8>(indices.data(), indices.size());
+    case IndexFormat::UnsignedShort:
+        return HasMaxIndex<u16>(indices.data(), indices.size());
+    case IndexFormat::UnsignedInt:
+        return HasMaxIndex<u32>(indices.data(), indices.size());
+    }
+    return true; // unknown format: unprovable, restart stays on
+}
 
 Buffer::Buffer(BufferCacheRuntime& runtime, VideoCommon::NullBufferParams null_params)
     : VideoCommon::BufferBase(null_params), scheduler{&runtime.scheduler}, tracker{4096} {
@@ -1365,6 +1455,33 @@ u32 BufferCacheRuntime::BindFlatRotatedIndexBuffer(IndexFormat index_format, boo
         cmdbuf.BindIndexBuffer(buffer, offset, index_type);
     });
     return count;
+}
+
+void BufferCacheRuntime::BindExpandedQuadIndexBuffer(IndexFormat index_format, bool strip,
+                                                     std::span<const u8> indices) {
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::QuadCpu);
+    const size_t in_size = index_format == IndexFormat::UnsignedByte    ? 1
+                           : index_format == IndexFormat::UnsignedShort ? 2
+                                                                        : 4;
+    const size_t count = indices.size() / in_size;
+    const size_t primitives = strip ? (count >= 2 ? (count - 2) / 2 : 0) : count / 4;
+    const StagingBufferRef staging = staging_pool.Request(
+        (std::max)(primitives, size_t{1}) * 6 * sizeof(u32), MemoryUsage::Upload);
+    u8* const dst = staging.mapped_span.data();
+    switch (index_format) {
+    case IndexFormat::UnsignedByte:
+        ExpandQuadIndices<u8>(indices, dst, strip);
+        break;
+    case IndexFormat::UnsignedShort:
+        ExpandQuadIndices<u16>(indices, dst, strip);
+        break;
+    case IndexFormat::UnsignedInt:
+        ExpandQuadIndices<u32>(indices, dst, strip);
+        break;
+    }
+    scheduler.Record([buffer = staging.buffer, offset = staging.offset](vk::CommandBuffer cmdbuf) {
+        cmdbuf.BindIndexBuffer(buffer, offset, VK_INDEX_TYPE_UINT32);
+    });
 }
 
 void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count) {

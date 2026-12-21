@@ -1295,6 +1295,132 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     if (writes_memory) {
         scheduler.BumpPassWindow();
     }
+    // List restart proof (perf-v031 P1). KosmicKrisp unrolls every list draw with restart on in a
+    // compute encoder that ends the render pass, whatever its indices. An indexed direct list draw
+    // whose CPU-current indices (read as the flat path above reads them, under the buffer cache
+    // lock taken above) hold no index-type maximum, the host's restart index, draws the same with
+    // restart off; restart is dynamic state under EDS2, outside the pipeline key. Unprovable
+    // draws keep it. EDEN_NX2_LIST_RESTART_PROOF=1|0|alt:<presents> (default 1); alt:N proves in
+    // the blocks of N presents where present / N is even and leaves the others exact.
+    struct ListRestartProof {
+        bool on;
+        u64 alt;
+    };
+    static const ListRestartProof lr_switch = [] {
+        const char* const value = std::getenv("EDEN_NX2_LIST_RESTART_PROOF");
+        ListRestartProof parsed{value == nullptr || value[0] != '0', 0};
+        if (value != nullptr && std::string_view{value}.starts_with("alt:")) {
+            parsed.alt = std::strtoull(value + 4, nullptr, 10);
+            parsed.on = parsed.alt != 0;
+        }
+        LOG_INFO(HW_GPU, "EDEN_NX2_LIST_RESTART_PROOF: {} (alt {})", parsed.on ? "on" : "off",
+                 parsed.alt);
+        return parsed;
+    }();
+    std::optional<u32> lr_restore;
+    SCOPE_EXIT {
+        if (lr_restore) {
+            flat_regs.primitive_restart.enabled = *lr_restore;
+            maxwell3d->dirty.flags[Dirty::PrimitiveRestartEnable] = true;
+        }
+    };
+    if (lr_switch.on && !flat_first && is_indexed && !mesh_draw && guest_restart != 0 &&
+        (guest_topology == Topology::Points || guest_topology == Topology::Lines ||
+         guest_topology == Topology::Triangles) &&
+        device.IsKosmicKrisp() && device.IsExtExtendedDynamicState2Supported() &&
+        device.IsTopologyListPrimitiveRestartSupported()) {
+        using VideoCommon::Nx2Perf::Counter;
+        if (lr_switch.alt != 0 &&
+            (Core::g_nx2_present_count.load(std::memory_order_relaxed) / lr_switch.alt) % 2 != 0) {
+            VideoCommon::Nx2Perf::Add(Counter::LrExact);
+        } else {
+            VideoCommon::Nx2Perf::Add(Counter::LrDraws);
+            // The proof's whole time: gate lookups and scan.
+            const VideoCommon::Nx2Perf::ScopedNs proof_ns{Counter::LrScanNs,
+                                                          VideoCommon::Nx2Perf::enabled};
+            const auto& ib = flat_draw.index_buffer;
+            const size_t size = size_t{ib.count} * ib.FormatSizeInBytes();
+            const GPUVAddr address = ib.IndexStart();
+            // The host binding as BufferCache::UpdateIndexBuffer cuts it at the index limit: the
+            // GPU reads no guest bytes past it, so a cut binding is not proven by them.
+            const u32 draw_size = (ib.count + ib.first) * u32(ib.FormatSizeInBytes());
+            const bool binding_cut =
+                static_cast<u32>(ib.EndAddress() - ib.StartAddress()) < draw_size;
+            // No indices (size 0) hold no marker.
+            Counter verdict = Counter::LrClean;
+            if (nx2_current_indirect != nullptr) {
+                verdict = Counter::LrUnprovIndirect;
+            } else if (!flat_draw.inline_index_draw_indexes.empty()) {
+                verdict = Counter::LrUnprovInline;
+            } else if (size != 0 && binding_cut) {
+                verdict = Counter::LrUnprovShort;
+            } else if (size != 0) {
+                // P1b (perf-v031): the bytes every index bind path reads, the device range from
+                // the buffer's start as BufferCache::UpdateIndexBuffer binds it, not the GPU-VA
+                // view of the indices (which may map onto several device ranges).
+                const std::optional<DAddr> base = gpu_memory->GpuToCpuAddress(ib.StartAddress());
+                const DAddr device_addr =
+                    base ? *base + DAddr{ib.first} * ib.FormatSizeInBytes() : DAddr{};
+                if (!base) {
+                    verdict = Counter::LrUnprovNoSpan;
+                    VideoCommon::Nx2Perf::Add(Counter::LrNospanUnmapped);
+                } else if (buffer_cache.IsDirectWritePending(device_addr, size)) {
+                    // As the flat path: not read while a direct GPU write may still change them.
+                    verdict = Counter::LrUnprovDirectPending;
+                } else if (buffer_cache.IsRegionGpuModified(device_addr, size)) {
+                    verdict = Counter::LrUnprovGpuModified;
+                } else if (buffer_cache.R1OwesInline(device_addr, size)) {
+                    verdict = Counter::LrUnprovR1;
+                } else if (device_addr % ib.FormatSizeInBytes() != 0) {
+                    // Page pieces would split an index.
+                    verdict = Counter::LrUnprovNoSpan;
+                    VideoCommon::Nx2Perf::Add(Counter::LrNospanMisaligned);
+                } else {
+                    if (VideoCommon::Nx2Perf::enabled && !gpu_memory->IsContinuousRange(address, size)) {
+                        VideoCommon::Nx2Perf::Add(Counter::LrNospanGpuSplit); // informational
+                    }
+                    buffer_cache.R1NoteBypass(device_addr, size); // EDEN_NX2_COH_R1: reads RAM
+                    VideoCommon::Nx2Perf::Add(Counter::LrScanBytes, size);
+                    if (const u8* const data = device_memory.GetSpan(device_addr, size)) {
+                        if (HasListRestartMarker(std::span<const u8>{data, size}, ib.format)) {
+                            verdict = Counter::LrMarker;
+                        }
+                    } else {
+                        // Host backing not contiguous: device page by page (4 KiB, a multiple of
+                        // every index size, so pieces of an aligned range split between indices).
+                        VideoCommon::Nx2Perf::Add(Counter::LrNospanHostSplit);
+                        constexpr DAddr page = DAddr{1} << 12;
+                        const DAddr end = device_addr + size;
+                        for (DAddr at = device_addr; at < end;) {
+                            const size_t len = static_cast<size_t>(
+                                (std::min)(end, (at & ~(page - 1)) + page) - at);
+                            const u8* const piece = device_memory.GetPointer<u8>(at);
+                            VideoCommon::Nx2Perf::Add(Counter::LrSplitPieces);
+                            if (piece == nullptr) {
+                                verdict = Counter::LrUnprovNoSpan;
+                                VideoCommon::Nx2Perf::Add(Counter::LrNospanUnmapped);
+                                break;
+                            }
+                            if (HasListRestartMarker(std::span<const u8>{piece, len}, ib.format)) {
+                                verdict = Counter::LrMarker;
+                                break;
+                            }
+                            at += len;
+                        }
+                        if (verdict == Counter::LrClean) {
+                            VideoCommon::Nx2Perf::Add(Counter::LrSplitClean);
+                        }
+                    }
+                }
+            }
+            VideoCommon::Nx2Perf::Add(verdict);
+            if (verdict == Counter::LrClean) {
+                lr_restore = guest_restart;
+                flat_regs.primitive_restart.enabled = 0;
+                maxwell3d->dirty.flags[Dirty::PrimitiveRestartEnable] = true;
+            }
+        }
+    }
     buffer_cache.SetSkipIndexBinding(flat_indices.has_value());
     if (VideoCommon::PageCensus::On()) [[unlikely]] {
         VideoCommon::PageCensus::SetGraphicsShaders(pipeline->CacheKey().unique_hashes);

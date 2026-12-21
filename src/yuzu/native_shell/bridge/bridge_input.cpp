@@ -1253,10 +1253,13 @@ void Rebind(EmulatedController& pad, const ParamPackage& from, const ParamPackag
     }
 }
 
-/// Seats are changed only outside an editing turn and while nothing else has the pads.
+/// Seats are changed only outside an editing turn and while nothing else has the pads. The
+/// shell's own hold (pause card, game bar, a game's sheet) is no one else: a controller that
+/// comes back while the card is up must reach it (Host::TakePads reads player 1's seat).
 bool SeatsFree() {
     return NativeShell::Started() && !editing && !GetHost().Orphaned() &&
-           !Hid().GetEmulatedController(NpadIdType::Player1)->IsConfiguring();
+           (GetHost().PadsTaken() ||
+            !Hid().GetEmulatedController(NpadIdType::Player1)->IsConfiguring());
 }
 
 /// ui.auto_seat, except in runs a harness drives with keys (player 1 has to stay on the keyboard

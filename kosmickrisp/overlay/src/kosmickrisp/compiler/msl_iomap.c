@@ -593,6 +593,13 @@ msl_gather_io_info(struct nir_to_msl_ctx *ctx,
    };
    nir_shader_intrinsics_pass(ctx->shader, msl_nir_gather_io_info,
                               nir_metadata_all, &gather_ctx);
+   /* Metal's position is a float4 ([[position]], air.position): a shader that
+    * writes only xyz would declare a float3, which Metal rejects. The
+    * unwritten w starts at 0 (out = {}). Fragment outputs are FRAG_RESULT_*,
+    * where slot 0 is the depth. Covers nir_to_air (msl_gather_io_slots). */
+   if (ctx->shader->info.stage != MESA_SHADER_FRAGMENT &&
+       info_array_output[VARYING_SLOT_POS].num_components != 0u)
+      info_array_output[VARYING_SLOT_POS].num_components = 4u;
 }
 
 void
