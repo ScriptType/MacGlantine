@@ -31,11 +31,16 @@ struct SimdStoreLane {
 
 std::optional<SimdStoreLane> DecodeSimdStoreLane(bool Q, u32 opcode, bool S, u32 size);
 
+/// Whether the guest may store to the page of `address` (asked only for a store over a page's end).
+using StorablePage = bool (*)(u64 address);
+
 class InterpreterVisitor final : public VisitorBase {
 public:
     explicit InterpreterVisitor(Core::Memory::Memory& memory, std::span<u64, 31> regs,
-                                std::span<u128, 32> fpsimd_regs, u64& sp, const u64& pc)
-        : m_memory(memory), m_regs(regs), m_fpsimd_regs(fpsimd_regs), m_sp(sp), m_pc(pc) {}
+                                std::span<u128, 32> fpsimd_regs, u64& sp, const u64& pc,
+                                StorablePage storable = nullptr)
+        : m_memory(memory), m_regs(regs), m_fpsimd_regs(fpsimd_regs), m_sp(sp), m_pc(pc),
+          m_storable(storable) {}
     ~InterpreterVisitor() override = default;
 
     enum class MemOp {
@@ -109,19 +114,41 @@ public:
     bool ST1_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
                     Vec Vt) override;
 
+    // Loads and stores - Advanced SIMD Store multiple structures (ST1 to ST4 of whole registers)
+    bool STx_mult_1(bool Q, Imm<4> opcode, Imm<2> size, Reg Rn, Vec Vt) override;
+    bool STx_mult_2(bool Q, Reg Rm, Imm<4> opcode, Imm<2> size, Reg Rn, Vec Vt) override;
+
+    // Loads and stores - Advanced SIMD Store single structure (ST2 to ST4 of one lane)
+    bool ST2_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn, Vec Vt) override;
+    bool ST2_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
+                    Vec Vt) override;
+    bool ST3_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn, Vec Vt) override;
+    bool ST3_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
+                    Vec Vt) override;
+    bool ST4_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn, Vec Vt) override;
+    bool ST4_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
+                    Vec Vt) override;
+
 private:
     bool StoreSingleLane(bool Q, Imm<2> opcode, bool S, Imm<2> size, Reg Rn, Vec Vt,
                          std::optional<Reg> postindex);
+    bool StoreWholeRegisters(bool Q, Imm<4> opcode, Imm<2> size, Reg Rn, Vec Vt,
+                             std::optional<Reg> postindex);
+    bool StoreLanes(u32 registers, bool Q, Imm<2> opcode, bool S, Imm<2> size, Reg Rn, Vec Vt,
+                    std::optional<Reg> postindex);
+    bool StoreStructure(std::span<const u8> bytes, Reg Rn, std::optional<Reg> postindex);
     Core::Memory::Memory& m_memory;
     std::span<u64, 31> m_regs;
     std::span<u128, 32> m_fpsimd_regs;
     u64& m_sp;
     const u64& m_pc;
+    StorablePage m_storable;
 };
 
 std::optional<u64> ExecuteMemoryInstruction(Core::Memory::Memory& memory, u32 instruction,
                                           std::span<u64, 31> regs,
-                                          std::span<u128, 32> fpsimd_regs, u64& sp, u64 pc);
+                                          std::span<u128, 32> fpsimd_regs, u64& sp, u64 pc,
+                                          StorablePage storable = nullptr);
 
 #ifdef HAS_NCE
 std::optional<u64> MatchAndExecuteOneInstruction(Core::Memory::Memory& memory, mcontext_t* context,

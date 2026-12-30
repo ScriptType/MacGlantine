@@ -13,6 +13,7 @@
 
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "core/hle/kernel/k_event.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sockets/bsd.h"
 #include "core/internal_network/network.h"
@@ -50,7 +51,16 @@ TEST_CASE("BSD keeps TCP sockets on loopback in airplane mode", "[sockets][ipc]"
     };
     std::optional<std::jthread> server_thread;
     Service::ServerManager server{context.system};
-    Service::Sockets::BSD_USA bsd{context.system, "bsd:s", false};
+    Kernel::KEvent* deferral_event{};
+    server.ManageDeferral(&deferral_event);
+    SCOPE_EXIT {
+        deferral_event->Close(kernel);
+    };
+    const auto notifier = std::make_shared<Service::Sockets::PollNotifier>(
+        [&] { deferral_event->Signal(kernel); });
+    notifier->SetThread(kernel.RunOnHostCoreProcess(
+        "bsd-airplane-poll", [raw = notifier.get()] { raw->Run(); }));
+    Service::Sockets::BSD_USA bsd{context.system, "bsd:s", false, notifier};
     auto* const service = &bsd;
     server_thread.emplace(
         kernel.RunOnHostCoreProcess("bsd-airplane-test", [&] { server.LoopProcess(); }));

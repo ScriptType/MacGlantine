@@ -215,7 +215,7 @@ enum HistoryFormat {
     static func tag(_ item: HistorySession) -> String? {
         switch item.kind {
         case "before_restore": "Before restore"
-        case "before_move_in": "Before Move-in"
+        case "before_move_in": "Before Import"
         default: item.unclean ? "Kept at start" : nil
         }
     }
@@ -249,10 +249,10 @@ struct HistorySheet: View {
             Rectangle().fill(Theme.hairline).frame(height: 1)
 
             if model.list.pending {
-                notice("Restoring this game's save was interrupted and could not be undone. Nothing was changed since; the game starts again once you keep the save as it is now.",
-                       action: "Keep the Save As It Is") { model.keepAsIs() }
+                notice("A previous save restore was interrupted and couldn't be rolled back. Confirm to keep the current save as-is before launching this game.",
+                       action: "Keep Current Save") { model.keepAsIs() }
             } else if let restored = model.restored {
-                notice("Restored the save from \(restored).", action: "Undo", hint: model.padShown ? "Y" : nil) {
+                notice("Restored save from \(restored).", action: "Undo", hint: model.padShown ? "Y" : nil) {
                     model.undo()
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -262,7 +262,7 @@ struct HistorySheet: View {
                 VStack(spacing: 10) {
                     Image(systemName: "clock.arrow.circlepath").font(.system(size: 30, weight: .light))
                         .foregroundStyle(.tertiary)
-                    Text("A copy of the save is kept each time you stop playing.")
+                    Text("A backup is saved automatically each time you stop playing.")
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -310,7 +310,7 @@ struct HistorySheet: View {
     @ViewBuilder private var footer: some View {
         if model.confirming, let item = model.current {
             HStack(spacing: 10) {
-                Text("Replace your current save with the one from \(HistoryFormat.when(item.ended))? Your current save is kept, so you can undo this.")
+                Text("Replace your current save with the backup from \(HistoryFormat.when(item.ended))? Your current save is backed up first so you can undo.")
                     .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button("Cancel") { model.confirming = false }.keyboardShortcut(.cancelAction)
@@ -319,7 +319,7 @@ struct HistorySheet: View {
             }
         } else if model.clearing {
             HStack(spacing: 10) {
-                Text("Delete all \(model.list.sessions.count) kept copies of this game's save? Your current save stays as it is.")
+                Text("Delete all \(model.list.sessions.count) save backups for this game? Your current save won't be affected.")
                     .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button("Cancel") { model.clearing = false }.keyboardShortcut(.cancelAction)
@@ -337,8 +337,8 @@ struct HistorySheet: View {
                 Button(model.padShown ? "Restore…  Ⓐ" : "Restore…") { model.askRestore() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!model.canRestore)
-                    .help(model.gameRunning ? "Stop the game to restore a save"
-                          : model.current?.restorable == false ? "The user who played is no longer on this Mac" : "")
+                    .help(model.gameRunning ? "Stop the game first to restore a save"
+                          : model.current?.restorable == false ? "The user profile for this save was removed" : "")
             }
         }
     }

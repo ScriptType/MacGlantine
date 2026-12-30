@@ -246,14 +246,22 @@ struct ColorConsoleBackend final : public Backend {
 #ifndef __OPENORBIS__
 /// @brief Backend that writes to a file passed into the constructor
 struct FileBackend final : public Backend {
-    explicit FileBackend(const std::filesystem::path filename) noexcept {
-        auto old_filename = filename;
-        old_filename += ".old.txt";
-        // Existence checks are done within the functions themselves.
-        // We don't particularly care if these succeed or not.
-        void(FS::RemoveFile(old_filename));
-        void(FS::RenameFile(filename, old_filename));
-        file.emplace(filename, FS::FileAccessMode::Write, FS::FileType::TextFile);
+    explicit FileBackend(const std::filesystem::path filename, bool continue_file) noexcept {
+        using namespace Common::Literals;
+        std::error_code error;
+        const auto size = std::filesystem::file_size(filename, error);
+        if (continue_file && !error && size < 50_MiB) {
+            bytes_written = size;
+        } else {
+            auto old_filename = filename;
+            old_filename += ".old.txt";
+            // Existence checks are done within the functions themselves.
+            // We don't particularly care if these succeed or not.
+            void(FS::RemoveFile(old_filename));
+            void(FS::RenameFile(filename, old_filename));
+        }
+        // Appending: an image that is still ending may write its last lines behind these.
+        file.emplace(filename, FS::FileAccessMode::Append, FS::FileType::TextFile);
     }
     ~FileBackend() noexcept override = default;
 
@@ -407,7 +415,7 @@ void Filter::ParseFilterString(std::string_view filter_view) {
 // it's ran at global static ctor() time... so BE CAREFUL MFER!
 static std::optional<Common::Log::Impl> logging_instance{};
 
-void Initialize() {
+void Initialize(bool continue_file) {
     if (logging_instance) {
         LOG_WARNING(Log, "Reinitializing logging backend");
     } else {
@@ -417,7 +425,7 @@ void Initialize() {
         using namespace Common::FS;
         const auto& log_dir = GetEdenPath(EdenPath::LogDir);
         void(CreateDir(log_dir));
-        logging_instance->file_backend.emplace(log_dir / LOG_FILE);
+        logging_instance->file_backend.emplace(log_dir / LOG_FILE, continue_file);
 #endif
     }
 }

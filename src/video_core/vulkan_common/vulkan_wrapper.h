@@ -19,7 +19,7 @@
 #include <string>
 
 #include "common/common_types.h"
-#include "video_core/nx2_dep_census.h"
+#include "video_core/nx2_dep_edges.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/vulkan_common/vulkan.h"
 
@@ -1550,31 +1550,11 @@ public:
         using VideoCommon::Nx2Perf::Add;
         using VideoCommon::Nx2Perf::Counter;
         Add(Counter::Barriers);
-        Add(image != 0    ? Counter::BarriersImage
-            : buffer != 0 ? Counter::BarriersBuffer
-            : memory != 0 ? Counter::BarriersMemory
-                          : Counter::BarriersExec);
-        if (dst_stage_mask & VK_PIPELINE_STAGE_HOST_BIT) {
-            Add(Counter::BarriersDstHost);
-        }
         if (dst_stage_mask & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) {
-            Add(Counter::BarriersDstAll);
             return;
-        }
-        if (dst_stage_mask & VK_PIPELINE_STAGE_TRANSFER_BIT) {
-            Add(Counter::BarriersDstTransfer);
         }
         if (dst_stage_mask & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {
             Add(Counter::BarriersDstCompute);
-        }
-        if (dst_stage_mask & (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                              VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
-                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)) {
-            Add(Counter::BarriersDstGraphics);
         }
     }
 

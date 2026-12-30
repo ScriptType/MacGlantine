@@ -38,7 +38,7 @@ bool MayVerify(const char* failed_title) {
         return true;
     }
     TaskEvent(VerifyKind, "failed", -1.0, failed_title,
-              "Files can be checked while no game is starting, running or stopping.");
+              "Stop any running game before verifying files.");
     return false;
 }
 
@@ -52,7 +52,7 @@ struct Progress {
             total != 0 ? static_cast<double>(done) / static_cast<double>(total) : 0.0;
         if (fraction - shown >= 0.01) {
             shown = fraction;
-            TaskEvent(VerifyKind, "running", fraction, title, "Reading and checking the files…");
+            TaskEvent(VerifyKind, "running", fraction, title, "Verifying files…");
         }
         NativeShell::Bridge::PumpEvents();
         return NativeShell::TaskCancelled();
@@ -88,21 +88,21 @@ void eg_tools_verify_installed(void) {
             return;
         }
         NativeShell::TaskBegin();
-        TaskEvent(VerifyKind, "running", 0.0, title, "Reading and checking the files…");
+        TaskEvent(VerifyKind, "running", 0.0, title, "Verifying files…");
         const auto failed = ContentManager::VerifyInstalledContents(
             GetHost().System(), GetHost().Provider(), Progress{title});
         const bool cancelled = NativeShell::TaskCancelled();
         NativeShell::TaskEnd();
         if (cancelled) {
-            TaskEvent(VerifyKind, "failed", 1.0, "The check was cancelled",
-                      "Not every file was checked.");
+            TaskEvent(VerifyKind, "failed", 1.0, "Verification canceled",
+                      "Not all files were checked.");
         } else if (failed.empty()) {
-            TaskEvent(VerifyKind, "done", 1.0, "Installed contents are intact",
-                      "Every installed file passed its integrity check.");
+            TaskEvent(VerifyKind, "done", 1.0, "Installed contents verified",
+                      "All installed files passed integrity checks.");
         } else {
             TaskEvent(VerifyKind, "failed", 1.0, "Some installed files are damaged",
-                      fmt::format("{} failed the integrity check: {}",
-                                  failed.size() == 1 ? "One file" : fmt::format("{} files", failed.size()),
+                      fmt::format("{} failed verification: {}",
+                                  failed.size() == 1 ? "1 file" : fmt::format("{} files", failed.size()),
                                   fmt::join(failed, ", ")));
         }
     });
@@ -110,30 +110,30 @@ void eg_tools_verify_installed(void) {
 
 void eg_tools_verify_game(const char* path) {
     NativeShell::Bridge::Queue([file = Str(path)] {
-        const char* const title = "Checking the game file";
-        if (file.empty() || !MayVerify("The game was not checked")) {
+        const char* const title = "Verifying game file";
+        if (file.empty() || !MayVerify("Game file not verified")) {
             return;
         }
         NativeShell::TaskBegin();
-        TaskEvent(VerifyKind, "running", 0.0, title, "Reading and checking the files…");
+        TaskEvent(VerifyKind, "running", 0.0, title, "Verifying files…");
         const auto result =
             ContentManager::VerifyGameContents(GetHost().System(), file, Progress{title});
         const bool cancelled = NativeShell::TaskCancelled();
         NativeShell::TaskEnd();
         using ContentManager::GameVerificationResult;
         if (cancelled) {
-            TaskEvent(VerifyKind, "failed", 1.0, "The check was cancelled",
-                      "The file was not checked to its end.");
+            TaskEvent(VerifyKind, "failed", 1.0, "Verification canceled",
+                      "The file was not completely checked.");
         } else if (result == GameVerificationResult::Success) {
-            TaskEvent(VerifyKind, "done", 1.0, "The game file is intact",
-                      "Its contents passed the integrity check.");
+            TaskEvent(VerifyKind, "done", 1.0, "Game file verified",
+                      "Integrity check passed.");
         } else if (result == GameVerificationResult::Failed) {
-            TaskEvent(VerifyKind, "failed", 1.0, "The game file is damaged",
-                      "Its contents failed the integrity check. The file may be incomplete: dump "
-                      "or copy it again.");
+            TaskEvent(VerifyKind, "failed", 1.0, "Game file is damaged",
+                      "Integrity check failed. The file may be incomplete—try dumping or copying "
+                      "it again.");
         } else {
-            TaskEvent(VerifyKind, "failed", 1.0, "This file cannot be checked",
-                      "Its format carries nothing to check it against.");
+            TaskEvent(VerifyKind, "failed", 1.0, "Cannot verify this file",
+                      "This file format doesn't include checksums to verify.");
         }
     });
 }

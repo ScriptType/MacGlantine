@@ -14,6 +14,7 @@
 #include <memory>
 #include <utility>
 
+#include "common/nx2_early_done.h"
 #include "common/nx2_host_fault.h"
 #include "common/assert.h"
 #include "common/scope_exit.h"
@@ -26,6 +27,7 @@
 #include "core/frontend/graphics_context.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "core/perf_stats.h"
+#include "video_core/nx2_book_door.h"
 #include "video_core/nx2_coh.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/control/channel_state.h"
@@ -239,6 +241,14 @@ struct GPU::Impl {
 
     /// Push GPU command entries to be processed
     void PushGPUEntries(s32 channel, Tegra::CommandList&& entries) {
+#ifdef NX2_COH_DIAG
+        if (const u64 p = VideoCommon::BookDoor::TracePicture()) {
+            u64 words = entries.prefetch_command_list.size();
+            for (const auto& entry : entries.command_lists) words += entry.size.Value();
+            LOG_INFO(HW_GPU, "draw_cause push p={} channel={} entries={} words={}", p, channel,
+                     entries.command_lists.size(), words);
+        }
+#endif
         entries.lookahead_submit_ns = ComputeLookaheadNowNs();
         gpu_thread.SubmitList(channel, std::move(entries), is_async);
     }
@@ -275,7 +285,6 @@ struct GPU::Impl {
             auto raster_area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
             renderer->ReadRasterizer()->FlushRegion(
                 raster_area.start_address, raster_area.end_address - raster_area.start_address);
-            raster_area.preemtive = true;
             raster_area.completed_generation = 0;
             return raster_area;
         }
@@ -311,7 +320,7 @@ struct GPU::Impl {
                 const u64 fence = RequestSyncOperation([rasterizer, addr, size] {
                     VideoCommon::Nx2Perf::ReadbackSiteScope readback_site{
                         VideoCommon::Nx2Perf::ReadbackSite::Invalidate};
-                    rasterizer->FlushRegion(addr, size, VideoCommon::CacheType::BufferCache);
+                    rasterizer->FlushRegion(addr, size, VideoCommon::CacheType::TextureCache | VideoCommon::CacheType::BufferCache);
                     rasterizer->OnCacheInvalidation(addr, size);
                 });
                 gpu_thread.TickGPU(is_async);
@@ -347,6 +356,16 @@ struct GPU::Impl {
 
     void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers, std::vector<Service::Nvidia::NvFence>&& fences,
                           std::shared_ptr<VideoCore::FrameCapture> capture) {
+        if (Common::EarlyDone::on) {
+            // The recorder reads a picture that has no image straight from guest memory, and must not wait there.
+            for (auto& layer : layers) {
+                layer.raw = FindRawSpan(layer, system.Host1x().MemoryManager());
+                if (layer.raw.size != 0) {
+                    Common::EarlyDone::AskRound(Common::PageGate::g_backing + layer.raw.offset, layer.raw.size,
+                                                Common::EarlyDone::Who::Present, [] { return true; });
+                }
+            }
+        }
         const size_t num_fences{fences.size()};
         size_t current_request_counter{};
         if (num_fences != 0) {
@@ -478,7 +497,13 @@ GPU::GPU(Core::System& system, bool is_async, bool use_nvdec)
     : impl{std::make_unique<Impl>(system, is_async, use_nvdec)}
 {}
 
-GPU::~GPU() = default;
+GPU::~GPU() {
+    // The fencing thread uses this object, its Impl and the caches while it releases fences.
+    // unique_ptr clears `impl` before Impl goes, so the thread is ended before that.
+    if (impl->renderer) {
+        impl->renderer->ReadRasterizer()->StopFencing();
+    }
+}
 
 std::shared_ptr<Control::ChannelState> GPU::AllocateChannel() {
     return impl->AllocateChannel();
@@ -753,6 +778,13 @@ void GPU::CollectedCpuChunks(DAddr page, u64& mask, bool page_locked) {
             manager.CollectedChunks(page, mask);
         }
     }
+}
+
+bool GPU::AnyCollectedCpuWrites() {
+    // Behind the caller's earlier reads: a write collected before a value it read is seen.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return std::ranges::any_of(impl->system.GetGPUDirtyMemoryManager(),
+                               [](auto& manager) { return manager.AnyCollected(); });
 }
 
 void GPU::FlushAndInvalidateRegion(DAddr addr, u64 size) {

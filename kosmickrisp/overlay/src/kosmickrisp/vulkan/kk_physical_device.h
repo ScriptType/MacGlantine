@@ -89,6 +89,12 @@ struct kk_env_settings {
     * work. Every command buffer ends drained and occlusion queries are
     * available from their reset on. See struct kk_dep_state. */
    uint8_t dep_fences;
+   /* MESA_KK_GS_FOLD=1 (default off): draws with a geometry shader whose
+    * output has a fixed shape run it in the hardware vertex stage
+    * (kk_nir_fold_gs.h) instead of in compute work that ends the render
+    * pass; part of the key of pipelines with such a shader
+    * (kk_hash_graphics_state) */
+   bool gs_fold;
 };
 
 struct kk_physical_device {
@@ -135,6 +141,9 @@ struct kk_physical_device {
    /* ... and on direct AIR (else the AIR emitter declines HMMA shaders and
     * MSL builds them: the self-test found only the AIR form wrong) */
    bool hmma_air;
+   /* The start-up self-test that failed last and why, for driverInfo; empty
+    * when all passed */
+   char self_test_note[96];
 
    struct wsi_device wsi_device;
 

@@ -16,6 +16,7 @@
 //   Setup/    keys/firmware status
 
 import AppKit
+import GameController
 import UniformTypeIdentifiers
 import Observation
 import SwiftUI
@@ -216,6 +217,9 @@ final class Shell: NSObject {
     /// Nowhere while a game runs, starts or stops, while the app works on something, and while
     /// the user is in another app. (The welcome flow asks for files: it is the pointer's.)
     var padPlace: PadPlace? {
+        // Also while the app is busy with just that, and not in front: the instance it waits for
+        // may be the active one already and hang, and macOS does not bring this one back.
+        if nextAlert != nil { return .next }
         guard NSApp.isActive else { return nil }
         if session.state.phase == .stopping {
             // A stop that hangs: Force Stop, once the closing sheet offers it.
@@ -543,7 +547,7 @@ final class Shell: NSObject {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Play"
-        panel.message = "Choose a game file (for a loose dump, its exefs/main)."
+        panel.message = "Choose a game file (or exefs/main inside an extracted folder)."
         if panel.runModal() == .OK, let url = panel.url {
             play(url.path)
         }
@@ -558,7 +562,7 @@ final class Shell: NSObject {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.prompt = "Add Games"
-        panel.message = "Choose game files, loose dumps or folders of games. Folders are scanned with their subfolders."
+        panel.message = "Choose game files, extracted folders, or folders of games (subfolders are scanned automatically)."
         let add = { (response: NSApplication.ModalResponse) in
             if response == .OK {
                 self.addGames(panel.urls.map(\.path))
@@ -582,7 +586,7 @@ final class Shell: NSObject {
             panel.allowedContentTypes = [keys]
         }
         panel.prompt = "Install Keys"
-        panel.message = "Choose prod.keys, dumped from your console. title.keys next to it is installed too."
+        panel.message = "Select prod.keys from your console (title.keys in the same folder will be installed too)."
         choose(panel) { [self] url in
             if let error = SetupBridge.installKeys(url.path) {
                 message(level: 2, text: error)
@@ -602,7 +606,7 @@ final class Shell: NSObject {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.zip, .folder]
         panel.prompt = "Install Firmware"
-        panel.message = "Choose the dumped firmware: a folder of .nca files or a .zip with them. The installed firmware is replaced."
+        panel.message = "Select a firmware folder (.nca files) or a .zip archive. This replaces any existing firmware."
         choose(panel) { url in SetupBridge.installFirmware(url.path) }
     }
 
@@ -616,7 +620,7 @@ final class Shell: NSObject {
             panel.allowedContentTypes = [bin]
         }
         panel.prompt = "Load"
-        panel.message = "Choose the amiibo file (.bin) to hold to the controller."
+        panel.message = "Select an amiibo file (.bin) to scan."
         let load: (NSApplication.ModalResponse) -> Void = { [self] response in
             guard response == .OK, let url = panel.url else { return }
             if let error = ToolsBridge.loadAmiibo(url.path) {
@@ -765,7 +769,7 @@ final class Shell: NSObject {
     func endHistory() {
         // A restore the user did not undo: said once more in the Library.
         if let restored = historyModel?.restored, let title = historyModel?.game.displayTitle {
-            message(level: 0, text: "Restored the save of \(title) from \(restored).")
+            message(level: 0, text: "Restored save for \(title) from \(restored).")
         }
         SheetHost.end(historySheet)
         historySheet = nil
@@ -798,6 +802,11 @@ final class Shell: NSObject {
     /// only brings it forward; while a stop runs, quitting needs no second question.
     func quit() {
         dismissAlertOnHiddenParent()
+        if nextAlert != nil {
+            // Quitting answers it too. (Should the quit be refused, it is asked again.)
+            nextQuestion(0)
+            AppBridge.answerNext(stop: false)
+        }
         // An informational sheet (crash notice, relaunch offer) does not hold up a Quit when no
         // game runs.
         if let alert, alertInformational, !session.state.active {
@@ -907,14 +916,17 @@ final class Shell: NSObject {
         Log.write("sheet: \(alert.messageText) (window \(alert.window.windowNumber))")
     }
 
+    /// A notice gives way to a question about the running game or the next one.
+    private func noticeGivesWay() {
+        guard let alert, alertInformational else { return }
+        alert.window.sheetParent?.endSheet(alert.window, returnCode: .cancel)
+        self.alert = nil
+    }
+
     /// eg_shell_confirm: "Stop <game>? Unsaved progress will be lost." and its siblings.
     func confirm(_ action: ConfirmAction, exitLocked: Bool, byPad: Bool = false) {
         dismissAlertOnHiddenParent()
-        if let alert, alertInformational {
-            // A notice gives way to a question about the running game.
-            alert.window.sheetParent?.endSheet(alert.window, returnCode: .cancel)
-            self.alert = nil
-        }
+        noticeGivesWay()
         if alert != nil || game.state.padQuestion != nil {
             // The Cmd+Q-during-the-stop-question case (phase 2): no second question on top.
             Log.write("confirm \(action): a confirmation is already open")
@@ -946,7 +958,7 @@ final class Shell: NSObject {
         var info = action == .stop || action == .restart ? "Unsaved progress will be lost."
                                                          : "\(title) is running. Unsaved progress will be lost."
         if exitLocked {
-            info += " The game asked not to be closed right now."
+            info += " The game is currently asking not to be closed (it may be saving)."
         }
         // Stop chosen in the game bar by controller, or a controller hotkey's stop, restart or
         // quit: the bar asks in its own card, which the controller answers (a system alert is
@@ -1034,6 +1046,72 @@ final class Shell: NSObject {
         return text
     }
 
+    /// The next game's instance takes long. It goes away by itself when that one is there (this
+    /// process ends) or the wait is over.
+    func nextQuestion(_ what: Int32) {
+        if what == 0 {
+            let question = nextAlert
+            nextAsks(nil)
+            if let question {
+                if alert === question { alert = nil }
+                question.window.sheetParent?.endSheet(question.window, returnCode: .cancel)
+            }
+            return
+        }
+        if !session.state.gameWindow { showLibrary() }
+        noticeGivesWay()
+        // Without a window the question would be modal, and nothing else in the app would run: the
+        // instance that is there by now would not be seen. Behind another sheet it would wait unseen.
+        guard nextAlert == nil, alert == nil, let window = sheetWindow,
+              window.attachedSheet == nil else {
+            return AppBridge.answerNext(stop: false)
+        }
+        let question = NSAlert()
+        question.messageText = "MacGlantine is still opening"
+        question.informativeText = what == 1 ? "Your game will launch as soon as it's ready."
+                                             : "Your Library will open as soon as it's ready."
+        question.addButton(withTitle: "Stop Waiting").keyEquivalent = ""
+        question.addButton(withTitle: "Keep Waiting").keyEquivalent = "\r"
+        if PadKey.connected {
+            for (button, key) in zip(question.buttons, [PadKey.accept, .back]) {
+                button.image = NSImage(systemSymbolName: key.symbol, accessibilityDescription: key.spoken)
+                button.imagePosition = .imageLeading
+            }
+        }
+        nextAsks(question)
+        present(question, on: window) { response, _ in
+            guard let shell = Shell.shared, shell.nextAlert === question else { return }
+            shell.nextAsks(nil)
+            AppBridge.answerNext(stop: response == .alertFirstButtonReturn)
+        }
+    }
+
+    /// A or B on that question. A press in its first second was meant for what was there before.
+    func padAnswersNext(stop: Bool) {
+        guard let question = nextAlert, Date().timeIntervalSince(nextAlertShown) > 1 else { return }
+        question.window.sheetParent?.endSheet(question.window, returnCode: stop ? .alertFirstButtonReturn
+                                                                                : .alertSecondButtonReturn)
+    }
+
+    /// The question comes or goes: the controller goes with it, in front or not.
+    private func nextAsks(_ question: NSAlert?) {
+        nextAlert = question
+        nextAlertShown = Date()
+        // On for the whole app where SDL runs (sdl_driver.cpp): left as it was.
+        if question != nil {
+            backgroundEvents = GCController.shouldMonitorBackgroundEvents
+            GCController.shouldMonitorBackgroundEvents = true
+        } else if let backgroundEvents {
+            GCController.shouldMonitorBackgroundEvents = backgroundEvents
+            self.backgroundEvents = nil
+        }
+        pad.sync()
+    }
+
+    private var nextAlert: NSAlert?
+    private var nextAlertShown = Date.distantPast
+    private var backgroundEvents: Bool?
+
     /// eg_shell_relaunch_needed: emulation had to be terminated; no game starts until a relaunch.
     func relaunchNeeded(_ text: String) {
         bootPending = false
@@ -1069,7 +1147,7 @@ final class Shell: NSObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "MacGlantine quit unexpectedly"
-        alert.informativeText = "The last session ended without quitting normally. Export Diagnostics saves the crash report, the log, the effective settings and build info in one file you can share. Saves, keys and games are not included; file paths are, with your login name replaced by \"user\"."
+        alert.informativeText = "The last session closed unexpectedly. Export Diagnostics bundles the crash report, logs, settings, and build info into a zip file you can share. Saves, keys, and games are never included. File paths are, with your macOS username replaced by \"user\"."
         alert.addButton(withTitle: "Export Diagnostics…")
         alert.addButton(withTitle: "OK")
         Log.write("crash notice (report: \(report.isEmpty ? "none" : report))")
@@ -1182,7 +1260,7 @@ struct LoadFailureView: View {
         case "keys": "key.fill"
         case "driver": "display.trianglebadge.exclamationmark"
         case "relaunch": "arrow.clockwise"
-        case "busy": "hourglass"
+        case "busy", "later": "hourglass"
         default: "exclamationmark.triangle.fill"
         }
     }
@@ -1191,25 +1269,25 @@ struct LoadFailureView: View {
     private var advice: [String] {
         switch kind {
         case "keys":
-            ["Install prod.keys dumped from your own console. Keys from an older system version cannot read newer games.",
-             "If keys are installed, dump them again after updating your console."]
+            ["Install prod.keys dumped from your console. Older keys can't open newer games.",
+             "If keys are already installed, dump updated keys after updating your console."]
         case "file":
-            ["The file may be incomplete: compare its size with the original.",
-             "If it stays unreadable, dump the game again. Other games are not affected.",
-             "The technical details below name what the loader could not read."]
+            ["The file may be incomplete or corrupted—check its size against the original.",
+             "If it still won't open, re-dump the game. Other games aren't affected.",
+             "Expand Technical details below to see the exact loader error."]
         case "addon":
-            ["If this is an update or DLC: add it to the Library (drag it onto the window). It attaches to its game and is used when that game starts.",
-             "Then start the game itself."]
+            ["If this is an update or DLC, drag it onto the Library window instead. It will attach to its base game automatically.",
+             "Then launch the base game."]
         case "format":
-            ["MacGlantine starts .nsp, .xci, .nup and .nca files and loose dumps (the folder with exefs/main).",
-             "If the file is an update or DLC in another format, add it to the Library so it attaches to its game."]
+            ["MacGlantine supports .nsp, .xci, .nup, .nca, and extracted game folders (containing exefs/main).",
+             "If this is an update or DLC, add it to the Library so it attaches to its game."]
         case "driver":
-            ["Quit other apps that use the graphics card heavily and try again.",
-             "If it keeps happening, export diagnostics (Help menu) and share the file."]
+            ["Close other GPU-heavy apps and try again.",
+             "If it keeps happening, use Help > Export Diagnostics… and share the file."]
         case "relaunch":
-            ["Relaunch MacGlantine, then start the game again. Nothing is lost."]
+            ["Relaunch MacGlantine, then launch the game again. No progress is lost."]
         case "busy":
-            ["Wait until the installation has finished, then start the game again."]
+            ["Wait for the current installation to finish, then launch the game again."]
         default:
             []
         }

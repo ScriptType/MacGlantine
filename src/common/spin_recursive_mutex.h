@@ -38,7 +38,7 @@ public:
         }
         owner.store(self, std::memory_order_relaxed);
         depth = 1;
-        NoteHolder();
+        ClearHolderTag();
     }
 
     bool try_lock() {
@@ -54,23 +54,9 @@ public:
         }
         owner.store(self, std::memory_order_relaxed);
         depth = 1;
-        NoteHolder();
+        ClearHolderTag();
         return true;
     }
-
-    /// What holds the mutex while a wait begins (WaitStats): by default the holder's thread
-    /// kind (t_wait_class), or the hold its owner marked (SetHolder).
-    enum Holder : std::uint8_t {
-        HolderOther,     ///< A thread of wait class 0 (e.g. the fencing thread outside its pops)
-        HolderFence,     ///< The fencing thread's download pops (SetHolderTag)
-        HolderBack,      ///< The GPU back thread
-        HolderFront,     ///< The GPU thread
-        HolderVcpu,      ///< A guest CPU core thread, unmarked
-        HolderXferGpu,   ///< ... a store's ownership transfer over buffer GPU data
-        HolderXferNoGpu, ///< ... a store's ownership transfer without buffer GPU data
-        HolderRead,      ///< ... a read's ownership transfer
-        NumHolders,
-    };
 
     /// Contended lock() calls that began while the holder had its tag set (SetHolderTag), and
     /// their nanoseconds of spinning and sleeping.
@@ -79,9 +65,6 @@ public:
         std::atomic<std::uint64_t> ns{};
         /// ... ns by the waiting thread's t_wait_class.
         std::array<std::atomic<std::uint64_t>, 4> class_ns{};
-        /// EDEN_NX2_HANDOFF_STATS: every contended lock() (holder, waiter's t_wait_class, ns),
-        /// tagged or not (null: only the tagged ones count, above).
-        void (*holder_hook)(std::uint8_t holder, std::uint8_t wait_class, std::uint64_t ns){};
     };
     /// The kind of thread a tagged wait is counted for (WaitStats::class_ns): 0 other, 1 the
     /// GPU back thread, 2 the GPU thread (draw prep's front), 3 a guest CPU core thread.
@@ -95,14 +78,10 @@ public:
     }
 
     /// The owner marks (or unmarks) its hold: waits that begin while it is marked are counted.
+    /// (With wait stats only; the next lock clears it.)
     void SetHolderTag(bool tag) {
-        SetHolder(tag ? HolderFence : ClassHolder());
-    }
-
-    /// The owner marks what its hold is (with wait stats only; the next lock sets it again).
-    void SetHolder(Holder kind) {
         if (wait_stats != nullptr) {
-            holder.store(kind, std::memory_order_relaxed);
+            tagged.store(tag, std::memory_order_relaxed);
         }
     }
 
@@ -158,15 +137,9 @@ private:
 #endif
     }
 
-    static Holder ClassHolder() {
-        constexpr std::array<Holder, NumWaitClasses> holders{HolderOther, HolderBack, HolderFront,
-                                                             HolderVcpu};
-        return holders[t_wait_class < NumWaitClasses ? t_wait_class : 0];
-    }
-
-    void NoteHolder() {
+    void ClearHolderTag() {
         if (wait_stats != nullptr) [[unlikely]] {
-            holder.store(ClassHolder(), std::memory_order_relaxed);
+            tagged.store(false, std::memory_order_relaxed);
         }
     }
 
@@ -176,9 +149,7 @@ private:
             WaitForLock();
             return;
         }
-        const std::uint8_t held_by = holder.load(std::memory_order_relaxed);
-        const bool tagged = held_by == HolderFence;
-        if (!tagged && stats->holder_hook == nullptr) {
+        if (!tagged.load(std::memory_order_relaxed)) {
             WaitForLock();
             return;
         }
@@ -187,15 +158,10 @@ private:
         const auto waited = std::chrono::steady_clock::now() - start;
         const auto ns = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count());
-        if (tagged) {
-            stats->waits.fetch_add(1, std::memory_order_relaxed);
-            stats->ns.fetch_add(ns, std::memory_order_relaxed);
-            stats->class_ns[t_wait_class < NumWaitClasses ? t_wait_class : 0].fetch_add(
-                ns, std::memory_order_relaxed);
-        }
-        if (stats->holder_hook != nullptr) {
-            stats->holder_hook(held_by, t_wait_class, ns);
-        }
+        stats->waits.fetch_add(1, std::memory_order_relaxed);
+        stats->ns.fetch_add(ns, std::memory_order_relaxed);
+        stats->class_ns[t_wait_class < NumWaitClasses ? t_wait_class : 0].fetch_add(
+            ns, std::memory_order_relaxed);
     }
 
     bool TryTake() {
@@ -270,7 +236,7 @@ private:
     std::atomic<std::thread::id> owner{};
     std::uint32_t depth{}; ///< Recursion depth, touched only by the owner
     WaitStats* wait_stats{};
-    std::atomic<std::uint8_t> holder{}; ///< Holder (with wait stats only)
+    std::atomic<bool> tagged{}; ///< SetHolderTag
 };
 
 } // namespace Common

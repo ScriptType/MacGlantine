@@ -770,6 +770,12 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = dld.vkGetInstanceProcAddr;
     functions.vkGetDeviceProcAddr = dld.vkGetDeviceProcAddr;
+#ifdef NX2_COH_DIAG
+    functions.vkCreateImage = dld.vkCreateImage; // (EntryCheck sees what it makes too)
+    functions.vkDestroyImage = dld.vkDestroyImage;
+    functions.vkCreateBuffer = dld.vkCreateBuffer;
+    functions.vkDestroyBuffer = dld.vkDestroyBuffer;
+#endif
 
     VmaAllocatorCreateFlags flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT;
     if (extensions.memory_budget) {
@@ -777,17 +783,6 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
     if (extensions.buffer_device_address) {
         flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
-    }
-    // EDEN_NX2_VRAM_LIMIT_MIB: VMA fails allocations past the limit, like a smaller card.
-    std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_size_limits;
-    heap_size_limits.fill(VK_WHOLE_SIZE);
-    if (heap_size_limit != 0) {
-        const auto memory_properties = physical.GetMemoryProperties().memoryProperties;
-        for (u32 heap = 0; heap < memory_properties.memoryHeapCount; ++heap) {
-            if (memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-                heap_size_limits[heap] = heap_size_limit;
-            }
-        }
     }
     // The size of the memory blocks images and buffers are placed in: 16 MiB. An allocation
     // over half a block gets memory of its own, which goes back to the driver when it is freed.
@@ -813,7 +808,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             .preferredLargeHeapBlockSize = block_size,
             .pAllocationCallbacks = nullptr,
             .pDeviceMemoryCallbacks = nullptr,
-            .pHeapSizeLimit = heap_size_limit != 0 ? heap_size_limits.data() : nullptr,
+            // (EDEN_NX2_VRAM_LIMIT_MIB is only a target: a texture refused here is made again and
+            // again in the same lookup.)
+            .pHeapSizeLimit = nullptr,
             .pVulkanFunctions = &functions,
             .instance = instance,
             .vulkanApiVersion = ApiVersion(),
@@ -1783,6 +1780,36 @@ u64 Device::GetDeviceMemoryBudget() const {
     return result;
 }
 
+u64 Device::GetDeviceAllocationLimit() const {
+    if (GetDriverID() != VK_DRIVER_ID_MESA_KOSMICKRISP) {
+        return 0;
+    }
+    // Not EDEN_NX2_VRAM_LIMIT_MIB: a target below what the game needs would keep the collector in
+    // its strict stage all the time (Ocarina at 2048 MiB: 1 to 3 pictures per second).
+    const u64 size =
+        physical.GetMemoryProperties(nullptr).memoryProperties.memoryHeaps[main_heap].size;
+    return size / 100 * 95;
+}
+
+u64 Device::GetDeviceMemoryCeiling() const {
+    const u64 limit = GetDeviceAllocationLimit();
+    if (!extensions.memory_budget || limit == 0) {
+        return 0;
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    physical.GetMemoryProperties(&budget);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> heap_budgets{};
+    if (allocator != nullptr) {
+        vmaGetHeapBudgets(allocator, heap_budgets.data());
+    }
+    // The limit counts all the driver allocated, GetDeviceMemoryUsage() leaves out what VMA's
+    // blocks do not use.
+    const u64 usage = budget.heapUsage[main_heap];
+    const u64 unused = usage - AllocatedUsage(usage, heap_budgets[main_heap]);
+    return limit - (std::min)(limit / 2, unused);
+}
+
 void Device::CollectPhysicalMemoryInfo() {
     // Calculate limits using memory budget
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
@@ -1794,8 +1821,9 @@ void Device::CollectPhysicalMemoryInfo() {
     device_access_memory = 0;
     u64 device_initial_usage = 0;
     u64 local_memory = 0;
-    // EDEN_NX2_VRAM_LIMIT_MIB=<n>: treat every device-local heap as n MiB (small card tests;
-    // also a manual cap); 0 or unset: what the driver reports.
+    // EDEN_NX2_VRAM_LIMIT_MIB=<n>: above about 3/4 of n MiB (n - 2 GiB from 8 GiB on) textures
+    // go after a shorter idle time. No allocation fails past it, no write-back starts because of
+    // it. 0 or unset: what the driver reports.
     if (const char* value = std::getenv("EDEN_NX2_VRAM_LIMIT_MIB")) {
         const std::string_view text{value};
         u64 mib{};
@@ -1808,12 +1836,9 @@ void Device::CollectPhysicalMemoryInfo() {
         }
     }
     if (heap_size_limit != 0) {
-        LOG_INFO(Render_Vulkan, "EDEN_NX2_VRAM_LIMIT_MIB: device-local heaps limited to {} MiB",
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_VRAM_LIMIT_MIB: the graphics caches aim for {} MiB",
                  heap_size_limit >> 20);
     }
-    const auto limit = [this](u64 size) {
-        return heap_size_limit != 0 ? (std::min)(size, heap_size_limit) : size;
-    };
     for (size_t element = 0; element < num_properties; ++element) {
         const bool is_heap_local =
             (mem_properties.memoryHeaps[element].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
@@ -1827,13 +1852,11 @@ void Device::CollectPhysicalMemoryInfo() {
             if ((main.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 || heap_size > main.size) {
                 main_heap = element;
             }
-            heap_size = limit(heap_size);
             local_memory += heap_size;
         }
         if (extensions.memory_budget) {
             device_initial_usage += budget.heapUsage[element];
-            device_access_memory += is_heap_local ? limit(budget.heapBudget[element])
-                                                  : budget.heapBudget[element];
+            device_access_memory += budget.heapBudget[element];
             continue;
         }
         device_access_memory += heap_size;
@@ -1851,6 +1874,11 @@ void Device::CollectPhysicalMemoryInfo() {
             const size_t scaler_memory = 1_GiB * Settings::values.resolution_info.ScaleUp(1);
             device_access_memory = std::min<u64>(device_access_memory, normal_memory + scaler_memory);
         }
+    }
+    if (const u64 ceiling = GetDeviceAllocationLimit(); ceiling != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Metal's recommended maximum: {} MiB; the texture collector aims to stay under {} MiB",
+                 mem_properties.memoryHeaps[main_heap].size >> 20, ceiling >> 20);
     }
 }
 

@@ -625,7 +625,7 @@ bool UndoActions(Manifest& manifest, const Target& target, bool done_too) {
         case Undone::Kept:
             (*it)["state"] = "kept";
             manifest.data["notes"].push_back(fmt::format(
-                "{}: played since the move-in, so that save stays.",
+                "{}: played since the import, so that save stays.",
                 Str(*it, "title").empty() ? Str(*it, "program_id") : Str(*it, "title")));
             break;
         case Undone::Failed:
@@ -920,12 +920,12 @@ Outcome RunChecked(const Choice& choice, const Context& context, const Target& t
     const auto sources = Scan(ProbeRoot(), context);
     const auto it = std::ranges::find(sources, choice.source, &Source::id);
     if (it == sources.end()) {
-        outcome.summary = "Nothing to bring over was found.";
+        outcome.summary = "No data to import was found.";
         return outcome;
     }
     const Source& source = *it;
     if (source.running) {
-        outcome.summary = fmt::format("Quit {} first, so its saves are complete.", source.name);
+        outcome.summary = fmt::format("Quit {} first so its saves are up to date.", source.name);
         return outcome;
     }
 
@@ -986,7 +986,7 @@ Outcome RunChecked(const Choice& choice, const Context& context, const Target& t
     if (total == 0) {
         outcome.ok = true;
         outcome.notes = std::move(notes);
-        outcome.summary = fmt::format("Everything from {} is here already.", source.name);
+        outcome.summary = fmt::format("Everything from {} is already imported.", source.name);
         return outcome;
     }
 
@@ -1002,7 +1002,7 @@ Outcome RunChecked(const Choice& choice, const Context& context, const Target& t
                      {"notes", json::array()},
                      {"actions", json::array()}};
     if (!MakeDirs(manifest.dir) || !manifest.Save()) {
-        outcome.summary = "Move-in could not start: the data folder cannot be written.";
+        outcome.summary = "Could not start import: MacGlantine's data folder isn't writable.";
         return outcome;
     }
     outcome.id = id;
@@ -1022,15 +1022,15 @@ Outcome RunChecked(const Choice& choice, const Context& context, const Target& t
                                                   detail);
     };
     const auto steps = [&] {
-        if (keys && (next("Copying the keys…") || !(written = run.Keys()))) {
+        if (keys && (next("Copying keys…") || !(written = run.Keys()))) {
             return false;
         }
-        if (firmware && (next("Copying the firmware…") || !(written = run.Firmware()))) {
+        if (firmware && (next("Copying firmware…") || !(written = run.Firmware()))) {
             return false;
         }
         for (std::size_t i = 0; i < saves.size(); ++i) {
             const auto& save = *saves[i];
-            if (next(fmt::format("Copying the save of {}…",
+            if (next(fmt::format("Copying save for {}…",
                                  save.title.empty() ? Hex(save.program_id) : save.title)) ||
                 !(written = run.CopySave(save, i))) {
                 return false;
@@ -1078,10 +1078,10 @@ Outcome RunChecked(const Choice& choice, const Context& context, const Target& t
     outcome.ok = completed;
     outcome.notes = run.notes;
     outcome.summary = fmt::format(
-        "{} from {}: {} save{}, {} h {} min of play time{}.",
-        completed ? "Moved in" : (written ? "Stopped" : "Stopped (the data folder cannot be written)"),
+        "{} from {}: {} save{}, {} h {} min play time{}.",
+        completed ? "Imported" : (written ? "Stopped" : "Stopped (data folder isn't writable)"),
         source.name, copied_saves, copied_saves == 1 ? "" : "s", added_seconds / 3600,
-        (added_seconds / 60) % 60, run.notes.empty() ? "" : " (see the notes)");
+        (added_seconds / 60) % 60, run.notes.empty() ? "" : " (see notes)");
     LOG_INFO(Frontend, "Move-in {}: {}", id, outcome.summary);
     return outcome;
 }
@@ -1115,7 +1115,7 @@ Outcome Run(const Choice& choice, const Context& context, const Target& target) 
         return RunChecked(choice, context, target);
     } catch (const std::exception& error) {
         LOG_ERROR(Frontend, "Move-in failed: {}", error.what());
-        return {.summary = "Move-in stopped with an error; what was copied can be undone."};
+        return {.summary = "Import stopped with an error; what was copied can be undone."};
     }
 }
 
@@ -1133,11 +1133,11 @@ std::string Undo(const Target& target, std::vector<std::string>* kept, const std
             }
         }
         if (!manifest || !Undoable(manifest->data)) {
-            return "There is no move-in to undo.";
+            return "There is no import to undo.";
         }
         manifest->data["state"] = "undoing";
         if (!manifest->Save()) {
-            return "The move-in could not be undone: the data folder cannot be written.";
+            return "The import could not be undone: the data folder cannot be written to.";
         }
         const auto notes_before = manifest->data["notes"].is_array() ? manifest->data["notes"].size() : 0;
         const bool ok = UndoActions(*manifest, target, true);
@@ -1147,7 +1147,7 @@ std::string Undo(const Target& target, std::vector<std::string>* kept, const std
             }
         }
         if (!ok) {
-            return "Some of the move-in could not be undone. Try again, or see the log.";
+            return "Some of the import could not be undone. Try again, or see the log.";
         }
         manifest->data["state"] = "undone";
         manifest->Save();
@@ -1156,7 +1156,7 @@ std::string Undo(const Target& target, std::vector<std::string>* kept, const std
         return {};
     } catch (const std::exception& error) {
         LOG_ERROR(Frontend, "Move-in undo failed: {}", error.what());
-        return "The move-in could not be undone; see the log.";
+        return "The import could not be undone; see the log.";
     }
 }
 
@@ -1208,8 +1208,8 @@ std::string RecoverAtStart(const Target& target) {
             if (running) {
                 manifest->data["state"] = "interrupted";
                 manifest->Save();
-                message = fmt::format("A move-in from {} was interrupted. What was copied before "
-                                      "stays; Settings > Overview can undo it.",
+                message = fmt::format("An import from {} was interrupted. What was already copied "
+                                      "stays; you can undo it in Settings > Overview.",
                                       Str(manifest->data, "name"));
             }
             CleanStaging(id, manifest);

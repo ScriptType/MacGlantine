@@ -18,6 +18,7 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/gpu_split.h"
+#include "video_core/nx2_last_done.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -122,7 +123,6 @@ u64 MasterSemaphore::NextTick() noexcept {
     const u64 tick = current_tick.fetch_add(1, std::memory_order_seq_cst);
 #ifdef __APPLE__
     if (submit_sleepers.load(std::memory_order_seq_cst) != 0) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::WkSubmitWakes);
         os_sync_wake_by_address_all(static_cast<void*>(&current_tick), sizeof(current_tick),
                                     OS_SYNC_WAKE_BY_ADDRESS_NONE);
     }
@@ -191,6 +191,9 @@ void MasterSemaphore::PumpThread(std::stop_token token) {
                 continue;
             }
             const u64 reached = semaphore.GetCounter();
+#ifdef NX2_COH_DIAG
+            for (u64 tick = (std::max)(observed + 1, reached > 512 ? reached - 512 : u64{1}); tick <= reached; ++tick) VideoCommon::LastDone::completed.Stamp(tick);
+#endif
             if (Perf::wake_stamps) {
                 const u64 stamp = Perf::WakeStamp();
                 const u64 first = (std::max)(observed + 1, reached > Perf::TickStampMask
@@ -201,7 +204,6 @@ void MasterSemaphore::PumpThread(std::stop_token token) {
                 }
             }
             observed = (std::max)(observed, reached);
-            Perf::Add(Perf::Counter::WkPumpWakes);
             Refresh(); // raises gpu_tick, wakes WaitGpu's sleepers
         } catch (const vk::Exception& exception) {
             // Device lost (reported by the submit and wait paths); the pumped waits refresh
@@ -274,14 +276,13 @@ void MasterSemaphore::WakeGpuWaiters() {
     gpu_generation.fetch_add(1, std::memory_order_seq_cst);
 #ifdef __APPLE__
     if (gpu_sleepers.load(std::memory_order_seq_cst) != 0) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::WkGpuWakes);
         os_sync_wake_by_address_all(static_cast<void*>(&gpu_generation), sizeof(gpu_generation),
                                     OS_SYNC_WAKE_BY_ADDRESS_NONE);
     }
 #endif
 }
 
-bool MasterSemaphore::Wait(u64 tick) try {
+bool MasterSemaphore::Wait(u64 tick, std::stop_token stop) try {
     if (IsFree(tick)) {
         return true;
     }
@@ -289,13 +290,17 @@ bool MasterSemaphore::Wait(u64 tick) try {
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SemWaits);
         VideoCommon::Nx2Perf::ScopedUs nx2_wait{VideoCommon::Nx2Perf::Counter::SemWaitUs};
         VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
+        std::stop_callback wake{stop, [this] {
+            WakeGpuWaiters();
+            gpu_generation.notify_all();
+        }};
         for (;;) {
             // Arm first. Both real fence completion and cancellation change this word.
             const u32 seen = GpuGeneration();
             if (IsFree(tick)) {
                 return true;
             }
-            if (Cancelled()) {
+            if (Cancelled() || stop.stop_requested()) {
                 return false;
             }
             gpu_generation.wait(seen, std::memory_order_acquire);
@@ -319,7 +324,8 @@ bool MasterSemaphore::Wait(u64 tick) try {
     // A Vulkan wait cannot be woken by a host store. Recheck between bounded slices.
     constexpr u64 WaitSliceNs = 50'000'000;
     bool reached = false;
-    while (!Cancelled() && !(reached = semaphore.Wait(tick, WaitSliceNs)) && !IsFree(tick)) {
+    while (!Cancelled() && !stop.stop_requested() &&
+           !(reached = semaphore.Wait(tick, WaitSliceNs)) && !IsFree(tick)) {
     }
     Tl::Record(Tl::Ev::HostBlockEnd, static_cast<u64>(Tl::HostBlock::VkWait), tick);
     if (reached) {
@@ -395,6 +401,9 @@ VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuff
         return VK_SUCCESS;
     }
     submitted_tick = host_tick;
+#ifdef NX2_COH_DIAG
+    VideoCommon::LastDone::submitted.Stamp(host_tick);
+#endif
     if (semaphore) {
         return SubmitQueueTimeline(cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore,
                                    host_tick);
@@ -454,41 +463,22 @@ VkResult MasterSemaphore::SubmitQueueTimeline(vk::CommandBuffer& cmdbuf,
             num_signal_semaphores = 2;
         }
 
-        // EDEN_NX2_SERIAL_SUBMITS=1 (experiment): every submission waits on the GPU for the one
-        // before it to complete (no overlap between command buffers).
-        static const bool serial = [] {
-            const char* value = std::getenv("EDEN_NX2_SERIAL_SUBMITS");
-            return value != nullptr && value[0] == '1';
-        }();
-        std::array<VkSemaphoreSubmitInfo, 2> wait_infos{{
-            {
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                .pNext = nullptr,
-                .semaphore = wait_semaphore,
-                .value = 0,
-                .stageMask = static_cast<VkPipelineStageFlags2>(wait_stage_mask),
-                .deviceIndex = 0,
-            },
-            {},
-        }};
-        u32 num_wait_semaphores = wait_semaphore ? 1 : 0;
-        if (serial && host_tick > 1) {
-            wait_infos[num_wait_semaphores++] = VkSemaphoreSubmitInfo{
-                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-                .pNext = nullptr,
-                .semaphore = timeline_semaphore,
-                .value = host_tick - 1,
-                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                .deviceIndex = 0,
-            };
-        }
+        const VkSemaphoreSubmitInfo wait_info{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .pNext = nullptr,
+            .semaphore = wait_semaphore,
+            .value = 0,
+            .stageMask = static_cast<VkPipelineStageFlags2>(wait_stage_mask),
+            .deviceIndex = 0,
+        };
+        const u32 num_wait_semaphores = wait_semaphore ? 1 : 0;
 
         const VkSubmitInfo2 submit_info2{
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
             .pNext = nullptr,
             .flags = 0,
             .waitSemaphoreInfoCount = num_wait_semaphores,
-            .pWaitSemaphoreInfos = num_wait_semaphores ? wait_infos.data() : nullptr,
+            .pWaitSemaphoreInfos = num_wait_semaphores ? &wait_info : nullptr,
             .commandBufferInfoCount = static_cast<u32>(cmdbuffer_infos.size()) - first_cmdbuf,
             .pCommandBufferInfos = cmdbuffer_infos.data() + first_cmdbuf,
             .signalSemaphoreInfoCount = num_signal_semaphores,

@@ -6,10 +6,12 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/frontend/ampere/geometry_exit.h"
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/program_address_map.h"
 #include "shader_recompiler/frontend/ampere/program_capture.h"
 
 namespace {
@@ -109,11 +111,17 @@ TEST_CASE("Ampere geometry exit envelope bounds the captured program", "[video_c
     std::array<Instruction, 17> longer{};
     std::copy(Program.begin(), Program.end(), longer.begin());
     longer[16] = Program[15];
-    RequireRejected(longer, "native exit handler location", 0x10);
-    for (const u32 target : {0x50U, 0x60U, 0xc0U, 0xd8U, 0xe0U}) {
+    constexpr std::string_view end = "native program does not end with its exit handler";
+    RequireRejected(longer, end, 0x100);
+    for (const u32 target : {0x50U, 0x60U, 0xd8U}) {
         auto code = Program;
         code[1].words[1] = target;
-        RequireRejected(code, "native exit handler location", 0x10);
+        RequireRejected(code, "native exit handler address is misaligned or before the body", 0x10);
+    }
+    for (const auto& [target, offset] : {std::pair{0xc0U, 0xf0U}, std::pair{0xe0U, 0x100U}}) {
+        auto code = Program;
+        code[1].words[1] = target;
+        RequireRejected(code, end, offset);
     }
 }
 
@@ -161,7 +169,7 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
 
     code = Program;
     code[6] = Instruction{{0x0000194d, 0, 0x03800000, 0x000fea00}};
-    RequireRejected(code, unmodeled, 0x60);
+    RequireAccepted(code); // predicated EXIT with R0 dead: accepted since 5a960c3407
 
     code = Program;
     code[10] = Nop;
@@ -199,6 +207,134 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
     RequireAccepted(code);
     code[8].words[2] = 0x0000e000;
     RequireRejected(code, reads, 0x80);
+}
+
+TEST_CASE("Ampere geometry exit setup liveness models MUFU and scalar 2D TEX",
+          "[video_core][ampere]") {
+    constexpr std::string_view reads = "native body reads exit setup state";
+    constexpr std::string_view unmodeled = "native instruction before exit setup state is dead";
+    // MUFU.RSQ R3, R8 writes R3; with R3 as its source it reads it.
+    auto code = Program;
+    code[9] = Instruction{{0x00037308, 0x00000008, 0x00001400, 0x000fe200}};
+    RequireAccepted(code);
+    code[9].words[1] = 3;
+    RequireRejected(code, reads, 0x90);
+
+    // TEX.SCR.LZ R33, R7, R8, 2D (Xenoblade Chronicles 3 and 1): x in a, y in b.
+    constexpr Instruction tex{{0x07217b60, 0x30800808, 0x009e01ff, 0x00014200}};
+    code = Program;
+    code[6] = tex;
+    RequireAccepted(code);
+    code[6].words[0] = 0x03217b60;
+    RequireRejected(code, reads, 0x60);
+    code[6] = tex;
+    code[6].words[1] = 0x30800801;
+    RequireRejected(code, reads, 0x60);
+    code[6] = tex;
+    code[6].words[1] = 0x50800808; // 3D
+    RequireRejected(code, unmodeled, 0x60);
+    code[6] = tex;
+    code[6].words[1] = 0x20800808; // not scalar
+    RequireRejected(code, unmodeled, 0x60);
+    code[6] = tex;
+    code[6].words[2] |= 0x1000; // offsets
+    RequireRejected(code, unmodeled, 0x60);
+    code[6] = tex;
+    code[6].words[2] |= 0x01000000; // explicit LOD
+    RequireRejected(code, unmodeled, 0x60);
+    // The sampled value is not counted as a write of its destination.
+    code = Program;
+    code[9] = tex;
+    code[9].words[0] = 0x07037b60;
+    code[10] = Nop;
+    RequireRejected(code, unmodeled, 0xa0);
+}
+
+TEST_CASE("Ampere geometry exit accepts a jump table inside the body",
+          "[video_core][ampere][capture]") {
+    // The Xenoblade Chronicles 3 effect programs' shape: a clamped index into constant buffer 1.
+    constexpr std::array<Instruction, 20> Table{{
+        Program[0],
+        {{0x00037802, 0x100, 0x00000f00, 0x000fc800}},
+        Program[2],
+        Iadd3Carry,
+        Program[4],
+        Program[5],
+        {{0x04017817, 0x00000002, 0x03800000, 0x002fc800}}, // IMNMX R1, R4, 2
+        {{0x01017819, 0x00000002, 0x000006ff, 0x000fe400}}, // SHL R1, R1, 2
+        {{0x01027b82, 0x00400000, 0x00000800, 0x000e2200}}, // LDC R2, c[1][R1]
+        {{0x0700720c, 0xff, 0x03f03070, 0x000fc600}},       // ISETP P0
+        Program[9],
+        {{0x02007949, 0xffffff40, 0x0383ffff, 0x000fea00}}, // BRX R2
+        {{0x00007947, 0x10, 0x03800000, 0x000fea00}},
+        Nop,
+        Nop,
+        Program[12],
+        Program[13],
+        Program[14],
+        Program[15],
+        {{0x00007947, 0xfffffff0, 0x0383ffff, 0x000fc000}},
+    }};
+    Shader::Ampere::ProgramCaptureState capture;
+    using Result = Shader::Ampere::ProgramCaptureState::Result;
+    for (u32 index = 0; index < Table.size(); ++index)
+        CHECK(capture.Observe(Table[index], index) ==
+              (index + 1 == Table.size() ? Result::Complete : Result::Continue));
+    const auto envelope = AnalyzeGeometryExit(Table);
+    INFO(envelope.error << " at " << envelope.error_offset);
+    REQUIRE(static_cast<bool>(envelope));
+    REQUIRE(envelope.handler == 0x100);
+
+    // The table is read when the lowered program is translated: its entries may enter the body,
+    // not the exit setup, the handler or the self-branch.
+    const auto lowered = Shader::Ampere::LowerToMaxwell(Table, true);
+    INFO(lowered.error << " at " << lowered.error_offset);
+    REQUIRE(static_cast<bool>(lowered));
+    REQUIRE(lowered.source_size == sizeof(Table));
+    std::vector<u64> words(0x400);
+    Shader::Ampere::AppendNativeAddressMap(words, lowered.source_instruction_offsets,
+                                           lowered.indirect_barred);
+    for (u32 index = 0; index < Table.size(); ++index) {
+        INFO("instruction " << index);
+        CHECK(Shader::Ampere::NativeProgramAddress(words, index * 16).has_value() ==
+              (index >= 5 && index < 16));
+    }
+
+    constexpr std::string_view mode = "native computed branch mode in exit envelope body";
+    constexpr std::string_view end = "native program does not end with its exit handler";
+    auto code = Table;
+    code[11].words[0] = 0x02000949; // predicated
+    RequireRejected(code, mode, 0xb0);
+    code = Table;
+    code[11].words[1] += 16;
+    RequireRejected(code, mode, 0xb0);
+    code = Table;
+    code[11].words[2] ^= 0x01000000;
+    RequireRejected(code, mode, 0xb0);
+    code = Table;
+    code[11].words[3] |= 1;
+    RequireRejected(code, mode, 0xb0);
+    code = Table;
+    code[19] = Nop;
+    RequireRejected(code, end, 0x130);
+    code = Table;
+    code[19].words[1] -= 16;
+    RequireRejected(code, end, 0x130);
+    std::array<Instruction, 21> longer{};
+    std::copy(Table.begin(), Table.end(), longer.begin());
+    longer[20] = Table[19];
+    RequireRejected(longer, end, 0x130);
+    std::array<Instruction, 19> shorter{};
+    std::copy_n(Table.begin(), shorter.size(), shorter.begin());
+    RequireRejected(shorter, "native computed branch without a self-branch after the handler", 0xb0);
+    code = Table;
+    code[6].words[0] = 0x03017817; // IMNMX reads R3
+    RequireRejected(code, "native body reads exit setup state", 0x60);
+    code = Table;
+    code[10] = Nop; // R3 is still live at the jump
+    RequireRejected(code, "native instruction before exit setup state is dead", 0xa0);
+    code[10] = Instruction{{0x00007945, 0x20, 0x03800000, 0x000fe200}};
+    RequireRejected(code, "native instruction before exit setup state is dead", 0xb0);
 }
 
 TEST_CASE("Ampere geometry exit tracks the reverse-encoded global load predicate",
@@ -255,11 +391,13 @@ TEST_CASE("Ampere geometry exit body control flow stays inside the body", "[vide
     code[10].words[2] |= 0x400000;
     RequireAccepted(code);
 
-    for (const u32 word0 : {0x00007950U, 0x00007949U, 0x0000795bU, 0x0000794aU}) {
+    for (const u32 word0 : {0x00007950U, 0x0000795bU, 0x0000794aU}) {
         code = Program;
         code[10] = Instruction{{word0, 0, 0x03800000, 0x000fea00}};
         RequireRejected(code, control, 0xa0);
     }
+    code[10].words[0] = 0x00007949;
+    RequireRejected(code, "native computed branch without a self-branch after the handler", 0xa0);
 }
 
 TEST_CASE("Ampere geometry exit body EXITs have no extra modes", "[video_core][ampere]") {

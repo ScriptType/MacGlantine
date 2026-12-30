@@ -32,7 +32,6 @@ add_executable(tests
     core/nrr.cpp
     core/ncz_decompressor.cpp
     core/internal_network/network.cpp
-    video_core/memory_tracker.cpp
     core/profile_manager_save.cpp
     core/filesystem_rename.cpp
     audio_core/batch_decoder.cpp

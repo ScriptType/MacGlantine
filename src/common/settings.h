@@ -200,6 +200,9 @@ struct Values {
                                        true};
     Setting<bool, false> audio_muted{
                                      linkage, false, "audio_muted", Category::Audio, Specialization::Default, true, true};
+    /// The sound pauses while a picture waits for new shaders (Common::SoundHold).
+    Setting<bool, false> pause_sound_for_shaders{linkage, true, "pause_sound_for_shaders",
+                                                 Category::Audio, Specialization::Default, true, true};
     Setting<bool, false> dump_audio_commands{
                                              linkage, false, "dump_audio_commands", Category::Audio, Specialization::Default, false};
 
@@ -343,9 +346,10 @@ struct Values {
 
     // Renderer
     // Off: the game always renders SDR. On: HDR whenever the surface offers an HDR format.
-    // Auto: HDR while the screen showing the game has EDR headroom (macOS HDR on). The game is told
-    // HDR only while the swapchain really presents HDR.
-    SwitchableSetting<HdrMode> hdr_mode{linkage, HdrMode::Off, "hdr_mode", Category::Renderer};
+    // Auto: HDR while the game is on an HDR screen (its potential EDR headroom, GameWindow), but not
+    // while the player has an effect on that HDR leaves out (EffectiveHdrMode). The game is told HDR
+    // only while the swapchain really presents HDR.
+    SwitchableSetting<HdrMode> hdr_mode{linkage, HdrMode::Auto, "hdr_mode", Category::Renderer};
     // scRGB: 16-bit float extended-linear swapchain, 1.0 = the screen's SDR white (EDR), the macOS
     // default. HDR10: 10-bit PQ BT.2020 swapchain (Core Animation maps 100 nits to SDR white).
     SwitchableSetting<HdrSwapchain> hdr_swapchain{linkage, HdrSwapchain::Scrgb, "hdr_swapchain",
@@ -378,7 +382,7 @@ struct Values {
                                                   true};
 
     SwitchableSetting<ScalingFilter> scaling_filter{linkage,
-                                                    ScalingFilter::NearestNeighbor,
+                                                    ScalingFilter::Bilinear,
                                                     "scaling_filter",
                                                     Category::Renderer,
                                                     Specialization::Default,
@@ -629,8 +633,12 @@ struct Values {
     SwitchableSetting<bool> use_reactive_flushing{linkage, false, "use_reactive_flushing",
                                                   Category::RendererAdvanced};
 
-    SwitchableSetting<bool> barrier_feedback_loops{linkage, true, "barrier_feedback_loops",
-                                                   Category::RendererAdvanced};
+    // A draw samples the depth/stencil target it is bound to. Automatic: the render pass ends first
+    // if it may have written the sampled part (depth or stencil); Full: the older rule, one
+    // coarse mark for both (Scheduler::DS_COARSE); Off: never. The "true" and "false" of older
+    // versions read as the default.
+    SwitchableSetting<FeedbackBarriers> barrier_feedback_loops{
+        linkage, FeedbackBarriers::Automatic, "barrier_feedback_loops", Category::RendererAdvanced};
 
     SwitchableSetting<bool> enable_buffer_history{linkage,
                                                   false,
@@ -659,13 +667,6 @@ struct Values {
                                           true,
                                           true};
 
-    SwitchableSetting<bool> skip_cpu_inner_invalidation{linkage,
-                                                        false,
-                                                        "skip_cpu_inner_invalidation",
-                                                        Category::RendererHacks,
-                                                        Specialization::Default,
-                                                        true,
-                                                        true};
     // On by default on macOS too: without it the GPU thread blocks in the swapchain copy and the
     // display pacing sleep (OoT, Kokiri balcony: 44 -> 54 fps in the GUI).
     SwitchableSetting<bool> async_presentation{linkage,
@@ -679,6 +680,10 @@ struct Values {
     // EDEN_NX2_BACK_HOT_WAIT): poll before blocking. Read at each title load
     // (Nx2Perf::ResolveHotWaits); the variables override it.
     SwitchableSetting<bool> gpu_hot_waits{linkage, true, "gpu_hot_waits", Category::RendererHacks};
+    // Geometry programs with a fixed output shape run inside the vertex stage, so their draws no
+    // longer end the render pass. The driver's MESA_KK_GS_FOLD, set from this before it loads
+    // (vulkan_library.cpp); the variable overrides it.
+    SwitchableSetting<bool> fold_geometry{linkage, true, "fold_geometry", Category::RendererHacks};
 
     SwitchableSetting<bool> fix_bloom_effects{linkage, false, "fix_bloom_effects",
                                                      Category::RendererHacks};
@@ -985,6 +990,12 @@ struct Values {
 
     Setting<HintedTextureLayout, true> hinted_texture_layout{
         linkage, HintedTextureLayout::Auto, "hinted_texture_layout", Category::RendererAdvanced};
+
+    /// The finished picture's image without the format-view flag, so that Metal can compress it.
+    /// Auto: only on Macs before the M5. Read when a game starts.
+    Setting<OutputImageCompression, true> output_image_compression{
+        linkage, OutputImageCompression::Auto, "output_image_compression",
+        Category::RendererAdvanced};
 
 };
 

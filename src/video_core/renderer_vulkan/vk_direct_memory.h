@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -21,8 +23,14 @@
 #include <utility>
 #include <vector>
 
+#include "common/awake_mutex.h"
 #include "common/common_types.h"
+#include "common/logging.h"
 #include "common/settings.h"
+#include "common/nx2_early_done.h"
+#include "video_core/nx2_conflicts.h"
+#include "video_core/nx2_loose_stores.h"
+#include "video_core/nx2_store_beside.h"
 #include "common/nx2_direct_hook.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -112,11 +120,11 @@ public:
     /// backing, else nullptr and the reason. Does not read the memory. `heal`: direct bits over
     /// unleasable pages it finds are retired, counted and logged (false: a probe without side
     /// effects, BufferCache::DirectFeasible).
-    [[nodiscard]] u8* HostRange(DAddr addr, u64 size, Fallback& why, bool heal = true) const;
+    [[nodiscard]] const u8* HostRange(DAddr addr, u64 size, Fallback& why, bool heal = true) const;
 
     /// The window slice over host [host, host + size), created on first use, used by work
     /// recorded now. `required`: the range is direct already, so the live cap gives way.
-    [[nodiscard]] std::optional<Slice> Acquire(u8* host, u64 size, bool required, Fallback& why);
+    [[nodiscard]] std::optional<Slice> Acquire(const u8* host, u64 size, bool required, Fallback& why);
 
     /// HostRange + Acquire for device memory [addr, addr + size), remembered per (range, mapping
     /// generation) until a window retires: bindings resolve once a draw, not twice, and repeats
@@ -126,13 +134,64 @@ public:
 
     /// A GPU write into device memory [addr, addr + size) recorded now (or about to be).
     void NoteGpuWrite(DAddr addr, u64 size);
+#ifdef NX2_COH_DIAG
+    void NotePointerHole(DAddr addr);
+#endif
+    /// X: includes unsubmitted and lifted writes. No refresh or recorder wait.
+    [[nodiscard]] bool WindowWritePending(u64 covered = 0);
+    /// EDEN_NX2_EARLY_DONE: may a "done" be told now although window writes are under way? Yes if each of them goes to pages
+    /// closed to all cores that nobody reads round the closing, and no raw store is running. No page is opened to reads while a
+    /// write stamped on it is not done, so the answer stays true until the caller tells. A yes leaves a submit owed for
+    /// the open tick. Recording thread only; @pre no lock of a cache is held.
+    /// `in_line`: asked for a done that is queued behind another one and told later. It counts as told from this look on.
+    [[nodiscard]] bool TellEarly(bool in_line);
+    /// A new "done": it may look for a running store to end once more (StoreEnds), however often it asks. Recording thread.
+    void NewDone() {
+        looked = {};
+    }
+    /// ... although saves are still owed to these backing pages (ascending): closes them to reads first. The saves are recorded, and
+    /// nothing else is owed but window writes. A page left closed by a refusal opens by itself: who looks waits and opens it.
+    [[nodiscard]] bool TellOverSaves(std::span<const u64> pages);
+    /// Common::EarlyDone::g_window_promised.
+    [[nodiscard]] bool WindowPromised(u64 page);
+#ifdef NX2_COH_DIAG
+    /// RasterizerInterface::NoteRelease. `where`: 0 the first page of a semaphore region, 1 its second, 2 any other word. / A core comes to a shut page.
+    void NoteRelease(u32 where, DAddr addr, u32 size, bool held);
+    void NoteReleaseRead(u64 page, u64 place, u32 bytes, u64 pc);
+    /// NoteLanded, RecordedSoFar of the RasterizerInterface. / A core has opened a page, perhaps its neighbours too.
+    void NoteLanded(u64 writes, u64 tick, bool counter);
+    [[nodiscard]] std::pair<u64, u64> RecordedSoFar();
+    void NoteOpened();
+#endif
+    /// For a core that reads a shut page, holding nothing: waits until no window write is under way there that was promised when it asked.
+    /// False when emulation stops.
+    [[nodiscard]] bool WaitPromised(u64 page);
+    /// Held by a core that has waited once and found newer writes announced on its page: no "done" is told early until it is in, so what is
+    /// announced rises at most once more and its wait ends.
+    class ReaderHold {
+    public:
+        explicit ReaderHold(DirectMemory& direct_) : direct{direct_} {
+            direct.readers_let_in.fetch_add(1, std::memory_order_seq_cst);
+        }
+        ~ReaderHold() {
+            direct.readers_let_in.fetch_sub(1, std::memory_order_seq_cst);
+        }
+        ReaderHold(const ReaderHold&) = delete;
+        ReaderHold& operator=(const ReaderHold&) = delete;
 
-    /// EDEN_NX2_DRAWPREP_STATS (cs_mark_repeat_*): every byte of [addr, addr + size) has a GPU
-    /// write noted (NoteGpuWrite) in the tick being recorded. Recording thread.
-    [[nodiscard]] bool WrittenThisTick(DAddr addr, u64 size) const;
+    private:
+        DirectMemory& direct;
+    };
+
+    /// The open record window closes after a submit inside it (Scheduler::RegisterOnWindowLifted):
+    /// the writes noted in it are stamped again, at the tick they were recorded in at the latest.
+    void LiftWindowWrites();
 
     /// Whether a recorded GPU write into the range may not have run yet.
     [[nodiscard]] bool WritePending(DAddr addr, u64 size);
+    /// Whether the chip has written there through a window since the picture before this one began. By whole pages, so a hint: nothing right or wrong
+    /// may hang on it. Recording thread.
+    [[nodiscard]] bool WrittenLately(DAddr addr, u64 size) const;
     /// The largest pending (recorded, not yet run) GPU write tick over device [addr, addr + size),
     /// or 0. Any thread.
     [[nodiscard]] u64 PendingWriteTick(DAddr addr, u64 size);
@@ -148,6 +207,13 @@ public:
     /// Waits until every recorded GPU write into the range has run (submitting if needed).
     [[nodiscard]] bool WaitWrites(DAddr addr, u64 size);
 
+    /// Such a read of bytes of the range may not have run yet. Recording thread.
+    [[nodiscard]] bool WindowReadPending(DAddr addr, u64 size);
+
+    /// The next writes into the range are submitted early (NoteGpuWrite), so the GPU has run them
+    /// by the time they are read.
+    void NoteHotRead(DAddr addr, u64 size);
+
     /// The parts [begin, end) of [addr, addr + size) that recorded GPU writes which may not
     /// have run yet cover.
     [[nodiscard]] std::vector<std::pair<DAddr, DAddr>> PendingWritesIn(DAddr addr, u64 size);
@@ -155,10 +221,6 @@ public:
     /// Checks a deferred storage binding's pointer words once the work recorded now has run
     /// (on the releaser thread): a moved pointer is CRITICAL.
     void NotePointerCheck(PointerCheck check);
-
-    /// D3 stage 0 (EDEN_NX2_D3_STATS): device range [addr, addr + size) of a storage binding,
-    /// direct or not (its 2 MiB backing chunks), and the channel's GPU mapping generation.
-    void NoteD3Reach(DAddr addr, u64 size, u64 gpu_channel, u64 gpu_generation);
 
     /// Pointer words that changed under a deferred binding (sticky): bindings made from them
     /// wait for their writers instead.
@@ -214,21 +276,33 @@ public:
         /// A compute storage admission (BufferCache::AdmitComputeStorage):
         /// EDEN_NX2_DIRECT_TEST=noleasebind may refuse it.
         AccessBind = 2,
+        /// The recorder checked this storage slice in this open operation (rule A).
+        AccessWindowChecked = 4,
+#ifdef NX2_COH_DIAG
+        AccessEndGuessed = 8, ///< A write whose end nobody has proven (StoreBeside). Changes nothing
+#endif
     };
+#ifdef NX2_COH_DIAG
+    /// StoreBeside. The next read lease ends after so many bytes, said by the program's read bound (its lease is a guess). Recording thread.
+    std::optional<u64> known_read_bytes;
+    /// A store has waited lately at a page of the range.
+    [[nodiscard]] bool StoresMetAt(u64 host, u64 size) const;
+    /// A binding over a hot page (CpuHotIn) becomes a copy.
+    void CountHotCopy(DAddr addr, u64 size, bool written);
+#endif
     /// `resolved_generation` (0: none): the device mapping generation sampled before the
     /// caller's Resolve. A refusal while it has moved since (or was odd) may be a remap between
     /// the resolve and the lease, not a lease the range cannot have: nothing is demoted,
-    /// `*raced` is set (when given) and the caller resolves again (direct_lease_raced).
+    /// `*raced` is set (when given) and the caller resolves again.
     [[nodiscard]] bool NoteGpuAccess(DAddr addr, u64 size, u64 host, bool write, bool exact = true,
                                      LeaseOrigin origin = LeaseOrigin::Storage,
                                      u8 flags = AccessRefusable, u64 resolved_generation = 0,
                                      bool* raced = nullptr);
     /// Backing lifetime (Common::Nx2Direct::g_backing_changed):
     /// who maps DRAM backing [offset, offset + size) changes. Lock-free gate on the granules'
-    /// owned counts; a MappingAlias takes the direct device pages over it out of direct
-    /// (alias_demoted_kib). Under owned_mutex: RevalidateLeases, then the void: the disarm bump,
-    /// a fence and the access memo void, settled owned pages forgotten (retire_forgot_kib), in-
-    /// flight ones made orphans and queued (retire_orphaned_kib); for Unmapped each run of them is
+    /// owned counts; a MappingAlias takes the direct device pages over it out of direct. Under owned_mutex: RevalidateLeases, then the void: the disarm bump,
+    /// a fence and the access memo void, settled owned pages forgotten, in-
+    /// flight ones made orphans and queued; for Unmapped each run of them is
     /// reported with its newest tick through `in_flight` (the kernel holds them; never waits).
     /// A Mapping onto in-flight backing then waits for the newest tick (WaitBacking).
     [[nodiscard]] bool BackingChanged(u64 offset, u64 size, Common::Nx2Direct::BackingChange change,
@@ -243,8 +317,9 @@ public:
     /// range a GPU read was still pending on), by device address (the routers' key: no backing
     /// translation): a table of 64 KiB granules with a page mask, each hot until 8 << level
     /// frames after its last event (level: how often it came back from cold), at most 256
-    /// granules (the least recent goes). Any thread.
-    void NoteCpuHot(DAddr addr, u64 size, bool host);
+    /// granules. True: the book's routers will avoid the whole range while hot;
+    /// no permanent demotion needed for this conflict. Any thread.
+    [[nodiscard]] bool NoteCpuHot(DAddr addr, u64 size);
     /// Some page of device range [addr, addr + size) is CPU-hot.
     [[nodiscard]] bool CpuHotIn(DAddr addr, u64 size);
 
@@ -253,9 +328,9 @@ public:
     void AcknowledgeProtection();
 
     /// Guest fault into an owned page (DRAM backing offset `paddr`): waits for the GPU work
-    /// holding it, then lifts the protection; a write into class R demotes it to class S. False
-    /// when no ownership covers the page.
-    bool WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64) = nullptr, u64 clear_arg = 0);
+    /// holding it, then lifts the protection. A write into pending R makes the page hot
+    /// or demotes it to class S. False when no ownership covers the page.
+    bool WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64, u64) = nullptr, u64 clear_arg = 0);
 
     /// Kernel/HLE access (Common::Nx2Direct::g_host_access_begin/end).
     int HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait);
@@ -264,16 +339,34 @@ public:
     /// A fencing-thread report/semaphore write into device memory [addr, addr + size)
     /// (Common::Nx2Direct::g_device_write_begin): reserved like a kernel/HLE write unless GPU work
     /// owns the bytes now, which it never waits for: then it is written unreserved (CRITICAL).
-    bool DeviceWriteBegin(DAddr addr, u64 size);
+    u64 DeviceWriteBegin(DAddr addr, u64 size, const u8* landing);
+    void DeviceWriteEnd(u64 reservation);
 
     /// A CPU write by this (the recording) thread into device memory [addr, addr + size): waits
     /// for the GPU work that reads or writes it there.
     [[nodiscard]] bool WaitOwnedWrite(DAddr addr, u64 size);
+    /// Whether GPU work that is not done reads the range there (Common::Nx2Direct::g_gpu_reads).
+    [[nodiscard]] bool GpuReads(DAddr addr, u64 size);
+    [[nodiscard]] bool GpuReadsHost(const u8* host, u64 size, u64& offset);
+    /// Whether no store of the game can reach these bytes (by host address) before the chip has read them: a read recorded now is
+    /// noted there, every core knows the pages' last protection already, and no write of the chip is under way there. Never waits, never asks the cores. Recording thread.
+    [[nodiscard]] bool ReadHeld(u64 host, u64 size);
 
     /// Recording thread, from loops that wait for the guest without returning to the GPU
     /// thread's queue (semaphore acquires): submits the tick a guest CPU thread waits for
     /// (WaitTickFromGuest), which the queued request would only do after the loop.
     void ServiceSubmitRequest();
+    /// The recorder enters the kernel: submits open work that uses direct memory (RecorderInKernelScope).
+    void HandOver();
+#ifdef NX2_COH_DIAG
+    /// The first hot page (CpuHotIn) of the range by device address >> 12, or 0.
+    [[nodiscard]] u64 HotPageIn(DAddr addr, u64 size);
+#endif
+    /// EDEN_NX2_EARLY_DONE: work of the open tick uses windows (told or held), and the chip has nothing left to do. To wait longer with
+    /// its submission saves nothing then: the chip stands still, and so does whoever waits for one of the pages. Recording thread.
+    [[nodiscard]] bool OpenWorkAndIdleChip();
+    /// Whether the open tick has such work.
+    [[nodiscard]] bool OpenWork();
 
     /// The backing offset of host address `host`, or nullopt outside the DRAM backing.
     [[nodiscard]] std::optional<u64> BackingOffset(const u8* host) const noexcept {
@@ -336,9 +429,6 @@ private:
         /// order (pieces may touch or overlap within a page).
         template <class Done, class Fn>
         void ForEachPending(u64 begin, u64 end, const Done& done, const Fn& fn) const;
-        /// Every byte of [begin, end) is under a stamp of `tick` or later (no stamp is later than
-        /// the tick being recorded). Lock-free but for the span lists.
-        [[nodiscard]] bool Covers(u64 begin, u64 end, u64 tick) const;
         /// Writer: forgets exact span lists whose spans are all done.
         template <class Done>
         void PruneSpans(const Done& done);
@@ -505,15 +595,13 @@ private:
         std::vector<LoweredPage> pages;
         bool discarded{};
         /// Revalidate's re-installs and ArmLocked's restore: a run that misses has its pages
-        /// made orphans (OrphanRun), counted (lease_rearm_missed_kib).
+        /// made orphans (OrphanRun).
         bool rearm{};
         /// Admits GPU work (ArmLocked's runs, revalidation's re-arm): MarkLeased with
         /// LEASE_ADMIT. Not a restore or a lowering run.
         bool admit{};
         bool inject{}; ///< EDEN_NX2_DIRECT_TEST=nolease applies (every n-th arming run refused)
         u64 backing{}; ///< Backing page of the run's first page (MarkLeased checks it)
-        /// legacycost (lc_lease_*): the run's pages by transition 0-1, 0-2, 1-2, 2-1, 1-0, 2-0.
-        std::array<u32, 6> moves{};
         /// Pages arming runs (not lowering, not rearm) could not install, and the device pages
         /// [missed_lo, missed_hi) of those runs (what the refusal demotes).
         Common::Nx2Direct::LeaseMiss missed{};
@@ -532,9 +620,9 @@ private:
     /// installation missed: every page's bookkeeping is as before (a lease bit installed on the
     /// way faults once and is cleared or lowered), no lease memo.
     /// Stops at the first run that missed. `missed`: the device pages [first, second) of the
-    /// runs that missed.
+    /// runs that missed. A report instead of a miss: undo as well, retry after that report.
     [[nodiscard]] bool ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick,
-                                 bool refusable, std::pair<u64, u64>& missed);
+                                 bool refusable, std::pair<u64, u64>& missed, std::atomic<u64>*& report);
     /// A re-install over backing pages [first, first + count) missed: their mode stays (GPU work
     /// over them is still in flight, its ticks kept), but they become orphans, so no admission
     /// takes them as armed (ArmLocked installs them again, verified), and the lease and access
@@ -627,7 +715,7 @@ private:
     static void ReadHook(u64 addr, u64 size);
     /// ReadHook past its prefilter (out of line: the common return saves no registers).
     [[gnu::noinline]] void ReadPending(u64 addr, u64 size);
-    static bool OwnershipHook(u64 backing_offset, bool is_write, void (*clear)(u64), u64 clear_arg);
+    static bool OwnershipHook(u64 backing_offset, bool is_write, void (*clear)(u64, u64), u64 clear_arg);
     /// A reserved host access overlaps [begin, end) in a way GPU work accessing it (`write`)
     /// conflicts with. Under owned_mutex.
     [[nodiscard]] bool HostAccessConflict(u64 begin, u64 end, bool write) const;
@@ -647,7 +735,7 @@ private:
     struct SpanEntry {
         DAddr addr{};
         u64 size{};
-        u8* host{};
+        const u8* host{};
         bool unleasable{}; ///< host is null for the owner check alone (Fallback::Unleasable)
     };
     /// HostSpan answers by (addr, size), for the mapping generation span_generation and the
@@ -667,6 +755,7 @@ private:
     TickTree pend;
     /// The latest tick a GPU write was noted at: done, nothing is pending anywhere.
     std::atomic<u64> last_write_tick{};
+    std::atomic<u64> last_stamp_tick{}; ///< The newest tick any page was stamped with, by any thread: only ever raised (HandOver)
     /// Every tick through it is free for good (FreeRecordedState::through, raised by the queries
     /// that load a state): a granule or block whose stamps are all at most it is quiet.
     std::atomic<u64> free_through{};
@@ -678,6 +767,25 @@ private:
     /// Ticks of the writes noted, oldest first, until they ran (the pending-ranges gauge: noted
     /// ranges in flight, not merged).
     std::deque<u64> pend_stamps;
+    struct NotedWrite {
+        DAddr begin{};
+        DAddr end{};
+    };
+    /// The writes noted in the record window window_writes_serial (Scheduler::RecordWindowSerial).
+    /// While it is open their work may not be recorded yet. Every other stamp of `pend` names the
+    /// command buffer its work is in: LiftWindowWrites stamps these again if a submit came first.
+    std::vector<NotedWrite> window_writes;
+    u64 window_writes_serial{};
+    /// A write was noted off the recording thread: window_writes may miss some.
+    std::atomic<bool> foreign_writes{};
+    /// Whether the stamps over the range may be earlier than the tick their work is recorded in
+    /// (Scheduler::RecordedTick decides): a write noted in the open window overlaps it, or the
+    /// caller is not the recording thread.
+    [[nodiscard]] bool MayBeUnrecorded(DAddr addr, u64 size) const;
+    /// pend.Pending as of `state` (Scheduler::FreeRecordedState): a stamp is done once the GPU ran
+    /// the tick its work is in.
+    template <class FreeState>
+    [[nodiscard]] u64 LatestPendingWrite(const FreeState& state, DAddr addr, u64 size) const;
     /// The thread that stamps (NoteGpuWrite, NoteGpuAccess): the trees have one writer.
     std::thread::id stamper{};
     /// False (and logged) on another thread than the first one.
@@ -688,26 +796,17 @@ private:
         u64 tick{};
     };
     std::array<LastAdd, 64> last_adds{};
-    /// EDEN_NX2_POINTER_TRACE=1: the compute program that recorded each recent direct write.
-    struct Producer {
-        DAddr begin{};
-        DAddr end{};
-        u64 tick{};
-        u64 hash{};
-    };
-    std::array<Producer, 256> producers{};
-    size_t producer_next{};
-    void TracePointerRead(u64 addr, u64 size);
+#ifdef NX2_COH_DIAG
+    // Recorder-only sample. Collisions lose evidence, never authority. At most
+    // one avoided wait per still-open tick, not one per alias or repeated bind.
+    struct PointerHole { DAddr addr{}; u64 tick{}; };
+    std::array<PointerHole, 128> pointer_holes{};
+    u64 pointer_wait_counted{};
+#endif
     /// Deferred pointer checks (NotePointerCheck), under pointer_mutex; run by CheckPointers.
     std::mutex pointer_mutex;
     std::vector<PointerCheck> pointer_checks;
     std::atomic<bool> pointers_live{};
-    /// D3 stage 0 bitsets over 2 MiB backing chunks: touched by direct bindings this frame and
-    /// since boot, reached by any storage binding since boot; mapping generations seen.
-    std::vector<u64> d3_frame, d3_direct, d3_reach;
-    u64 d3_device_generation{}, d3_gpu_generation{};
-    std::unordered_map<u64, u64> d3_gpu_seen; ///< By channel (address space)
-    void D3Mark(std::vector<u64>& bits, u64 offset, u64 size);
     std::unordered_set<DAddr> moving_slots; ///< Under pointer_mutex (SlotMoving)
     std::atomic<bool> any_moving{};
     void CheckPointers();
@@ -718,6 +817,7 @@ private:
         DAddr begin{};
         DAddr end{};
         u64 frame{};
+        u64 requested_frame{~u64{0}}; ///< A prediction, not a completion tick.
     };
     std::array<HotRange, 8> hot_ranges{};
     struct HotGranule {
@@ -732,16 +832,24 @@ private:
     std::vector<std::atomic<u64>> cpu_hot_bits = std::vector<std::atomic<u64>>((u64{1} << 20) / 64);
     std::atomic<u64> cpu_hot_live{};
     void ExpireCpuHot();
+#ifdef NX2_COH_DIAG
+    VideoCommon::StoreBeside::Tables hot_tables; ///< Under cpu_hot_mutex
+    VideoCommon::StoreBeside::Ring chip_accesses;
+    /// The store of the backing bytes [begin, end) against all open work of the chip. `sized`: end is known. `waits`: it waits for that work;
+    /// else only reads without a write are looked at (what makes a page hot).
+    [[nodiscard]] VideoCommon::StoreBeside::Verdict JudgeStore(u64 begin, u64 end, bool sized, bool waits);
+#endif
     size_t hot_count{};
     u64 frame_number{};
+    u64 picture_tick{1}, lately_tick{1}; ///< The ticks in which this picture and the one before it began
     /// EDEN_NX2_DIRECT_AUDIT=N: AuditDirectOwners every N frames (0: never).
     u64 audit_every{};
-    /// Counts (audit_violations) and logs the mapped direct pages no lease protects.
+    /// Logs the mapped direct pages no lease protects.
     void AuditDirectOwners();
 
     /// Guest reads of GPU-written direct pages wait for the writes (reactive flushing).
     const bool guest_reads_wait{Settings::values.use_reactive_flushing.GetValue()};
-    std::mutex owned_mutex;
+    Common::AwakeMutex owned_mutex; ///< Every lease of the recorder takes it, against the fence thread and the cores
     /// Kernel/HLE accesses in progress (backing offsets), one slot each, under owned_mutex;
     /// NoteGpuAccess waits on host_cv until no conflicting one remains. `range` is the lock-free
     /// view (valid | write | last page | first page) the recording thread's admission reads.
@@ -770,6 +878,17 @@ private:
     u32* page_da{};
     u64* owned_since{};
     u64* g_done{};
+    /// Per backing page: zero when free, an arm number while owned, or one fencing-thread
+    /// report. The first arm and the report both claim zero. Neither report value can
+    /// certify a protection in ReadHeld. Further arms are serialized by owned_mutex.
+    static constexpr u64 Report = ~u64{0};
+    static constexpr u64 ReportWaiter = Report - 1;
+    /// From the first rollback through the end of that admission. While nonzero new reports
+    /// use the original host slots, checked under owned_mutex before any installation.
+    std::atomic<u32> report_retries{};
+    std::atomic<u64>* armed_at{};
+    std::atomic<u64> arm_seq{};   ///< Protections up to here are installed (raised under owned_mutex, after needs_ack)
+    std::atomic<u64> acked_seq{}; ///< ... and known to every core (AcknowledgeProtection)
     void* page_memory{};
     u64 page_memory_bytes{};
     /// Owned pages per 2 MiB backing granule (scans skip the rest; BackingChanged's lock-free
@@ -794,9 +913,137 @@ private:
         u64 first{};
         u64 last{};
         u64 seq{};
+        u64 marks{}; ///< MarksNumber() when `open` was looked at
         u8 wanted{};
+        bool open{}; ///< Closed to the cores, but a page is marked (Common::EarlyDone)
     };
     std::array<LeaseMemo, 4096> lease_memo{};
+    std::atomic<u64> mark_rounds{1}; ///< Raised under owned_mutex: how often pages were marked (MarkRound)
+    /// Differs from what it was as soon as a page was marked, or given away with its marks: both counts only rise.
+    [[nodiscard]] u64 MarksNumber() const noexcept {
+        return mark_rounds.load(std::memory_order_seq_cst) + Common::EarlyDone::g_given_away.load(std::memory_order_seq_cst);
+    }
+    /// EDEN_NX2_EARLY_DONE. The newest GPU access that touched a marked page: until it is done no "done" is told early.
+    std::atomic<u64> open_tick{};
+    /// EDEN_NX2_EARLY_DONE: a window write closes its pages to stores when it is recorded (lease), and to reads only when a "done" is about to be
+    /// told over it, through the gate as the saves. Nobody was promised a write that no "done" covers: a core may read the bytes from before it.
+    /// TellEarly announces (told_tick), closes (CloseForTell), acknowledges, and then looks at every page it covers (AllClosedForTell).
+    struct Written {
+        u64 first{}, last{}, tick{};
+        u32 slot{};
+        bool looked{}; ///< Has passed a look, and none of its pages was opened since. Else it is in doubt: closed and looked at by the next tell
+    };
+    std::vector<Written> written;       ///< Window writes under way, each range once with its newest tick. Recording thread, as the next four
+    std::array<u32, 1024> written_at{}; ///< Where in `written` the range can be, plus 1. Good only if that one names this slot
+    u64 written_newest{};
+    bool closing_due{true};              ///< A range is in doubt
+    u64 looked_domain{};                 ///< Nx2Direct::g_lease_domain of the marks `looked`
+    std::span<const u64> saves_to_close; ///< Pages of the saves this "done" owes (TellOverSaves)
+    std::chrono::steady_clock::duration looked{}; ///< So long has this "done" looked whether a store ends (NewDone). Recording thread
+    /// Pages opened to reads since the last tell, by 2 MiB of the backing (16 GiB, then the same ones again), and whether there are any. Who opens
+    /// sets the bit, then `reopened`, and only then reads told_tick (WindowPromised, for every page by itself). Who tells raises told_tick, then takes
+    /// the flag, then the bits (TakeNotes). So he sees the note, or he was seen.
+    static constexpr u32 NoteShift = 9;
+    std::array<std::atomic<u64>, 128> opened_near{};
+    std::atomic<bool> reopened{};
+    /// Puts the ranges in doubt that one of these pages, or a change of the lease domain, can concern.
+    void TakeNotes();
+    std::atomic<u32> readers_let_in{}; ///< ReaderHold
+    void NoteWritten(u64 first, u64 last, u64 tick);
+    void CloseForTell();
+    [[nodiscard]] bool StoreEnds(bool closed);
+    [[nodiscard]] bool AllClosedForTell();
+    /// The tick of the chip after which no window write is under way on the page that a "done" was announced over.
+    [[nodiscard]] u64 PromisedTick(u64 page);
+    /// No "done" is told before the chip is through with this tick.
+    void HoldTells(u64 tick);
+    std::atomic<u64> told_tick{}; ///< The newest tick a "done" told early would have waited for
+    /// Common::EarlyDone::g_mark, g_store_tick.
+    [[nodiscard]] bool MarkRound(u64 first, u64 last, bool may_wait, Common::EarlyDone::Who who);
+    [[nodiscard]] u64 StoreTick(u64 offset, u64 size, bool& sure);
+    /// Waits until the GPU itself is at `tick`, a recorded one (told_tick). False when emulation stops.
+    [[nodiscard]] bool WaitChip(u64 tick);
+#ifdef NX2_COH_DIAG
+    /// Line "nx2early" each 600 pictures.
+    struct EarlyCounts {
+        struct Waits {
+            std::atomic<u64> count{}, us{}, longest{};
+            [[nodiscard]] std::string Text() {
+                return fmt::format("n={} us={} longest_us={}", count.exchange(0), us.exchange(0), longest.exchange(0));
+            }
+            void Add(std::chrono::steady_clock::time_point start) {
+                const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+                ++count;
+                us += took;
+                for (u64 old = longest.load(); old < took && !longest.compare_exchange_weak(old, took);) {
+                }
+            }
+        };
+        struct Timer {
+            Waits& waits;
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            ~Timer() {
+                waits.Add(start);
+            }
+        };
+        Waits reader_waits, store_waits, core_read_waits, core_store_waits;
+        Waits recorder_store_waits; ///< Before it writes a word itself (WaitOwnedWrite): more of them with dones told early
+        Waits unsent_waits; ///< Of all waiters: began before the work was submitted, whether told or not
+        std::atomic<u64> told_unsent{}, sent_for_request{}, sent_for_idle_chip{}; ///< Tells that left work in the open tick; its submits: for a request, for an idle chip
+        std::atomic<u64> closed_at_tell{}, nothing_new{}, ranges_looked{}, left_out_asked{}, left_out_open{}, nets{}; ///< Pages closed to reads / tells without closing and look / ranges looked at by the others / left out of a tell and asked all the same (every 64th tell) / of these open, 0 expected / tells
+        std::atomic<u64> not_closable{}, held_newer{}, held_not_shut{};    ///< Ranges that failed the look / tells held: a write newer than the announcement, the look
+        std::atomic<u64> let_through{}, held_for_a_reader{};               ///< Core reads over a write nobody was promised / tells held for a core (ReaderHold)
+        Waits tell_closings;                                               ///< Closing, acknowledgement and look of the tells that had something to do
+        std::atomic<u64> cache_lock_waits{}; ///< Begun while this thread holds a lock of the caches: 0, or it can hang
+        void CountLock() {
+            cache_lock_waits += Common::EarlyDone::g_holds_cache_lock && Common::EarlyDone::g_holds_cache_lock();
+        }
+        std::atomic<u64> told{}, told_in_line{}, held_open{}, held_stores{}, held_state{}, said_not_told{}, write_raises{}, read_raises{}, read_raises_alone{};
+        std::atomic<u64> blind_told{}, blind_maybe{}, reads{}, reads_waited{}, reads_beside{};
+        /// Line "nx2release": how each release or reduction got into memory. UNPROMISED: at once, over window writes no "done" has told of: 0 expected.
+        struct Releases {
+            std::atomic<u64> promised{}, held{}, nothing_owed{}, unpromised{};
+        };
+        std::array<Releases, 3> releases{};
+        std::atomic<u64> writes{}, writes_told{}; ///< Window writes recorded so far / ... when the last "done" was told early: these have their promise
+        std::array<std::pair<std::atomic<u64>, std::atomic<u64>>, 2> landed{}; ///< Held releases, counter reports: their values stored / over a write neither done nor promised
+        VideoCommon::LooseStores unpromised;
+        std::atomic<u64> outside{}; ///< Writes to pages outside the kernel's heap
+        std::atomic<u64> code{};    ///< ... to pages with the execute right
+    };
+    EarlyCounts early;
+    /// The bytes between the end of a program's stores and the end of that page (CohStoresOnly), one binding at a time. The page is closed to the game
+    /// as long as it is leased: if they differ before it opens, the bound was too short (or our own hands landed something there). Under owned_mutex.
+public:
+    /// Whose end is watched: the binding as its pipeline declared it (stage 5: compute; `size`: the whole binding, `cbuf`, `offset`: where its pointer
+    /// lies, `why`: what the bound said), and what nobody could read a second time (Lack bits, 0: all was read).
+    struct BehindName {
+        enum Lack : u32 { Image = 1, Window = 2, Copy = 4, Index = 8 }; ///< A word an image has / out of a window / of a buffer copy; the index list
+        u64 program{};
+        u32 stage{}, index{}, size{}, why{}, cbuf{}, offset{}, lacks{};
+    };
+
+private:
+    struct Behind {
+        u64 page{}, begin{}, tick{}; ///< tick 0: none
+        BehindName name;
+        u32 written{};
+        std::vector<u8> bytes;
+        u64 asked{}, looked{}, looked_unread{}, spoiled{}, wrong{}, planted{}, found{};
+        u64 own_only{}, own_changed{}; ///< Of those given up: only our own hands stored there / and the bytes are others now
+        std::array<u64, 4> lacks{};    ///< Looked at, by Lack bit
+    } behind;
+    void LookBehind();
+
+public:
+    /// One whose end rests on something nobody could look at twice (`name.lacks`) goes before the others.
+    void WatchBehind(DAddr addr, u32 written, u64 host_addr, const BehindName& name);
+
+private:
+    void TouchedMarked(u64 first, u64 last, bool write);
+    void PrintEarly();
+
+#endif
     /// Backing page ranges to apply completion rules to, by (first << 32 | count) -> the earliest
     /// tick to look at (identical ranges merge), with the recording thread's new ones; under
     /// queue_mutex (taken after owned_mutex).

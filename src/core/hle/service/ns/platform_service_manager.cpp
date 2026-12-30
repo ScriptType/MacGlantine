@@ -367,7 +367,7 @@ void IPlatformServiceManager::GetBuiltInFontSharedMemory(HLERequestContext& ctx)
             return;
         }
         Kernel::KSharedMemory::Register(kernel, memory);
-        u8* const data = memory->GetPointer();
+        u8* const data = Common::GuestBytes::ServiceMemory(memory->GetPointer());
         std::memset(data, 0, impl->builtin_font_memory_size);
         for (size_t i = 0; i < impl->builtin_font_regions.size(); ++i) {
             const u8* source = impl->shared_font.data() + impl->builtin_font_sources[i];
@@ -452,7 +452,8 @@ Result IPlatformServiceManager::GetSharedMemoryNativeHandle(OutCopyHandle<Kernel
     LOG_DEBUG(Service_NS, "called");
 
     // Create shared font memory object
-    std::memcpy(kernel.GetFontSharedMem().GetPointer(), impl->shared_font.data(), impl->shared_font.size());
+    std::memcpy(Common::GuestBytes::ServiceMemory(kernel.GetFontSharedMem().GetPointer()), impl->shared_font.data(),
+                impl->shared_font.size());
 
     // FIXME: this shouldn't belong to the kernel
     *out_shared_memory_native_handle = &kernel.GetFontSharedMem();

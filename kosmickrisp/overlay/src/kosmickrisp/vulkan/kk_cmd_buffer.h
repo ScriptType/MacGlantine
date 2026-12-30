@@ -72,6 +72,13 @@ struct kk_root_descriptor_table {
    /* Null texture select: address of the KK_NULL_TEX_COUNT dummy texture
     * resource IDs (kk_device::null_tex_ids) */
    uint64_t null_tex;
+
+#ifdef KK_DIAG
+   /* MESA_KK_DIAG_FLAT_CHECK: counters of the fragment shader's check while
+    * the draw's flat values are declared the same at all vertices, else 0.
+    * Last, so nothing else moves. */
+   uint64_t diag_flat_check;
+#endif
 };
 
 struct kk_descriptor_state {
@@ -223,6 +230,10 @@ struct kk_graphics_state {
       uint32_t index_count;
       uint32_t instance_count;
    } gs;
+
+   /* The render encoder has the bound pipeline's render_fold set, not its
+    * render */
+   bool fold_bound;
 
    /* Needed by vk_command_buffer::dynamic_graphics_state */
    struct vk_vertex_input_state _dynamic_vi;
@@ -417,6 +428,12 @@ struct kk_dep_state {
    bool enc_render;
    bool enc_full;
    bool enc_unknown;
+   /* Has a draw whose shaders write memory; such a render encoder ended and no
+    * kk_dep_drain came after it yet */
+   bool enc_wrote;
+   bool alias_due;
+   /* A bound graphics shader writes memory (kk_flush_gfx_state) */
+   bool shaders_write;
    uint64_t waited[KK_DEP_FENCES / 64u];
    /* Encoder n was a render encoder */
    uint64_t is_render[KK_DEP_FENCES / 64u];

@@ -19,6 +19,21 @@
 
 namespace HarnessHooks {
 
+namespace {
+Position& Current() {
+    static Position position;
+    return position;
+}
+} // namespace
+
+Position CurrentPosition() {
+    return Current();
+}
+
+void Resume(Position position) {
+    Current() = position;
+}
+
 void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, double elapsed) {
     struct KeyEvent {
         double seconds; // when frame is 0
@@ -64,15 +79,15 @@ void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, double elapsed) 
             u64 release_at;
         };
         static std::vector<AutoRelease> auto_releases;
-        static std::streamoff live_offset = 0;
+        u64& live_offset = Current().key_live_offset;
         std::ifstream live{live_path};
-        if (live && live.seekg(live_offset)) {
+        if (live && live.seekg(static_cast<std::streamoff>(live_offset))) {
             std::string line;
             while (std::getline(live, line)) {
                 if (live.eof()) {
                     break; // partial line: read it again once it is complete
                 }
-                live_offset = live.tellg();
+                live_offset = static_cast<u64>(static_cast<std::streamoff>(live.tellg()));
                 if (line.empty()) {
                     continue;
                 }
@@ -106,7 +121,7 @@ void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, double elapsed) 
             return true;
         });
     }
-    static size_t next = 0;
+    u64& next = Current().key_script_next;
     const u64 frame = Core::g_nx2_present_count.load();
     while (next < script.size() && (script[next].frame != 0 ? script[next].frame <= frame
                                                             : script[next].seconds <= elapsed)) {
@@ -135,24 +150,6 @@ bool QuitTriggerFound() {
         return true;
     }
     return false;
-}
-
-std::optional<std::string> TakeNextBoot() {
-    static std::string remaining = [] {
-        const char* const sequence = std::getenv("EDEN_NX2_BOOT_SEQUENCE");
-        return std::string{sequence != nullptr ? sequence : ""};
-    }();
-    if (remaining.empty()) {
-        return std::nullopt;
-    }
-    const auto end = remaining.find('|');
-    std::string next = remaining.substr(0, end);
-    remaining.erase(0, end == std::string::npos ? end : end + 1);
-    if (const char* const trigger = std::getenv("EDEN_NX2_QUIT_TRIGGER")) {
-        std::error_code error;
-        std::filesystem::remove(trigger, error);
-    }
-    return next;
 }
 
 void PollPauseTrigger(Core::System& system) {

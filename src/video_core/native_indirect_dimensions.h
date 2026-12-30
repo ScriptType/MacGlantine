@@ -20,19 +20,10 @@ inline bool IsNativeDimensionsSetter(std::span<const std::uint32_t> code, std::u
            std::equal(instructions.begin(), instructions.end(), code.begin() + offset);
 }
 
-/// Where NativeMacroMayAccessDimensions found a possible access (diagnostics).
-struct NativeDimensionsAccess {
-    enum class Kind { OutOfCode, UnknownAddress, Dimensions } kind{};
-    std::uint32_t pc{};
-    std::uint32_t lane{};
-    std::uint32_t address{}; ///< For Dimensions: the data RAM word
-};
-
 // Unknown addresses are conservative: a deferred word must be materialized before any
 // instruction could observe or partially overwrite it, including a branch's other path.
 inline bool NativeMacroMayAccessDimensions(std::span<const std::uint32_t> code,
-                                           std::uint32_t start,
-                                           NativeDimensionsAccess* why = nullptr) {
+                                           std::uint32_t start) {
     using Word = std::uint32_t;
     struct Cursor {
         Word pc;
@@ -44,11 +35,8 @@ inline bool NativeMacroMayAccessDimensions(std::span<const std::uint32_t> code,
     while (!pending.empty()) {
         const auto [pc, ending] = pending.back();
         pending.pop_back();
-        if (pc >= count) {
-            if (why)
-                *why = {NativeDimensionsAccess::Kind::OutOfCode, pc, 0, 0};
+        if (pc >= count)
             return true;
-        }
         const std::size_t key = std::size_t{pc} * 2 + ending;
         if (visited[key])
             continue;
@@ -75,13 +63,8 @@ inline bool NativeMacroMayAccessDimensions(std::span<const std::uint32_t> code,
             default:
                 break;
             }
-            if (!address || (*address >= 0x20 && *address <= 0x22)) {
-                if (why)
-                    *why = {address ? NativeDimensionsAccess::Kind::Dimensions
-                                    : NativeDimensionsAccess::Kind::UnknownAddress,
-                            pc, lane, address.value_or(0)};
+            if (!address || (*address >= 0x20 && *address <= 0x22))
                 return true;
-            }
         }
         if (ending)
             continue;

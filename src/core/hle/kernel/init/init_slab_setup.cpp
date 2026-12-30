@@ -129,8 +129,8 @@ KVirtualAddress InitializeSlabHeap(Core::System& system, KMemoryLayout& memory_l
         const auto physical_address = TranslateSlabAddrToPhysical(memory_layout, start);
         system.DeviceMemory().buffer.MarkUsed(
             GetInteger(physical_address) - Core::DramMemoryMap::Base, size);
-        void* backing_kernel_memory{system.DeviceMemory().GetPointer<void>(
-            physical_address)};
+        void* backing_kernel_memory{Common::GuestBytes::KernelSetup(system.DeviceMemory().GetPointer<void>(
+            physical_address))};
 
         const KMemoryRegion* region = memory_layout.FindVirtual(start + size - 1);
         ASSERT(region != nullptr);
@@ -297,7 +297,7 @@ void KPageBufferSlabHeap::Initialize(Core::System& system) {
     ASSERT(slab_address != 0);
 
     // Initialize the slabheap.
-    KPageBuffer::InitializeSlabHeap(kernel, system.DeviceMemory().GetPointer<void>(slab_address),
+    KPageBuffer::InitializeSlabHeap(kernel, Common::GuestBytes::KernelSetup(system.DeviceMemory().GetPointer<void>(slab_address)),
                                     slab_size);
 }
 

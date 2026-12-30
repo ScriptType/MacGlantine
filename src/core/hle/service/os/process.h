@@ -28,7 +28,15 @@ namespace Service {
 class Process {
 public:
     inline explicit Process(Core::System& system) noexcept : m_system(system) {}
-    inline ~Process() { this->Finalize(); }
+    inline ~Process() {
+        this->Finalize();
+#ifdef NX2_COH_DIAG
+        // Finalize leaves a null process, which a use after the free takes for "none" and survives.
+        // Written through volatile: the compiler drops plain stores to an object that ends.
+        *const_cast<Kernel::KProcess* volatile*>(&m_process) =
+            reinterpret_cast<Kernel::KProcess*>(DestroyedProcess);
+#endif
+    }
 
     Process(const Process&) = delete;
     Process& operator=(const Process&) = delete;
@@ -62,6 +70,9 @@ public:
     }
 
 private:
+#ifdef NX2_COH_DIAG
+    static constexpr u64 DestroyedProcess = 0x5EAD'5EAD'5EAD'5EAD; ///< Never a mapped address
+#endif
     Core::System& m_system;
     Kernel::KProcess* m_process{};
     u64 m_main_thread_stack_size{};

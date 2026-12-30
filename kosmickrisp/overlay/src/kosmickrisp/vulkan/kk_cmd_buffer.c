@@ -9,6 +9,7 @@
 
 #include "kk_buffer.h"
 #include "kk_cmd_pool.h"
+#include "kk_diag.h"
 #include "kk_descriptor_set_layout.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
@@ -1034,6 +1035,20 @@ kk_dep_apply_slow(struct kk_cmd_buffer *cmd)
    d->want_full = false;
 }
 
+/* This encoder and all later ones after all earlier work of the queue, with
+ * its writes visible through every resource. Before ALL stages, not only this
+ * encoder's own: later encoders of the other kind have to be held back too.
+ * Metal promises beforeStages for the current encoder only; that later ones
+ * obey it is measured (M5 Max, macOS 27; the drain of every command buffer
+ * rests on it). */
+static void
+kk_dep_drain(struct kk_device *dev, void *encoder)
+{
+   const enum mtl_stages stages = kk_enabled_stages(dev);
+   mtl_barrier_after_queue_stages(encoder, stages, stages,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+}
+
 /* A new encoder was opened: number it, wait as the mode requires */
 static void
 kk_dep_encoder_begin(struct kk_cmd_buffer *cmd, bool render)
@@ -1047,6 +1062,7 @@ kk_dep_encoder_begin(struct kk_cmd_buffer *cmd, bool render)
    d->enc_render = render;
    d->enc_full = false;
    d->enc_unknown = false;
+   d->enc_wrote = false;
    memset(d->waited, 0, sizeof(d->waited));
    if (d->seq >= KK_DEP_FENCES)
       d->poisoned = true;
@@ -1059,6 +1075,12 @@ kk_dep_encoder_begin(struct kk_cmd_buffer *cmd, bool render)
                       : KK_STAT_DEP_COMPUTE_ENCODERS);
    if (d->seq == 1u) {
       /* The first encoder drained the queue (kk_dep_open) */
+      d->enc_full = true;
+   } else if (d->alias_due) {
+      /* The render encoder right before this one wrote memory. All who may
+       * read it wait for that encoder already; this covers them too. */
+      kk_stat_inc(KK_STAT_DEP_ALIAS_RENDER);
+      kk_dep_drain(dev, kk_dep_encoder(cmd));
       d->enc_full = true;
    } else if (d->poisoned) {
       kk_dep_full_barrier(cmd, KK_STAT_DEP_FULL_POISONED);
@@ -1078,6 +1100,7 @@ kk_dep_encoder_begin(struct kk_cmd_buffer *cmd, bool render)
        * one, which waited for its producers so far */
       kk_dep_wait(cmd, prev_of_op, KK_STAT_DEP_FENCE_WAITS);
    }
+   d->alias_due = false;
    if (render) {
       const struct kk_rendering_state *r = &cmd->state.gfx.render;
       for (uint32_t i = 0; i < r->color_att_count; i++) {
@@ -1097,6 +1120,45 @@ kk_dep_encoder_begin(struct kk_cmd_buffer *cmd, bool render)
    }
 }
 
+/* MESA_KK_DEP_ALIAS=0: fences alone, as before (the control: a write through
+ * one buffer is then read stale through another over the same memory, and an
+ * older write can land over a newer one) */
+static bool
+kk_dep_alias_enabled(void)
+{
+   static int on = -1;
+   if (unlikely(on < 0))
+      on = debug_get_bool_option("MESA_KK_DEP_ALIAS", true);
+   return on;
+}
+
+/* An encoder ends that can have written memory other buffers alias (direct
+ * guest memory windows of different length over the same memory). A fence
+ * orders encoders, but unlike a barrier it has no visibility option.
+ * Compute encoders: a barrier inside them, which waits for nobody else.
+ * Render encoders (Metal has no barrier after the fragment stage inside an
+ * encoder) with a draw that writes memory: the next encoder makes it visible
+ * (kk_dep_encoder_begin). */
+static void
+kk_dep_alias_end(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder,
+                 bool render)
+{
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+   if (!kk_dep_alias_enabled())
+      return;
+   if (render) {
+      if (!cmd->dep.enc_wrote)
+         return;
+      kk_stat_inc(KK_STAT_DEP_ALIAS_WRITERS);
+      cmd->dep.alias_due = true;
+   } else {
+      kk_stat_inc(KK_STAT_DEP_ALIAS_COMPUTE);
+      mtl_barrier_after_encoder_stages(encoder, kk_dep_compute_stages(dev),
+                                       kk_dep_compute_stages(dev),
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+}
+
 /* The open encoder ends */
 static void
 kk_dep_encoder_end(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder,
@@ -1105,6 +1167,7 @@ kk_dep_encoder_end(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder,
    struct kk_dep_state *d = &cmd->dep;
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    d->enc_open = false;
+   kk_dep_alias_end(cmd, encoder, render);
    if (d->seq >= KK_DEP_FENCES)
       return;
    if (d->mode == KK_DEP_FULL || render) {
@@ -1134,12 +1197,9 @@ kk_dep_open(struct kk_cmd_buffer *cmd, bool render)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    if (cmd->dep.seq == 0u &&
        unlikely(kk_device_physical(dev)->settings.dep_fences)) {
-      const enum mtl_stages enabled_stages = kk_enabled_stages(dev);
       kk_stat_inc(KK_STAT_DEP_CB_DRAINS);
-      mtl_barrier_after_queue_stages(render ? (void *)cmd->metal.render
-                                            : (void *)cmd->metal.compute,
-                                     enabled_stages, enabled_stages,
-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      kk_dep_drain(dev, render ? (void *)cmd->metal.render
+                               : (void *)cmd->metal.compute);
    }
    if (likely(!cmd->dep.mode)) {
       cmd->dep.seq++;
@@ -1473,6 +1533,10 @@ cs_get_compute(struct kk_cmd_buffer *cmd, enum kk_stat_origin origin)
    if (cmd->metal.compute == NULL)
       kk_stat_origin_inc(origin);
 
+#ifdef KK_DIAG
+   if (origin == KK_ORIGIN_DRAW_UNROLL && cmd->metal.render)
+      kk_diag_unroll_split(cmd);
+#endif
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
       cmd->gputime.end_reason = KK_GPUTIME_END_COMPUTE;

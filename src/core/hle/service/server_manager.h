@@ -96,6 +96,9 @@ private:
     Common::IntrusiveListBaseTraits<Port>::ListType m_servers{};
     Common::IntrusiveListBaseTraits<Session>::ListType m_sessions{};
     std::list<Session*> m_deferred_sessions{};
+    /// Counts the deferral events handled. Raised under m_deferred_list_mutex, with the deferred
+    /// sessions taken.
+    std::atomic<u64> m_deferral_epoch{};
     std::optional<MultiWaitHolder> m_wakeup_holder{};
     std::optional<MultiWaitHolder> m_deferral_holder{};
 

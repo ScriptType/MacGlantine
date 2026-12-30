@@ -78,7 +78,7 @@ void Hidbus::UpdateHidbus(std::chrono::nanoseconds ns_late) {
                 cur_entry.is_polling_mode = device->IsPollingMode();
                 cur_entry.polling_mode = device->GetPollingMode();
                 cur_entry.is_enabled = device->IsEnabled();
-                u8* shared_memory = system.Kernel().GetHidBusSharedMem().GetPointer();
+                u8* shared_memory = Common::GuestBytes::ServiceMemory(system.Kernel().GetHidBusSharedMem().GetPointer());
                 std::memcpy(shared_memory + (i * sizeof(HidbusStatusManagerEntry)), &hidbus_status, sizeof(HidbusStatusManagerEntry));
             }
         }
@@ -176,7 +176,7 @@ Result Hidbus::Initialize(BusHandle bus_handle, AppletResourceUserId aruid) {
         cur_entry.is_polling_mode = false;
     }
 
-    std::memcpy(system.Kernel().GetHidBusSharedMem().GetPointer(), &hidbus_status,
+    std::memcpy(Common::GuestBytes::ServiceMemory(system.Kernel().GetHidBusSharedMem().GetPointer()), &hidbus_status,
                 sizeof(hidbus_status));
     R_SUCCEED();
 }
@@ -203,7 +203,7 @@ Result Hidbus::Finalize(BusHandle bus_handle, AppletResourceUserId aruid) {
     cur_entry.is_connected_result = ResultSuccess;
     cur_entry.is_enabled = false;
     cur_entry.is_polling_mode = false;
-    std::memcpy(system.Kernel().GetHidBusSharedMem().GetPointer(), &hidbus_status,
+    std::memcpy(Common::GuestBytes::ServiceMemory(system.Kernel().GetHidBusSharedMem().GetPointer()), &hidbus_status,
                 sizeof(hidbus_status));
     R_SUCCEED();
 }

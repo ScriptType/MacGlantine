@@ -118,7 +118,7 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     if (device.IsBufferDeviceAddressSupported()) {
         stream_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
-    stream_buffer = memory_allocator.CreateBuffer(stream_ci, MemoryUsage::Stream);
+    stream_buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Staging, memory_allocator.CreateBuffer(stream_ci, MemoryUsage::Stream));
     if (device.HasDebuggingToolAttached()) {
         stream_buffer.SetObjectNameEXT("Stream Buffer");
     }
@@ -282,6 +282,14 @@ bool StagingBufferPool::Reserve(size_t size, bool may_flush) {
     return in_flight_bytes + size <= budget || in_flight.empty();
 }
 
+bool StagingBufferPool::HasRoom(size_t size) {
+    size = BufferSize(size);
+    if (in_flight_bytes + size > budget) {
+        ReleaseDone();
+    }
+    return in_flight_bytes + size <= budget || in_flight.empty();
+}
+
 void StagingBufferPool::WaitSubmitted() {
     const u64 current_tick = scheduler.CurrentTick();
     while (!in_flight.empty()) {
@@ -405,7 +413,7 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetLargerBuffer(size_t siz
 vk::Buffer StagingBufferPool::CreateBufferRetrying(const VkBufferCreateInfo& buffer_ci,
                                                    MemoryUsage usage) {
     try {
-        return memory_allocator.CreateBuffer(buffer_ci, usage);
+        return VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Staging, memory_allocator.CreateBuffer(buffer_ci, usage), usage == MemoryUsage::Download);
     } catch (const vk::Exception& exception) {
         if (exception.GetResult() != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
             exception.GetResult() != VK_ERROR_OUT_OF_HOST_MEMORY) {
@@ -418,7 +426,7 @@ vk::Buffer StagingBufferPool::CreateBufferRetrying(const VkBufferCreateInfo& buf
     Common::MemCensus::Add(Common::MemCensus::Gauge::StagingRetries, 1);
     WaitSubmitted();
     SweepLarge(0);
-    return memory_allocator.CreateBuffer(buffer_ci, usage);
+    return VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Staging, memory_allocator.CreateBuffer(buffer_ci, usage), usage == MemoryUsage::Download);
 }
 
 StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {

@@ -32,9 +32,12 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <mach/mach.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -142,6 +145,29 @@ compile_slots_init(void)
    }
 }
 
+/* mtl_compile_set_stop_mark of this thread */
+static __thread const uint64_t *compile_stop_mark;
+#define MTL_STOP_GRACE_S 2.0
+
+const uint64_t *
+mtl_compile_stop_mark(void)
+{
+   return compile_stop_mark;
+}
+
+void
+mtl_compile_set_stop_mark(const uint64_t *mark)
+{
+   compile_stop_mark = mark;
+}
+
+/* When this thread's pipeline was stopped (kk_stats_mono_ns), 0: it is not */
+static uint64_t
+compile_stopped_ns(void)
+{
+   return compile_stop_mark ? p_atomic_read(compile_stop_mark) : 0;
+}
+
 /* Compiles started (pso_last_compile_ns: last ended) outside compactions:
  * a quiet-period compaction yields to them */
 static uint32_t pso_compiles_started;
@@ -168,8 +194,16 @@ compile_slot_acquire(void)
    }
    if (compile_slots.used >= compile_slots.slots) {
       const uint64_t t0 = os_time_get_nano();
-      while (compile_slots.used >= compile_slots.slots)
-         pthread_cond_wait(&compile_slots.freed, &compile_slots.lock);
+      /* Stopped: does not wait, mtl_compile_with_deadline starts none. In
+       * slices, as nobody signals the stop. */
+      while (compile_slots.used >= compile_slots.slots && !compile_stopped_ns()) {
+         if (compile_stop_mark) {
+            const struct timespec slice = {.tv_nsec = 50 * NSEC_PER_MSEC};
+            pthread_cond_timedwait_relative_np(&compile_slots.freed, &compile_slots.lock, &slice);
+         } else {
+            pthread_cond_wait(&compile_slots.freed, &compile_slots.lock);
+         }
+      }
       const uint64_t ns = os_time_get_nano() - t0;
       compile_slots.waits++;
       compile_slots.wait_ns += ns;
@@ -343,12 +377,51 @@ mtl_error_given_up(NSError *e)
    return e && e.code == 1 && [e.domain isEqualToString:@"KosmicKrisp"];
 }
 
+/* Lends the caller's wait a normal priority: background compiles, archive
+ * writes and compactions run at utility QoS or below, and queue inside Metal
+ * at it. On a full machine such work took 30 s, and 0.3 s with this (measured
+ * with small compiles, 2026-12-22). The target must be running the work, which
+ * it says under a lock held here. End it with pso_lend_priority_end. */
+static pthread_override_t
+pso_lend_priority(pthread_t to)
+{
+   return pthread_equal(to, pthread_self()) ? NULL
+                                            : pthread_override_qos_class_start_np(to, QOS_CLASS_USER_INITIATED, 0);
+}
+
+static void
+pso_lend_priority_end(pthread_override_t o)
+{
+   if (o)
+      pthread_override_qos_class_end_np(o);
+}
+
+/* Whether a background thread runs at a normal priority: the application
+ * overrides a build a draw waits for (a pthread_join by a higher thread raises
+ * it too). qos_class_self() does not show that, the thread's base priority
+ * does (utility 20, normal 31 and up). thread is this one or one of the same
+ * QoS class that lives until the call returns. */
+static bool
+mtl_thread_raised(pthread_t thread)
+{
+   if (qos_class_self() > QOS_CLASS_UTILITY)
+      return false;
+   struct thread_extended_info info;
+   mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+   return thread_info(pthread_mach_thread_np(thread), THREAD_EXTENDED_INFO, (thread_info_t)&info, &count) ==
+             KERN_SUCCESS &&
+          info.pth_priority >= 31;
+}
+
 @interface KKCompileJob : NSObject {
 @public
    pthread_mutex_t lock;
    id result;
    NSError *error;
    bool done, abandoned;
+   /* The worker, while on_thread */
+   pthread_t thread;
+   bool on_thread;
 }
 @end
 
@@ -379,11 +452,23 @@ mtl_compile_timed_out(void)
 }
 
 /* work() (a compile returning a +1 object) on a worker, waited for until
- * the deadline; nil and *error set when it is given up */
+ * the deadline; nil and *error set when it is given up. Before that the
+ * worker is lent a normal priority: at once when the application raised
+ * builder, the thread that makes the pipeline (a draw waits for it; this
+ * thread, except for a half), or it is stopped, else at
+ * three quarters of the deadline, so that a full machine alone fails no
+ * compile and one built ahead does not compete with the application earlier. */
 static id
-mtl_compile_with_deadline(id (^work)(NSError **e), NSError **error)
+mtl_compile_deadline(id (^work)(NSError **e), NSError **error, pthread_t builder)
 {
    const double deadline = mtl_compile_deadline_s();
+   if (compile_stopped_ns()) {
+      mtl_timed_out = true;
+      if (error)
+         *error = [NSError errorWithDomain:@"KosmicKrisp" code:1
+                                  userInfo:@{NSLocalizedDescriptionKey : @"compile dropped at shutdown"}];
+      return nil;
+   }
    if (deadline <= 0)
       return work(error);
    KKCompileJob *job = [KKCompileJob new];
@@ -393,9 +478,14 @@ mtl_compile_with_deadline(id (^work)(NSError **e), NSError **error)
    dispatch_retain(sem);
    dispatch_async(dispatch_get_global_queue(qos_class_self(), 0), ^{
       @autoreleasepool {
+         pthread_mutex_lock(&job->lock);
+         job->thread = pthread_self();
+         job->on_thread = true;
+         pthread_mutex_unlock(&job->lock);
          NSError *e = nil;
          id r = work(&e);
          pthread_mutex_lock(&job->lock);
+         job->on_thread = false;
          if (job->abandoned) {
             [r release];
          } else {
@@ -409,8 +499,32 @@ mtl_compile_with_deadline(id (^work)(NSError **e), NSError **error)
          [job release];
       }
    });
-   const long waited =
-      dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(deadline * NSEC_PER_SEC)));
+   /* In slices, to see the stop */
+   const uint64_t begin = os_time_get_nano();
+   uint64_t stopped = 0;
+   const int64_t slice = (int64_t)(MIN2(deadline, 0.1) * NSEC_PER_SEC);
+   pthread_override_t lent = NULL;
+   /* The first look after 1 ms: the worker runs then, and most cached
+    * compiles are done */
+   int64_t wait = MIN2(slice, (int64_t)NSEC_PER_MSEC);
+   while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, wait)) != 0) {
+      const uint64_t now = os_time_get_nano();
+      wait = slice;
+      stopped = compile_stopped_ns();
+      if (!lent && (stopped || now - begin >= (uint64_t)(deadline * 0.75 * NSEC_PER_SEC) ||
+                    mtl_thread_raised(builder))) {
+         pthread_mutex_lock(&job->lock);
+         if (job->on_thread) {
+            lent = pso_lend_priority(job->thread);
+            kk_stat_inc(KK_STAT_PIPE_LENT);
+         }
+         pthread_mutex_unlock(&job->lock);
+      }
+      if (now - begin >= (uint64_t)(deadline * NSEC_PER_SEC) ||
+          (stopped && kk_stats_mono_ns() - stopped >= (uint64_t)(MTL_STOP_GRACE_S * NSEC_PER_SEC)))
+         break;
+   }
+   pso_lend_priority_end(lent);
    id r = nil;
    pthread_mutex_lock(&job->lock);
    if (job->done) {
@@ -425,14 +539,20 @@ mtl_compile_with_deadline(id (^work)(NSError **e), NSError **error)
          *error = [NSError errorWithDomain:@"KosmicKrisp" code:1
                                   userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:
                                                 @"compile given up after %.0f s (MESA_KK_COMPILE_DEADLINE_S)", deadline]}];
-      fprintf(stderr, "kk: a compile was given up after %.0f s (MESA_KK_COMPILE_DEADLINE_S); it goes on in "
-                      "MTLCompilerService\n", deadline);
+      if (!stopped)
+         fprintf(stderr, "kk: a compile was given up after %.0f s (MESA_KK_COMPILE_DEADLINE_S); it goes on in "
+                         "MTLCompilerService\n", deadline);
    }
    pthread_mutex_unlock(&job->lock);
-   (void)waited;
    dispatch_release(sem);
    [job release];
    return r;
+}
+
+static id
+mtl_compile_with_deadline(id (^work)(NSError **e), NSError **error)
+{
+   return mtl_compile_deadline(work, error, pthread_self());
 }
 
 /* mtl_compile_interrupted of this thread: set by a compile through the
@@ -450,6 +570,13 @@ mtl_compile_interrupted_reset(void)
 {
    mtl_interrupted = false;
    mtl_timed_out = false;
+}
+
+void
+mtl_compile_note(bool interrupted, bool timed_out)
+{
+   mtl_interrupted |= interrupted;
+   mtl_timed_out |= timed_out;
 }
 
 mtl_library *
@@ -1520,6 +1647,9 @@ mtl_remove_stale_cache_files(const char *dir)
    NSMutableArray *pending_recipes;
    bool pending_incomplete;
    bool writing;
+   /* The thread in pso_cache_write, while writer_on */
+   pthread_t writer;
+   bool writer_on;
    bool write_wanted;
    /* Archives serialized but not yet committed (synced and named) */
    uint32_t committing;
@@ -1547,8 +1677,10 @@ mtl_remove_stale_cache_files(const char *dir)
     * compaction capture until committed, a generation's net growth until
     * its sources are gone */
    uint64_t committing_bytes;
-   /* More archives were loaded than PSO_ARCHIVE_COMPACT_FILES */
+   /* Too many archives were loaded (pso_archive_paths) */
    bool compaction_wanted;
+   /* os_time_get_nano() of its creation */
+   uint64_t created_ns;
    /* A pipeline state the serializer watched failed (a replay, or a compile
     * on the recording compiler cut off by a dead MTLCompilerService): the
     * serializer may hold a broken entry, and serializing it crashed in
@@ -1671,8 +1803,8 @@ pso_archive_log(const char *event)
 
 /* Beyond this many bytes of archives the oldest are deleted, but never
  * ones younger than PSO_ARCHIVE_MIN_AGE_S (those hold what the last boots
- * compiled) nor the newest. More than PSO_ARCHIVE_COMPACT_FILES archives only set
- * pso_compaction_wanted. */
+ * compiled) nor the newest. More than PSO_ARCHIVE_COMPACT_FILES small ones only
+ * set pso_compaction_wanted. */
 #define PSO_ARCHIVE_MAX_BYTES (1536ull << 20)
 /* Usable archives (not those Metal rejects) at or beyond this: no more
  * deltas are written. Generations are never evicted to make room, and a
@@ -1686,6 +1818,26 @@ pso_archive_log(const char *event)
 #define PSO_ARCHIVE_STALE_S (7 * 24 * 3600)
 /* Seconds mtl_pso_cache_flush waits for running compiles */
 #define PSO_FLUSH_TIMEOUT_S 5
+
+/* The archive write cannot be stopped, and a quit meanwhile waits for it, so
+ * a quiet-period compaction takes a piece: the oldest archives of at most
+ * this size together (M5, load 30, MKW: 36 MB written in 1.0 s, 93 MB in
+ * 3.0 s, 457 MB in 18.5 s). */
+#define PSO_COMPACT_PIECE_BYTES (25ull << 20)
+/* An archive over half a piece is large: no two of them fit into one. More
+ * than PSO_COMPACT_LARGE_FILES of them are merged in larger pieces, rarely,
+ * PSO_COMPACT_LARGE_AFTER_S after the start at the earliest. The number is a
+ * judgement, not a measured edge: every archive costs a lookup about 0.03 ms
+ * and, with the same content split up, about 10 MB of memory. */
+#define PSO_COMPACT_LARGE_FILES       12
+#define PSO_COMPACT_LARGE_PIECE_BYTES (50ull << 20)
+#define PSO_COMPACT_LARGE_AFTER_S     300
+
+static bool
+pso_archive_large(uint64_t size)
+{
+   return size > PSO_COMPACT_PIECE_BYTES / 2;
+}
 
 /* Recipes: a typed, versioned description of a pipeline state descriptor,
  * enough to create the pipeline state again in another process. Each
@@ -2501,6 +2653,8 @@ pso_cache_write(KKPsoCache *cache, bool commit_here)
 {
    NSMutableArray *written = [NSMutableArray new];
    pthread_mutex_lock(&cache->lock);
+   cache->writer = pthread_self();
+   cache->writer_on = true;
    do {
       const uint32_t pending = cache->pending;
       NSMutableArray *recipes = cache->pending_recipes;
@@ -2529,6 +2683,7 @@ pso_cache_write(KKPsoCache *cache, bool commit_here)
       cache->committing += serialized;
       /* Wanted again while writing: the waiter left on a timeout */
    } while (cache->write_wanted);
+   cache->writer_on = false;
    cache->writing = false;
    pthread_cond_broadcast(&cache->changed);
    pthread_mutex_unlock(&cache->lock);
@@ -2596,12 +2751,34 @@ static bool pso_compact_abandoned;
 /* Like pso_cache_request_write, but waits up to timeout_s for running
  * compiles and writes to finish. On a timeout the last compile or the
  * running write writes. */
+/* A quit (kk_stop_compaction, or the device closes): no compaction starts
+ * any more, and all waits for archive writes together end by then
+ * (os_time_get_nano()), also when a write hangs. 0: no quit */
+#define PSO_QUIT_WAIT_MS 5000
+#define PSO_EXIT_WAIT_MS 2000
+static uint64_t pso_quit_until;
+
+static void
+pso_quit_begin(void)
+{
+   if (p_atomic_read(&pso_quit_until) == 0)
+      p_atomic_set(&pso_quit_until, os_time_get_nano() + PSO_QUIT_WAIT_MS * 1000000ull);
+}
+
+static struct timespec pso_deadline_ms(unsigned ms);
+
+static struct timespec
+pso_quit_deadline_ms(unsigned ms)
+{
+   const uint64_t until = p_atomic_read(&pso_quit_until), now = os_time_get_nano();
+   const uint64_t left = until > now ? (until - now) / 1000000 : 0;
+   return pso_deadline_ms(until && left < ms ? (unsigned)left : ms);
+}
+
 static void
 pso_cache_write_sync(KKPsoCache *cache, unsigned timeout_s)
 {
-   struct timespec deadline;
-   clock_gettime(CLOCK_REALTIME, &deadline);
-   deadline.tv_sec += timeout_s;
+   const struct timespec deadline = pso_quit_deadline_ms(timeout_s * 1000);
 
    /* What compiled but is not replayed yet belongs into this write. Within
     * the same deadline: a replay held off by a write still waits here. */
@@ -2622,9 +2799,11 @@ pso_cache_write_sync(KKPsoCache *cache, unsigned timeout_s)
    /* Also for archives other threads serialized and still commit: a flush
     * returning before them could lose them at exit */
    int ret = 0;
+   pthread_override_t lent = cache->writer_on ? pso_lend_priority(cache->writer) : NULL;
    while ((cache->writing || cache->compiling > 0 || cache->compacting || cache->committing > 0) &&
           ret != ETIMEDOUT)
       ret = pthread_cond_timedwait(&cache->changed, &cache->lock, &deadline);
+   pso_lend_priority_end(lent);
    /* Another thread may have written meanwhile */
    const bool write = !cache->writing && cache->compiling == 0 && !cache->compacting && cache->write_wanted;
    if (write)
@@ -2733,6 +2912,10 @@ static void
 pso_cache_atexit(void)
 {
    @autoreleasepool {
+      /* The devices are closed (or never will be): little more time */
+      if (p_atomic_read(&pso_quit_until))
+         p_atomic_set(&pso_quit_until, os_time_get_nano() + PSO_EXIT_WAIT_MS * 1000000ull);
+      pso_quit_begin();
       /* A compaction still running may hold the write gate: no flush then */
       NSArray *caches = pso_caches_all();
       /* All but the cache of a compaction still running, which may hold
@@ -2781,7 +2964,7 @@ pso_archive_is_generation(NSString *path)
  * can leave), but rejects a truncated archive. */
 enum pso_header {
    PSO_HEADER_OK,
-   /* Shorter than the magic or zero-filled at the start: deleted */
+   /* Shorter than the magic, zero-filled at the start or cut off: deleted */
    PSO_HEADER_GARBAGE,
    /* Something else (unreadable, another format): never opened, deleted by
     * age and the byte budget like an archive */
@@ -2798,17 +2981,30 @@ pso_archive_header(NSString *path)
 {
    static const uint8_t magic[4] = {0xcb, 0xfe, 0xba, 0xbe};
    uint8_t head[4096];
+   struct stat st;
    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
    if (fd < 0)
       return errno == ENOENT ? PSO_HEADER_GONE : PSO_HEADER_ERROR;
-   const ssize_t n = read(fd, head, sizeof(head));
+   const ssize_t n = fstat(fd, &st) == 0 ? read(fd, head, sizeof(head)) : -1;
    close(fd);
    if (n < 0)
       return PSO_HEADER_ERROR;
    if (n < (ssize_t)sizeof(magic))
       return PSO_HEADER_GARBAGE;
-   if (memcmp(head, magic, sizeof(magic)) == 0)
+   if (memcmp(head, magic, sizeof(magic)) == 0) {
+      /* Big endian: the number of parts, then type, subtype, offset, size
+       * and alignment of each. One that ends after the file was cut off (a
+       * panic after the rename): Metal opens it and crashes at a lookup.
+       * Anything else counts as good. */
+      uint32_t word[1024];
+      memcpy(word, head, n);
+      const uint32_t parts = n >= 8 ? ntohl(word[1]) : 0;
+      for (uint32_t i = 0; parts <= 64 && i < parts && 8 + 20 * (i + 1) <= n; i++) {
+         if ((uint64_t)ntohl(word[4 + 5 * i]) + ntohl(word[5 + 5 * i]) > (uint64_t)st.st_size)
+            return PSO_HEADER_GARBAGE;
+      }
       return PSO_HEADER_OK;
+   }
    for (ssize_t i = 0; i < n; i++) {
       if (head[i])
          return PSO_HEADER_UNKNOWN;
@@ -2882,7 +3078,7 @@ pso_archive_paths(NSString *dir, bool *vanished, NSArray **retry, bool *wanted)
          continue;
       }
       if (header != PSO_HEADER_OK) {
-         fprintf(stderr, "%s pipeline archive %s: bad header\n",
+         fprintf(stderr, "%s pipeline archive %s: bad header or cut off\n",
                  header == PSO_HEADER_GARBAGE ? "Dropping" : "Skipping", path.fileSystemRepresentation);
          if (unlikely(kk_pipe_log_enabled))
             pso_log.unreadable++;
@@ -2945,7 +3141,11 @@ pso_archive_paths(NSString *dir, bool *vanished, NSArray **retry, bool *wanted)
    }
    [files removeObjectsInArray:unknown];
    [files sortUsingDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:@"size" ascending:NO] ]];
-   *wanted = files.count > PSO_ARCHIVE_COMPACT_FILES || pso_dir_has_unres(dir);
+   unsigned large = 0;
+   for (NSDictionary *file in files)
+      large += pso_archive_large([file[@"size"] unsignedLongLongValue]);
+   *wanted = files.count - large > PSO_ARCHIVE_COMPACT_FILES || large > PSO_COMPACT_LARGE_FILES ||
+             pso_dir_has_unres(dir);
    pso_compaction_wanted = *wanted;
 
    for (NSDictionary *file in dropped) {
@@ -3304,6 +3504,7 @@ mtl_pso_cache_acquire(mtl_device *device, const char *dir, unsigned interval_s)
       cache->refs = 1;
       cache->use_fd = use_fd;
       cache->compaction_wanted = wanted;
+      cache->created_ns = os_time_get_nano();
       cache->archives = [archives copy];
       cache->paths = [paths copy];
       cache->pending_recipes = [NSMutableArray new];
@@ -3400,7 +3601,28 @@ mtl_pso_cache_release(mtl_pso_cache *handle)
       dispatch_semaphore_signal(cancelled);
    });
    dispatch_source_cancel(cache->timer);
-   dispatch_semaphore_wait(cancelled, DISPATCH_TIME_FOREVER);
+   /* The handler may be in an archive write, or start one. exit() must not
+    * tear Metal down under it, so it is waited for, with our priority, until
+    * the quit's deadline; but PSO_EXIT_WAIT_MS at least, as that may be past
+    * already. A longer one is left alone, and the cache then stays for it,
+    * with our reference. */
+   const uint64_t until = MAX2(p_atomic_read(&pso_quit_until), os_time_get_nano() + PSO_EXIT_WAIT_MS * 1000000ull);
+   pthread_override_t lent = NULL;
+   bool ended = false;
+   while (!ended && os_time_get_nano() < until) {
+      if (!lent) {
+         pthread_mutex_lock(&cache->lock);
+         if (cache->writer_on)
+            lent = pso_lend_priority(cache->writer);
+         pthread_mutex_unlock(&cache->lock);
+      }
+      ended = dispatch_semaphore_wait(cancelled, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0;
+   }
+   pso_lend_priority_end(lent);
+   if (!ended) {
+      fprintf(stderr, "kk: a pipeline archive write did not end in time, not waited for\n");
+      return;
+   }
    dispatch_release(cancelled);
    dispatch_release(cache->timer);
 
@@ -3527,7 +3749,9 @@ pso_cache_record(KKPsoCache *cache, id<MTL4Compiler> comp, MTL4PipelineDescripto
  * states are dropped. The caller holds a slot; in a burst nothing happens
  * and the stages compile one after the other as without (cold OoT scene
  * entry: halves for every pipeline with a free slot made the waits 1.4 s
- * longer). True when the halves ran. */
+ * longer). Both have the deadline and the lent priority of every compile;
+ * one given up leaves its stage to the whole compile. True when the halves
+ * ran. */
 static bool
 pso_cache_compile_halves(KKPsoCache *cache, MTL4PipelineDescriptor *desc, pso_compile_block compile,
                          MTL4CompilerTaskOptions *opts)
@@ -3544,15 +3768,24 @@ pso_cache_compile_halves(KKPsoCache *cache, MTL4PipelineDescriptor *desc, pso_co
    fragment_half.vertexFunctionDescriptor = stubs[0];
 
    id<MTL4Compiler> plain = cache->plain;
+   const pthread_t builder = pthread_self();
+   const uint64_t *const stop_mark = compile_stop_mark;
    dispatch_group_t group = dispatch_group_create();
    dispatch_group_async(group, dispatch_get_global_queue(qos_class_self(), 0), ^{
       @autoreleasepool {
-         [compile(plain, vertex_half, opts, nil) release];
+         compile_stop_mark = stop_mark;
+         [mtl_compile_deadline(^id(NSError **e) { return compile(plain, vertex_half, opts, e); }, NULL,
+                               builder) release];
+         compile_stop_mark = NULL;
       }
       [vertex_half release];
       compile_slot_release();
    });
-   [compile(plain, fragment_half, opts, nil) release];
+   /* The whole compile decides whether the pipeline timed out */
+   const bool timed_out = mtl_timed_out;
+   [mtl_compile_deadline(^id(NSError **e) { return compile(plain, fragment_half, opts, e); }, NULL,
+                         builder) release];
+   mtl_timed_out = timed_out;
    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
    dispatch_release(group);
    return true;
@@ -3914,13 +4147,6 @@ mtl_pso_cache_new_render(id<MTL4Compiler> comp, MTL4PipelineDescriptor *desc, NS
 /* The serializer writes about 30 MB/s (M5, macOS 27: 5 MB in 170 ms); an
  * exit-time compaction whose write would not fit its budget does not start */
 #define PSO_COMPACT_WRITE_BYTES_PER_MS (25ull << 10)
-/* The archive write of a compaction without a deadline cannot be stopped
- * either, and an exit meanwhile waits for it: it writes at most about this
- * long. The one at device creation (~375 MB) overlaps an exit only when the
- * application quits right after booting, the quiet-period one (~75 MB)
- * whenever an exit follows the quiet period. */
-#define PSO_COMPACT_BG_WRITE_MS    15000
-#define PSO_COMPACT_QUIET_WRITE_MS 3000
 
 struct pso_compact_stats {
    unsigned files, sources, pinned, recipes, replayed, verified, missing, unresolved, children, failed, normal,
@@ -3949,6 +4175,8 @@ struct pso_compact_job {
    /* Quiet period: stops (yield) as soon as a compile starts, or when one
     * of its own finds no free slot */
    bool yield, slot_yield;
+   /* May merge large archives */
+   bool large_ok;
    uint32_t compiles_started;
 };
 
@@ -3967,6 +4195,9 @@ static struct {
     * reference: the job holds one) */
    void *owner;
    KKPsoCache *cache;
+   /* The thread that runs it, while on_thread */
+   pthread_t thread;
+   bool on_thread;
    /* Held around resolver calls; ctx_valid is cleared when the owner goes
     * away while the compaction still runs */
    pthread_mutex_t resolve_lock;
@@ -3976,9 +4207,6 @@ static struct {
 
 #define PSO_COMPACT_QUIET_RETRIES 5
 
-/* Total time vkDestroyDevice waits for a running compaction, cancelled
- * after the exit budget */
-#define PSO_COMPACT_DESTROY_WAIT_MS 10000
 
 static void
 pso_compact_set_in_write(bool in_write)
@@ -4068,17 +4296,34 @@ pso_dir_has_unres(NSString *dir)
    return any;
 }
 
+/* The archives of dir, *large: how many of them are large */
 static unsigned
-pso_archive_count(NSString *dir)
+pso_archive_count(NSString *dir, unsigned *large)
 {
    /* Not those Metal rejected: compacting cannot reduce them */
    unsigned count = 0;
+   *large = 0;
    for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
-      count += pso_archive_name_ok(name) &&
-               access(pso_rejected_path([dir stringByAppendingPathComponent:name]).fileSystemRepresentation,
-                      F_OK) != 0;
+      NSString *path = [dir stringByAppendingPathComponent:name];
+      struct stat st;
+      if (!pso_archive_name_ok(name) || access(pso_rejected_path(path).fileSystemRepresentation, F_OK) == 0 ||
+          stat(path.fileSystemRepresentation, &st) != 0)
+         continue;
+      count++;
+      *large += pso_archive_large(st.st_size);
    }
    return count;
+}
+
+/* Whether a compaction has something to merge: too many small archives or,
+ * with large_ok, too many large ones */
+static bool
+pso_compaction_due(NSString *dir, bool large_ok)
+{
+   unsigned large;
+   const unsigned count = pso_archive_count(dir, &large);
+   return count - large > PSO_ARCHIVE_COMPACT_FILES || (large_ok && large > PSO_COMPACT_LARGE_FILES) ||
+          pso_dir_has_unres(dir);
 }
 
 /* The library of a key: from the library binary cache through the resolver,
@@ -4573,17 +4818,17 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
    pso_index_cleanup(dir, true);
 
    NSMutableArray *names = [NSMutableArray array];
-   unsigned marked = 0;
    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
-      if (!pso_archive_name_ok(name))
-         continue;
-      [names addObject:name];
-      marked += access(pso_rejected_path([dir stringByAppendingPathComponent:name]).fileSystemRepresentation,
-                       F_OK) == 0;
+      if (pso_archive_name_ok(name))
+         [names addObject:name];
    }
    st->files = names.count;
+   unsigned large;
+   const unsigned small = pso_archive_count(dir, &large) - large;
+   /* Rare: a larger piece of large archives */
+   bool rare = !job->force && job->large_ok && large > PSO_COMPACT_LARGE_FILES;
    /* Too few archives to merge: here only for a pending .unres */
-   const bool unres_only = !job->force && names.count - marked <= PSO_ARCHIVE_COMPACT_FILES;
+   const bool unres_only = !job->force && !rare && small <= PSO_ARCHIVE_COMPACT_FILES;
    if (unres_only && !pso_dir_has_unres(dir))
       return "none";
 
@@ -4704,32 +4949,46 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
    /* Here only to count the unresolvable archives (the preflight did): no
     * replay or serialize until one is salvaged (a counting boot rewrote a
     * 256 MB generation for nothing) */
-   if (unres_only && st->salvaged == 0 && candidates.count <= PSO_ARCHIVE_COMPACT_FILES)
+   if (unres_only && st->salvaged == 0)
       return st->unresolved_sources ? "unresolved" : "none";
 
    /* A compaction with a deadline (the exit) may spend half the time left
     * on the archive write: the replay and verification take the rest, else
     * the check before the write refuses it after the replay (and through
     * the shared compiler the replayed pipeline states end up in one more
-    * delta, every exit). One without writes at most PSO_COMPACT_BG_WRITE_MS
-    * (at device creation) or PSO_COMPACT_QUIET_WRITE_MS (in a quiet period)
-    * worth: its write cannot be stopped, and an exit meanwhile waits for it
-    * (all of a game's archives, 850 MB with one delta of 816 MB, held an
-    * exit up for 44 s). A forced one (MESA_KK_COMPACT=force, not at the
-    * exit) writes everything. When the archives are more than that, it
-    * merges only the oldest archives that fit, skipping any that do not (the
-    * big generation or delta): with the shared compiler (macOS 26) the exit
-    * is its only chance, so each exit at least turns the small ones, an
-    * earlier partial generation included, into one. An archive that fits
-    * only alone is left out and the rest picked again, so the result is
-    * stuck only when no two archives fit together. */
+    * delta, every exit). A quiet-period one takes a piece
+    * (PSO_COMPACT_PIECE_BYTES, rare: PSO_COMPACT_LARGE_PIECE_BYTES): its
+    * write cannot be stopped, and an exit meanwhile waits for it (all of a
+    * game's archives, 850 MB with one delta of 816 MB, held an exit up for
+    * 44 s). A forced one (MESA_KK_COMPACT=force, not at the exit) writes
+    * everything. Both merge the small archives and leave the large ones to
+    * the rare piece, which merges only those. When the archives are more
+    * than fits, the oldest ones that fit are merged, skipping any that do
+    * not. An archive that fits only alone is left out and the rest picked
+    * again, so the result is stuck only when no two archives fit together;
+    * a rare piece that is stuck makes way for a normal one. */
    const int64_t left_ms =
       job->deadline_ns ? ((int64_t)job->deadline_ns - (int64_t)os_time_get_nano()) / 1000000 : 0;
-   const uint64_t fit = job->deadline_ns ? (left_ms > 0 ? (uint64_t)left_ms / 2 * PSO_COMPACT_WRITE_BYTES_PER_MS : 0)
-                        : job->force     ? UINT64_MAX
-                        : job->yield     ? PSO_COMPACT_QUIET_WRITE_MS * PSO_COMPACT_WRITE_BYTES_PER_MS
-                                         : PSO_COMPACT_BG_WRITE_MS * PSO_COMPACT_WRITE_BYTES_PER_MS;
-   if (candidate_bytes > fit) {
+   NSArray *all = candidates;
+   for (;;) {
+      if (!job->force) {
+         candidates = [NSMutableArray array];
+         candidate_bytes = 0;
+         for (NSDictionary *c in all) {
+            const uint64_t size = [c[@"attrs"] fileSize];
+            const bool is_large = pso_archive_large(size);
+            if (rare ? !is_large : is_large && ![c[@"salvage"] boolValue])
+               continue;
+            [candidates addObject:c];
+            candidate_bytes += size;
+         }
+      }
+      const uint64_t fit = job->deadline_ns ? (left_ms > 0 ? (uint64_t)left_ms / 2 * PSO_COMPACT_WRITE_BYTES_PER_MS : 0)
+                           : job->force     ? UINT64_MAX
+                           : rare           ? PSO_COMPACT_LARGE_PIECE_BYTES
+                                            : PSO_COMPACT_PIECE_BYTES;
+      if (candidate_bytes <= fit)
+         break;
       NSArray *by_age = [candidates sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
          return [[a[@"attrs"] fileModificationDate] compare:[b[@"attrs"] fileModificationDate]];
       }];
@@ -4757,6 +5016,11 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
             [picked addObject:c];
          }
       } while (picked.count == 1 && !lone_salvage(picked));
+      if (rare && picked.count < 2) {
+         rare = false;
+         if (small > PSO_ARCHIVE_COMPACT_FILES || st->salvaged)
+            continue;
+      }
       st->partial = (unsigned)(candidates.count - picked.count);
       /* No time left (deadline only): budget; archives to merge, but
        * fewer than two fit: stuck, counted like a budget result (none:
@@ -4766,6 +5030,7 @@ pso_compact_locked(struct pso_compact_job *job, struct pso_compact_stats *st)
       if (picked.count < 2 && !lone_salvage(picked))
          return candidates.count >= 2 ? "stuck" : st->unresolved_sources ? "unresolved" : "none";
       candidates = picked;
+      break;
    }
 
    NSMutableArray *sources = [NSMutableArray array], *source_archives = [NSMutableArray array];
@@ -4923,6 +5188,10 @@ pso_compact_job_run(struct pso_compact_job *job)
    /* Its own library compiles (lib-*.msl) do not count as compiles to
     * yield to */
    pso_compact_thread = true;
+   pthread_mutex_lock(&pso_compact.lock);
+   pso_compact.thread = pthread_self();
+   pso_compact.on_thread = true;
+   pthread_mutex_unlock(&pso_compact.lock);
    @autoreleasepool {
       result = pso_compact_run(job, &st);
    }
@@ -4936,6 +5205,7 @@ pso_compact_job_run(struct pso_compact_job *job)
    if (job->yield && strcmp(result, "yield") == 0 && job->cache->quiet_yields++ < PSO_COMPACT_QUIET_RETRIES)
       job->cache->quiet_tried = false;
    pso_compact.running = false;
+   pso_compact.on_thread = false;
    pso_compact.in_write = false;
    pso_compact.shared = false;
    pso_compact.owner = NULL;
@@ -4965,39 +5235,43 @@ pso_deadline_ms(unsigned ms)
    return deadline;
 }
 
-/* Waits until the running compaction ended (or, in_write, left its
- * archive write) or deadline passed. With pso_compact.lock held. */
+/* Waits until the running compaction ended or deadline passed. With
+ * pso_compact.lock held. */
 static void
-pso_compact_wait_until_locked(const struct timespec *deadline, bool in_write)
+pso_compact_wait_until_locked(const struct timespec *deadline)
 {
    int ret = 0;
-   while (pso_compact.running && (!in_write || pso_compact.in_write) && ret != ETIMEDOUT)
+   pthread_override_t lent = pso_compact.on_thread ? pso_lend_priority(pso_compact.thread) : NULL;
+   while (pso_compact.running && ret != ETIMEDOUT)
       ret = pthread_cond_timedwait(&pso_compact.idle, &pso_compact.lock, deadline);
+   pso_lend_priority_end(lent);
 }
 
-/* The owner of the running compaction goes away: waits up to wait_ms, then
- * cancels it and waits up to PSO_COMPACT_DESTROY_WAIT_MS in all. A
+/* The owner of the running compaction goes away: cancels it and waits up to
+ * PSO_QUIT_WAIT_MS in all. One in the archive write of its own
+ * compiler gets that time to finish and commit instead: the write is waited
+ * for in any case (see below), so its piece is kept. One through the shared
+ * compiler gets wait_ms before the cancel. A
  * compaction that is still running then no longer calls the owner's
  * resolver (it can, as it holds references to everything else it uses).
- * One in the archive write of its own compiler is cancelled and abandoned
- * right away, at the start or once it entered the write: the write cannot
+ * One still in the archive write of its own compiler then is cancelled and
+ * abandoned right away: the write cannot
  * be stopped, and after a cancel its capture is deleted. The exit still
- * waits for the write on purpose (pso_compact_abandon): exit() must not
- * tear Metal down while it runs. With pso_compact.lock held. */
+ * waits for the write a little longer (pso_compact_abandon). With pso_compact.lock held. */
 static void
 pso_compact_stop_locked(unsigned wait_ms)
 {
-   const struct timespec total = pso_deadline_ms(MAX2(wait_ms, PSO_COMPACT_DESTROY_WAIT_MS));
-   const struct timespec first = pso_deadline_ms(wait_ms);
-   if (!pso_compact.in_write || pso_compact.shared)
-      pso_compact_wait_until_locked(&first, false);
+   const struct timespec total = pso_quit_deadline_ms(PSO_QUIT_WAIT_MS);
+   const struct timespec first = pso_compact.shared ? pso_deadline_ms(wait_ms) : total;
+   if (pso_compact.in_write || pso_compact.shared)
+      pso_compact_wait_until_locked(&first);
    if (!pso_compact.running)
       return;
    p_atomic_set(&pso_compact.cancel, true);
    /* in_write is set under pso_compact.lock and only unless cancelled, so
     * one not in it now never starts the write */
    if (!pso_compact.in_write || pso_compact.shared)
-      pso_compact_wait_until_locked(&total, false);
+      pso_compact_wait_until_locked(&total);
    if (pso_compact.running) {
       /* No resolver call may start or still run once this returns. Calls
        * are a library binary load each; a call stuck for longer than 5 s
@@ -5024,43 +5298,32 @@ pso_compact_stop_locked(unsigned wait_ms)
    p_atomic_set(&pso_compact.cancel, false);
 }
 
-/* Exit without destroying the devices: stops a running compaction. An
- * archive write cannot be stopped, and exit() must not tear Metal down
- * under it, so that is waited for; returns the cache of a compaction that
- * still runs (its flush is then skipped), else nil. */
+/* exit(): stops a running compaction and waits for its archive write until
+ * the quit's deadline; returns the cache of one that still runs (its flush
+ * is then skipped), else nil. */
 static KKPsoCache *
 pso_compact_abandon(void)
 {
    pthread_mutex_lock(&pso_compact.lock);
    if (pso_compact.running) {
       p_atomic_set(&pso_compact.cancel, true);
-      struct timespec deadline = pso_deadline_ms(2000);
-      pso_compact_wait_until_locked(&deadline, false);
-      if (pso_compact.running && pso_compact.in_write) {
-         const uint64_t t0 = os_time_get_nano();
-         /* A write takes seconds; 30 s is a stuck one, exit then anyway */
-         deadline = pso_deadline_ms(30000);
-         pso_compact_wait_until_locked(&deadline, true);
-         deadline = pso_deadline_ms(2000);
-         pso_compact_wait_until_locked(&deadline, false);
-         if (unlikely(kk_pipe_log_enabled))
-            fprintf(stderr, "kkarchive event=compact_exit_wait mono_ns=%llu write_wait_ms=%.1f running=%d\n",
-                    (unsigned long long)kk_stats_mono_ns(), (os_time_get_nano() - t0) / 1e6,
-                    pso_compact.running);
-      }
+      const uint64_t t0 = os_time_get_nano();
+      const struct timespec deadline = pso_quit_deadline_ms(PSO_QUIT_WAIT_MS);
+      pso_compact_wait_until_locked(&deadline);
+      if (unlikely(kk_pipe_log_enabled))
+         fprintf(stderr, "kkarchive event=compact_exit_wait mono_ns=%llu write_wait_ms=%.1f running=%d\n",
+                 (unsigned long long)kk_stats_mono_ns(), (os_time_get_nano() - t0) / 1e6, pso_compact.running);
    }
    KKPsoCache *busy = pso_compact.running ? pso_compact.cache : nil;
    pthread_mutex_unlock(&pso_compact.lock);
    return busy;
 }
 
-/* A quiet-period compaction (PSO_COMPACT_QUIET_S without compiles) runs
- * once per process, also where the one at device creation does not (macOS
- * 26's shared compiler, <= 16 GB of memory), so the archives do not only
- * grow there: through the shared compiler its write holds off compiles,
- * but nothing compiles then. With <= 16 GB the estimated peak (twice the
- * sources) must stay below 1/32 (<= 8 GB) or 1/16 (<= 16 GB) of the
- * memory. Checked by the archive timer. */
+/* A quiet-period compaction (PSO_COMPACT_QUIET_S without compiles) merges
+ * one piece per process, so the archives do not only grow. None runs at the
+ * start: the application boots and compiles then. With <= 16 GB the
+ * estimated peak (twice the sources) must stay below 1/32 (<= 8 GB) or 1/16
+ * (<= 16 GB) of the memory. Checked by the archive timer. */
 #define PSO_COMPACT_QUIET_S 20
 
 
@@ -5075,19 +5338,18 @@ pso_memsize(void)
 }
 
 /* MESA_KK_COMPACT: 0 never, force / force-shared (through the shared
- * compiler, as on macOS 26) right away, quiet / quiet-shared only in a
- * quiet period or at the exit (as with <= 16 GB), exit only at the exit
+ * compiler, as on macOS 26) right away, quiet (the default) in a quiet
+ * period, quiet-shared never by itself, exit only at the exit
  * (no replay, serializer or verification while the application runs:
  * Eden's Low memory profile); false when disabled */
 static bool
-pso_compact_env(bool *force, bool *force_shared, bool *quiet, bool *exit_only)
+pso_compact_env(bool *force, bool *force_shared, bool *exit_only)
 {
    const char *env = os_get_option("MESA_KK_COMPACT");
    *exit_only = env && strcmp(env, "exit") == 0;
    if (env && strcmp(env, "0") == 0)
       return false;
    const bool shared = env && (strcmp(env, "force-shared") == 0 || strcmp(env, "quiet-shared") == 0);
-   *quiet = env && strncmp(env, "quiet", 5) == 0;
    *force = env && strncmp(env, "force", 5) == 0;
    *force_shared = shared;
    return true;
@@ -5096,14 +5358,16 @@ pso_compact_env(bool *force, bool *force_shared, bool *quiet, bool *exit_only)
 /* Starts a compaction with info unless one runs or committed; takes the
  * cache reference. With pso_compact.lock held. */
 /* yield: stop as soon as a compile starts after the one numbered
- * compiles_started (pso_compiles_started when nothing compiled) */
+ * compiles_started (pso_compiles_started when nothing compiled); large_ok:
+ * a rare piece of large archives may be due */
 static bool
 pso_compact_start_locked(const struct mtl_pso_compact_info *info, KKPsoCache *cache, const char *mode, bool force,
                          bool shared, uint64_t deadline_ns, uint64_t max_peak_bytes, bool async, bool yield,
-                         uint32_t compiles_started)
+                         bool large_ok, uint32_t compiles_started)
 {
    struct pso_compact_job *job =
-      !pso_compact.running && !cache->compact_done ? calloc(1, sizeof(*job)) : NULL;
+      !pso_compact.running && !cache->compact_done && !(async && p_atomic_read(&pso_quit_until)) ? calloc(1, sizeof(*job))
+                                                                                       : NULL;
    if (job == NULL) {
       [cache release];
       return false;
@@ -5126,6 +5390,7 @@ pso_compact_start_locked(const struct mtl_pso_compact_info *info, KKPsoCache *ca
    job->deadline_ns = deadline_ns;
    job->max_peak_bytes = max_peak_bytes;
    job->yield = yield;
+   job->large_ok = large_ok;
    job->compiles_started = compiles_started;
    if (async) {
       /* One that yields to compiles also does not compete with them */
@@ -5163,10 +5428,10 @@ pso_compact_quiet_check(KKPsoCache *cache)
     * only at the exit) */
    const bool shared = cache->quiet_info.shared_compiler;
    pthread_mutex_unlock(&pso_compact.lock);
-   bool force, force_shared, quiet, exit_only;
-   if (!candidate || shared || !pso_compact_env(&force, &force_shared, &quiet, &exit_only) ||
-       force_shared || exit_only ||
-       (pso_archive_count(cache->dir) <= PSO_ARCHIVE_COMPACT_FILES && !pso_dir_has_unres(cache->dir)))
+   const bool large_ok = os_time_get_nano() - cache->created_ns >= PSO_COMPACT_LARGE_AFTER_S * 1000000000ull;
+   bool force, force_shared, exit_only;
+   if (!candidate || shared || !pso_compact_env(&force, &force_shared, &exit_only) || force_shared || exit_only ||
+       !pso_compaction_due(cache->dir, large_ok))
       return;
    const uint64_t mem = pso_memsize();
    const uint64_t max_peak = mem == 0 ? (512ull << 20) : mem <= (8ull << 30) ? mem / 32 : mem / 16;
@@ -5175,7 +5440,7 @@ pso_compact_quiet_check(KKPsoCache *cache)
    /* Tried only once it really started (another compaction may run) */
    if (cache->quiet_valid && !cache->quiet_tried &&
        pso_compact_start_locked(&cache->quiet_info, [cache retain], "quiet", false, false, 0, max_peak, true, true,
-                                compiles_started))
+                                large_ok, compiles_started))
       cache->quiet_tried = true;
    pthread_mutex_unlock(&pso_compact.lock);
 }
@@ -5183,8 +5448,8 @@ pso_compact_quiet_check(KKPsoCache *cache)
 void
 mtl_pso_cache_compact(const struct mtl_pso_compact_info *info, bool exiting)
 {
-   bool force, force_shared, quiet, exit_only;
-   if (!pso_compact_env(&force, &force_shared, &quiet, &exit_only))
+   bool force, force_shared, exit_only;
+   if (!pso_compact_env(&force, &force_shared, &exit_only))
       return;
    const bool shared = info->shared_compiler || force_shared;
    const unsigned budget_ms = MAX2(debug_get_num_option("MESA_KK_COMPACT_EXIT_MS", PSO_COMPACT_EXIT_MS), 0);
@@ -5209,10 +5474,12 @@ mtl_pso_cache_compact(const struct mtl_pso_compact_info *info, bool exiting)
    } else {
       cache->quiet_info = *info;
       cache->quiet_valid = true;
+      p_atomic_set(&pso_quit_until, 0);
    }
    pthread_mutex_unlock(&pso_compact.lock);
 
    if (exiting) {
+      pso_quit_begin();
       pthread_mutex_lock(&pso_compact.lock);
       if (pso_compact.running && pso_compact.owner == info->ctx)
          pso_compact_stop_locked(budget_ms);
@@ -5221,33 +5488,31 @@ mtl_pso_cache_compact(const struct mtl_pso_compact_info *info, bool exiting)
       pso_cache_write_sync(cache, PSO_FLUSH_TIMEOUT_S);
    }
 
-   bool wanted;
-   if (exiting) {
-      wanted = force || pso_archive_count(cache->dir) > PSO_ARCHIVE_COMPACT_FILES ||
-               pso_dir_has_unres(cache->dir);
-   } else {
-      wanted = force || cache->compaction_wanted;
-      /* Through the shared compiler the archive write holds off compiles,
-       * and with 16 GB or less the serializer holding a whole generation
-       * (a few hundred MB for a game) competes with the game booting, so
-       * both wait for a quiet period or the exit */
-      const uint64_t mem = pso_memsize();
-      const bool small = mem <= (16ull << 30);
-      if (wanted && (shared || small || quiet || exit_only) && !force) {
-         if (unlikely(kk_pipe_log_enabled))
-            fprintf(stderr,
-                    "kkarchive event=compact mono_ns=%llu result=deferred mode=bg compiler=%s memsize=%llu\n",
-                    (unsigned long long)kk_stats_mono_ns(), shared ? "shared" : "own", (unsigned long long)mem);
-         wanted = false;
-      }
-   }
+   /* Not at the start, and at the exit, where the player waits, only when
+    * nothing merges in a quiet period (the Low memory profile) */
+   const bool wanted = force || (exiting && exit_only && pso_compaction_due(cache->dir, false));
+   if (!wanted && cache->compaction_wanted && !exiting && unlikely(kk_pipe_log_enabled))
+      fprintf(stderr, "kkarchive event=compact mono_ns=%llu result=deferred mode=bg compiler=%s\n",
+              (unsigned long long)kk_stats_mono_ns(), shared ? "shared" : "own");
    if (!wanted) {
       [cache release];
       return;
    }
 
    pthread_mutex_lock(&pso_compact.lock);
-   pso_compact_start_locked(info, cache, exiting ? "exit" : force ? "force" : "bg", force, shared,
-                            exiting ? deadline_ns : 0, 0, !exiting, false, 0);
+   pso_compact_start_locked(info, cache, exiting ? "exit" : "force", force, shared,
+                            exiting ? deadline_ns : 0, 0, !exiting, false, false, 0);
+   pthread_mutex_unlock(&pso_compact.lock);
+}
+
+/* The application begins to quit: no compaction starts any more, a running
+ * one stops unless it writes its archive (vkDestroyDevice waits for that) */
+PUBLIC void
+kk_stop_compaction(void)
+{
+   pthread_mutex_lock(&pso_compact.lock);
+   pso_quit_begin();
+   if (pso_compact.running && !pso_compact.in_write)
+      p_atomic_set(&pso_compact.cancel, true);
    pthread_mutex_unlock(&pso_compact.lock);
 }

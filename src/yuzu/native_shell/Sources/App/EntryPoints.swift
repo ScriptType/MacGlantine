@@ -109,6 +109,11 @@ public func eg_shell_graphics_fault(_ kind: Int32) {
     MainActor.assumeIsolated { Shell.shared?.graphicsFault(outOfMemory: kind == 2) }
 }
 
+@_cdecl("eg_shell_next_question")
+public func eg_shell_next_question(_ what: Int32) {
+    MainActor.assumeIsolated { Shell.shared?.nextQuestion(what) }
+}
+
 @_cdecl("eg_shell_relaunch_needed")
 public func eg_shell_relaunch_needed(_ text: UnsafePointer<CChar>?) {
     let message = text.map { String(cString: $0) } ?? ""

@@ -26,12 +26,21 @@ KAddressArbiter::~KAddressArbiter() = default;
 
 namespace {
 
+/// Before the scheduler lock is taken: guest memory gets what the GPU holds of the word, as with any
+/// read. Under the lock it is read as it is (PlainReadScope).
+void LandBeforeLock(KernelCore& kernel, KProcessAddress address) {
+    static_cast<void>(GetCurrentMemory(kernel).Read32(GetInteger(address)));
+    GetCurrentMemory(kernel).AskBeforeLock(address, sizeof(u32), true);
+}
+
 bool ReadFromUser(KernelCore& kernel, s32* out, KProcessAddress address) {
+    const Core::Memory::PlainReadScope plain_read; // under the scheduler lock
     *out = GetCurrentMemory(kernel).Read32(GetInteger(address));
     return true;
 }
 
 bool DecrementIfLessThan(KernelCore& kernel, s32* out, KProcessAddress address, s32 value) {
+    const Core::Memory::PlainReadScope plain_read; // under the scheduler lock
     auto& monitor = GetCurrentProcess(kernel).GetExclusiveMonitor();
     const auto current_core = kernel.CurrentPhysicalCoreIndex();
 
@@ -73,6 +82,7 @@ bool DecrementIfLessThan(KernelCore& kernel, s32* out, KProcessAddress address, 
 
 bool UpdateIfEqual(KernelCore& kernel, s32* out, KProcessAddress address, s32 value,
                    s32 new_value) {
+    const Core::Memory::PlainReadScope plain_read; // under the scheduler lock
     auto& monitor = GetCurrentProcess(kernel).GetExclusiveMonitor();
     const auto current_core = kernel.CurrentPhysicalCoreIndex();
 
@@ -157,6 +167,8 @@ Result KAddressArbiter::Signal(uint64_t addr, s32 count) {
 }
 
 Result KAddressArbiter::SignalAndIncrementIfEqual(uint64_t addr, s32 value, s32 count) {
+    LandBeforeLock(system.Kernel(), addr);
+
     // Perform signaling.
     s32 num_waiters{};
     {
@@ -186,6 +198,8 @@ Result KAddressArbiter::SignalAndIncrementIfEqual(uint64_t addr, s32 value, s32 
 }
 
 Result KAddressArbiter::SignalAndModifyByWaitingCountIfEqual(uint64_t addr, s32 value, s32 count) {
+    LandBeforeLock(system.Kernel(), addr);
+
     // Perform signaling.
     s32 num_waiters{};
     {
@@ -249,6 +263,8 @@ Result KAddressArbiter::SignalAndModifyByWaitingCountIfEqual(uint64_t addr, s32 
 }
 
 Result KAddressArbiter::WaitIfLessThan(uint64_t addr, s32 value, bool decrement, s64 timeout) {
+    LandBeforeLock(system.Kernel(), addr);
+
     // Prepare to wait.
     KThread* cur_thread = GetCurrentThreadPointer(system.Kernel());
     KHardwareTimer* timer{};
@@ -304,6 +320,11 @@ Result KAddressArbiter::WaitIfLessThan(uint64_t addr, s32 value, bool decrement,
 }
 
 Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeout, bool is_64_bit) {
+    LandBeforeLock(system.Kernel(), addr);
+    if (is_64_bit) {
+        LandBeforeLock(system.Kernel(), addr + sizeof(u32));
+    }
+
     // Prepare to wait.
     KThread* cur_thread = GetCurrentThreadPointer(system.Kernel());
     KHardwareTimer* timer{};
@@ -325,6 +346,7 @@ Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeout, bool 
             auto& memory = GetCurrentMemory(system.Kernel());
             succeeded = memory.IsValidVirtualAddressRange(addr, sizeof(s64));
             if (succeeded) {
+                const Core::Memory::PlainReadScope plain_read;
                 user_value = static_cast<s64>(memory.Read64(addr));
             }
         } else {

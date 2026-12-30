@@ -508,6 +508,71 @@ void TrimGeometryPassthrough(IR::Program& program, const VaryingState& previous_
     }
 }
 
+/// The backend routes global accesses by the storage pointers, which it loads itself (DefineGlobalMemoryFunctions): no
+/// instruction of the program shows these reads.
+static void KeepRoutingPointers(Info& info) {
+    if (!info.uses_global_memory) {
+        return;
+    }
+    for (const auto& desc : info.storage_buffers_descriptors) {
+        info.constant_buffer_read_sizes[desc.cbuf_index] = info.constant_buffer_used_sizes[desc.cbuf_index];
+    }
+}
+/// Where NVN keeps a stage's storage buffers in bank 0. (Task and mesh programs have slots of their own, although they are
+/// bound in the vertex and tessellation stages: c0[0x670], c0[0x770] in Mario Kart.)
+static u32 FirstNvnStorageSlot(Stage stage) {
+    switch (stage) {
+    case Stage::Compute: return 0x10;
+    case Stage::VertexA:
+    case Stage::VertexB: return 0x110;
+    case Stage::TessellationControl: return 0x210;
+    case Stage::TessellationEval: return 0x310;
+    case Stage::Geometry: return 0x410;
+    case Stage::Fragment: return 0x510;
+    case Stage::Task: return 0x610;
+    case Stage::Mesh: return 0x710;
+    }
+    return ~0U;
+}
+/// NVN keeps a program's storage buffers in bank 0 from there on, 16 bytes each: pointer, size, 0. A program of another
+/// library (CUDA's upscaler) has its parameters there, and what follows a pointer is any number. They are told apart by what
+/// the program reads: with NVN nothing there but the pointers, each at the start of such a slot. A store that is
+/// routed at run time, or through no known pointer, may land behind a size: then no size is believed.
+static bool HasNvnStorageSlots(const IR::Program& program) {
+    constexpr u32 Slot = 0x10;
+    const u32 First = FirstNvnStorageSlot(program.stage), Last = program.stage == Stage::Compute ? ~0U : First + 0x100;
+    const auto& descs{program.info.storage_buffers_descriptors};
+    if (program.info.stores_global_memory || program.info.untracked_global_stores != 0 ||
+        std::ranges::any_of(descs, [=](const auto& desc) {
+            return desc.cbuf_index == 0 && (desc.cbuf_offset < First || desc.cbuf_offset >= Last || desc.cbuf_offset % Slot != 0);
+        })) {
+        return false;
+    }
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            const IR::Opcode opcode{inst.GetOpcode()};
+            if (opcode < IR::Opcode::GetCbufU8 || opcode > IR::Opcode::GetCbufU32x2) {
+                continue;
+            }
+            const IR::Value bank{inst.Arg(0)}, offset{inst.Arg(1)};
+            if (bank.IsImmediate() && bank.U32() != 0) {
+                continue;
+            }
+            if (!bank.IsImmediate() || !offset.IsImmediate()) {
+                return false;
+            }
+            const u32 begin{offset.U32() & ~3U};
+            const u32 end{begin + (opcode == IR::Opcode::GetCbufU32x2 ? 8U : 4U)};
+            if (end > First && std::ranges::none_of(descs, [&](const auto& desc) {
+                    return desc.cbuf_index == 0 && begin >= desc.cbuf_offset && end <= desc.cbuf_offset + 8;
+                })) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
                              Environment& env, Flow::CFG& cfg, const HostTranslateInfo& host_info) {
     HostTranslateInfo normalized_host_info{host_info};
@@ -620,6 +685,10 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::BlitConstantsPass(env, program);
 
     Optimization::GlobalMemoryToStorageBufferPass(env, program, normalized_host_info);
+    if (normalized_host_info.keep_write_reach) {
+        Optimization::BuildWriteReachPass(
+            program, static_cast<u32>(normalized_host_info.min_ssbo_alignment));
+    }
     Optimization::GeometryCompactionPass(program, normalized_host_info);
     Optimization::TexturePass(env, program, normalized_host_info);
 
@@ -627,6 +696,11 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
         Optimization::RescalingPass(program);
     }
     Optimization::DeadCodeEliminationPass(program);
+    if (program.stage == Stage::Geometry) {
+        // After dead code elimination: a result nothing takes has no uses left
+        Optimization::ProveStorageUnread(program);
+    }
+    Optimization::ProveStorageNeverLoaded(program, normalized_host_info);
     // After dead code elimination, so loads it removes get no barrier
     Optimization::WarpSharedOrderPass(program);
     TightenOutputVertices(program);
@@ -657,6 +731,8 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::LimitSampledTextureArrays(program, normalized_host_info);
     RejectSharedMemoryAccessWithoutSharedMemory(program, launch_shared_memory_size);
     program.info.degraded |= std::exchange(degraded_notes, outer_degraded);
+    program.info.nvn_storage_slots = HasNvnStorageSlots(program);
+    KeepRoutingPointers(program.info);
     return program;
 }
 
@@ -694,6 +770,8 @@ IR::Program MergeDualVertexPrograms(IR::Program& vertex_a, IR::Program& vertex_b
     }
     Optimization::CollectShaderInfoPass(env_vertex_b, result);
     MarkRoutableStoresWritten(result.info);
+    result.info.nvn_storage_slots = HasNvnStorageSlots(result); // (both halves)
+    KeepRoutingPointers(result.info);
     return result;
 }
 

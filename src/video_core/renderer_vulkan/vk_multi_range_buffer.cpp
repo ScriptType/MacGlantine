@@ -119,7 +119,7 @@ SparseBuffer MultiRangeBufferCache::CreateSparse(const Device& device, Scheduler
     if (dld.vkCreateBuffer(logical, &buffer_ci, nullptr, &raw) != VK_SUCCESS) {
         return SparseBuffer{};
     }
-    SparseBuffer handle{raw, logical, dld};
+    SparseBuffer handle = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Derived, SparseBuffer{raw, logical, dld});
     std::vector<VkSparseMemoryBind> binds;
     binds.reserve(sources.size());
     VkDeviceSize resource_offset = 0;
@@ -276,9 +276,6 @@ MultiRangeRef MultiRangeBufferCache::Get(const Device& device, Scheduler& schedu
     }
     if (CanBindSparse(sources)) {
         entry.sparse_handle = CreateSparse(device, scheduler, sources, total);
-        if (entry.sparse_handle) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::MultiRangeSparseCreate);
-        }
     }
     if (!entry.sparse_handle) {
         VkBufferUsageFlags flags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -297,7 +294,7 @@ MultiRangeRef MultiRangeBufferCache::Get(const Device& device, Scheduler& schedu
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
         };
-        entry.gathered = memory_allocator.CreateBuffer(gather_ci, MemoryUsage::DeviceLocal);
+        entry.gathered = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Derived, memory_allocator.CreateBuffer(gather_ci, MemoryUsage::DeviceLocal));
         entry.dirty = true;
     }
     if (device.IsBufferDeviceAddressSupported()) {

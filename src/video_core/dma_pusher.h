@@ -226,9 +226,9 @@ private:
     static constexpr u32 max_subchannels = 8;
     bool Step();
     /// Returns how many words were processed: fewer than given when a semaphore acquire
-    /// suspended the channel.
+    /// suspended the channel. `copied`: the words given are a copy, not guest memory itself.
     size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0,
-                           bool synchronize_parameters = false);
+                           bool synchronize_parameters = false, bool copied = false);
     size_t command_resume_offset{}; ///< Words of the current entry done before a suspension
     const char* prov_flush{}; ///< Provenance: the last command readback of the current entry
 
@@ -237,7 +237,6 @@ private:
     void CallMethod(u32 argument);
     void CallMultiMethod(const u32* base_start, u32 num_methods);
     void ReportUnboundSubchannel();
-    void WatchArgument(u32 method, u32 argument) const;
     void RecordCapture(const char* phase, std::span<const CommandHeader> commands = {},
                        std::size_t word_offset = 0) const noexcept;
 

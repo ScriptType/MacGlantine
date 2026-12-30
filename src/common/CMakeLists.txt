@@ -22,6 +22,7 @@ include(GenerateSCMRev)
 add_library(
     common STATIC
     address_space.cpp
+    awake_wait.h
     address_space.h
     algorithm.h
     alignment.h
@@ -29,6 +30,7 @@ add_library(
     assert.cpp
     assert.h
     atomic_ops.h
+    awake_mutex.h
     bit_field.h
     bit_util.h
     bounded_threadsafe_queue.h
@@ -38,6 +40,8 @@ add_library(
     common_types.h
     concepts.h
     container_hash.h
+    data_lock.cpp
+    data_lock.h
     demangle.cpp
     demangle.h
     device_power_state.cpp
@@ -57,6 +61,7 @@ add_library(
     nx2_mem_census.cpp
     memory_pressure.cpp
     memory_pressure.h
+    nx2_guest_writable.h
     nx2_host_fault.cpp
     nx2_host_fault.h
     nx2_mem_census.h
@@ -65,10 +70,14 @@ add_library(
     nx2_sched_class.cpp
     nx2_sched_class.h
     nx2_direct_hook.h
+    nx2_early_done.h
+    nx2_page_gate.h
     nx2_env.h
     nx2_switch_registry.inc
     nx2_switches.cpp
     nx2_switches.h
+    start_request.cpp
+    start_request.h
     nx2_frame_timeline.h
     fixed_point.h
     free_region_manager.h
@@ -129,6 +138,7 @@ add_library(
     settings_setting.h
     slot_vector.h
     socket_types.h
+    sound_hold.h
     sparse_large_vector.cpp
     sparse_large_vector.h
     stb.cpp
@@ -280,4 +290,17 @@ if (Python3_Interpreter_FOUND)
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
         COMMENT "Checking the switch registry against the code"
         VERBATIM)
+endif()
+
+# Part of every build: a new way to a writable pointer into guest memory needs a row with its reason
+# (tools/nx2/guest_writers.tsv), or its stores would tell no cache.
+if (Python3_Interpreter_FOUND)
+    add_custom_target(nx2_guest_writers_check
+        COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/nx2/guest_writers.py check
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMENT "Checking the writers of guest memory against their list"
+        VERBATIM)
+    add_dependencies(common nx2_guest_writers_check)
+else()
+    message(WARNING "No Python: the writers of guest memory are not checked against their list")
 endif()

@@ -85,8 +85,8 @@ static u32 WriteAuxBufferDsp(Core::Memory::Memory& memory, const CpuAddr send_in
         u32 to_write{(std::min)(count_max - target_write_offset, write_count)};
 
         if (to_write > 0) {
-            memory.WriteBlockUnsafe(send_buffer + target_write_offset * sizeof(s32),
-                                    &input[write_pos], to_write * sizeof(s32));
+            memory.WriteBlock(send_buffer + target_write_offset * sizeof(s32),
+                              &input[write_pos], to_write * sizeof(s32));
         }
 
         target_write_offset = (target_write_offset + to_write) % count_max;
@@ -116,7 +116,7 @@ static u32 WriteAuxBufferDsp(Core::Memory::Memory& memory, const CpuAddr send_in
         send_info.dsp_info.total_sample_count = new_sample_count;
     }
 
-    memory.WriteBlockUnsafe(send_info_, &send_info, sizeof(AuxInfo::AuxBufferInfo));
+    memory.WriteBlock(send_info_, &send_info, sizeof(AuxInfo::AuxBufferInfo));
 
     return write_count_;
 }

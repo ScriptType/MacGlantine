@@ -8,6 +8,7 @@
 #
 # usage: tools/macos/build-release.sh [--build-dir DIR] [--version vX.Y.Z] [--updater]
 #                                      [--no-pgo | --pgo FILE.profdata | --pgo-generate]
+#                                      [--order-file FILE]
 #   --build-dir DIR     default build-release (build-pgo-generate with --pgo-generate)
 #   --version V         the version the app shows (About, Settings, log), exactly as given;
 #                       without it the build shows <commit>-<branch>
@@ -16,6 +17,7 @@
 #   --no-pgo            no profile (the default)
 #   --pgo FILE          optimise with this profile (clang IR profile, see below)
 #   --pgo-generate      build the instrumented app that writes such a profile
+#   --order-file FILE   functions in this order at the front of the code (one symbol a line)
 #   JOBS=N              parallel jobs (default: ninja's)
 #
 # A profile: build with --pgo-generate, play the scenes that matter with
@@ -33,6 +35,7 @@ pgo=off
 profile=
 version=
 updater=OFF
+order=
 while [ $# -gt 0 ]; do
     case $1 in
         --build-dir) build_dir=$2; shift ;;
@@ -41,6 +44,7 @@ while [ $# -gt 0 ]; do
         --no-pgo) pgo=off; profile= ;;
         --pgo) pgo=use; profile=$2; shift ;;
         --pgo-generate) pgo=generate ;;
+        --order-file) order=$2; shift ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -52,6 +56,11 @@ case $build_dir in /*) ;; *) build_dir=$source_dir/$build_dir ;; esac
 
 flags="-mcpu=apple-m1 -Werror=unguarded-availability-new"
 link_flags="-Wl,-cache_path_lto,$build_dir/lto-cache"
+if [ -n "$order" ]; then
+    test -s "$order" || { echo "missing order file $order" >&2; exit 1; }
+    order=$(CDPATH='' cd -- "$(dirname -- "$order")" && pwd)/$(basename -- "$order")
+    link_flags="$link_flags -Wl,-order_file,$order"
+fi
 stamp=off
 case $pgo in
     use)

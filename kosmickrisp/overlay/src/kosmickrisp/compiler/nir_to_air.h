@@ -106,6 +106,18 @@ struct nir_to_air_mesh_info {
 void msl_gather_mesh_plan(struct nir_shader *nir, struct nir_to_air_mesh_info *info,
                           struct nir_to_air_mesh_store *stores, unsigned max);
 
+/* The stop mark of the pipelines this thread creates (kk_pipeline_stop_info):
+ * once it is set, nir_to_air declines ("stopped") and the optimizer loops end
+ * early. The caller throws the shader away then (kk_compile_shader), so that
+ * no cache keeps a form it only has because of the stop. */
+extern __thread const uint64_t *nir_stop_mark;
+
+static inline bool
+nir_stopped(void)
+{
+   return nir_stop_mark && __atomic_load_n(nir_stop_mark, __ATOMIC_RELAXED);
+}
+
 /* Whether this build carries the AIR emitter */
 bool nir_to_air_available(void);
 

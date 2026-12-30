@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#ifdef NX2_COH_DIAG
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -11,9 +14,11 @@
 
 #include <sys/mman.h>
 
+#include "common/awake_wait.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
+#include "video_core/nx2_held_words.h"
 #include "common/nx2_mem_census.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -21,8 +26,14 @@
 #include "core/core.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_book_dropped.h"
+#include "video_core/nx2_coh_book_feed.h"
+#include "video_core/nx2_entry_check.h"
 #include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_direct.h"
+#include "video_core/nx2_gate_diag.h"
+#include "video_core/nx2_held_why.h"
+#include "video_core/nx2_last_done.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/vk_direct_memory.h"
@@ -48,6 +59,10 @@ void* MapZeroed(u64 bytes) {
     void* const memory =
         mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return memory == MAP_FAILED ? nullptr : memory;
+}
+
+size_t MemoIndex(u64 first, u64 last, size_t entries) {
+    return static_cast<size_t>((first * 0x9E3779B1ULL) ^ last) % entries;
 }
 
 } // Anonymous namespace
@@ -258,50 +273,6 @@ void DirectMemory::TickTree::ForEachPending(u64 begin, u64 end, const Done& done
     }
 }
 
-bool DirectMemory::TickTree::Covers(u64 begin, u64 end, u64 tick) const {
-    if (begin >= end || end > (pages << PAGE_BITS) || tick == 0) {
-        return false;
-    }
-    const auto older = [tick](u64 t) { return t < tick; };
-    const u64 first = begin >> PAGE_BITS;
-    const u64 last = (end - 1) >> PAGE_BITS;
-    for (u64 p = first; p <= last;) {
-        const u64 g = p / GRANULE_PAGES;
-        if (Load(granule_max, g) < tick) {
-            return false;
-        }
-        if (Load(granule, g) >= tick) {
-            p = (g + 1) * GRANULE_PAGES;
-            continue;
-        }
-        // Not under a granule cover: a block cover or page stamps of the tick raise block_max.
-        const u64 b = p / BLOCK_PAGES;
-        if (Load(block_max, b) < tick) {
-            return false;
-        }
-        if (Load(block, b) >= tick) {
-            p = (b + 1) * BLOCK_PAGES;
-            continue;
-        }
-        const u64 entry = Load(page, p);
-        if ((entry >> TICK_SHIFT) < tick) {
-            return false;
-        }
-        // Spans of one tick that overlap or touch are joined (exact spans): one must hold it.
-        const u64 lo = p == first ? (begin & (PAGE_SIZE - 1)) : 0;
-        const u64 hi = p == last ? ((end - 1) & (PAGE_SIZE - 1)) + 1 : PAGE_SIZE;
-        bool covered = false;
-        PageSpans(p, entry, older, [&](u64 span_lo, u64 span_hi, u64) {
-            covered = covered || (span_lo <= lo && hi <= span_hi);
-        });
-        if (!covered) {
-            return false;
-        }
-        ++p;
-    }
-    return true;
-}
-
 template <class Done>
 u64 DirectMemory::TickTree::Pending(u64 begin, u64 end, const Done& done) const {
     end = (std::min)(end, pages << PAGE_BITS);
@@ -361,7 +332,6 @@ u64 DirectMemory::TickTree::Pending(u64 begin, u64 end, const Done& done) const 
     return result;
 }
 
-
 DirectMemory::DirectMemory(const Device& device_, Scheduler& scheduler_)
     : device{device_}, scheduler{scheduler_} {}
 
@@ -383,11 +353,18 @@ DirectMemory::~DirectMemory() {
         releaser.join();
     }
     if (instance == this) {
+        Common::EarlyDone::g_mark = nullptr;
+        Common::EarlyDone::g_store_tick = nullptr;
+        Common::EarlyDone::g_window_promised = nullptr;
+        Common::EarlyDone::g_wait_tick = nullptr;
+        Common::Nx2Direct::g_ask_device = nullptr;
+        Common::Nx2Direct::g_store_device = nullptr;
         Common::Nx2Direct::g_lease_wait = nullptr;
         Common::Nx2Direct::g_lease_lost = nullptr;
         Common::Nx2Direct::g_host_access_begin = nullptr;
         Common::Nx2Direct::g_host_access_end = nullptr;
         Common::Nx2Direct::g_device_write_begin = nullptr;
+        Common::Nx2Direct::g_device_write_end = nullptr;
         Common::Nx2Direct::g_try_inline_write = nullptr;
         Common::Nx2Direct::g_owned_any.store(false, std::memory_order_relaxed);
         Common::Nx2Direct::g_pending_writes.store(false, std::memory_order_relaxed);
@@ -443,7 +420,7 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
         .properties = {},
     };
     device.GetPhysical().GetProperties2(properties);
-    backing = device_memory->PhysicalBase();
+    backing = Common::GuestBytes::Window(device_memory->PhysicalBase());
     backing_size = device_memory->PhysicalSize();
     nolease_every = Common::Nx2Direct::Test().nolease_every;
     nolease_all_every = Common::Nx2Direct::Test().nolease_all_every;
@@ -477,6 +454,8 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
     const u64 granules = (backing_pages + GRANULE_PAGES - 1) / GRANULE_PAGES;
     const u64 blocks = (backing_pages + BLOCK_PAGES - 1) / BLOCK_PAGES;
     page_memory_bytes = backing_pages * (2 * sizeof(u64) + sizeof(u32) + sizeof(u8));
+    const u64 armed_at_bytes = backing_pages * sizeof(std::atomic<u64>); // (in front: the widest stay aligned)
+    page_memory_bytes += armed_at_bytes;
     page_memory = MapZeroed(page_memory_bytes);
     disarm_memory_bytes = 2 * (granules + blocks) * sizeof(std::atomic<u64>);
     disarm_memory = MapZeroed(disarm_memory_bytes);
@@ -486,7 +465,8 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
                                     "bindings");
         return;
     }
-    owned_since = static_cast<u64*>(page_memory);
+    armed_at = static_cast<std::atomic<u64>*>(page_memory);
+    owned_since = reinterpret_cast<u64*>(armed_at + backing_pages);
     g_done = owned_since + backing_pages;
     page_da = reinterpret_cast<u32*>(g_done + backing_pages);
     page_flags = reinterpret_cast<u8*>(page_da + backing_pages);
@@ -503,7 +483,7 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
         DirectMemory* const self = instance;
         return self != nullptr && self->WritePending(addr, size);
     };
-    Common::Nx2Direct::g_try_inline_write = [](const u8* host, std::unique_lock<std::mutex>& owner) {
+    Common::Nx2Direct::g_try_inline_write = [](const u8* host, std::unique_lock<Common::AwakeMutex>& owner) {
         DirectMemory* const self = instance;
         if (!self || host < self->backing || host >= self->backing + self->backing_size) return false;
         // The sole recorder cannot stamp during its own store. CheckStamper's
@@ -519,6 +499,19 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
             return self->WaitOwnedWrite(addr, size);
         }
         return true; // renderer already detached: no reservation is needed
+    };
+    Common::Nx2Direct::g_recorder_hands_over = [] {
+        if (DirectMemory* const self = instance) {
+            self->HandOver();
+        }
+    };
+    Common::Nx2Direct::g_gpu_reads = [](u64 addr, u64 size) {
+        DirectMemory* const self = instance;
+        return self != nullptr && self->GpuReads(addr, size);
+    };
+    Common::Nx2Direct::g_gpu_reads_host = [](const u8* host, u64 size, u64& offset) {
+        DirectMemory* const self = instance;
+        return self != nullptr && self->GpuReadsHost(host, size, offset);
     };
     Common::Nx2Direct::g_owned_any.store(true, std::memory_order_relaxed);
     Common::Nx2Direct::g_lease_wait = &DirectMemory::OwnershipHook;
@@ -550,9 +543,71 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
             self->HostAccessEnd();
         }
     };
-    Common::Nx2Direct::g_device_write_begin = [](u64 addr, u64 size) {
+    if (Common::EarlyDone::on) {
+        namespace Early = Common::EarlyDone;
+        Early::g_mark = [](u64 first, u64 last, bool may_wait, Early::Who who) {
+            DirectMemory* const self = instance;
+            return self == nullptr || self->MarkRound(first, last, may_wait, who);
+        };
+        Early::g_window_promised = [](u64 page) {
+            DirectMemory* const self = instance;
+            return self != nullptr && self->WindowPromised(page);
+        };
+        Early::g_store_tick = [](u64 offset, u64 size, bool& sure) {
+            DirectMemory* const self = instance;
+            return self != nullptr ? self->StoreTick(offset, size, sure) : u64{0};
+        };
+        Early::g_wait_tick = [](u64 tick) {
+            DirectMemory* const self = instance;
+            if (self == nullptr) {
+                return false;
+            }
+#ifdef NX2_COH_DIAG
+            self->early.CountLock();
+            EarlyCounts::Timer timer{self->early.store_waits};
+#endif
+            return self->WaitChip(tick);
+        };
+        Common::Nx2Direct::g_ask_device = [](u64 addr, u64 size) {
+#ifdef NX2_COH_DIAG
+            if (Common::Nx2Direct::CommandThread::Here()) {
+                static std::atomic<u64> spared{0}, wrong{0};
+                const bool asks = Early::t_self.Asks();
+                wrong += asks;
+                if (const u64 n = ++spared; asks || n % (u64{1} << 22) == 0)
+                    LOG_INFO(Render_Vulkan, "coh_op command threads {}: reads that need not ask={} would have asked={}", wrong.load() ? "WRONG" : "RIGHT", n, wrong.load());
+            }
+#endif
+            DirectMemory* const self = instance;
+            if (self == nullptr || !Early::t_self.Asks()) {
+                return;
+            }
+            for (u64 at = addr; at < addr + size;) {
+                const u64 bytes = (std::min)(PAGE_SIZE - (at & (PAGE_SIZE - 1)), addr + size - at);
+                Early::AskRound(self->device_memory->GetPointer<u8>(at), bytes, Early::Who::Device,
+                                [] { return true; }); // (no thread without an order reads here under a lock of the caches: NOMODE)
+                at += bytes;
+            }
+        };
+        Common::Nx2Direct::g_store_device = [](u64 addr, u64 size) {
+            DirectMemory* const self = instance;
+            if (self == nullptr || !Early::t_self.Asks()) {
+                return;
+            }
+            for (u64 at = addr; at < addr + size;) {
+                const u64 bytes = (std::min)(PAGE_SIZE - (at & (PAGE_SIZE - 1)), addr + size - at);
+                Early::WaitStore(self->device_memory->GetPointer<u8>(at), bytes, [] { return true; });
+                at += bytes;
+            }
+        };
+        LOG_INFO(Render_Vulkan, "nx2direct: a done is told early over closed pages (EDEN_NX2_EARLY_DONE)");
+    }
+    Common::Nx2Direct::g_device_write_begin = [](u64 addr, u64 size, const u8* landing) {
         DirectMemory* const self = instance;
-        return self != nullptr && self->DeviceWriteBegin(addr, size);
+        return self != nullptr ? self->DeviceWriteBegin(addr, size, landing) : u64{0};
+    };
+    Common::Nx2Direct::g_device_write_end = [](u64 reservation) {
+        if (DirectMemory* const self = instance) self->DeviceWriteEnd(reservation);
     };
     sticky_cap = u64{1024} << 20;
     if (const char* cap = std::getenv("EDEN_NX2_DIRECT_STICKY_MB")) {
@@ -577,7 +632,7 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
              window_size, max_live >> 20, host_alignment, max_buffer_size, backing_size);
 }
 
-u8* DirectMemory::HostRange(DAddr addr, u64 size, Fallback& why, bool heal) const {
+const u8* DirectMemory::HostRange(DAddr addr, u64 size, Fallback& why, bool heal) const {
     if (!available) {
         why = Fallback::Unavailable;
         return nullptr;
@@ -596,7 +651,7 @@ u8* DirectMemory::HostRange(DAddr addr, u64 size, Fallback& why, bool heal) cons
         span_domain = domain;
     }
     const u64 key = addr ^ (size << 36) ^ (size >> 28);
-    u8* host;
+    const u8* host;
     bool unleasable;
     if (const auto it = span_cache.find(key); it != span_cache.end() && it->second.addr == addr &&
                                               it->second.size == size) {
@@ -621,9 +676,6 @@ u8* DirectMemory::HostRange(DAddr addr, u64 size, Fallback& why, bool heal) cons
             device_memory->ForEachUnleasable(addr, size, [&](DAddr begin, u64 bytes) {
                 pages += Direct::Pages::Retire(begin, bytes);
             });
-            if (pages != 0) {
-                Perf::Add(Perf::Counter::DirectStaleUnleasable);
-            }
             static std::atomic<u32> logged{};
             if (pages != 0 && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                 LOG_CRITICAL(Render_Vulkan,
@@ -653,7 +705,7 @@ u8* DirectMemory::HostRange(DAddr addr, u64 size, Fallback& why, bool heal) cons
     return host;
 }
 
-std::optional<DirectMemory::Slice> DirectMemory::Acquire(u8* host, u64 size, bool required,
+std::optional<DirectMemory::Slice> DirectMemory::Acquire(const u8* host, u64 size, bool required,
                                                          Fallback& why) {
     const u64 offset = static_cast<u64>(host - backing);
     Window* const window = AcquireWindow(offset, size, required, why);
@@ -682,11 +734,6 @@ std::optional<DirectMemory::Slice> DirectMemory::Resolve(DAddr addr, u64 size, b
             lru.splice(lru.begin(), lru, window->lru);
         }
         window->last_tick = scheduler.CurrentTick();
-        if (Perf::D3Stats()) [[unlikely]] {
-            const u64 offset = memo.host - reinterpret_cast<u64>(backing);
-            D3Mark(d3_frame, offset, size);
-            D3Mark(d3_direct, offset, size);
-        }
         return Slice{
             .buffer = window->buffer,
             .address = window->address,
@@ -694,7 +741,7 @@ std::optional<DirectMemory::Slice> DirectMemory::Resolve(DAddr addr, u64 size, b
             .host = memo.host,
         };
     }
-    u8* const host = HostRange(addr, size, why);
+    const u8* const host = HostRange(addr, size, why);
     if (host == nullptr) {
         return std::nullopt;
     }
@@ -765,10 +812,6 @@ DirectMemory::Window* DirectMemory::AcquireWindow(u64 offset, u64 size, bool req
         window->lru = lru.begin();
     }
     window->last_tick = scheduler.CurrentTick();
-    if (Perf::D3Stats()) [[unlikely]] {
-        D3Mark(d3_frame, offset, size);
-        D3Mark(d3_direct, offset, size);
-    }
     return window;
 }
 
@@ -777,16 +820,17 @@ DirectMemory::Window* DirectMemory::CreateWindow(u64 begin, u64 size, Fallback& 
     if (window == nullptr) {
         return nullptr;
     }
-    // Shaders may write these DRAM pages raw: order evidence, once per window (Coh::Ingress).
+    // Shaders may write these pages raw: order evidence, once per window, before its first byte.
     if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
         VideoCommon::Coh::Ingress::MarkHost(backing + begin, size, true);
         VideoCommon::Coh::Ingress::Fence();
     }
+    const u64 handle = reinterpret_cast<u64>(window->buffer), host = reinterpret_cast<u64>(backing + begin);
+    VideoCommon::CohBook::Feed::Enters("window", handle);
+    VideoCommon::EntryCheck::Entered(VideoCommon::EntryCheck::Holder::Window, handle, VideoCommon::EntryCheck::NewNumber(), host, host + size);
     window->begin = begin;
     live_bytes += size;
     Perf::BumpDirectStateGen();
-    Perf::Add(Perf::Counter::DirectWindowCreate);
-    Perf::Add(Perf::Counter::DirectWindowCreateKib, size >> 10);
     return window;
 }
 
@@ -914,6 +958,7 @@ void DirectMemory::DestroyWindow(Window& window) {
     if (VideoCommon::DepCensus::Enabled()) [[unlikely]] {
         VideoCommon::DepCensus::UnregisterWindow(window.buffer);
     }
+    VideoCommon::EntryCheck::Left(reinterpret_cast<u64>(window.buffer));
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
     dld.vkDestroyBuffer(logical, window.buffer, nullptr);
@@ -946,21 +991,10 @@ void DirectMemory::RetireLeastRecent(u64 wanted) {
 
 void DirectMemory::DestroyRetired(bool all) {
     while (!retired.empty() && (all || scheduler.IsFreeRecorded(retired.front()->last_tick))) {
-        Perf::Add(Perf::Counter::DirectWindowDestroy);
         DestroyWindow(*retired.front());
         retired.pop_front();
     }
 }
-
-namespace {
-bool PointerTrace() {
-    static const bool on = [] {
-        const char* value = std::getenv("EDEN_NX2_POINTER_TRACE");
-        return value != nullptr && value[0] == '1';
-    }();
-    return on;
-}
-} // namespace
 
 bool DirectMemory::CheckStamper() {
     const auto id = std::this_thread::get_id();
@@ -977,43 +1011,105 @@ bool DirectMemory::CheckStamper() {
     return true;
 }
 
+#ifdef NX2_COH_DIAG
+void DirectMemory::NotePointerHole(DAddr addr) {
+    pointer_holes[(addr >> 4) % pointer_holes.size()] = {addr, scheduler.CurrentTick()};
+}
+#endif
+
 void DirectMemory::NoteGpuWrite(DAddr addr, u64 size) {
     if (size == 0 || !available) {
         return;
     }
     const DAddr end = addr + size;
     const u64 tick = scheduler.CurrentTick();
-    if (PointerTrace()) [[unlikely]] {
-        producers[producer_next++ % producers.size()] = {
-            .begin = addr,
-            .end = end,
-            .tick = tick,
-            .hash = Core::g_nx2_current_cs_hash.load(std::memory_order_relaxed)};
-    }
+#ifdef NX2_COH_DIAG
+    VideoCommon::BookDropped::check.Wrote(addr, end, tick, Core::g_nx2_current_cs_hash.load(std::memory_order_relaxed));
+    Common::Nx2Direct::g_watched.Device(addr, size, Common::Nx2Direct::Watched::Chip);
+#endif
     for (size_t i = 0; i < hot_count; ++i) {
         if (hot_ranges[i].begin < end && addr < hot_ranges[i].end) {
+            // Overlap one predicted readback with recording, not every write to
+            // a hot range. Actual readers still submit and wait for their tick.
+            if (hot_ranges[i].requested_frame == frame_number) break;
+            hot_ranges[i].requested_frame = frame_number;
             Perf::Add(Perf::Counter::EarlySubmitHits);
             scheduler.RequestEarlySubmit();
             break;
         }
+    }
+    if (const u64 window = scheduler.RecordWindowSerial(); window != 0) {
+        // Before the repeat check: noted earlier in this tick is not noted in this window.
+        if (window_writes_serial != window) {
+            window_writes_serial = window;
+            window_writes.clear();
+        }
+        window_writes.push_back({.begin = addr, .end = end});
     }
     LastAdd& last = last_adds[(addr >> 8) % last_adds.size()];
     if (last.begin == addr && last.end == end && last.tick == tick) {
         return;
     }
     last = {.begin = addr, .end = end, .tick = tick};
-    CheckStamper();
+    const bool recorder = CheckStamper();
+    if (!recorder) [[unlikely]] {
+        foreign_writes.store(true, std::memory_order_relaxed);
+    }
     pend.Stamp(addr, end, tick, [this](u64 t) { return scheduler.IsFreeRecorded(t); });
+#ifdef NX2_COH_DIAG
+    if (!recorder) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        bool on_row = false;
+        const u64 row = Common::Nx2Direct::g_row_page.load();
+        for (DAddr at = Common::AlignDown(addr, PAGE_SIZE); row != 0 && at < end; at += PAGE_SIZE) {
+            on_row |= reinterpret_cast<u64>(device_memory->GetPointer<u8>(at)) == row;
+        }
+        VideoCommon::CohBook::Feed::CountForeignStamp(on_row);
+    }
+#endif
     last_write_tick.store(tick, std::memory_order_release);
+#ifdef NX2_COH_DIAG
+    early.writes.fetch_add(1);
+#endif
     pend_stamps.push_back(tick);
     Common::Nx2Direct::g_pending_writes.store(true, std::memory_order_relaxed);
 }
 
-bool DirectMemory::WrittenThisTick(DAddr addr, u64 size) const {
-    if (size == 0 || !available) {
-        return false;
+void DirectMemory::LiftWindowWrites() {
+    if (window_writes_serial != scheduler.RecordWindowSerial() || window_writes.empty()) {
+        return;
     }
-    return pend.Covers(addr, addr + size, scheduler.CurrentTick());
+    const u64 tick = scheduler.CurrentTick();
+    for (const NotedWrite& write : window_writes) {
+        pend.Stamp(write.begin, write.end, tick,
+                   [this](u64 t) { return scheduler.IsFreeRecorded(t); });
+    }
+    last_write_tick.store(tick, std::memory_order_release);
+#ifdef NX2_COH_DIAG
+    early.writes.fetch_add(1);
+#endif
+    pend_stamps.push_back(tick);
+}
+
+bool DirectMemory::MayBeUnrecorded(DAddr addr, u64 size) const {
+    if (stamper != std::this_thread::get_id() || foreign_writes.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    return window_writes_serial == scheduler.RecordWindowSerial() &&
+           std::ranges::any_of(window_writes, [&](const NotedWrite& write) {
+               return write.begin < addr + size && addr < write.end;
+           });
+}
+
+template <class FreeState>
+u64 DirectMemory::LatestPendingWrite(const FreeState& state, DAddr addr, u64 size) const {
+    if (MayBeUnrecorded(addr, size)) {
+        return pend.Pending(addr, addr + size,
+                            [&](u64 t) { return scheduler.IsFreeRecorded(state, t); });
+    }
+    // A write noted before the open window is recorded: the submit that carried it has run, or
+    // the range is pending. The window's own later submits do not hold it back.
+    return pend.Pending(addr, addr + size, [&](u64 t) { return t <= state.gpu; });
 }
 
 u64 DirectMemory::PendingWriteTick(DAddr addr, u64 size) {
@@ -1036,8 +1132,17 @@ u64 DirectMemory::PendingWriteTick(DAddr addr, u64 size) {
     if (scheduler.IsFreeRecorded(state, last)) [[likely]] {
         return 0;
     }
-    return pend.Pending(addr, addr + size,
-                        [&](u64 t) { return scheduler.IsFreeRecorded(state, t); });
+    return LatestPendingWrite(state, addr, size);
+}
+
+bool DirectMemory::WrittenLately(DAddr addr, u64 size) const {
+    Fallback why{};
+    const u8* const host = size != 0 ? HostRange(addr, size, why, false) : nullptr;
+    if (host == nullptr) {
+        return false;
+    }
+    const u64 at = static_cast<u64>(host - backing);
+    return wt.Point(at >> PAGE_BITS) >= lately_tick || wt.Point((at + size - 1) >> PAGE_BITS) >= lately_tick;
 }
 
 bool DirectMemory::WritesQuiet(DAddr addr, u64 size) const {
@@ -1118,13 +1223,35 @@ bool DirectMemory::WaitWrites(DAddr addr, u64 size) {
     return true;
 }
 
+bool DirectMemory::WindowReadPending(DAddr addr, u64 size) {
+    // A later report must stand behind every R lease, even at a device alias.
+    return available && GpuReads(addr, size);
+}
+
+void DirectMemory::NoteHotRead(DAddr addr, u64 size) {
+    const DAddr end = addr + size;
+    size_t slot = hot_count;
+    for (size_t i = 0; i < hot_count; ++i) {
+        if (hot_ranges[i].begin == addr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == hot_count) {
+        slot = hot_count < hot_ranges.size() ? hot_count++ : (frame_number % hot_ranges.size());
+    }
+    // Refreshing or replacing the slot does not renew this picture's hint.
+    hot_ranges[slot].begin = addr;
+    hot_ranges[slot].end = end;
+    hot_ranges[slot].frame = frame_number;
+}
+
 bool DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
     // The draw-prep front waits through WaitTickFromFront, never here.
     DEBUG_ASSERT(Common::Nx2Direct::t_reader_mode != Common::Nx2Direct::ReaderMode::Front);
     if (in_wait) {
         return false;
     }
-    const DAddr end = addr + size;
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
         LOG_INFO(Render_Vulkan,
@@ -1133,20 +1260,7 @@ bool DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
                  addr, size, tick, scheduler.CurrentTick(),
                  static_cast<u32>(VideoCommon::Nx2Perf::upload_site));
     }
-    // Remember the range: its next writes are submitted early (NoteGpuWrite).
-    {
-        size_t slot = hot_count;
-        for (size_t i = 0; i < hot_count; ++i) {
-            if (hot_ranges[i].begin == addr) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot == hot_count) {
-            slot = hot_count < hot_ranges.size() ? hot_count++ : (frame_number % hot_ranges.size());
-        }
-        hot_ranges[slot] = {.begin = addr, .end = end, .frame = frame_number};
-    }
+    NoteHotRead(addr, size);
     bool reached;
     in_wait = true;
     const auto mode = Common::Nx2Direct::t_reader_mode;
@@ -1172,7 +1286,28 @@ bool DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
         // for the GPU (never a submission timeout). Leases of the work it submits are
         // acknowledged first.
         AcknowledgeProtection();
-        reached = scheduler.Wait(scheduler.RecordedTick(tick));
+        const u64 target = MayBeUnrecorded(addr, size) ? scheduler.RecordedTick(tick) : tick;
+#ifdef NX2_COH_DIAG
+        if (scheduler.MeasuringRide() && Perf::window_begin_ns.load(std::memory_order_acquire) &&
+            !Perf::window_end_ns.load(std::memory_order_acquire)) {
+            const u64 picture = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+            const u64 current = scheduler.CurrentTick();
+            const u64 submitted = Perf::TickStampOf(Perf::submit_stamps, target);
+            const u64 before = Perf::WakeStamp();
+            reached = scheduler.Wait(target);
+            const u64 wait_ns = Perf::WakeNs(Perf::WakeStamp() - before);
+            const s64 age = submitted && before >= submitted ? static_cast<s64>(Perf::WakeNs(before - submitted)) : -1;
+            const u32 site = static_cast<u32>(Perf::upload_site);
+            static thread_local std::array<bool, static_cast<size_t>(Perf::UploadSite::Count)> traced{};
+            LOG_INFO(Render_Vulkan, "coh_book ride read picture={} at={:#x}+{:#x} site={} raw={} target={} "
+                     "current={} submitted_age_ns={} wait_ns={} ok={} via={}", picture, addr, size, site,
+                     tick, target, current, age, wait_ns, reached, site < traced.size() && !std::exchange(traced[site], true)
+                         ? Common::MemCensus::Backtrace(1, 14) : std::string{});
+        } else
+#endif
+        {
+            reached = scheduler.Wait(target);
+        }
     }
     Common::Nx2Direct::t_reader_mode = mode;
     in_wait = false;
@@ -1209,9 +1344,18 @@ void DirectMemory::ReadPending(u64 addr, u64 size) {
     if (mode == Common::Nx2Direct::ReaderMode::None) {
         return; // not checked (guest CPU, HLE services: the guest's own fences order them)
     }
-    const u64 tick = pend.Pending(
-        addr, addr + size, [&](u64 t) { return scheduler.IsFreeRecorded(state, t); });
+    const u64 tick = LatestPendingWrite(state, addr, size);
     if (tick == 0) {
+#ifdef NX2_COH_DIAG
+        if (mode == Common::Nx2Direct::ReaderMode::Recorder && Common::Nx2Direct::t_reader_site == 2 &&
+            size == 8 && stamper == std::this_thread::get_id()) {
+            const auto hole = pointer_holes[(addr >> 4) % pointer_holes.size()];
+            if (hole.addr == addr && hole.tick > pointer_wait_counted && !scheduler.IsFreeRecorded(state, hole.tick)) {
+                pointer_wait_counted = hole.tick;
+                Perf::Add(Perf::Counter::PtrWaitAvoided);
+            }
+        }
+#endif
         return;
     }
     if (mode == Common::Nx2Direct::ReaderMode::Front) {
@@ -1241,121 +1385,15 @@ void DirectMemory::ReadPending(u64 addr, u64 size) {
         // cover where the shader's (GPU-current) pointer points, so wait as any read does.
         Perf::Add(Perf::Counter::DirectPointerWaits);
         Common::Nx2Direct::t_pointer_waited = true;
-        if (PointerTrace()) [[unlikely]] {
-            TracePointerRead(addr, size);
-            return;
-        }
     }
     // The advisory read hook carries no write authority. DMA callers separately
     // require a successful WaitWrites before copying any source bytes.
     (void)WaitWriteTick(addr, size, tick);
 }
 
-void DirectMemory::TracePointerRead(u64 addr, u64 size) {
-    // One line per pointer-word wait (first 600): producer (program, tick), slot, consumer, the
-    // words before and after (version), GPU backlog and the wait.
-    const u64 end = addr + size;
-    const Producer* producer = nullptr;
-    for (const Producer& p : producers) {
-        if (p.begin < end && addr < p.end && (producer == nullptr || p.tick > producer->tick)) {
-            producer = &p;
-        }
-    }
-    const auto words = [&] {
-        std::array<u64, 2> value{};
-        if (const u8* const host = device_memory->GetPointer<u8>(addr)) {
-            std::memcpy(value.data(), host, (std::min<u64>)(size, sizeof(value)));
-        }
-        return value;
-    };
-    auto& master = scheduler.GetMasterSemaphore();
-    const auto before = words();
-    const u64 current = scheduler.CurrentTick();
-    const u64 known = master.KnownGpuTick();
-    const auto start = std::chrono::steady_clock::now();
-    if (!WaitWrites(addr, size)) [[unlikely]] {
-        return;
-    }
-    const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                             std::chrono::steady_clock::now() - start)
-                             .count();
-    const auto after = words();
-    static std::atomic<u32> logged{};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 600) {
-        LOG_INFO(Render_Vulkan,
-                 "nx2ptr frame {} slot {:#x}+{:#x} producer {:016x} tick {} consumer {:016x} "
-                 "current {} known {} backlog {} wait_us {} before {:#x} after {:#x} changed {}",
-                 frame_number, addr, size, producer ? producer->hash : 0,
-                 producer ? producer->tick : 0,
-                 Core::g_nx2_current_cs_hash.load(std::memory_order_relaxed), current, known,
-                 current - known, wait_us, before[0], after[0], before != after);
-    }
-}
-
-void DirectMemory::D3Mark(std::vector<u64>& bits, u64 offset, u64 size) {
-    constexpr u64 CHUNK_BITS = 21;
-    if (bits.empty()) {
-        bits.resize(((backing_size >> CHUNK_BITS) + 64) / 64);
-    }
-    if (size == 0) {
-        return;
-    }
-    for (u64 chunk = offset >> CHUNK_BITS; chunk <= (offset + size - 1) >> CHUNK_BITS &&
-                                           (chunk >> 6) < bits.size();
-         ++chunk) {
-        bits[chunk >> 6] |= u64{1} << (chunk & 63);
-    }
-}
-
-void DirectMemory::NoteD3Reach(DAddr addr, u64 size, u64 gpu_channel, u64 gpu_generation) {
-    if (!available || size == 0) {
-        return;
-    }
-    // Generations of one channel's address space only grow; each channel counts its own.
-    u64& seen = d3_gpu_seen[gpu_channel];
-    if (gpu_generation > seen && seen != 0) {
-        d3_gpu_generation += gpu_generation - seen;
-    }
-    seen = (std::max)(seen, gpu_generation);
-    // Every 4 KiB device page: a range need not be linear in the backing.
-    constexpr u64 STEP = u64{1} << 12;
-    for (DAddr at = Common::AlignDown(addr, STEP); at < addr + size; at += STEP) {
-        const u8* const host = device_memory->GetPointer<u8>(at);
-        if (host != nullptr && host >= backing && host < backing + backing_size) {
-            D3Mark(d3_reach, static_cast<u64>(host - backing), 1);
-        }
-    }
-}
-
 void DirectMemory::TickFrame() {
     if (!available) {
         return;
-    }
-    if (Perf::D3Stats()) [[unlikely]] {
-        const auto count = [](const std::vector<u64>& bits) {
-            u64 n = 0;
-            for (const u64 word : bits) {
-                n += static_cast<u64>(std::popcount(word));
-            }
-            return n;
-        };
-        std::vector<u64> live;
-        for (const auto& [key, window] : windows) {
-            D3Mark(live, window->begin, window->size);
-        }
-        Perf::Add(Perf::Counter::D3ChunksFrame, count(d3_frame));
-        Perf::Add(Perf::Counter::D3DirectUnionMib, count(d3_direct) * 2);
-        Perf::Add(Perf::Counter::D3ReachUnionMib, count(d3_reach) * 2);
-        Perf::Add(Perf::Counter::D3LiveUnionMib, count(live) * 2);
-        std::fill(d3_frame.begin(), d3_frame.end(), u64{0});
-        const u64 device_generation = device_memory->MappingGeneration();
-        if (d3_device_generation != 0) {
-            // Two generations per Map/Unmap (the seqlock's odd and even steps).
-            Perf::Add(Perf::Counter::D3DeviceRemaps,
-                      (device_generation - d3_device_generation) / 2);
-        }
-        d3_device_generation = device_generation;
-        Perf::Add(Perf::Counter::D3GpuRemaps, std::exchange(d3_gpu_generation, u64{0}));
     }
     scheduler.GetMasterSemaphore().Refresh();
     DestroyRetired(false);
@@ -1367,6 +1405,13 @@ void DirectMemory::TickFrame() {
     }
     pend.PruneSpans([this](u64 t) { return scheduler.IsFreeRecorded(t); });
     ++frame_number;
+    lately_tick = std::exchange(picture_tick, scheduler.CurrentTick());
+#ifdef NX2_COH_DIAG
+    if (Common::EarlyDone::on && frame_number % 600 == 0) PrintEarly();
+    if (frame_number % 600 == 0) VideoCommon::Conflicts::Print(frame_number);
+    if (frame_number % 600 == 0) VideoCommon::HeldWhy::Print(frame_number); // (with the switch off as well)
+    if (frame_number % 300 == 0) VideoCommon::StoreBeside::Print(frame_number), VideoCommon::LastDone::Print(frame_number);
+#endif
     if (audit_every != 0 && frame_number % audit_every == 0) [[unlikely]] {
         AuditDirectOwners();
     }
@@ -1383,15 +1428,10 @@ void DirectMemory::TickFrame() {
     Direct::Pages::frame.fetch_add(1, std::memory_order_relaxed);
     ExpireCpuHot();
     // Gauges: each frame line shows the current value (one TickFrame per frame).
-    Perf::Add(Perf::Counter::DirectWindowsLive, windows.size());
-    Perf::Add(Perf::Counter::DirectWiredMib, live_bytes >> 20);
-    Perf::Add(Perf::Counter::DirectPendingRanges, pend_stamps.size());
-    Perf::Add(Perf::Counter::LeasedUnionKib, armed_bytes.load(std::memory_order_relaxed) >> 10);
     Common::MemCensus::Set(Common::MemCensus::Gauge::DirectLiveBytes, live_bytes);
     Common::MemCensus::Set(Common::MemCensus::Gauge::DirectStickyBytes, StickyBytes());
     {
         std::scoped_lock lock{queue_mutex};
-        Perf::Add(Perf::Counter::ReleaseQueue, release_queue.size());
     }
     evict_tried.store(false, std::memory_order_relaxed); // one more try per frame
     if (EvictDue()) {
@@ -1413,7 +1453,6 @@ void DirectMemory::AuditDirectOwners() {
     DAddr first_bad = 0;
     const u64 bad = device_memory->AuditDirectOwners(&Direct::Pages::Word,
                                                      Direct::Pages::NUM_WORDS, first_bad);
-    Perf::Add(Perf::Counter::AuditViolations, bad);
     if (bad != 0) {
         static std::atomic<u32> logged{};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -1537,7 +1576,6 @@ void DirectMemory::CheckPointers() {
             [[likely]] {
             return true;
         }
-        Perf::Add(Perf::Counter::PointerChanges);
         const u64 aligned = pointer & ~u64{check.alignment - 1};
         bool miss = aligned < check.bound_begin || aligned + check.reach > check.bound_end;
         const u32 size_word = static_cast<u32>(next_word);
@@ -1551,7 +1589,6 @@ void DirectMemory::CheckPointers() {
         miss |= check.written && !check.native && next_word != check.next_word;
         static std::atomic<u32> changes_logged{};
         if (miss) {
-            Perf::Add(Perf::Counter::PointerMisses);
             if (moving_slots.insert(check.slot).second) {
                 any_moving.store(true, std::memory_order_release);
             }
@@ -1620,9 +1657,6 @@ bool DirectMemory::RefusalRaced(u64 resolved_generation, bool* raced) {
     const u64 now = device_memory->MappingGeneration();
     const bool result =
         resolved_generation != 0 && ((resolved_generation & 1) != 0 || now != resolved_generation);
-    if (result) {
-        Perf::Add(Perf::Counter::DirectLeaseRaced);
-    }
     if (raced != nullptr) {
         *raced = result;
     }
@@ -1632,13 +1666,27 @@ bool DirectMemory::RefusalRaced(u64 resolved_generation, bool* raced) {
 bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write, bool exact,
                                  LeaseOrigin origin, u8 flags, u64 resolved_generation,
                                  bool* raced) {
+#ifdef NX2_COH_DIAG
+    const std::optional<u64> known_bytes = std::exchange(known_read_bytes, std::nullopt);
+#endif
     if (raced != nullptr) {
         *raced = false;
     }
     if (!available || size == 0) {
         return true;
     }
+    // A memo never proves the book's answer. Only the same operation's storage preflight
+    // can do so. This does not grant a lease or replace any check at write acceptance.
+    if (write && origin != LeaseOrigin::Storage && origin != LeaseOrigin::DmaDest) return false;
+    const bool checked = origin == LeaseOrigin::Storage && (flags & AccessWindowChecked) &&
+                         resolved_generation == device_memory->MappingGeneration();
+    if (!checked && !VideoCommon::CohBook::Feed::MayWindow(host_addr, size)) return false;
     const bool bind = (flags & AccessBind) != 0;
+    if (VideoCommon::HeldWords::In(addr, size)) [[unlikely]] {
+        // The GPU would read guest memory, which has the word at its fence only. No demotion: a cached copy this once.
+        VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::HeldNoWindow);
+        return false;
+    }
     const bool refusable = (flags & AccessRefusable) != 0;
     static_assert(static_cast<u32>(LeaseOrigin::Count) == 10 &&
                   static_cast<u32>(Perf::Counter::LeaseGKibSnapshot) -
@@ -1681,9 +1729,20 @@ bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write
         }
     }
     const u64 tick = scheduler.CurrentTick();
+#ifdef NX2_COH_DIAG
+    {
+        // By the byte, before the memo (it goes by pages) and before any stamp: whoever sees the stamp finds this.
+        namespace Beside = VideoCommon::StoreBeside;
+        const u64 lo = begin + page_offset;
+        const bool guess = write ? (flags & AccessEndGuessed) != 0 : !exact && !known_bytes;
+        chip_accesses.Note(begin >> PAGE_BITS, (end >> PAGE_BITS) - 1, lo, lo + (write ? size : (std::min)(size, known_bytes.value_or(size))), tick,
+                           (write ? Beside::Write : 0U) | (guess ? Beside::Guess : 0U) | (!write && !exact && known_bytes ? Beside::Bound : 0U));
+    }
+#endif
     // GPU-written pages keep guest reads out only with reactive flushing: without it the guest
     // reads GPU-written memory unsynchronized anyway (legacy reads see it whenever it was
     // downloaded), so only its writes (a second writer) wait.
+    // (EDEN_NX2_EARLY_DONE: closed to reads as well when a "done" is told before the write has run: CloseWritten)
     const u8 wanted = write && guest_reads_wait ? 2 : 1;
     AccessMemo& memo =
         access_memo[((begin >> 12) ^ (end >> 9) ^ (write ? 0x55 : 0)) % access_memo.size()];
@@ -1702,6 +1761,9 @@ bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write
     const u64 last = (end >> PAGE_BITS) - 1;
     const auto stamp = [&] {
         const auto done = [this](u64 t) { return Done(t); };
+        for (u64 seen = last_stamp_tick.load(std::memory_order_relaxed);
+             seen < tick && !last_stamp_tick.compare_exchange_weak(seen, tick, std::memory_order_release, std::memory_order_relaxed);) {
+        }
         if (write) {
             wt.Stamp(begin, end, tick, done);
         } else {
@@ -1710,13 +1772,20 @@ bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write
                 xt.Stamp(begin, end, tick, done);
             }
         }
+#ifdef NX2_COH_DIAG
+        if (!recorder) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            const u64 row = Common::Nx2Direct::g_row_page.load();
+            VideoCommon::CohBook::Feed::CountForeignStamp(row >= backing_base + begin && row < backing_base + end);
+        }
+#endif
     };
     // Admission: a host reservation over the pages is waited for before any
     // stamp; otherwise the stamp, then whether the pages are known armed (paired with
     // BeginLowering by the fence).
     bool stamped = false;
     bool known = false;
-    Perf::Counter slow = Perf::Counter::OwnSlowHost;
+    bool open = false; ///< A page of the range is marked (Common::EarlyDone)
     if (recorder) [[likely]] {
         const u64 admission = admit_seq.load(std::memory_order_relaxed);
         admit_seq.store(admission + 1);
@@ -1725,7 +1794,7 @@ bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write
             std::atomic_thread_fence(std::memory_order_seq_cst);
             stamped = true;
             known = LeaseKnown(first, last, wanted);
-            slow = Perf::Counter::OwnSlowDisarm; // refined by LeaseKnown's miss
+            open = known && lease_memo[MemoIndex(first, last, lease_memo.size())].open;
         }
         admit_seq.store(admission + 2, std::memory_order_release);
     }
@@ -1733,30 +1802,44 @@ bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write
     std::pair<u64, u64> missed{};
     const auto admit_locked = [&] {
         std::unique_lock lock{owned_mutex};
-        // A kernel/HLE copy into or out of these bytes finishes first (it doesn't fault).
-        host_cv.wait(lock, [&] { return !HostAccessConflict(begin, end, write); });
-        if (!stamped) {
-            stamp();
-            stamped = true;
+        bool priority = false;
+        SCOPE_EXIT {
+            if (priority) report_retries.fetch_sub(1);
+        };
+        for (;;) {
+            // A kernel/HLE copy into or out of these bytes finishes first (it doesn't fault).
+            host_cv.wait(lock, [&] { return !HostAccessConflict(begin, end, write); });
+            if (!stamped) {
+                stamp();
+                stamped = true;
+            }
+            RevalidateLeases();
+            std::atomic<u64>* report = nullptr;
+            armed = ArmLocked(first, last, daddr >> PAGE_BITS, wanted, tick, refusable, missed, report);
+            if (!report) break;
+            if (!priority) {
+                // No chain of fresh claims while this admission retries. Only a report
+                // already past the gate can still win (at most one per such writer).
+                report_retries.fetch_add(1);
+                priority = true;
+                Perf::Add(Perf::Counter::DirectArmMetReport);
+            }
+            // No partial installation, and no lock across the old host-reservation wait.
+            lock.unlock();
+            u64 expected = Report;
+            if (report->compare_exchange_strong(expected, ReportWaiter) || expected == ReportWaiter) {
+                report->wait(ReportWaiter);
+            }
+            lock.lock();
         }
-        RevalidateLeases();
-        if (const LeaseMemo& lease = lease_memo[(first * 0x9E3779B1ULL ^ last) % lease_memo.size()];
-            stamped && (lease.first != first || lease.last != last || lease.wanted < wanted)) {
-            slow = Perf::Counter::OwnSlowNew;
-        }
-        Perf::Add(slow);
-        Perf::Add(Perf::Counter::OwnSlowPages, last - first + 1);
-        armed = ArmLocked(first, last, daddr >> PAGE_BITS, wanted, tick, refusable, missed);
+        open = armed && lease_memo[MemoIndex(first, last, lease_memo.size())].open; // (under the lock that wrote it)
     };
     if (known) [[likely]] {
         if (access_memo_voids.load(std::memory_order_acquire) != memo_voids) [[unlikely]] {
             // A re-install missed (OrphanRun) while LeaseKnown decided: its pages may be among
             // these. Not admitted on that answer: the locked path sees the orphans and installs
             // them again, verified, or refuses.
-            Perf::Add(Perf::Counter::OwnFastVoided);
             admit_locked();
-        } else {
-            Perf::Add(Perf::Counter::OwnFast);
         }
     } else {
         admit_locked();
@@ -1771,13 +1854,23 @@ bool DirectMemory::NoteGpuAccess(DAddr addr, u64 size, u64 host_addr, bool write
         }
         return false;
     }
+    // A read too: our own code may store there under a lock where it cannot wait, and a held "done" covers that.
+    if (Common::EarlyDone::on && (!recorder || open)) {
+        // Raised, never lowered: a reader can have raised it further meanwhile.
+        u64 before = open_tick.load(std::memory_order_seq_cst);
+        while (before < tick && !open_tick.compare_exchange_weak(before, tick, std::memory_order_seq_cst)) {
+        }
+#ifdef NX2_COH_DIAG
+        TouchedMarked(first, last, write);
+        ++(write ? early.write_raises : early.read_raises);
+        early.read_raises_alone += !write && before < tick;
+#endif
+    }
+    if (write && recorder && Common::EarlyDone::on && wanted == 1) {
+        NoteWritten(first, last, tick);
+    }
     if (write || sticky_cap == 0) {
         QueueWriteRelease(first, last - first + 1, tick);
-    }
-    Perf::Add(write ? Perf::Counter::DirectClassGKib : Perf::Counter::DirectClassRKib,
-              length >> 10);
-    if (!write && !exact) {
-        Perf::Add(Perf::Counter::ClassRGuessKib, length >> 10);
     }
     if (access_memo_voids.load(std::memory_order_acquire) == memo_voids) [[likely]] {
         memo.begin = begin;
@@ -1849,12 +1942,16 @@ void DirectMemory::AcknowledgeProtection() {
         std::scoped_lock lock{owned_mutex};
         RevalidateLeases();
     }
+    // Read before the flag: whoever raised it has installed these, and set the flag first.
+    const u64 armed = arm_seq.load();
+    SCOPE_EXIT {
+        acked_seq.store(armed);
+    };
     const bool ack = needs_ack.exchange(false);
     if (!ack) {
         return;
     }
     Perf::Add(Perf::Counter::DirectLeaseRevokes);
-    Perf::ScopedUs revoke_us{Perf::Counter::DirectLeaseRevokeUs};
     device_memory->AcknowledgeLeases();
 }
 
@@ -1862,15 +1959,608 @@ bool DirectMemory::TickDone(u64 tick) {
     return Done(tick);
 }
 
+bool DirectMemory::WindowWritePending(u64 covered) {
+    const u64 tick = last_write_tick.load(std::memory_order_acquire);
+    // A submit during an open recording window can move a write past its old tick.
+    return !Done(tick) && (tick > covered || scheduler.RecordedTick(tick) > covered);
+}
+
+/// A raw store is running and nothing else stands against the "done": looks on for a few microseconds, awake, whether it ends. Held, this "done" and all behind it
+/// would wait for the chip. The same question as before, only asked again: what counts is still that no store runs after the pages were closed.
+bool DirectMemory::StoreEnds(bool closed) {
+    using Clock = std::chrono::steady_clock;
+    static const Clock::duration most = [] {
+        const char* const value = std::getenv("EDEN_NX2_TELL_LOOK_US");
+        return std::chrono::microseconds{value == nullptr ? 10 : (std::min)(std::strtoul(value, nullptr, 10), 1000UL)};
+    }();
+    if (looked >= most || readers_let_in.load(std::memory_order_seq_cst) != 0 || !Done(open_tick.load(std::memory_order_seq_cst))) {
+        return false;
+    }
+    const auto begin = Clock::now();
+    Clock::duration took{};
+    bool ended = false;
+    do {
+        Common::AwakeWait::Pause(8);
+        ended = Common::EarlyDone::g_stores.load(std::memory_order_seq_cst) == 0;
+        took = Clock::now() - begin;
+    } while (!ended && looked + took < most);
+    looked += took;
+    // (a store that has seen told_tick raised waits for the chip, still counted: the look behind the closing can gain less)
+    Perf::Add(closed ? Perf::Counter::DoneLooksClosed : Perf::Counter::DoneLooks);
+    Perf::Add(closed ? Perf::Counter::DoneLooksClosedFreed : Perf::Counter::DoneLooksFreed, ended);
+    Perf::Add(Perf::Counter::DoneLookNs, static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()));
+    return ended;
+}
+
+bool DirectMemory::TellEarly([[maybe_unused]] bool in_line) {
+    namespace Hook = Common::Nx2Direct;
+    if (!Common::EarlyDone::on || stamper != std::this_thread::get_id()) {
+        return false;
+    }
+    // Refused before told_tick is touched: it is always a tick of recorded work, and our own readers wait for what it covers.
+    if (scheduler.RecordWindowDepth() != 0 || Hook::g_cpu_backend.load() != Hook::CpuBackend::Hypervisor || Hook::g_lease_domain.load() == 0 ||
+        Hook::g_map_refs_active.load() != 0 || Hook::g_gpu_stopping.load() || scheduler.GetMasterSemaphore().Cancelled()) {
+#ifdef NX2_COH_DIAG
+        ++early.held_state;
+#endif
+        return false;
+    }
+    const auto free = [this](bool closed) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (Common::EarlyDone::g_stores.load(std::memory_order_seq_cst) != 0 && !StoreEnds(closed)) {
+#ifdef NX2_COH_DIAG
+            ++early.held_stores;
+#endif
+            return false;
+        }
+        if (readers_let_in.load(std::memory_order_seq_cst) != 0) {
+#ifdef NX2_COH_DIAG
+            ++early.held_for_a_reader;
+#endif
+            return false;
+        }
+        if (!Done(open_tick.load(std::memory_order_seq_cst))) {
+#ifdef NX2_COH_DIAG
+            ++early.held_open;
+#endif
+            return false;
+        }
+        return true;
+    };
+    // A first look, for told_tick makes others wait also when the "done" is held after all.
+    if (!free(false)) {
+        return false;
+    }
+    // Announced first: from here on nobody opens a page to reads over a write this "done" covers (WindowPromised). Then the pages are closed,
+    // the cores know it, and only after that come the looks that count: who marks raises open_tick and then reads told_tick, a raw store
+    // counts itself and then reads it. One of us sees the other.
+    const u64 told = scheduler.RecordedTick(last_write_tick.load(std::memory_order_acquire));
+    if (!written.empty() && scheduler.RecordedTick(written_newest) > told) {
+#ifdef NX2_COH_DIAG
+        ++early.held_newer;
+#endif
+        return false;
+    }
+    told_tick.store(told, std::memory_order_seq_cst);
+    TakeNotes();
+    {
+#ifdef NX2_COH_DIAG
+        const bool measured = closing_due || !saves_to_close.empty();
+        early.nothing_new += !measured;
+        const auto begin = std::chrono::steady_clock::now();
+        SCOPE_EXIT {
+            if (measured) {
+                early.tell_closings.Add(begin);
+            }
+        };
+#endif
+        CloseForTell();
+        AcknowledgeProtection(); // (and lost leases are installed again)
+        if (!AllClosedForTell()) {
+#ifdef NX2_COH_DIAG
+            ++early.held_not_shut;
+#endif
+            return false;
+        }
+    }
+    if (lost_any.load() || lost_revalidated.load() != lost_reported.load() || acked_seq.load() < arm_seq.load() || Hook::g_map_refs_active.load() != 0) {
+#ifdef NX2_COH_DIAG
+        ++early.held_state;
+#endif
+        return false;
+    }
+    if (!free(true)) {
+#ifdef NX2_COH_DIAG
+        ++early.said_not_told;
+#endif
+        return false;
+    }
+#ifdef NX2_COH_DIAG
+    ++(in_line ? early.told_in_line : early.told);
+    early.writes_told = early.writes.load(); // (closed, acknowledged and looked at: what was stored before this has its promise now)
+    early.unpromised.Told();
+#endif
+    // No submission is owed for it: nobody waits for this "done" any more, and who comes to one of its pages asks (RequestSubmit).
+    if (told >= scheduler.CurrentTick()) {
+        if (!VideoCommon::GpuSplit::IsBackThread()) {
+            // Recorded by the thread that also reads the queue: standing at a semaphore of the game with the queue full, no
+            // request would reach it.
+            scheduler.Flush();
+            return true;
+        }
+        scheduler.NoteTold();
+        VideoCommon::GpuSplit::Get().NoteSubmitOwed(); // (before it sleeps the recorder looks whether the chip has run dry: IdleDebtState)
+#ifdef NX2_COH_DIAG
+        ++early.told_unsent;
+#endif
+    }
+    return true;
+}
+
+bool DirectMemory::TellOverSaves(std::span<const u64> pages) {
+    namespace Hook = Common::Nx2Direct;
+    if (!available || Hook::g_cpu_backend.load() != Hook::CpuBackend::Hypervisor) {
+        return false;
+    }
+    // Not closed for nothing. (The look that counts comes after the closing: AllClosedForTell.)
+    if (std::ranges::any_of(pages, [](u64 page) { return (Common::PageGate::Load(page).raw & Common::PageGate::Word::Marked) != 0; })) {
+#ifdef NX2_COH_DIAG
+        ++Common::EarlyDone::g_saves.held_marked;
+#endif
+        return false;
+    }
+    // Closed with the window writes, in the one closing of this "done". (One that has landed meanwhile is closed for nothing: who looks opens it.)
+    saves_to_close = pages;
+    SCOPE_EXIT {
+        saves_to_close = {};
+    };
+    if (!TellEarly(true)) {
+#ifdef NX2_COH_DIAG
+        ++Common::EarlyDone::g_saves.held_state;
+#endif
+        return false;
+    }
+#ifdef NX2_COH_DIAG
+    ++Common::EarlyDone::g_saves.told;
+    Common::EarlyDone::g_saves.pages += pages.size();
+#endif
+    return true;
+}
+
+void DirectMemory::NoteWritten(u64 first, u64 last, u64 tick) {
+    written_newest = (std::max)(written_newest, tick);
+    const u32 home = static_cast<u32>(MemoIndex(first, last, written_at.size()));
+    u32 slot = home;
+    bool found = false;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 look = static_cast<u32>((home + i) % written_at.size());
+        const u32 at = written_at[look];
+        if (at == 0 || at > written.size() || written[at - 1].slot != look) {
+            slot = std::exchange(found, true) ? slot : look;
+        } else if (Written& known = written[at - 1]; known.first == first && known.last == last) {
+            known.tick = tick; // (still shut since the last look, or somebody has left a note: TakeNotes)
+            return;
+        }
+    }
+    closing_due = true;
+    if (written.size() == 4096) [[unlikely]] {
+        // Nothing was told for long: no "done" is until all of these are through.
+        written.clear();
+        HoldTells(tick);
+        return;
+    }
+    written.push_back({first, last, tick, slot});
+    written_at[slot] = static_cast<u32>(written.size());
+}
+
+void DirectMemory::HoldTells(u64 tick) {
+    for (u64 before = open_tick.load(std::memory_order_seq_cst); before < tick && !open_tick.compare_exchange_weak(before, tick, std::memory_order_seq_cst);) {
+    }
+}
+
+/// `f(first, last)` for each run of pages (ascending, each once) until it says no.
+template <typename F>
+static bool EachRun(std::span<const u64> pages, F&& f) {
+    for (size_t i = 0; i < pages.size();) {
+        const size_t begin = i;
+        while (++i < pages.size() && pages[i] == pages[i - 1] + 1) {
+        }
+        if (!f(pages[begin], pages[i - 1])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void DirectMemory::CloseForTell() {
+    u32 closed = 0;
+    if (closing_due) {
+        std::erase_if(written, [this](const Written& w) { return Done(w.tick); });
+        for (const Written& w : written) {
+            if (!w.looked) {
+                closed += device_memory->CloseToReads(w.first, w.last);
+            }
+        }
+    }
+    // All of them, at each tell: CloseToReads also raises the number of the reports a "done" covers (OpenToReads asks for it), and for the pages of a
+    // range left out above nobody else does. Who shortens this list has to do that himself.
+    (void)EachRun(saves_to_close, [&](u64 first, u64 last) {
+        closed += device_memory->CloseToReads(first, last);
+        return true;
+    });
+    if (closed != 0) {
+        needs_ack.store(true);
+#ifdef NX2_COH_DIAG
+        early.closed_at_tell += closed;
+#endif
+    }
+}
+
+bool DirectMemory::AllClosedForTell() {
+#ifdef NX2_COH_DIAG
+    // The net under an opener that leaves no note: at each 64th tell, also at one that looks at nothing, the gate of the ranges this tell leaves out.
+    // None may be open while its write is under way (a mark is no opening). Asked first, for the look below gives new marks `looked`.
+    if (++early.nets % 64 == 0) {
+        for (const Written& w : written) {
+            if (!w.looked || Done(w.tick)) {
+                continue;
+            }
+            ++early.left_out_asked;
+            bool open = false;
+            for (u64 page = w.first; page <= w.last; ++page) {
+                open |= !Common::PageGate::Load(page).IsShut();
+            }
+            early.left_out_open += open && !Done(w.tick); // (through by now: opened by right)
+        }
+    }
+#endif
+    // (Who marks a page of a save after this look finds the save owed and waits for its landing.)
+    if (!EachRun(saves_to_close, [this](u64 first, u64 last) { return device_memory->ClosedToReads(first, last); })) {
+        return false;
+    }
+    if (!closing_due) {
+        return true;
+    }
+    bool all = true;
+    for (Written& w : written) {
+        if (w.looked) {
+            continue;
+        }
+#ifdef NX2_COH_DIAG
+        ++early.ranges_looked;
+#endif
+        w.looked = device_memory->ClosedToReads(w.first, w.last);
+        if (!w.looked && !Done(w.tick)) {
+            // Open to reads somewhere, or somebody goes round the closing: held until this write is through, not asked again each time.
+            HoldTells(w.tick);
+            all = false;
+#ifdef NX2_COH_DIAG
+            ++early.not_closable;
+#endif
+        }
+    }
+    // (Not shut, but through: opened by right meanwhile. Its next write is a new range.)
+    std::erase_if(written, [this](const Written& w) { return !w.looked && Done(w.tick); });
+    for (size_t i = 0; i < written.size(); ++i) {
+        written_at[written[i].slot] = static_cast<u32>(i + 1);
+    }
+    closing_due = !all;
+    return all;
+}
+
+u64 DirectMemory::PromisedTick(u64 page) {
+    // Older writes on the page can be promised while the newest is not. The tick of the newest one itself counts as promised: what was announced
+    // and what came later in the same tick have one number. A tick of the chip: not to be lifted a second time.
+    const u64 newest = page < backing_pages ? wt.Point(page) : 0;
+    return (std::min)(scheduler.RecordedTick(newest), told_tick.load(std::memory_order_seq_cst));
+}
+
+void DirectMemory::TakeNotes() {
+    const u64 domain = Common::Nx2Direct::g_lease_domain.load(std::memory_order_seq_cst);
+    const bool all = std::exchange(looked_domain, domain) != domain;
+    std::array<u64, std::tuple_size_v<decltype(opened_near)>> notes{};
+    const bool any = reopened.load(std::memory_order_seq_cst) && reopened.exchange(false, std::memory_order_seq_cst);
+    if (any) {
+        for (size_t i = 0; i < notes.size(); ++i) {
+            if (opened_near[i].load(std::memory_order_seq_cst) != 0) {
+                notes[i] = opened_near[i].exchange(0, std::memory_order_seq_cst);
+            }
+        }
+    }
+    if (!any && !all) {
+        return;
+    }
+    for (Written& w : written) {
+        bool doubt = all;
+        for (u64 at = w.first >> NoteShift; !doubt && at <= w.last >> NoteShift; ++at) {
+            doubt = (notes[at / 64 % notes.size()] >> at % 64 & 1) != 0;
+        }
+        if (doubt) {
+            w.looked = false;
+            closing_due = true;
+        }
+    }
+}
+
+bool DirectMemory::WindowPromised(u64 page) {
+    const u64 note = page >> NoteShift;
+    opened_near[note / 64 % opened_near.size()].fetch_or(u64{1} << note % 64, std::memory_order_seq_cst);
+    reopened.store(true, std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return PromisedTick(page) > scheduler.GetMasterSemaphore().KnownGpuTick();
+}
+
+bool DirectMemory::WaitPromised(u64 page) {
+    const u64 tick = PromisedTick(page);
+    if (tick <= scheduler.GetMasterSemaphore().KnownGpuTick()) {
+#ifdef NX2_COH_DIAG
+        early.let_through += page < backing_pages && !Done(wt.Point(page));
+#endif
+        return true;
+    }
+#ifdef NX2_COH_DIAG
+    ++early.reads;
+    ++early.reads_waited;
+    const EarlyCounts::Timer timer{early.core_read_waits};
+#endif
+    return WaitChip(tick);
+}
+
+bool DirectMemory::WaitChip(u64 tick) {
+    // By the GPU's own tick. RecordedTick would lift it again while a record window is open, and it would never be done.
+    auto& master = scheduler.GetMasterSemaphore();
+#ifdef NX2_COH_DIAG
+    std::optional<EarlyCounts::Timer> unsent;
+#endif
+    for (;;) {
+        master.Refresh();
+        const u64 gpu = master.KnownGpuTick();
+        const u64 current = master.CurrentTick();
+        if (tick <= gpu) {
+            return true;
+        }
+        if (tick < current) {
+            return master.Wait(tick);
+        }
+        if (master.Cancelled() || Common::Nx2Direct::g_gpu_stopping.load(std::memory_order_acquire)) {
+            return false;
+        }
+#ifdef NX2_COH_DIAG
+        if (!unsent) {
+            unsent.emplace(early.unsent_waits);
+        }
+#endif
+        RequestSubmit(tick);
+        master.WaitSubmit(current, std::chrono::microseconds{50});
+    }
+}
+
+bool DirectMemory::MarkRound(u64 first, u64 last, bool may_wait, Common::EarlyDone::Who who) {
+    u64 tick = 0;
+    u64 read = 0;
+    {
+        std::scoped_lock lock{owned_mutex};
+        last = (std::min)(last, backing_pages - 1);
+        // The pages are marked. From here on no write takes them as closed by a memo from before; one that did has its
+        // stamp already (its fence and ours) and is waited for.
+        ++mark_rounds;
+        BeginLowering(first, last, true);
+        InvalidateAccessMemo();
+        for (u64 p = first; p <= last; ++p) {
+            if (const u64 w = wt.Point(p); !Done(w)) {
+                tick = (std::max)(tick, w);
+            }
+            if (const u64 r = rt.Point(p); !Done(r)) {
+                read = (std::max)(read, r);
+            }
+        }
+    }
+    // What is not told yet stays held from here on, reads too (a store waits only for what was told). Raised first, then told_tick
+    // is read: TellEarly says it first, then looks at open_tick.
+    const u64 newest = (std::max)(tick, read);
+    for (u64 old = open_tick.load(); old < newest && !open_tick.compare_exchange_weak(old, newest, std::memory_order_seq_cst);) {
+    }
+    const u64 told = told_tick.load(std::memory_order_seq_cst);
+    auto& master = scheduler.GetMasterSemaphore();
+    if (tick == 0 || told <= master.KnownGpuTick()) {
+        return true;
+    }
+    // A write from before the newest stamp can hide behind it: then all that was told is waited for.
+    const u64 target = (std::min)(scheduler.RecordedTick(tick), told);
+    if (!may_wait) {
+#ifdef NX2_COH_DIAG
+        // (the same number: it can be work recorded after the "done" was told, and going on is right)
+        ++(tick < told ? early.blind_told : early.blind_maybe);
+#endif
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_CRITICAL(Render_Vulkan, "nx2early {}: guest memory {:#x} used by our code (kind {}) under a lock, unmarked before it: a done told "
+                         "early {} its GPU write (tick {}, told {})", tick < told ? "WRONG" : "may be wrong", first << PAGE_BITS, static_cast<u32>(who),
+                         tick < told ? "covers" : "may cover", tick, told);
+        }
+        return false;
+    }
+#ifdef NX2_COH_DIAG
+    early.CountLock();
+    EarlyCounts::Timer timer{early.reader_waits};
+#endif
+    return WaitChip(target);
+}
+
+#ifdef NX2_COH_DIAG
+void DirectMemory::TouchedMarked(u64 first, u64 last, bool write) {
+    auto& marks = Common::EarlyDone::g_marks;
+    std::scoped_lock lock{marks.mutex};
+    bool outside = false, code = false;
+    for (u64 p = first; p <= last; ++p) {
+        if (const auto it = marks.pages.find(p); it != marks.pages.end()) {
+            if (!write) {
+                it->second.read_pictures += std::exchange(it->second.read_last, frame_number) != frame_number;
+                continue;
+            }
+            outside |= it->second.who == Common::EarlyDone::Who::Outside;
+            code |= it->second.who == Common::EarlyDone::Who::Code;
+            it->second.pictures += std::exchange(it->second.last, frame_number) != frame_number;
+        }
+    }
+    early.outside += outside;
+    early.code += code;
+}
+
+void DirectMemory::NoteRelease(u32 where, DAddr addr, u32 size, bool held) {
+    auto& count = early.releases[where];
+    if (held) {
+        ++count.held;
+        return;
+    }
+    if (!WindowWritePending()) {
+        ++count.nothing_owed;
+        return;
+    }
+    if (early.writes_told == early.writes) {
+        ++count.promised;
+        return;
+    }
+    ++count.unpromised;
+    if (!Common::EarlyDone::on) {
+        return; // (those pages are shut from the recording on)
+    }
+    // Its page is closed to reads for the count, so that the next core there is seen.
+    const u64 offset = Common::EarlyDone::Offset(device_memory->GetPointer<u8>(addr));
+    const u32 from = static_cast<u32>(addr & (PAGE_SIZE - 1));
+    if (offset == ~u64{0} || from + size > PAGE_SIZE) {
+        ++early.unpromised.unseen;
+        return;
+    }
+    const u64 page = offset >> PAGE_BITS;
+    early.unpromised.Stored(page, from, from + size, scheduler.RecordedTick(last_write_tick.load()), scheduler.GetMasterSemaphore().KnownGpuTick());
+    if (device_memory->CloseToReads(page, page) != 0) {
+        needs_ack.store(true);
+        AcknowledgeProtection();
+    }
+    early.unpromised.unseen += !device_memory->ClosedToReads(page, page);
+}
+
+void DirectMemory::NoteLanded(u64 writes, u64 tick, bool counter) {
+    auto& count = early.landed[counter];
+    ++count.first;
+    count.second += Common::EarlyDone::on && early.writes_told < writes && !TickDone(tick);
+}
+
+std::pair<u64, u64> DirectMemory::RecordedSoFar() {
+    return {early.writes.load(), scheduler.RecordedTick(last_write_tick.load(std::memory_order_acquire))};
+}
+
+void DirectMemory::NoteOpened() {
+    const u64 gpu = scheduler.GetMasterSemaphore().KnownGpuTick();
+    early.unpromised.unseen += early.unpromised.Opened(gpu, [](u64 page) { return Common::PageGate::Load(page).IsShut(); });
+}
+
+void DirectMemory::NoteReleaseRead(u64 page, u64 place, u32 bytes, u64 pc) {
+    const u64 gpu = scheduler.GetMasterSemaphore().KnownGpuTick();
+    const bool known = bytes != 0 && place >> PAGE_BITS == page;
+    const u32 from = known ? static_cast<u32>(place & (PAGE_SIZE - 1)) : 0;
+    if (const auto met = early.unpromised.Read(page, from, from + (known ? bytes : 0), gpu); met && early.unpromised.named.fetch_add(1) < 8) {
+        LOG_INFO(Render_Vulkan, "nx2release read without a promise: page {:#x} at {:#x} bytes={} (0: not known) pc={:#x} released={:#x}..{:#x} ticks ahead of the chip={}", page << PAGE_BITS, from, bytes, pc, met->from,
+                 met->to, met->tick - gpu);
+    }
+}
+
+void DirectMemory::PrintEarly() {
+    {
+        std::string text;
+        for (size_t i = 0; i < early.releases.size(); ++i) {
+            auto& c = early.releases[i];
+            text += fmt::format("{}: promised={} held={} nothing_owed={} UNPROMISED={} | ", std::array{"first_page", "second_page", "other_word"}[i], c.promised.exchange(0), c.held.exchange(0), c.nothing_owed.exchange(0),
+                                c.unpromised.exchange(0));
+        }
+        auto& u = early.unpromised;
+        u.named = 0;
+        LOG_INFO(Render_Vulkan, "nx2release 600 pictures to {}: {}of the unpromised: cores_at_such_a_page={} READ_BY_A_CORE={} reads_not_seen={} | held ones landed={} LANDED_UNPROMISED={} | counter reports landed={} LANDED_UNPROMISED={}", frame_number, text, u.page_reads.exchange(0), u.sign_reads.exchange(0),
+                 u.unseen.exchange(0), early.landed[0].first.exchange(0), early.landed[0].second.exchange(0), early.landed[1].first.exchange(0), early.landed[1].second.exchange(0));
+    }
+
+    std::string marked, often;
+    size_t every = 0, named = 0;
+    {
+        std::scoped_lock lock{Common::EarlyDone::g_marks.mutex};
+        for (const u64 count : Common::EarlyDone::g_marks.count) {
+            marked += fmt::format("{}/", count);
+        }
+        for (auto& [page, at] : Common::EarlyDone::g_marks.pages) {
+            if (at.pictures >= 540 && ++every <= 16) {
+                often += fmt::format(" {:#x}:who{}:{}", page << PAGE_BITS, static_cast<u32>(at.who), at.pictures);
+            }
+            if ((at.pictures >= 540 || at.read_pictures >= 540) && ++named <= 6) {
+                std::string calls;
+                for (void* const from : at.from) {
+                    Dl_info info{};
+                    if (from != nullptr && dladdr(from, &info) != 0 && info.dli_sname != nullptr) {
+                        calls += fmt::format(" < {}", info.dli_sname);
+                    }
+                }
+                LOG_INFO(Render_Vulkan, "nx2marks page {:#x} marked by who={} written in {} and read by the chip in {} of 600 pictures, first marked from{}", page << PAGE_BITS,
+                         static_cast<u32>(at.who), at.pictures, at.read_pictures, calls);
+            }
+            at.pictures = at.read_pictures = 0;
+        }
+    }
+    {
+        auto& marks = Common::EarlyDone::g_marks;
+        LOG_INFO(Render_Vulkan, "nx2marks to {}: marked pages={} given away with their marks={} rounds not settled for that={} | ranges of the chip on such pages, held before={}", frame_number,
+                 marks.pages.size(), marks.pages_given.load(), marks.not_settled.exchange(0), marks.free_again.exchange(0));
+    }
+    LOG_INFO(Render_Vulkan, "nx2early 600 pictures to {}: told_early={} free_in_line={} held_marked_page={} (raised by writes={} reads={} by a read alone={}) held_raw_store={} "
+             "held_state={} said_not_told={} | marking_readers_waited {} | raw_stores_waited {} | core_reads_waited {} | core_stores_waited {} | "
+             "read_blind_WRONG={} may_be_wrong={} store_blind_WRONG={} store_may_be_wrong={} waits_under_cache_lock={} chunks_unmarked={} core_reads_of_closed={} waited={} of_them_beside_the_written_bytes={} | marked "
+             "block/span/scalar/word/kernel/message/sync/device/code/outside_heap/present/shared={} writes_outside_heap={} writes_to_execute_pages={} | "
+             "raw_present_moved={} | told_unsent={} sent_for_a_request={} sent_for_an_idle_chip={} pages_closed_at_a_tell={} nothing_new={} ranges_looked={} left_out_asked={} left_out_but_open_WRONG={} not_closable={} held_newer_write={} held_not_shut={} reads_let_through={} held_for_a_reader={} closings_at_a_tell {} waits_for_unsent_work {} | recorder_waits_before_its_own_store {} | marked and written in 9 of 10 pictures: {}{}",
+             frame_number, early.told.exchange(0), early.told_in_line.exchange(0), early.held_open.exchange(0), early.write_raises.exchange(0), early.read_raises.exchange(0), early.read_raises_alone.exchange(0),
+             early.held_stores.exchange(0), early.held_state.exchange(0), early.said_not_told.exchange(0), early.reader_waits.Text(), early.store_waits.Text(),
+             early.core_read_waits.Text(), early.core_store_waits.Text(), early.blind_told.exchange(0), early.blind_maybe.exchange(0),
+             Common::EarlyDone::g_stores_blind.exchange(0), Common::EarlyDone::g_stores_maybe.exchange(0),
+             early.cache_lock_waits.exchange(0), Common::EarlyDone::g_chunks_unmarked.exchange(0), early.reads.exchange(0), early.reads_waited.exchange(0), early.reads_beside.exchange(0), marked,
+             early.outside.exchange(0), early.code.exchange(0), Common::EarlyDone::g_raw_present_moved.load(),
+             early.told_unsent.exchange(0), early.sent_for_request.exchange(0), early.sent_for_idle_chip.exchange(0), early.closed_at_tell.exchange(0), early.nothing_new.exchange(0), early.ranges_looked.exchange(0), early.left_out_asked.exchange(0), early.left_out_open.exchange(0), early.not_closable.exchange(0),
+             early.held_newer.exchange(0), early.held_not_shut.exchange(0), early.let_through.exchange(0), early.held_for_a_reader.exchange(0), early.tell_closings.Text(), early.unsent_waits.Text(), early.recorder_store_waits.Text(), every, often);
+    auto& saves = Common::EarlyDone::g_saves;
+    LOG_INFO(Render_Vulkan, "nx2earlysave 600 pictures to {}: told_over_a_save={} over_a_buffer={} over_an_earlier_fence={} pages_asked={} fences_unseen={} list_full={} | held: word_on_a_page={} kind_debt_or_word={} (a_word_there={}) marked={} not_closable_or_state_or_window={} | "
+             "cores_waited n={} us={} longest_us={} more_than_one_save_due={} opened_beside={} runs_gone_on={} | reports: told_over={} opened_past_later_ones={} pages={} waited_for: pageless={} not_closable={} over_gpu_work={} reads_that_waited n={} us={} longest_us={} of_them_beside_all_due_bytes n={} us={} reads_before_the_done n={} us={} longest_us={} | own_readers_waited={} own_readers_BLIND={} | saves_that_brought_not_all={}",
+             frame_number, saves.told.exchange(0), saves.told_over_buffers.exchange(0), saves.told_over_earlier.exchange(0), saves.pages.exchange(0), saves.unseen.exchange(0), saves.list_full.exchange(0), saves.held_report.exchange(0), saves.held_kind.exchange(0), saves.held_word.exchange(0), saves.held_marked.exchange(0),
+             saves.held_state.exchange(0), saves.reads.exchange(0), saves.us.exchange(0), saves.longest.exchange(0),
+             saves.again.exchange(0), saves.opened_beside.exchange(0), saves.runs_gone_on.exchange(0), saves.told_over_reports.exchange(0), saves.opened_past.exchange(0), saves.report_pages.exchange(0), saves.report_pageless.exchange(0), saves.report_not_closable.exchange(0), saves.report_over_work.exchange(0),
+             saves.report_reads.exchange(0), saves.report_read_us.exchange(0), saves.report_read_most.exchange(0), saves.beside_reads.exchange(0), saves.beside_read_us.exchange(0), saves.early_reads.exchange(0), saves.early_read_us.exchange(0), saves.early_read_most.exchange(0),
+             saves.marks_waited.exchange(0), saves.marks_blind.exchange(0), saves.landed_short.exchange(0));
+}
+#endif
+
+u64 DirectMemory::StoreTick(u64 offset, u64 size, bool& sure) {
+    // Only what a "done" told early left open: work in ticks up to the one its fence would have waited for. A later stamp
+    // on the page can hide such work, then all of it is waited for.
+    const u64 told = told_tick.load(std::memory_order_seq_cst);
+    if (told <= scheduler.GetMasterSemaphore().KnownGpuTick()) [[likely]] {
+        return 0;
+    }
+    // Lock-free, as WaitOwnedWrite: a tick not done always belongs to an owned page.
+    const u64 through = free_through.load(std::memory_order_acquire);
+    const u64 last = (std::min)((offset + size - 1) >> PAGE_BITS, backing_pages - 1);
+    u64 tick = 0;
+    for (u64 p = offset >> PAGE_BITS; p <= last; ++p) {
+        const u64 granule = p / GRANULE_PAGES;
+        if (wt.GranuleMax(granule) <= through && rt.GranuleMax(granule) <= through) [[likely]] {
+            continue;
+        }
+        tick = (std::max)({tick, wt.Point(p), rt.Point(p)});
+    }
+    sure = tick < told;
+    return Done(tick) ? 0 : (std::min)(scheduler.RecordedTick(tick), told);
+}
+
 bool DirectMemory::Done(u64 tick) {
     return tick == 0 || scheduler.IsFreeRecorded(tick);
 }
 
 namespace {
-size_t MemoIndex(u64 first, u64 last, size_t entries) {
-    return static_cast<size_t>((first * 0x9E3779B1ULL) ^ last) % entries;
-}
-
 /// A host reservation's lock-free view: valid | write | last page | first page.
 constexpr u64 HOST_VALID = u64{1} << 63;
 constexpr u64 HOST_WRITE = u64{1} << 62;
@@ -1887,14 +2577,6 @@ void DirectMemory::LeaseRuns::Add(u64 page, u64 page_da, u8 page_mode, u8 old_mo
         reports = self.lost_reported.load();
     }
     ++count;
-    if (Perf::enabled && old_mode != page_mode && old_mode <= 2 && page_mode <= 2) {
-        static constexpr std::array<std::array<u8, 3>, 3> move_index{{
-            {0, 0, 1}, // from 0: to 1, to 2
-            {4, 0, 2}, // from 1: to 0, to 2
-            {5, 3, 0}, // from 2: to 0, to 1
-        }};
-        ++moves[move_index[old_mode][page_mode]];
-    }
     if (lowering) {
         pages.push_back({page, self.g_done[page], old_mode, was_kept});
     }
@@ -1905,7 +2587,6 @@ void DirectMemory::LeaseRuns::Flush() {
         return;
     }
     const u64 run_count = std::exchange(count, u64{0});
-    const std::array<u32, 6> run_moves = std::exchange(moves, {});
     if (lowering && (self.lost_reported.load() != reports ||
                      self.lost_any.load(std::memory_order_acquire))) {
         // A lease report since the run began, or one not revalidated yet: `da` may be stale. Nothing goes through it;
@@ -1925,13 +2606,7 @@ void DirectMemory::LeaseRuns::Flush() {
         discarded = true;
         return;
     }
-    for (const LoweredPage& lowered : pages) {
-        if (mode == 1 && self.g_done[lowered.page] != lowered.old_g_done) {
-            Perf::Add(Perf::Counter::StickyGKib, PAGE_SIZE >> 10); // G -> R applied
-        }
-    }
     pages.clear();
-    constexpr u64 KIB = PAGE_SIZE >> 10;
     if (inject && !lowering && !rearm && mode != 0 &&
         ++self.nolease_count % self.nolease_every == 0) [[unlikely]] {
         // EDEN_NX2_DIRECT_TEST=nolease: every n-th arming run, as one that missed every page:
@@ -1950,14 +2625,6 @@ void DirectMemory::LeaseRuns::Flush() {
     const Common::Nx2Direct::LeaseMiss miss = self.device_memory->MarkLeased(
         da << PAGE_BITS, run_count << PAGE_BITS, mode_flags, backing << PAGE_BITS);
     Perf::Add(static_cast<Perf::Counter>(counter));
-    if (Perf::enabled) {
-        for (u32 i = 0; i < run_moves.size(); ++i) {
-            if (run_moves[i] != 0) {
-                Perf::Add(static_cast<Perf::Counter>(static_cast<u32>(Perf::Counter::LcLease01) + i),
-                          run_moves[i]);
-            }
-        }
-    }
     if (lowering || !miss.Any()) [[likely]] {
         return;
     }
@@ -1966,7 +2633,6 @@ void DirectMemory::LeaseRuns::Flush() {
         // remapped or unmapped what the GPU still uses. Counted, and the run's pages become
         // orphans: their protection is not what the bookkeeping says, so the next admission
         // over them installs and verifies again instead of taking them as armed.
-        Perf::Add(Perf::Counter::LeaseRearmMissedKib, miss.Pages() * KIB);
         self.OrphanRun(backing, run_count);
         return;
     }
@@ -1974,10 +2640,6 @@ void DirectMemory::LeaseRuns::Flush() {
     missed += miss;
     missed_lo = (std::min)(missed_lo, da);
     missed_hi = (std::max)(missed_hi, da + run_count);
-    Perf::Add(Perf::Counter::LeaseMissUnattachedKib, miss.unattached * KIB);
-    Perf::Add(Perf::Counter::LeaseMissUnmappedKib, miss.unmapped * KIB);
-    Perf::Add(Perf::Counter::LeaseMissPaKib, miss.pa * KIB);
-    Perf::Add(Perf::Counter::LeaseMissAliasedKib, miss.aliased * KIB);
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
         LOG_CRITICAL(Render_Vulkan,
@@ -1988,12 +2650,75 @@ void DirectMemory::LeaseRuns::Flush() {
     }
 }
 
+#ifdef NX2_COH_DIAG
+void DirectMemory::WatchBehind(DAddr addr, u32 written, u64 host_addr, const BehindName& name) {
+    const u64 begin = host_addr - reinterpret_cast<u64>(backing) + written, size = Common::AlignUp(begin + 1, PAGE_SIZE) - begin;
+    std::scoped_lock lock{owned_mutex};
+    if (++behind.asked % 512 == 0) {
+        LOG_INFO(Render_Vulkan, "nx2behind {}: stores only={} looked at={} (of them with an end nobody could look at twice={}) given up (another write there, or not done)={} WRONG={} planted={} found={} | looked at with a word of an image={} of a window={} of a buffer copy={} an index list={} | given up for our own stores alone={} (bytes changed={})", behind.wrong ? "WRONG" : behind.looked ? "RIGHT" : "NOT_EXERCISED", behind.asked,
+                 behind.looked, behind.looked_unread, behind.spoiled, behind.wrong, behind.planted, behind.found, behind.lacks[0], behind.lacks[1], behind.lacks[2], behind.lacks[3], behind.own_only, behind.own_changed);
+    }
+    if (behind.tick != 0 && TickDone(behind.tick)) LookBehind(); // (its page is still closed: ChangeMode looks before it opens)
+    if (name.lacks != 0 && behind.name.lacks == 0) behind.tick = 0;
+    const u64 page = begin >> PAGE_BITS;
+    if (behind.tick != 0 || begin >= backing_size || (page_flags[page] & MODE_MASK) == 0 || (page_flags[page] & ORPHAN) != 0 ||
+        pend.Pending(addr + written, addr + written + size, [this](u64 t) { return Done(t); }) != 0) return;
+    // (the range before the copy: a store noted from here on is seen, the bytes of an earlier one are in the copy)
+    auto& watched = Common::Nx2Direct::g_watched;
+    watched.stored.store(0), watched.from.store(addr + written), watched.to.store(addr + written + size);
+    watched.host_from.store(host_addr + written), watched.host_to.store(host_addr + written + size);
+    behind.bytes.assign(backing + begin, backing + begin + size);
+    behind.name = name, behind.written = written, behind.page = page, behind.begin = begin, behind.tick = scheduler.CurrentTick();
+}
+
+void DirectMemory::LookBehind() {
+    const u64 tick = std::exchange(behind.tick, 0), size = behind.bytes.size();
+    const u8* const now = backing + behind.begin;
+    const auto same = [&] { return std::memcmp(now, behind.bytes.data(), size) == 0; };
+    const BehindName& name = behind.name;
+    // The bytes before the notes: whoever has changed them by now has noted it before.
+    const bool changed = !same();
+    const u32 stored = Common::Nx2Direct::g_watched.stored.load();
+    if (!TickDone(tick) || stored != 0) {
+        ++behind.spoiled;
+        if (stored != 0 && (stored & Common::Nx2Direct::Watched::Chip) == 0) ++behind.own_only, behind.own_changed += changed;
+        return;
+    }
+    ++behind.looked, behind.looked_unread += name.lacks != 0;
+    for (u32 bit = 0; bit < behind.lacks.size(); ++bit) behind.lacks[bit] += (name.lacks >> bit) & 1;
+    if (changed) {
+        if (behind.wrong++ < 16) {
+            // Where the bytes differ, and the first of them before and now: a stride that goes on is the program's, anything else is somebody else's.
+            u64 first = 0, last = size - 1, count = 0;
+            while (first < size && now[first] == behind.bytes[first]) ++first;
+            while (last > first && now[last] == behind.bytes[last]) --last;
+            for (u64 i = first; i <= last && i < size; ++i) count += now[i] != behind.bytes[i];
+            std::array<u32, 6> was{}, is{};
+            const u64 at = Common::AlignDown(first, 4), some = (std::min<u64>)(sizeof(was), size - at);
+            std::memcpy(was.data(), behind.bytes.data() + at, some), std::memcpy(is.data(), now + at, some);
+            LOG_ERROR(Render_Vulkan, "nx2behind WRONG: bytes behind the end changed and nobody noted a store: program {:016x} stage {} binding {} at {:#x} written {:#x} of {:#x} pointer c{}[{:#x}] bound {} not read twice {:#x} "
+                      "tick {} | watched {:#x}+{:#x} differ from +{:#x} to +{:#x} ({} bytes) was {:08x} now {:08x}",
+                      name.program, name.stage, name.index, Common::Nx2Direct::g_watched.from.load() - behind.written, behind.written, name.size, name.cbuf, name.offset, name.why, name.lacks,
+                      tick, Common::Nx2Direct::g_watched.from.load(), size, first, last, count, fmt::join(was, " "), fmt::join(is, " "));
+        }
+        return;
+    }
+    // Planted: one byte of the kept copy is another one. This must be seen.
+    ++behind.planted;
+    behind.bytes[behind.looked % size] ^= 1;
+    behind.found += !same();
+}
+#endif
+
 void DirectMemory::ChangeMode(u64 page, u8 mode, LeaseRuns* runs) {
     u8& flags = page_flags[page];
     const u8 from = flags & MODE_MASK;
     if (from == mode) {
         return;
     }
+#ifdef NX2_COH_DIAG
+    if (mode == 0 && behind.tick != 0 && behind.page == page) LookBehind();
+#endif
     const bool orphan = (flags & ORPHAN) != 0;
     const u64 granule = page / GRANULE_PAGES;
     const bool was_kept = (flags & KEPT) != 0;
@@ -2021,6 +2746,7 @@ void DirectMemory::ChangeMode(u64 page, u8 mode, LeaseRuns* runs) {
         granule_owned[granule].fetch_sub(1, std::memory_order_relaxed);
         armed_bytes.fetch_sub(PAGE_SIZE, std::memory_order_relaxed);
         flags = 0; // forgotten: ORPHAN and STALE go with the owner
+        armed_at[page].store(0, std::memory_order_release);
     } else {
         flags = static_cast<u8>((flags & ~MODE_MASK) | mode);
     }
@@ -2073,6 +2799,10 @@ bool DirectMemory::LeaseKnown(u64 first, u64 last, u8 wanted) {
     if (memo.first != first || memo.last != last || memo.wanted < wanted) {
         return false;
     }
+    // A mark that was there may have gone with its page: looked at again, or each use would go on holding every "done".
+    if (memo.open && memo.marks != MarksNumber()) [[unlikely]] {
+        return false;
+    }
     // After the caller's fence: a lowering since the memo bumped its granule and block.
     const auto moved = [&](const std::atomic<u64>* below_one, const std::atomic<u64>* below_two,
                            u64 index) {
@@ -2095,7 +2825,7 @@ bool DirectMemory::LeaseKnown(u64 first, u64 last, u8 wanted) {
 }
 
 bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick,
-                             bool refusable, std::pair<u64, u64>& missed) {
+                             bool refusable, std::pair<u64, u64>& missed, std::atomic<u64>*& report) {
     LeaseRuns runs{.self = *this,
                    .counter = static_cast<u32>(Perf::Counter::DirectProtects),
                    .admit = true};
@@ -2110,6 +2840,8 @@ bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick
                             .flags = page_flags[p]});
     };
     bool installed = false;
+    const u64 arming = arm_seq.load(std::memory_order_relaxed) + 1;
+    const auto numbered = [&](u64 p) { armed_at[p].store(arming); };
     // Pages already armed enough, 8 at a time (MODE_MASK | ORPHAN of each byte).
     constexpr u64 LOW = 0x0101010101010101ULL;
     const auto all_armed = [wanted](u64 word) {
@@ -2135,6 +2867,11 @@ bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick
         const u8 mode = flags & MODE_MASK;
         const u64 da = dpage + (p - first);
         if (mode == 0) {
+            u64 free = 0;
+            if (!armed_at[p].compare_exchange_strong(free, arming)) [[unlikely]] {
+                report = &armed_at[p];
+                break;
+            }
             remember(p);
             owned_since[p] = tick;
             g_done[p] = 0;
@@ -2147,11 +2884,13 @@ bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick
             page_da[p] = static_cast<u32>(da);
             flags &= static_cast<u8>(~ORPHAN);
             const u8 target = (std::max)(mode, wanted);
+            numbered(p);
             ChangeMode(p, target, nullptr);
             runs.Add(p, da, target, mode);
             installed = true;
         } else if (mode < wanted) {
             remember(p);
+            numbered(p);
             ChangeMode(p, wanted, &runs);
             installed = true;
         } else {
@@ -2162,13 +2901,13 @@ bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick
             // Refused: the run being built is not installed (its pages are undone below).
             runs.count = 0;
             runs.pages.clear();
-            runs.moves = {};
             break;
         }
     }
     runs.Flush();
     if (installed) {
         needs_ack.store(true);
+        arm_seq.store(arming);
     }
     // An undo list over 64K pages (256 MiB) is not kept; up to it, G re-arms of large bindings
     // every tick reuse it.
@@ -2177,8 +2916,11 @@ bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick
             std::vector<ArmUndo>{}.swap(arm_undo);
         }
     };
-    if (runs.missed.Any()) [[unlikely]] {
-        missed = {runs.missed_lo, runs.missed_hi};
+    if (report || runs.missed.Any()) [[unlikely]] {
+        if (runs.missed.Any()) {
+            report = nullptr; // a real refusal in an earlier run takes precedence
+            missed = {runs.missed_lo, runs.missed_hi};
+        }
         // Every page as before this call, and its guest entry put back to the mode it had (the
         // runs that did install went through the device address armed with now): an entry
         // stricter than its page's bookkeeping would fault without end.
@@ -2204,8 +2946,28 @@ bool DirectMemory::ArmLocked(u64 first, u64 last, u64 dpage, u8 wanted, u64 tick
         restore.Flush();
         return false;
     }
-    lease_memo[MemoIndex(first, last, lease_memo.size())] =
-        LeaseMemo{.first = first, .last = last, .seq = disarm_seq, .wanted = wanted};
+    LeaseMemo& memo = lease_memo[MemoIndex(first, last, lease_memo.size())];
+    bool open = false;
+    const u64 marks = Common::EarlyDone::on ? MarksNumber() : 0; // (before the look: a page given away behind it is looked at again)
+    if (Common::EarlyDone::on && memo.first == first && memo.last == last && memo.marks == marks) {
+        open = memo.open; // (no page has been marked, or lost its marks, since these were looked at)
+    } else if (Common::EarlyDone::on) {
+        // Relaxed under owned_mutex: who marks takes it afterwards and voids this memo (MarkRound).
+        for (u64 p = first; p <= last && !open; ++p) {
+            open = (Common::PageGate::g_words[p].load(std::memory_order_relaxed) & Common::PageGate::Word::Marked) != 0;
+        }
+#ifdef NX2_COH_DIAG
+        if (auto& kept = Common::EarlyDone::g_marks; !open && kept.pages_given.load(std::memory_order_relaxed) != 0) {
+            std::scoped_lock guard{kept.mutex};
+            bool before = false;
+            for (u64 p = first; p <= last && !before; ++p) {
+                before = kept.given_away.contains(p);
+            }
+            kept.free_again += before;
+        }
+#endif
+    }
+    memo = LeaseMemo{.first = first, .last = last, .seq = disarm_seq, .marks = marks, .wanted = wanted, .open = open};
     return true;
 }
 
@@ -2274,14 +3036,9 @@ bool DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
                     return;
                 }
                 const DAddr dpage = Common::AlignDown(daddr, PAGE_SIZE);
-                if (Direct::Pages::AnyIn(dpage, PAGE_SIZE)) {
-                    Direct::Pages::Demote(dpage, PAGE_SIZE, Direct::Pages::Source::Lease);
-                    demoted += PAGE_SIZE;
-                }
+                Direct::Pages::Demote(dpage, PAGE_SIZE, Direct::Pages::Source::Lease);
+                demoted += PAGE_SIZE;
             });
-        }
-        if (demoted != 0) {
-            Perf::Add(Perf::Counter::AliasDemotedKib, demoted >> 10);
         }
     }
     if (!owned) [[likely]] {
@@ -2291,7 +3048,6 @@ bool DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
     {
         std::scoped_lock lock{owned_mutex};
         RevalidateLeases();
-        Perf::Add(Perf::Counter::RetireVoidCalls);
         // Only owned pages of the range need the void: an admission of a page not owned yet
         // takes this lock (ArmLocked) and verifies its lease against the counts the caller
         // changed. None (other pages of the granules are owned): no bump, no memo void.
@@ -2304,7 +3060,6 @@ bool DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
             any_owned = (page_flags[p] & MODE_MASK) != 0;
         }
         if (!any_owned) {
-            Perf::Add(Perf::Counter::RetireVoidSkips);
             return true;
         }
         // The void: no admission takes the pages as armed from now on (LeaseKnown sees the bump,
@@ -2325,8 +3080,6 @@ bool DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
                 run_count = 0;
             }
         };
-        u64 forgot = 0;
-        u64 orphaned = 0;
         for (u64 p = first; p <= last; ++p) {
             if (granule_owned[p / GRANULE_PAGES].load(std::memory_order_relaxed) == 0) {
                 report();
@@ -2342,14 +3095,12 @@ bool DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
             if (Done(tick)) {
                 // Settled: forgotten (a lease bit left behind faults once and is cleared).
                 ChangeMode(p, 0, nullptr);
-                ++forgot;
                 report();
                 continue;
             }
             // In flight: its GPU work keeps the protection that is installed, but nothing goes
             // through `da` any more; forgotten once the work completed.
             flags |= ORPHAN | STALE;
-            ++orphaned;
             newest = (std::max)(newest, tick);
             if (run_count != 0 && p == run_first + run_count) {
                 ++run_count;
@@ -2362,8 +3113,6 @@ bool DirectMemory::BackingChanged(u64 offset, u64 size, Common::Nx2Direct::Backi
             }
         }
         report();
-        Perf::Add(Perf::Counter::RetireForgotKib, forgot * (PAGE_SIZE >> 10));
-        Perf::Add(Perf::Counter::RetireOrphanedKib, orphaned * (PAGE_SIZE >> 10));
     }
     if (change == BackingChange::Unmapped || newest == 0) {
         return true; // an unmap never waits: the kernel holds the reported runs
@@ -2557,7 +3306,6 @@ u64 DirectMemory::ReleaseRange(u64 first, u64 count) {
     const u64 end = (std::min)(first + count, backing_pages);
     const bool reports = lost_any.load(std::memory_order_acquire);
     const bool lazy = sticky_cap != 0;
-    u64 lazy_keeps = 0; // lc_lazy_keep, added once
     u64 next = 0;
     const auto later = [&next](u64 tick) {
         next = next == 0 ? tick : (std::min)(next, tick);
@@ -2676,21 +3424,16 @@ u64 DirectMemory::ReleaseRange(u64 first, u64 count) {
             break;
         case Action::Keep:
             g_done[p] = change.write_tick;
-            Perf::Add(Perf::Counter::StickyGKib, PAGE_SIZE >> 10);
             break;
         case Action::LazyKeep:
             g_done[p] = change.write_tick;
             SetKept(p);
-            ++lazy_keeps;
             break;
         }
     }
     unprotect.Flush();
     if (unprotect.discarded) {
         later(1); // again after the revalidation (done at once)
-    }
-    if (lazy_keeps != 0) {
-        Perf::Add(Perf::Counter::LcLazyKeep, lazy_keeps);
     }
     return next;
 }
@@ -2707,18 +3450,13 @@ void DirectMemory::SetKept(u64 p) {
     }
 }
 
-void DirectMemory::NoteCpuHot(DAddr addr, u64 size, bool host) {
+bool DirectMemory::NoteCpuHot(DAddr addr, u64 size) {
     if (size == 0) {
-        return;
+        return false;
     }
-    if (Perf::DrawPrepStats()) [[unlikely]] {
-        Direct::Pages::StampConflict(addr, size); // ssbo_demoted_age_* (measurement only)
-    }
-    Perf::Add(host ? Perf::Counter::HotEventsHost : Perf::Counter::HotEventsRFault);
     if (size > (u64{16} << 16)) {
         // A bulk write (a file load over a guessed lease) is no streamed ring: not hot.
-        Perf::Add(Perf::Counter::HotBulkSkipped);
-        return;
+        return false;
     }
     constexpr u64 GRANULES = u64{1} << 20;
     std::scoped_lock lock{cpu_hot_mutex};
@@ -2727,29 +3465,14 @@ void DirectMemory::NoteCpuHot(DAddr addr, u64 size, bool host) {
     for (u64 page = addr >> 12; page < (addr + size + 0xfff) >> 12; ++page) {
         const u64 granule = page >> 4;
         if (granule >= GRANULES) {
-            break;
+            return false;
         }
         auto it = cpu_hot.find(granule);
         if (it == cpu_hot.end()) {
             if (cpu_hot.size() >= 256) {
-                // The least recently hot one goes (its level kept as it is, flagged evicted: a
-                // return after eviction is no return from cold). Not one hot this frame.
-                auto oldest = cpu_hot.begin();
-                for (auto at = cpu_hot.begin(); at != cpu_hot.end(); ++at) {
-                    if (at->second.last_frame < oldest->second.last_frame) {
-                        oldest = at;
-                    }
-                }
-                if (oldest->second.last_frame >= frame) {
-                    Perf::Add(Perf::Counter::HotTableFull);
-                    return; // all of this frame's: the rest of the event stays untracked
-                }
-                cpu_hot_levels[oldest->first] = static_cast<u8>(oldest->second.level | 0x80);
-                cpu_hot_bits[oldest->first >> 6].fetch_and(~(u64{1} << (oldest->first & 63)),
-                                                           std::memory_order_relaxed);
-                cpu_hot.erase(oldest);
-                Perf::BumpDirectStateGen();
-                Perf::Add(Perf::Counter::HotEvicted);
+                // Book bindings rely on the full cooldown. Never evict a live entry
+                // to make room: the incoming conflict keeps the class S fallback.
+                return false;
             }
             u8 level = 0;
             if (const auto known = cpu_hot_levels.find(granule); known != cpu_hot_levels.end()) {
@@ -2763,7 +3486,6 @@ void DirectMemory::NoteCpuHot(DAddr addr, u64 size, bool host) {
             cpu_hot_bits[granule >> 6].fetch_or(u64{1} << (granule & 63),
                                                 std::memory_order_relaxed);
             cpu_hot_live.store(cpu_hot.size(), std::memory_order_relaxed);
-            Perf::Add(Perf::Counter::HotNew);
         }
         it->second.last_frame = (std::max)(it->second.last_frame, frame);
         const u16 page_bit = static_cast<u16>(1U << (page & 15));
@@ -2772,6 +3494,11 @@ void DirectMemory::NoteCpuHot(DAddr addr, u64 size, bool host) {
             Perf::BumpDirectStateGen(); // a new hot page (CpuHotIn), also a new granule's first
         }
     }
+#ifdef NX2_COH_DIAG
+    hot_tables.Note(addr, size, frame, VideoCommon::StoreBeside::t_event.what);
+    VideoCommon::StoreBeside::Hot(VideoCommon::StoreBeside::t_event);
+#endif
+    return true;
 }
 
 bool DirectMemory::CpuHotIn(DAddr addr, u64 size) {
@@ -2817,10 +3544,50 @@ bool DirectMemory::CpuHotIn(DAddr addr, u64 size) {
     return false;
 }
 
+#ifdef NX2_COH_DIAG
+u64 DirectMemory::HotPageIn(DAddr addr, u64 size) {
+    std::scoped_lock lock{cpu_hot_mutex};
+    for (u64 page = addr >> 12; page <= (addr + size - 1) >> 12; ++page) {
+        const auto it = cpu_hot.find(page >> 4);
+        if (it == cpu_hot.end()) {
+            page |= 15;
+        } else if ((it->second.pages >> (page & 15) & 1) != 0) {
+            return page;
+        }
+    }
+    return 0;
+}
+
+bool DirectMemory::StoresMetAt(u64 host, u64 size) const {
+    const u64 at = host - reinterpret_cast<u64>(backing);
+    return at < backing_size && size != 0 && VideoCommon::StoreBeside::AnyMet(at >> PAGE_BITS, (at + size - 1) >> PAGE_BITS);
+}
+
+void DirectMemory::CountHotCopy(DAddr addr, u64 size, bool written) {
+    std::scoped_lock lock{cpu_hot_mutex};
+    VideoCommon::StoreBeside::Copied(hot_tables, addr, size, written);
+}
+
+VideoCommon::StoreBeside::Verdict DirectMemory::JudgeStore(u64 begin, u64 end, bool sized, bool waits) {
+    const Scheduler::FreeRecordedState state = scheduler.LoadFreeRecorded();
+    const auto done = [&](u64 t) { return t == 0 || scheduler.IsFreeRecorded(state, t); };
+    const u64 first = begin >> PAGE_BITS, last = (std::min)({(end - 1) >> PAGE_BITS, first + 63, backing_pages - 1});
+    u64 writes = 0, reads = 0;
+    for (u64 p = first; p <= last; ++p) {
+        writes |= u64{!done(wt.Point(p))} << (p - first);
+        reads |= u64{!done(rt.Point(p))} << (p - first);
+    }
+    if (!waits && (reads & ~writes) == 0) return {};
+    for (u64 p = first; p <= last; ++p) {
+        if (((writes | reads) >> (p - first) & 1) != 0) VideoCommon::StoreBeside::Met(p);
+    }
+    return chip_accesses.Judge(first, last, begin, end, sized, writes, reads, done);
+}
+#endif
+
 void DirectMemory::ExpireCpuHot() {
     std::scoped_lock lock{cpu_hot_mutex};
     const u64 frame = Direct::Pages::frame.load(std::memory_order_relaxed);
-    u64 pages = 0;
     for (auto it = cpu_hot.begin(); it != cpu_hot.end();) {
         if (frame - it->second.last_frame > (u64{8} << it->second.level)) {
             cpu_hot_levels[it->first] = it->second.level;
@@ -2828,19 +3595,18 @@ void DirectMemory::ExpireCpuHot() {
                                                    std::memory_order_relaxed);
             it = cpu_hot.erase(it);
             Perf::BumpDirectStateGen();
-            Perf::Add(Perf::Counter::HotExpired);
             continue;
         }
-        pages += static_cast<u64>(std::popcount(it->second.pages));
         ++it;
     }
+#ifdef NX2_COH_DIAG
+    hot_tables.Expire(frame);
+#endif
     if (cpu_hot_levels.size() > 4096) {
         cpu_hot_levels.clear();
     }
     cpu_hot_live.store(cpu_hot.size(), std::memory_order_relaxed);
     // Gauges (one TickFrame per frame).
-    Perf::Add(Perf::Counter::HotGranules, cpu_hot.size());
-    Perf::Add(Perf::Counter::HotPages, pages);
 }
 
 void DirectMemory::LeaseLostHook(u64 begin, u64 size, Common::Nx2Direct::LeaseLoss source) {
@@ -2849,9 +3615,6 @@ void DirectMemory::LeaseLostHook(u64 begin, u64 size, Common::Nx2Direct::LeaseLo
         return;
     }
     using Common::Nx2Direct::LeaseLoss;
-    Perf::Add(source == LeaseLoss::GuestMap     ? Perf::Counter::LeaseLostGuestMap
-              : source == LeaseLoss::GuestUnmap ? Perf::Counter::LeaseLostGuestUnmap
-                                                : Perf::Counter::LeaseLostDevice);
     std::scoped_lock lock{self->lost_mutex};
     auto& lost = self->lost_leases;
     lost.push_back({.begin = begin, .size = size, .source = source});
@@ -2904,6 +3667,8 @@ void DirectMemory::Revalidate(std::span<const u64> pages, bool device) {
                     .counter = static_cast<u32>(Perf::Counter::DirectProtects),
                     .rearm = true,
                     .admit = true};
+    const u64 arming = arm_seq.load(std::memory_order_relaxed) + 1;
+    bool rearmed = false;
     u64 orphan_first = 0;
     u64 orphan_count = 0;
     u64 orphan_tick = 0;
@@ -2929,7 +3694,6 @@ void DirectMemory::Revalidate(std::span<const u64> pages, bool device) {
                 // (a same-tick repeat over it is as protected as the use that made the entry);
                 // the device-side change is the resolve's (a new slice for the new mapping).
                 flags |= ORPHAN | STALE;
-                Perf::Add(Perf::Counter::LeaseOrphanedKib, PAGE_SIZE >> 10);
                 if (orphan_count != 0 && p == orphan_first + orphan_count) {
                     ++orphan_count;
                     orphan_tick = (std::min)(orphan_tick, (std::max)(w, r));
@@ -2939,20 +3703,23 @@ void DirectMemory::Revalidate(std::span<const u64> pages, bool device) {
                     orphan_count = 1;
                     orphan_tick = (std::max)(w, r);
                 }
-            } else if ((flags & ORPHAN) != 0) {
-                Perf::Add(Perf::Counter::LeaseOrphanLostKib, PAGE_SIZE >> 10);
-            } else {
+            } else if ((flags & ORPHAN) == 0) {
+                armed_at[p].store(arming);
                 rearm.Add(p, page_da[p], mode, mode);
-                needs_ack.store(true);
-                Perf::Add(Perf::Counter::LeaseRearmedKib, PAGE_SIZE >> 10);
+                rearmed = true;
             }
             continue;
         }
         // Settled: forgotten (a lease bit left behind faults once and is cleared).
         ChangeMode(p, 0, nullptr);
-        Perf::Add(Perf::Counter::LeaseForgotKib, PAGE_SIZE >> 10);
     }
     queue_orphans();
+    if (rearmed) {
+        // Only once they are installed: an acknowledgement under way would take the flag, and no core would hear of them.
+        rearm.Flush();
+        needs_ack.store(true);
+        arm_seq.store(arming);
+    }
 }
 
 void DirectMemory::RevalidateLeases() {
@@ -2960,12 +3727,11 @@ void DirectMemory::RevalidateLeases() {
         return;
     }
     std::vector<LostLease> drained;
-    bool overflow;
     u64 reported;
     {
         std::scoped_lock lock{lost_mutex};
         drained.swap(lost_leases);
-        overflow = std::exchange(lost_overflow, false);
+        lost_overflow = false;
         lost_any.store(false, std::memory_order_relaxed);
         reported = lost_reported.load();
     }
@@ -2974,10 +3740,6 @@ void DirectMemory::RevalidateLeases() {
         lost_revalidated.store(reported);
     };
     orphan_memo_voided = false; // one access memo void for this revalidation's orphans
-    Perf::Add(Perf::Counter::LeaseRevalidations);
-    if (overflow) {
-        Perf::Add(Perf::Counter::LeaseRevalidationOverflows);
-    }
     using Common::Nx2Direct::LeaseLoss;
     // Device reports first (an owner they make an orphan is never re-armed through its `da`):
     // the device pages merged, then one scan of the owned pages' `da`.
@@ -3093,7 +3855,6 @@ void DirectMemory::EvictSticky() {
                 continue;
             }
             ChangeMode(p, 0, &unprotect);
-            Perf::Add(Perf::Counter::StickyEvictKib, PAGE_SIZE >> 10);
             evicted = true;
         }
         unprotect.Flush();
@@ -3193,15 +3954,55 @@ void DirectMemory::ServiceSubmitRequest() {
         return;
     }
     if (submit_requested_tick.load(std::memory_order_relaxed) >= scheduler.CurrentTick()) {
+#ifdef NX2_COH_DIAG
+        early.sent_for_request += scheduler.ToldOpen();
+#endif
         AcknowledgeProtection();
         scheduler.Flush();
     }
+}
+
+void DirectMemory::HandOver() {
+    if (!available) {
+        return;
+    }
+    VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::KernelEntries);
+    // Whoever waits for backing pages goes by their stamps, so only a stamp in work not submitted yet matters (RecordedTick: noted under an
+    // older tick, recorded into this one).
+    const u64 stamped = last_stamp_tick.load(std::memory_order_acquire);
+    if (stamped == 0 || scheduler.RecordedTick(stamped) < scheduler.CurrentTick()) {
+        return;
+    }
+    VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::KernelHandovers);
+    AcknowledgeProtection(); // as before every submit of work the leases protect
+    scheduler.Flush();
+}
+
+bool DirectMemory::OpenWork() {
+    if (!Common::EarlyDone::on || !available) {
+        return false;
+    }
+    const u64 stamped = last_stamp_tick.load(std::memory_order_acquire);
+    return stamped != 0 && scheduler.RecordedTick(stamped) >= scheduler.CurrentTick();
+}
+
+bool DirectMemory::OpenWorkAndIdleChip() {
+    if (!OpenWork() || !scheduler.GpuCaughtUp()) {
+        return false;
+    }
+#ifdef NX2_COH_DIAG
+    ++early.sent_for_idle_chip;
+#endif
+    return true;
 }
 
 bool DirectMemory::WaitTickFromGuest(u64 tick) {
     // A guest CPU thread can't submit: an unsubmitted tick is submitted in order on the GPU
     // thread, then waited for on the GPU (a real completion, no timeout counts).
     auto& master = scheduler.GetMasterSemaphore();
+#ifdef NX2_COH_DIAG
+    std::optional<EarlyCounts::Timer> unsent; // from the first request to the end of the wait
+#endif
     const auto read_check = [&] {
         if (Perf::enabled) {
             const u64 gpu = master.KnownGpuTick();
@@ -3234,10 +4035,26 @@ bool DirectMemory::WaitTickFromGuest(u64 tick) {
         if (master.Cancelled() || Common::Nx2Direct::g_gpu_stopping.load(std::memory_order_acquire)) {
             return false;
         }
+#ifdef NX2_COH_DIAG
+        if (Common::EarlyDone::on && !unsent) {
+            unsent.emplace(early.unsent_waits);
+        }
+#endif
         RequestSubmit(recorded);
         Perf::WakeRound(Perf::WakeSite::Guest, rounds);
         master.WaitSubmit(current, std::chrono::microseconds{50});
     }
+}
+
+/// The recorder can sleep with told work unsent. With a thread of its own it is woken here and sees submit_requested_tick at its next
+/// service (ServiceSubmitRequest): the request needs no place in the queue, whose reader can be kept elsewhere. False: no such thread.
+static bool KickRecorder() {
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (!Common::EarlyDone::on || !split.Active()) {
+        return false;
+    }
+    split.Kick();
+    return true;
 }
 
 void DirectMemory::RequestSubmit(u64 recorded) {
@@ -3245,8 +4062,8 @@ void DirectMemory::RequestSubmit(u64 recorded) {
     // (GPU::TryRunInOrder); only the short leaf mutexes it notifies under remain, accepted.
     u64 requested = submit_requested_tick.load(std::memory_order_relaxed);
     if (requested < recorded &&
-        submit_requested_tick.compare_exchange_strong(requested, recorded) && submit_requester &&
-        !submit_requester()) {
+        submit_requested_tick.compare_exchange_strong(requested, recorded) && !KickRecorder() &&
+        submit_requester && !submit_requester()) {
         // Not queued now (the GPU thread's queue locked or full): taken back unless raised since,
         // so the next poll asks again. The recorder's own service (ServiceSubmitRequest) may
         // still have seen it; a spare flush then is harmless.
@@ -3260,6 +4077,7 @@ void DirectMemory::WaitTickFromFront(u64 tick) {
     const auto start = std::chrono::steady_clock::now();
     auto& split = VideoCommon::GpuSplit::Get();
     auto& master = scheduler.GetMasterSemaphore();
+    Common::AwakeWait wait;
     for (u32 round = 0;; ++round) {
         // In WaitTickFromGuest's order: GPU tick, current tick, then RecordedTick.
         const u64 gpu = master.KnownGpuTick();
@@ -3289,7 +4107,7 @@ void DirectMemory::WaitTickFromFront(u64 tick) {
         split.Publish();
         split.Kick();
         if (round < 64) {
-            std::this_thread::yield();
+            wait.Step();
         } else {
             Perf::WakeRound(Perf::WakeSite::Front, round - 64);
             master.WaitSubmit(current, std::chrono::microseconds{20});
@@ -3307,28 +4125,42 @@ void DirectMemory::WaitTickFromFront(u64 tick) {
     }
 }
 
-bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u64 clear_arg) {
+bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64, u64), u64 clear_arg) {
     const u64 page = paddr >> PAGE_BITS;
     u64 tick = 0;
     bool class_r_write = false;
+    bool cooling = false;
     bool read_pending = false;
     bool in_reach = false;
     DAddr demote_addr = 0;
     u64 demote_size = 0;
-    DAddr fault_addr = 0; // device address of the page (stats)
+#ifdef NX2_COH_DIAG
+    std::optional<VideoCommon::Conflicts::Seen> conflict;
+#endif
     {
         std::scoped_lock lock{owned_mutex};
         if (page >= backing_pages || (page_flags[page] & MODE_MASK) == 0) {
             if (clear != nullptr) {
-                clear(clear_arg);
+                clear(clear_arg, paddr);
             }
             return false;
         }
-        fault_addr = u64{page_da[page]} << PAGE_BITS;
         Perf::Add(is_write ? Perf::Counter::LcFaultWrite : Perf::Counter::LcFaultRead);
         const u64 w = wt.Point(page);
         const u64 r = rt.Point(page);
         tick = is_write ? (std::max)(w, r) : w;
+#ifdef NX2_COH_DIAG
+        if (Common::EarlyDone::on && !is_write) {
+            ++early.reads;
+            if (!Done(w)) {
+                ++early.reads_waited;
+                const u64 da = u64{page_da[page]} << PAGE_BITS;
+                const u64 at = da + (paddr & (PAGE_SIZE - 1));
+                // (only while the device address still leads here, and alone)
+                early.reads_beside += (page_flags[page] & (ORPHAN | STALE)) == 0 && !device_memory->AnyBackingMultiMapped(da, PAGE_SIZE) && pend.Pending(at, at + 1, [this](u64 t) { return Done(t); }) == 0;
+            }
+        }
+#endif
         if (is_write && Done(w) && ReadOwned(page)) {
             // Only the page written: the rest of the range may never see a guest store, and
             // class S pages at the start of a native binding send all of it to the legacy copy.
@@ -3338,7 +4170,42 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u
             demote_addr = u64{page_da[page]} << PAGE_BITS;
             demote_size = PAGE_SIZE;
         }
+#ifdef NX2_COH_DIAG
+        if (!Done(tick)) {
+            const auto open = [this](u64 t) { return Done(t); };
+            const u32 bytes = VideoCommon::Conflicts::t_access.bytes, offset = static_cast<u32>(paddr & (PAGE_SIZE - 1));
+            const u64 da = u64{page_da[page]} << PAGE_BITS;
+            conflict.emplace(VideoCommon::Conflicts::Seen{.page = page, .offset = offset, .write = is_write, .crosses = offset + bytes > PAGE_SIZE,
+                                                          .maybe_told = tick <= told_tick.load(), .unsent = scheduler.RecordedTick(tick) >= scheduler.CurrentTick(),
+                                                          .save_due = Common::PageGate::Load(page).Owed()});
+            if ((page_flags[page] & (ORPHAN | STALE)) == 0 && !device_memory->AnyBackingMultiMapped(da, PAGE_SIZE)) {
+                conflict->device = da + offset;
+                const u64 end = (std::min)(da + offset + bytes, da + PAGE_SIZE);
+                conflict->first_beside = !is_write && pend.Pending(da + offset, da + offset + 1, open) == 0;
+                conflict->all_beside = !is_write && bytes != 0 && pend.Pending(da + offset, end, open) == 0;
+            }
+        }
+#endif
     }
+#ifdef NX2_COH_DIAG
+    namespace Beside = VideoCommon::StoreBeside;
+    // The bytes of the one instruction that faulted; what the same copy stores behind it comes later. Only what lies on this page.
+    const u32 store_bytes = VideoCommon::Conflicts::t_access.bytes;
+    const u64 store_end = (std::min)(paddr + (std::max)(store_bytes, 1U), (page + 1) << PAGE_BITS);
+    const Beside::Verdict beside = conflict && is_write ? JudgeStore(paddr, store_end, store_bytes != 0, true) : Beside::Verdict{};
+    const auto conflict_begin = std::chrono::steady_clock::now();
+    SCOPE_EXIT {
+        if (conflict) {
+            conflict->hot = cooling;
+            if (is_write) {
+                Beside::Waited(false, beside, static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - conflict_begin).count()), page, tick,
+                               conflict->crosses, conflict->save_due);
+            }
+            VideoCommon::Conflicts::Add(*conflict, VideoCommon::Conflicts::t_access,
+                                        static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - conflict_begin).count()));
+        }
+    };
+#endif
     {
         const bool pending = !Done(tick);
         if (!pending) {
@@ -3346,33 +4213,18 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u
         }
         if (class_r_write && read_pending) {
             // Before the wait: routers see the page hot while this fault stalls.
-            NoteCpuHot(demote_addr, demote_size, false);
+#ifdef NX2_COH_DIAG
+            Beside::t_event = beside;
+#endif
+            cooling = NoteCpuHot(demote_addr, demote_size);
+#ifdef NX2_COH_DIAG
+            Beside::t_event = {};
+#endif
         }
         if (class_r_write) {
             Perf::Add(Perf::Counter::DirectRWriteFaults);
             Perf::Add(read_pending ? Perf::Counter::RFaultReadPending
                                    : Perf::Counter::RFaultReadDone);
-            if (read_pending) {
-                Perf::Add(in_reach ? Perf::Counter::RFaultInReach
-                                   : Perf::Counter::RFaultGuessOnly);
-            }
-        } else {
-            Perf::Add(Perf::Counter::DirectGFaults);
-        }
-        // EDEN_NX2_DRAWPREP_STATS: class G read faults by the source of the newest compute direct
-        // write mark over the granule (g_read_fault_mark_*).
-        std::optional<Perf::ScopedUs> mark_us;
-        if (Perf::DrawPrepStats()) [[unlikely]] {
-            if (!is_write) {
-                const u8 source = Direct::Pages::MarkSourceAt(fault_addr);
-                const u32 offset = source == 0 ? 4U : static_cast<u32>(source - 1);
-                Perf::Add(static_cast<Perf::Counter>(
-                    static_cast<u32>(Perf::Counter::GReadFaultMarkExact) + offset));
-                if (pending) {
-                    mark_us.emplace(static_cast<Perf::Counter>(
-                        static_cast<u32>(Perf::Counter::GReadFaultMarkExactUs) + offset));
-                }
-            }
         }
         if (pending) {
             Perf::ScopedUs wait_us{class_r_write ? Perf::Counter::DirectRWriteWaitUs
@@ -3381,13 +4233,19 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u
             if (class_r_write && read_pending && !in_reach) {
                 guess_us.emplace(Perf::Counter::RFaultGuessWaitUs);
             }
+#ifdef NX2_COH_DIAG
+            std::optional<EarlyCounts::Timer> timer;
+            if (Common::EarlyDone::on) {
+                timer.emplace(is_write ? early.core_store_waits : early.core_read_waits);
+            }
+#endif
             if (!WaitTickFromGuest(tick)) [[unlikely]] {
                 // Only an ordinary stop abandons an unsubmitted tick. The hypervisor
                 // retries the instruction regardless of our return, so clear its lease.
                 if (Common::Nx2Direct::g_gpu_stopping.load(std::memory_order_acquire) &&
                     !scheduler.GetMasterSemaphore().Cancelled()) {
                     std::scoped_lock lock{owned_mutex};
-                    if (clear) clear(clear_arg);
+                    if (clear) clear(clear_arg, paddr);
                     return false;
                 }
                 // A cancelled queue may still own the page. Return to the vCPU stop
@@ -3399,18 +4257,15 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u
     }
     // Demotes after the wait (the streamed rings' cheaper protection until D3.3's read-only
     // shadow; never demoting cost OoT +2.4 ms, MKW +2.85 ms).
-    if (class_r_write && read_pending) {
+    if (class_r_write && read_pending && !cooling) {
         // The guest streams into it while the GPU reads it: from now on a copy before encoding
         // (class S). With every read done (the releaser had not lifted the lease yet) nothing
         // waited, and the page stays direct (SDR S1). Guessed-only reads (a native binding's
-        // guessed size) still demote in S1, counted (r_fault_guess_demotes).
+        // guessed size) still demote in S1.
         Direct::Pages::DemoteFor(demote_addr, demote_size, "guest write into class R, backing",
                                  paddr, Direct::Pages::Source::RFault);
         Perf::Add(Perf::Counter::DirectDemotes);
         Perf::Add(Perf::Counter::DemoteRFault);
-        if (read_pending && !in_reach) {
-            Perf::Add(Perf::Counter::RFaultGuessDemotes);
-        }
     }
     std::scoped_lock lock{owned_mutex};
     ProcessReleases(false);
@@ -3453,7 +4308,6 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64), u
             if (target != 0 && !ReadOwned(page)) {
                 SetKept(page); // no class R path takes its writes: the rule still does
             }
-            Perf::Add(is_write ? Perf::Counter::LcLazyLiftWrite : Perf::Counter::LcLazyLiftRead);
         }
     }
     return true;
@@ -3498,7 +4352,54 @@ bool DirectMemory::WaitOwnedWrite(DAddr addr, u64 size) {
     }
     Perf::Add(Perf::Counter::DirectOwnedWriteWaits);
     AcknowledgeProtection(); // before the wait submits the work they protect
+#ifdef NX2_COH_DIAG
+    const EarlyCounts::Timer timer{early.recorder_store_waits};
+#endif
     return scheduler.Wait(scheduler.RecordedTick(tick));
+}
+
+bool DirectMemory::GpuReadsHost(const u8* host, u64 size, u64& offset) {
+    if (host < backing || host >= backing + backing_size || size == 0) return false;
+    const u64 at = static_cast<u64>(host - backing), end = (std::min)(at + size, backing_size);
+    for (u64 page = at >> PAGE_BITS; page <= (end - 1) >> PAGE_BITS; ++page) {
+        if (Done(rt.Point(page))) continue;
+        offset = page << PAGE_BITS;
+        return true;
+    }
+    return false;
+}
+
+bool DirectMemory::GpuReads(DAddr addr, u64 size) {
+    for (DAddr at = Common::AlignDown(addr, PAGE_SIZE); at < addr + size; at += PAGE_SIZE) {
+        const u8* const host = device_memory->GetPointer<u8>(at);
+        if (host != nullptr && host >= backing && host < backing + backing_size &&
+            !Done(rt.Point(static_cast<u64>(host - backing) >> PAGE_BITS))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DirectMemory::ReadHeld(u64 host, u64 size) {
+    const u64 at = host - reinterpret_cast<u64>(backing);
+    if (!available || size == 0 || at >= backing_size || size > backing_size - at) {
+        return false;
+    }
+    // A mapping change may have taken a protection away that the tables still have. Asked on both sides of the look at the pages:
+    // whoever installs it again gives the page a new number in between.
+    const u64 reported = lost_reported.load();
+    if (lost_any.load() || lost_revalidated.load() != reported) {
+        return false;
+    }
+    for (u64 p = at >> PAGE_BITS; p <= (at + size - 1) >> PAGE_BITS; ++p) {
+        // The noted read keeps the page protected (nobody lowers a page with a tick that is not done). A write of the chip that is
+        // under way would come after the look and before the chip's own read.
+        const u64 armed = armed_at[p].load();
+        if (Done(rt.Point(p)) || !Done(wt.Point(p)) || armed == 0 || armed > acked_seq.load()) {
+            return false;
+        }
+    }
+    return lost_reported.load() == reported;
 }
 
 bool DirectMemory::HostAccessConflict(u64 begin, u64 end, bool write) const {
@@ -3511,12 +4412,20 @@ bool DirectMemory::HostAccessConflict(u64 begin, u64 end, bool write) const {
     return false;
 }
 
+#ifdef NX2_COH_DIAG
+/// The last HostAccessBegin of this thread met a GPU write not done, not only reads.
+static thread_local bool t_write_left = false;
+#endif
+
 int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait) {
     if (size == 0 || (!is_write && !guest_reads_wait)) {
         // Without reactive flushing, reads of GPU-written memory are unsynchronized (NoteGpuAccess).
         return 0;
     }
     const u64 end = begin + size;
+#ifdef NX2_COH_DIAG
+    if (is_write) Common::Nx2Direct::g_watched.Host(backing + begin, size, Common::Nx2Direct::Watched::Kernel);
+#endif
     const u64 first = begin >> PAGE_BITS;
     const u64 last = (std::min)((end - 1) >> PAGE_BITS, backing_pages - 1);
     // Class R pages a write lands in (device ranges): demoted after waiting for reads that were
@@ -3526,9 +4435,16 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
         u64 size{};
         bool pending{};    ///< A read was in flight: only then is it demoted (SDR S1)
         bool guess_only{}; ///< ... under guessed-size leases only
+        bool cooling{};    ///< The book uses a temporary copy instead of class S
     };
     std::vector<Demote> demotes;
     bool guess_wait = false;
+#ifdef NX2_COH_DIAG
+    bool counted = false;
+    SCOPE_EXIT {
+        VideoCommon::StoreBeside::t_event = {};
+    };
+#endif
     std::unique_lock lock{owned_mutex};
     while (true) {
         // The reservation first (then the recording thread's admission in progress ends, and
@@ -3551,11 +4467,27 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
                                 (last & HOST_PAGE_MASK) << 31 | (first & HOST_PAGE_MASK));
         host_active.fetch_add(1);
         if (const u64 admission = admit_seq.load(); (admission & 1) != 0) {
-            while (admit_seq.load(std::memory_order_acquire) == admission) {
-                std::this_thread::yield();
+#if defined(__aarch64__)
+            // We hold owned_mutex. For a short stamp use a CPU hint: a scheduler
+            // handoff here parks the recorder too when it needs to arm a new lease.
+            for (u32 i = 0; i < 512 && admit_seq.load(std::memory_order_acquire) == admission; ++i) {
+                asm volatile("yield");
+            }
+#endif
+            if (admit_seq.load(std::memory_order_acquire) == admission) {
+                // The recorder was put aside within its few hundred instructions. Never sleep with the lock: it wants it next, and so does every other store. The
+                // reservation stands, so no later admission passes it, and everything below is read after the lock is back.
+                lock.unlock();
+                Common::AwakeWait awake;
+                while (admit_seq.load(std::memory_order_acquire) == admission) awake.Step();
+                lock.lock();
             }
         }
         u64 tick = 0;
+#ifdef NX2_COH_DIAG
+        t_write_left = false;
+        VideoCommon::StoreBeside::t_event = is_write ? JudgeStore(begin, end, true, wait) : VideoCommon::StoreBeside::Verdict{};
+#endif
         // Owned pages only (a stamp not yet armed is an admission that saw no reservation and
         // waits for this one): runs of contiguous `da` with one demote state.
         Demote run{};
@@ -3569,18 +4501,15 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
             });
             const bool is_new = known == demotes.end();
             if (run.pending && (is_new || !known->pending)) {
-                NoteCpuHot(run.addr, run.size, true); // once per pending read seen
+                run.cooling = NoteCpuHot(run.addr, run.size); // once per pending read seen
             }
             if (!is_new) {
                 if (!known->pending && run.pending) {
                     // Read again since it was first seen (a new read noted meanwhile).
                     known->pending = true;
+                    known->cooling = run.cooling;
                     known->guess_only = run.guess_only;
                     guess_wait |= run.guess_only;
-                    if (wait) {
-                        Perf::Add(run.guess_only ? Perf::Counter::RFaultGuessOnly
-                                                 : Perf::Counter::RFaultInReach);
-                    }
                 }
             } else {
                 demotes.push_back(run);
@@ -3588,10 +4517,6 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
                 if (wait) {
                     Perf::Add(run.pending ? Perf::Counter::RFaultReadPending
                                           : Perf::Counter::RFaultReadDone);
-                    if (run.pending) {
-                        Perf::Add(run.guess_only ? Perf::Counter::RFaultGuessOnly
-                                                 : Perf::Counter::RFaultInReach);
-                    }
                 }
             }
             run = {};
@@ -3612,6 +4537,9 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
             if (!Done(needed)) {
                 tick = (std::max)(tick, needed);
             }
+#ifdef NX2_COH_DIAG
+            t_write_left |= !Done(w);
+#endif
             if (!is_write || !Done(w) || !ReadOwned(p)) {
                 close_run();
                 continue;
@@ -3644,7 +4572,18 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
             return 2;
         }
         lock.unlock();
-        Perf::Add(is_write ? Perf::Counter::DirectRWriteFaults : Perf::Counter::DirectGFaults);
+        if (is_write) {
+            Perf::Add(Perf::Counter::DirectRWriteFaults);
+        }
+#ifdef NX2_COH_DIAG
+        const auto wait_begin = std::chrono::steady_clock::now();
+        SCOPE_EXIT {
+            if (is_write && !std::exchange(counted, true)) {
+                VideoCommon::StoreBeside::Waited(true, VideoCommon::StoreBeside::t_event,
+                                                 static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_begin).count()), first, tick, false, false);
+            }
+        };
+#endif
         {
             Perf::ScopedUs wait_us{is_write ? Perf::Counter::DirectRWriteWaitUs
                                             : Perf::Counter::DirectGWaitUs};
@@ -3666,35 +4605,55 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
     // Demotes after the wait (the streamed rings' cheaper protection until D3.3's read-only
     // shadow; never demoting cost OoT +2.4 ms, MKW +2.85 ms).
     for (const Demote& demote : demotes) {
-        if (!demote.pending) {
-            continue; // its reads had run: no wait, stays direct (SDR S1)
+        if (!demote.pending || demote.cooling) {
+            continue; // no pending read or already held out by the hot table
         }
         Direct::Pages::DemoteFor(demote.addr, demote.size, "kernel/HLE write into class R, size",
                                  demote.size, Direct::Pages::Source::HostR);
         Perf::Add(Perf::Counter::DirectDemotes);
-        Perf::Add(Perf::Counter::DemoteRHost);
-        if (demote.guess_only) {
-            Perf::Add(Perf::Counter::RFaultGuessDemotes);
-        }
     }
     return 1;
 }
 
-bool DirectMemory::DeviceWriteBegin(DAddr addr, u64 size) {
-    if (!Direct::Pages::AnyIn(addr, size)) [[likely]] {
-        return false;
-    }
-    // Not HostRange: its cache is the recorder's. A report or semaphore value is a few bytes.
-    u8* const host = device_memory->GetPointer<u8>(addr);
+u64 DirectMemory::DeviceWriteBegin(DAddr addr, u64 size, const u8* landing) {
+    // Not HostRange: its cache is the recorder's. Prefer the actual target of the store.
+    const u8* const host = landing ? landing : device_memory->GetPointer<u8>(addr);
     const auto offset = BackingOffset(host);
-    if (!offset) {
-        return false;
+    if (!offset || !size || size > backing_size - *offset) return 0;
+    const u64 page = *offset >> PAGE_BITS;
+    if (!landing) {
+        Perf::Add(Perf::Counter::DirectHostNoLanding);
+    } else if (page != (*offset + size - 1) >> PAGE_BITS) {
+        Perf::Add(Perf::Counter::DirectHostSplit);
+    } else if (host_active.load()) {
+        Perf::Add(Perf::Counter::DirectHostActive);
+    } else if (report_retries.load()) {
+        Perf::Add(Perf::Counter::DirectHostRetry);
+    } else {
+        u64 free = 0;
+        if (armed_at[page].compare_exchange_strong(free, Report)) {
+#ifdef NX2_COH_DIAG
+            Common::Nx2Direct::g_watched.Host(host, size, Common::Nx2Direct::Watched::Kernel);
+#endif
+            Perf::Add(Perf::Counter::DirectHostWrites);
+            Perf::Add(Perf::Counter::DirectHostUnlocked);
+            return page + 2; // 1 is the ordinary HostAccessBegin reservation
+        }
+        Perf::Add(free >= ReportWaiter ? Perf::Counter::DirectHostOtherReport
+                                      : Perf::Counter::DirectHostArmed);
     }
-    const bool contiguous = device_memory->GetPointer<u8>(addr + size - 1) == host + size - 1;
+    const bool contiguous = landing || device_memory->GetPointer<u8>(addr + size - 1) == host + size - 1;
     const int state = contiguous ? HostAccessBegin(*offset, size, true, false) : 2;
     if (state == 2) {
-        // Waiting here could deadlock: the recorder may wait for this thread (fences).
+        // Waiting here could deadlock: the recorder may wait for this thread (fences). Only where a
+        // write is left can an older value land over this one, and only on the same bytes: the
+        // look is by page.
         Perf::Add(Perf::Counter::DirectHostWritesUnguarded);
+#ifdef NX2_COH_DIAG
+        VideoCommon::GateDiag::Add(contiguous && !t_write_left
+                                       ? VideoCommon::GateDiag::Key::ReportUnreservedRead
+                                       : VideoCommon::GateDiag::Key::ReportUnreservedWrite);
+#endif
         static std::atomic<u32> logged{};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             LOG_CRITICAL(Render_Vulkan,
@@ -3708,6 +4667,14 @@ bool DirectMemory::DeviceWriteBegin(DAddr addr, u64 size) {
         Perf::Add(Perf::Counter::DirectHostWrites);
     }
     return state == 1;
+}
+
+void DirectMemory::DeviceWriteEnd(u64 reservation) {
+    if (reservation == 1) return HostAccessEnd();
+    auto& word = armed_at[reservation - 2];
+    if (word.exchange(0, std::memory_order_release) == ReportWaiter) [[unlikely]] {
+        word.notify_all();
+    }
 }
 
 void DirectMemory::HostAccessEnd() {
@@ -3726,11 +4693,11 @@ void DirectMemory::HostAccessEnd() {
     host_cv.notify_all();
 }
 
-bool DirectMemory::OwnershipHook(u64 backing_offset, bool is_write, void (*clear)(u64),
+bool DirectMemory::OwnershipHook(u64 backing_offset, bool is_write, void (*clear)(u64, u64),
                                  u64 clear_arg) {
     DirectMemory* const self = instance;
     if (self == nullptr) {
-        clear(clear_arg);
+        clear(clear_arg, backing_offset);
         return false;
     }
     return self->WaitOwnership(backing_offset, is_write, clear, clear_arg);

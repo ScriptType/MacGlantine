@@ -14,15 +14,14 @@
 #include "common/assert.h"
 #include "common/scratch_buffer.h"
 
+#include "common/nx2_guest_writable.h"
+
 namespace Core::Memory {
 
 /// Read traps (Memory::RasterizerArmReadTraps) by configuration: no reactive flushing, not NCE
 /// (they need a fastmem arena as well).
 bool ReadTrapsConfigured();
 
-/// Writers of guest backing whose caches only hear of it later (Tegra::MemoryManager's
-/// accumulated invalidations) count here until then: a transfer copies no GPU bytes back meanwhile.
-std::atomic<u32>& DeferredBackingWrites();
 
 /// Writers of guest backing that don't go through Memory's rasterizer path (GPU-side writes:
 /// inline, DMA, query and semaphore values, downloads; kernel copies) count themselves in for the
@@ -71,6 +70,9 @@ class GuestMemory {
     using iterator_category = std::contiguous_iterator_tag;
 
 public:
+    /// Without the Write flag the span may be guest memory itself: to read only.
+    using Access = std::conditional_t<(FLAGS & GuestMemoryFlags::Write) != 0, T, const T>;
+
     GuestMemory() = delete;
     explicit GuestMemory(M& memory, u64 addr, std::size_t size,
                          Common::ScratchBuffer<T>* backup = nullptr)
@@ -95,12 +97,14 @@ public:
         }
     }
 
-    ~GuestMemory() = default;
+    ~GuestMemory()
+        requires((FLAGS & GuestMemoryFlags::Write) == 0)
+    = default;
 
     GuestMemory(GuestMemory&& rhs) = default;
     GuestMemory& operator=(GuestMemory&& rhs) = default;
 
-    T* data() noexcept {
+    Access* data() noexcept {
         return m_data_span.data();
     }
 
@@ -116,7 +120,7 @@ public:
         return this->size() * sizeof(T);
     }
 
-    [[nodiscard]] T* begin() noexcept {
+    [[nodiscard]] Access* begin() noexcept {
         return this->data();
     }
 
@@ -124,7 +128,7 @@ public:
         return this->data();
     }
 
-    [[nodiscard]] T* end() noexcept {
+    [[nodiscard]] Access* end() noexcept {
         return this->data() + this->size();
     }
 
@@ -132,7 +136,7 @@ public:
         return this->data() + this->size();
     }
 
-    T& operator[](size_t index) noexcept {
+    Access& operator[](size_t index) noexcept {
         return m_data_span[index];
     }
 
@@ -140,13 +144,16 @@ public:
         return m_data_span[index];
     }
 
-    void SetAddressAndSize(u64 addr, std::size_t size) noexcept {
+    /// Only for a span whose write tells nobody: a store that tells is one place from its beginning.
+    void SetAddressAndSize(u64 addr, std::size_t size) noexcept
+        requires((FLAGS & (GuestMemoryFlags::Safe | GuestMemoryFlags::Cached)) == 0)
+    {
         m_addr = addr;
         m_size = size;
         m_addr_changed = true;
     }
 
-    std::span<T> Read(u64 addr, std::size_t size,
+    std::span<Access> Read(u64 addr, std::size_t size,
                       Common::ScratchBuffer<T>* backup = nullptr) noexcept {
         m_addr = addr;
         m_size = size;
@@ -176,18 +183,16 @@ public:
             m_is_data_copy = true;
             m_span_valid = true;
             if constexpr (FLAGS & GuestMemoryFlags::Safe) {
-                m_memory->ReadBlock(m_addr, this->data(), this->size_bytes());
+                m_memory->ReadBlock(m_addr, m_data_span.data(), this->size_bytes());
             } else {
-                m_memory->ReadBlockUnsafe(m_addr, this->data(), this->size_bytes());
+                m_memory->ReadBlockUnsafe(m_addr, m_data_span.data(), this->size_bytes());
             }
         }
         return m_data_span;
     }
 
     void Write(std::span<T> write_data) noexcept {
-        if constexpr (FLAGS & GuestMemoryFlags::Cached) {
-            m_memory->WriteBlockCached(m_addr, write_data.data(), this->size_bytes());
-        } else if constexpr (FLAGS & GuestMemoryFlags::Safe) {
+        if constexpr ((FLAGS & (GuestMemoryFlags::Cached | GuestMemoryFlags::Safe)) != 0) {
             m_memory->WriteBlock(m_addr, write_data.data(), this->size_bytes());
         } else {
             m_memory->WriteBlockUnsafe(m_addr, write_data.data(), this->size_bytes());
@@ -195,8 +200,13 @@ public:
     }
 
     bool TrySetSpan() noexcept {
-        if (u8* ptr = m_memory->GetSpan(m_addr, this->size_bytes()); ptr) {
-            m_data_span = {reinterpret_cast<T*>(ptr), this->size()};
+        if constexpr ((FLAGS & GuestMemoryFlags::Write) && requires { M::WritesByPage(); }) {
+            // A writable span can cover many stripes. Reuse the normal staged
+            // route so each successful page is published before its unlock.
+            if (M::WritesByPage()) return false;
+        }
+        if (const u8* ptr = m_memory->GetSpan(m_addr, this->size_bytes()); ptr) {
+            m_data_span = {reinterpret_cast<T*>(Common::GuestBytes::Span(ptr)), this->size()};
             m_span_valid = true;
             m_is_data_copy = false;
             return true;
@@ -205,6 +215,11 @@ public:
     }
 
 protected:
+    /// One to write exists only as part of a GuestMemoryScoped: in place its scope tells the caches.
+    ~GuestMemory()
+        requires((FLAGS & GuestMemoryFlags::Write) != 0)
+    = default;
+
     bool IsDataCopy() const noexcept {
         return m_is_data_copy;
     }
@@ -223,44 +238,53 @@ protected:
     bool m_addr_changed{false};
 };
 
+/// What a scoped span holds while its caller writes: with `Tells` the store itself (M::StoreScope),
+/// which nothing may land on until the caches are told at its end; else only the exclusion.
+template <typename M, bool Tells>
+struct ScopedStore {
+    using Type = std::optional<typename M::StoreScope>;
+};
+template <typename M>
+struct ScopedStore<M, false> {
+    using Type = BackingWriteScope;
+};
+
+/// A span to write, in guest memory itself where the range is contiguous there. In place the store
+/// begins with the span (after the read-back of a Safe one) and ends with it: keep it to the write.
 template <typename M, typename T, GuestMemoryFlags FLAGS>
 class GuestMemoryScoped : public GuestMemory<M, T, FLAGS> {
+    static_assert((FLAGS & GuestMemoryFlags::Write) != 0);
+    static constexpr bool Tells = (FLAGS & (GuestMemoryFlags::Safe | GuestMemoryFlags::Cached)) != 0;
+
 public:
     GuestMemoryScoped() = delete;
     explicit GuestMemoryScoped(M& memory, u64 addr, std::size_t size,
                                Common::ScratchBuffer<T>* backup = nullptr)
-        : GuestMemory<M, T, FLAGS>(memory, addr, size, backup) {}
-
-    ~GuestMemoryScoped() {
-        if constexpr (FLAGS & GuestMemoryFlags::Write) {
-            if (this->size() == 0) [[unlikely]] {
-                return;
-            }
-
-            if (this->AddressChanged() || this->IsDataCopy()) {
-                ASSERT(this->m_span_valid);
-                if constexpr (FLAGS & GuestMemoryFlags::Cached) {
-                    this->m_memory->WriteBlockCached(this->m_addr, this->data(),
-                                                     this->size_bytes());
-                } else if constexpr (FLAGS & GuestMemoryFlags::Safe) {
-                    this->m_memory->WriteBlock(this->m_addr, this->data(), this->size_bytes());
-                } else {
-                    this->m_memory->WriteBlockUnsafe(this->m_addr, this->data(),
-                                                     this->size_bytes());
-                }
-            } else if constexpr ((FLAGS & GuestMemoryFlags::Safe) ||
-                                 (FLAGS & GuestMemoryFlags::Cached)) {
-                this->m_memory->InvalidateRegion(this->m_addr, this->size_bytes());
+        : GuestMemory<M, T, FLAGS>(memory, addr, size, backup) {
+        if constexpr (Tells) {
+            if (!this->IsDataCopy() && this->size() != 0) {
+                m_store.emplace(memory, addr, this->size_bytes(), typename M::StoreScope::InPlace{});
             }
         }
     }
 
+    ~GuestMemoryScoped() {
+        if (this->size() == 0) [[unlikely]] {
+            return;
+        }
+        if (this->AddressChanged() || this->IsDataCopy()) {
+            ASSERT(this->m_span_valid);
+            if constexpr ((FLAGS & (GuestMemoryFlags::Cached | GuestMemoryFlags::Safe)) != 0) {
+                this->m_memory->WriteBlock(this->m_addr, this->data(), this->size_bytes());
+            } else {
+                this->m_memory->WriteBlockUnsafe(this->m_addr, this->data(), this->size_bytes());
+            }
+        }
+        // (else in place: m_store ends now and tells)
+    }
+
 private:
-    struct NoBackingWrite {};
-    /// The span may point straight into guest backing: writing it is a backing write.
-    [[no_unique_address]] std::conditional_t<(FLAGS & GuestMemoryFlags::Write) != 0,
-                                             BackingWriteScope, NoBackingWrite>
-        m_backing_write;
+    typename ScopedStore<M, Tells>::Type m_store;
 };
 
 } // namespace Core::Memory

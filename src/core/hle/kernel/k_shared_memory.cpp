@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_early_done.h"
 #include "common/assert.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_page_table.h"
@@ -12,6 +13,7 @@
 #include "core/hle/kernel/k_system_resource.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/svc_results.h"
+#include "core/memory.h"
 
 namespace Kernel {
 
@@ -44,6 +46,8 @@ Result KSharedMemory::Initialize(KernelCore& kernel, Core::DeviceMemory& device_
                                                KMemoryManager::Direction::FromBack);
     m_physical_address = kernel.MemoryManager().AllocateAndOpenContinuous(num_pages, 1, option);
     R_UNLESS(m_physical_address != 0, ResultOutOfMemory);
+    // Services keep a raw pointer to it for good.
+    Common::EarlyDone::MarkForGood(device_memory.GetPointer<u8>(m_physical_address), m_size, Common::EarlyDone::Who::Shared);
 
     //! Insert the result into our page group.
     m_page_group.emplace(kernel, std::addressof(kernel.GetSystemSystemResource().GetBlockInfoManager()));
@@ -61,8 +65,9 @@ Result KSharedMemory::Initialize(KernelCore& kernel, Core::DeviceMemory& device_
 
     // Clear all pages in the memory (pages still zero are skipped).
     for (const auto& block : *m_page_group) {
-        m_device_memory->buffer.ClearBackingRegion(
-            GetInteger(block.GetAddress()) - Core::DramMemoryMap::Base, block.GetSize(), 0);
+        Core::Memory::ClearBacking(kernel.System(),
+                                   GetInteger(block.GetAddress()) - Core::DramMemoryMap::Base,
+                                   block.GetSize(), 0);
     }
 
     R_SUCCEED();

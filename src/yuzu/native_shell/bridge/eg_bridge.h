@@ -38,8 +38,10 @@ void eg_app_quit(void);
 /// Quits like eg_app_quit and starts the app again with the edited switch files (env rows apply
 /// after a relaunch). Queued; refused while a modal dialog runs or a boot or stop is under way.
 void eg_app_relaunch(void);
-/// The in-app updater (Sparkle) relaunches the app after installing: a pending settings relaunch
-/// is dropped so the app starts once, as the new version. Not queued (called right before quit).
+/// The answer to eg_shell_next_question: stop waiting for the next game, or go on.
+void eg_app_next_answer(bool stop);
+/// The in-app updater (Sparkle) unpacks an update, or relaunches the app after installing it: no
+/// other instance is opened any more. Not queued (also called right before quit).
 void eg_app_update_relaunch(void);
 /// The updater's session aborted (no install): settings relaunches work again.
 void eg_app_update_relaunch_cancelled(void);
@@ -371,6 +373,9 @@ void eg_settings_set_controller_hotkey(const char* name, const char* buttons);
 /// EDEN_NX2_UI_SCRIPT: path of a UI script the shell runs at start ("" = none); see
 /// Sources/Settings/UIScript.swift for the steps.
 char* eg_settings_ui_script(void);
+/// The script's next step (0: from the start), kept across the new instance a further game gets.
+uint64_t eg_settings_ui_script_next(void);
+void eg_settings_set_ui_script_next(uint64_t step);
 /// Build constants for the Developer group's Build Info, JSON array of
 /// {"group": str, "name": str, "value": str}.
 char* eg_settings_build_info_json(void);

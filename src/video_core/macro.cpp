@@ -44,7 +44,6 @@
 #include "common/logging.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/nx2_perf_counters.h"
-#include "video_core/nx2_profile.h"
 
 namespace Tegra {
 
@@ -1363,30 +1362,6 @@ YUZU_NO_INLINE void MacroEngine::ReadNativeMemory(Engines::Maxwell3D& maxwell3d,
     // from a culling dispatch) and still be only in host buffers: flush them first,
     // or the macro draws with an older frame's arguments (objects pop in and out).
     const size_t read_bytes = size_t{std::min<u32>(value, 0x1000)} * 4;
-    if (VideoCommon::Nx2Profile::Enabled()) {
-        VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::DmaReadBytes, read_bytes);
-        // Noted as runs of consecutive device pages (one lock each; usually one run).
-        u64 first = 0;
-        u64 last = 0;
-        bool run = false;
-        for (GPUVAddr page = source & ~GPUVAddr{0xfff}; page < source + read_bytes; page += 0x1000) {
-            if (const auto device = memory.GpuToCpuAddress(page)) {
-                const u64 device_page = *device >> 12;
-                if (run && device_page == last + 1) {
-                    last = device_page;
-                    continue;
-                }
-                if (run) {
-                    VideoCommon::Nx2Profile::NoteDmaReadPages(first, last);
-                }
-                first = last = device_page;
-                run = true;
-            }
-        }
-        if (run) {
-            VideoCommon::Nx2Profile::NoteDmaReadPages(first, last);
-        }
-    }
     // Report values (OoT's occlusion counts) reach guest memory only when their fence is
     // released: without a wait the macro reads an older frame's value whenever the host GPU lags.
     // Draw prep: drained to the queued writers over it; queued stores are overlaid.
@@ -1426,11 +1401,6 @@ YUZU_NO_INLINE void MacroEngine::ReadNativeMemory(Engines::Maxwell3D& maxwell3d,
         if (address == DmaReadFifoed) {
             fifo.push_back(word);
         } else if (ram + i < native_interpreter.active_dram->size()) {
-            if (static const bool mme_dump = std::getenv("EDEN_NX2_MME_DUMP") != nullptr;
-                mme_dump && ram + i == 0x27 && (*native_interpreter.active_dram)[0x27] != word) {
-                LOG_INFO(HW_GPU, "MME data RAM[0x27] {:#x} -> {:#x} by 3D engine {} (DMA from {:#x})",
-                         (*native_interpreter.active_dram)[0x27], word, fmt::ptr(&maxwell3d), source);
-            }
             (*native_interpreter.active_dram)[ram + i] = word;
         }
     }
@@ -1438,17 +1408,11 @@ YUZU_NO_INLINE void MacroEngine::ReadNativeMemory(Engines::Maxwell3D& maxwell3d,
 
 MacroEngine::Options::Options() {
     const auto set = [](const char* name) { return std::getenv(name) != nullptr; };
-    frame_capture = set("EDEN_NATIVE_FRAME_CAPTURE");
-    log_calls = set("EDEN_NX2_MME_LOG");
     record = set("EDEN_NX2_MME_RECORD");
-    memo_stats = set("EDEN_NX2_MME_MEMO_STATS");
-    render_enable_log = set("EDEN_NX2_RENDER_ENABLE_LOG");
     skip_verify = set("EDEN_NX2_SKIP_VERIFY");
     diagnostics = set("EDEN_NATIVE_DRAW_DIAGNOSTICS");
     const char* verify = std::getenv("EDEN_NX2_MACRO_JIT_VERIFY");
     jit_verify = verify != nullptr ? static_cast<u32>(std::strtoul(verify, nullptr, 10)) : 0;
-    debug_calls = frame_capture || log_calls || record;
-    state_writes = !VideoCommon::Nx2Profile::Enabled() && !render_enable_log;
     perf_counters = VideoCommon::Nx2Perf::enabled;
 }
 
@@ -1487,21 +1451,12 @@ bool MacroEngine::TryOcclusionTestHle(Core::System& system, Engines::Maxwell3D& 
         }
     }
     if (start != hle_occl_start) {
-        if (hle_occl_start == ~u32{0} && start == OcclusionTestUsualStart) [[unlikely]] {
-            Perf::Add(Perf::Counter::HleOcclFallback);
-            Perf::Add(Perf::Counter::HleOcclFbOther);
-        }
         return false;
     }
-    const auto fall_back = [](Perf::Counter reason) {
-        Perf::Add(Perf::Counter::HleOcclFallback);
-        Perf::Add(reason);
-        return false;
-    };
     // Exactly the macro's 3 parameters (more would be read as the DMA words), a mode it maps to
     // IfEqual/IfNotEqual, and a slot address the DMA read uses as is.
     if (parameters.size() != 3 || parameters[0] > 1 || parameters[1] > 0x1ffffff) {
-        return fall_back(Perf::Counter::HleOcclFbOther);
+        return false;
     }
     // Shadow RAM tracking (with or without the filter: ProcessShadowRam treats them alike)
     // stores each register write in the shadow RAM: the writes below go through CallMethod as
@@ -1514,25 +1469,21 @@ bool MacroEngine::TryOcclusionTestHle(Core::System& system, Engines::Maxwell3D& 
     case Regs::ShadowRamControl::Passthrough:
         break;
     case Regs::ShadowRamControl::Track:
-        Perf::Add(Perf::Counter::HleOcclTrack);
         break;
     case Regs::ShadowRamControl::TrackWithFilter:
-        Perf::Add(Perf::Counter::HleOcclTrackFilter);
         break;
     case Regs::ShadowRamControl::Replay:
-        return fall_back(Perf::Counter::HleOcclFbReplay);
+        return false;
     default:
-        return fall_back(Perf::Counter::HleOcclFbOther);
+        return false;
     }
     if (maxwell3d.regs.render_enable_override != Regs::RenderEnable::Override::UseRenderEnable) {
-        return fall_back(Perf::Counter::HleOcclFbOverride);
+        return false;
     }
-    Perf::Add(Perf::Counter::HleOcclCalls);
     const u32 mode = parameters[0];
     const u32 high = parameters[1];
     const u32 low = parameters[2];
     const auto write = [&](u32 method, u32 value) {
-        VideoCommon::Nx2Profile::Scope method_scope{VideoCommon::Nx2Profile::Zone::Method};
         maxwell3d.CallMethod(system, method, value, true);
     };
     // The macro's register writes: SET_MME_MEM_ADDRESS_A/B, MME_DMA_READ_FIFOED (6 words; only
@@ -1543,7 +1494,6 @@ bool MacroEngine::TryOcclusionTestHle(Core::System& system, Engines::Maxwell3D& 
     write(0x155, low);
     write(0x158, 6);
     {
-        VideoCommon::Nx2Profile::Scope method_scope{VideoCommon::Nx2Profile::Zone::Method};
         maxwell3d.WriteOcclusionTestRenderEnable(system, (GPUVAddr{high} << 32) | low, mode == 1);
     }
     return true;
@@ -1580,19 +1530,6 @@ void FlushMacroCounters(MacroEngine& engine) {
     auto& counters = engine.jit_counters;
     Add(Counter::MacroJitCalls, std::exchange(counters.calls, 0));
     Add(Counter::MacroJitWrites, std::exchange(counters.writes, 0));
-    Add(Counter::MacroJitSkipped, std::exchange(counters.skipped, 0));
-    Add(Counter::MacroJitVerified, std::exchange(counters.verified, 0));
-    Add(Counter::MacroJitMismatches, std::exchange(counters.mismatches, 0));
-    if (engine.native_jit) {
-        const u64 compiles = engine.native_jit->Compiles();
-        Add(Counter::MacroJitCompiles, compiles - std::exchange(counters.compiles, compiles));
-        const u64 us = engine.native_jit->CompileMicroseconds();
-        Add(Counter::MacroJitCompileUs, us - std::exchange(counters.compile_us, us));
-    }
-    const auto& memo = engine.native_memo.GetStatistics();
-    Add(Counter::MacroMemoHits, memo.hits - std::exchange(counters.memo_hits, memo.hits));
-    const u64 misses = memo.misses + memo.guard_failures;
-    Add(Counter::MacroMemoMisses, misses - std::exchange(counters.memo_misses, misses));
 }
 
 /// What EDEN_NX2_MACRO_JIT_VERIFY compares of one call.
@@ -1748,7 +1685,6 @@ void ExecuteNativeJit(MacroEngine& engine, Core::System& system, Engines::Maxwel
     auto& counters = engine.jit_counters;
     auto& fifo = engine.native_fifo;
     MacroSkip skip = maxwell3d.MacroWriteSkipMode();
-    const bool state_writes = engine.options.state_writes;
     const bool skip_verify = engine.options.skip_verify;
     const auto read = [&](u32 address) {
         return address < Maxwell3D::Regs::NUM_REGS ? maxwell3d.GetRegisterValue(address) : 0U;
@@ -1756,7 +1692,7 @@ void ExecuteNativeJit(MacroEngine& engine, Core::System& system, Engines::Maxwel
     // Inlined into the JIT's emit thunk (called for every write the compiled code keeps).
     const auto write = [&](u32 address, u32 value) __attribute__((always_inline)) {
         ++counters.writes;
-        if (skip != MacroSkip::None && state_writes) {
+        if (skip != MacroSkip::None) {
             const MacroWrite done =
                 skip_verify ? maxwell3d.VerifyMacroStateWrite(system, address, value, skip)
                             : maxwell3d.MacroStateWrite(address, value, skip);
@@ -1796,10 +1732,6 @@ void ExecuteNativeJit(MacroEngine& engine, Core::System& system, Engines::Maxwel
             pending = {};
         }
     } pending_reset{engine.native_fifo_pending};
-    if (!state_writes) {
-        RunNativeJit(engine, method, parameters, fifo, read, write, true, "3D");
-        return;
-    }
     static_assert(sizeof(MacroSkip) == 1 && static_cast<u8>(MacroSkip::None) == 0 &&
                   static_cast<u8>(MacroSkip::Plain) == 1 && static_cast<u8>(MacroSkip::Track) == 2 &&
                   static_cast<u8>(MacroSkip::Replay) == 3);
@@ -1855,53 +1787,36 @@ bool MacroEngine::ExecuteComputeJit(u32 start, std::vector<u32>& parameters,
 
 void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method,
                           std::span<const u32> parameters) {
-    VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Macro};
     if (native_turing) {
         maxwell3d.RefreshParameters();
         // Reused between calls (a macro never calls another: methods >= 0xe00 are refused below);
         // filled only for calls that are interpreted (and compiled calls that append).
         auto& fifo = native_fifo;
         native_interpreter.active_dram = &maxwell3d.GetNativeDataRam();
-        // EDEN_NATIVE_FRAME_CAPTURE, EDEN_NX2_MME_LOG, EDEN_NX2_MME_RECORD.
-        if (options.debug_calls) [[unlikely]] {
-            const auto context = reinterpret_cast<std::uintptr_t>(this);
-            if (options.frame_capture) [[unlikely]] {
-                static std::unordered_set<std::uintptr_t> captured_contexts;
-                if (captured_contexts.insert(context).second) {
-                    std::ofstream dump("native-graphics-mme-" + std::to_string(context) + ".bin", std::ios::binary);
-                    dump.write(reinterpret_cast<const char*>(native_code.data()), sizeof(native_code));
-                }
-            }
-            // EDEN_NX2_MME_LOG: log every macro call (runs ~750,000 times a second in title 1).
-            if (options.log_calls) [[unlikely]] {
-                LOG_DEBUG(HW_GPU, "Native MME context={:#x}", context);
-                LOG_DEBUG(HW_GPU, "Native MME start={:#x}, parameters={}, data={:08x}", method, parameters.size(), fmt::join(parameters, ","));
-            }
-            // EDEN_NX2_MME_RECORD=<file>: write the first 200000 calls (u32 start, u32 count, the
-            // parameters) and then the macro code to <file>.code, to check interpreter changes
-            // offline against the previous interpreter. EDEN_NX2_MME_RECORD_SKIP=<n>: skip the first
-            // n calls (title 1 makes ~1,000,000 a second in 3D scenes).
-            if (options.record) [[unlikely]] {
-                static const char* const record_path = std::getenv("EDEN_NX2_MME_RECORD");
-                static std::ofstream record{record_path, std::ios::binary};
-                static u32 recorded{};
-                static u64 to_skip = [] {
-                    const char* value = std::getenv("EDEN_NX2_MME_RECORD_SKIP");
-                    return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
-                }();
-                if (to_skip > 0) {
-                    --to_skip;
-                } else if (recorded < 200000) {
-                    const u32 count = static_cast<u32>(parameters.size());
-                    record.write(reinterpret_cast<const char*>(&method), sizeof(method));
-                    record.write(reinterpret_cast<const char*>(&count), sizeof(count));
-                    record.write(reinterpret_cast<const char*>(parameters.data()), parameters.size_bytes());
-                    if (++recorded == 200000) {
-                        record.flush();
-                        std::ofstream code{std::string{record_path} + ".code", std::ios::binary};
-                        code.write(reinterpret_cast<const char*>(native_code.data()), sizeof(native_code));
-                        LOG_INFO(HW_GPU, "Recorded 200000 macro calls to {}", record_path);
-                    }
+        // EDEN_NX2_MME_RECORD=<file>: write the first 200000 calls (u32 start, u32 count, the
+        // parameters) and then the macro code to <file>.code, to check interpreter changes
+        // offline against the previous interpreter. EDEN_NX2_MME_RECORD_SKIP=<n>: skip the first
+        // n calls (title 1 makes ~1,000,000 a second in 3D scenes).
+        if (options.record) [[unlikely]] {
+            static const char* const record_path = std::getenv("EDEN_NX2_MME_RECORD");
+            static std::ofstream record{record_path, std::ios::binary};
+            static u32 recorded{};
+            static u64 to_skip = [] {
+                const char* value = std::getenv("EDEN_NX2_MME_RECORD_SKIP");
+                return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
+            }();
+            if (to_skip > 0) {
+                --to_skip;
+            } else if (recorded < 200000) {
+                const u32 count = static_cast<u32>(parameters.size());
+                record.write(reinterpret_cast<const char*>(&method), sizeof(method));
+                record.write(reinterpret_cast<const char*>(&count), sizeof(count));
+                record.write(reinterpret_cast<const char*>(parameters.data()), parameters.size_bytes());
+                if (++recorded == 200000) {
+                    record.flush();
+                    std::ofstream code{std::string{record_path} + ".code", std::ios::binary};
+                    code.write(reinterpret_cast<const char*>(native_code.data()), sizeof(native_code));
+                    LOG_INFO(HW_GPU, "Recorded 200000 macro calls to {}", record_path);
                 }
             }
         }
@@ -1916,23 +1831,7 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
         bool read_memory = false;
         const auto emit = [&](u32 address, u32 value) {
                 if (address >= 0xe00) return false;
-                if (address == 0x556 && options.render_enable_log) [[unlikely]] {
-                    // render_enable.mode: 0 False, 1 True, 2 Conditional, 3 IfEqual,
-                    // 4 IfNotEqual. EDEN_NX2_RENDER_ENABLE_LOG: log a histogram every 20000
-                    // macro writes (pop-in diagnostics; same-value writes a replay skips not
-                    // counted; the occlusion test HLE writes it without this).
-                    static std::array<u64, 6> modes{};
-                    static u64 enable_writes{};
-                    ++modes[(std::min)(value, 5U)];
-                    if (++enable_writes % 20000 == 0) {
-                        LOG_INFO(HW_GPU,
-                                 "Native MME render enable modes: false {} true {} conditional {} "
-                                 "if-equal {} if-not-equal {} other {}",
-                                 modes[0], modes[1], modes[2], modes[3], modes[4], modes[5]);
-                    }
-                }
                 {
-                    VideoCommon::Nx2Profile::Scope method_scope{VideoCommon::Nx2Profile::Zone::Method};
                     maxwell3d.CallMethod(system, address, value, true);
                 }
                 // Turing MME memory reads (methods 0x550 SET_MME_MEM_ADDRESS_A/B, 0x558 data RAM
@@ -1941,6 +1840,9 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                 constexpr u32 DmaRead = 0x157, DmaReadFifoed = 0x158;
                 if (address == DmaRead || address == DmaReadFifoed) {
                     read_memory = true;
+                    // A waiting draw may write what is read (the same count written again above
+                    // did not draw it).
+                    maxwell3d.draw_manager.DrawDeferred(maxwell3d);
                     ReadNativeMemory(maxwell3d, method, address, value);
                 }
                 return true;
@@ -1989,17 +1891,6 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
             FlushMacroCounters(*this);
         }
 #endif
-        // EDEN_NX2_MME_MEMO_STATS: log the memo's counters every 2^24 calls.
-        if (options.memo_stats && (native_calls & 0xffffff) == 0) [[unlikely]] {
-            const auto& stats = native_memo.GetStatistics();
-            LOG_INFO(HW_GPU,
-                     "Macro memo: {} hits ({} on the last call's slot), {} misses, {} guard "
-                     "failures, {} stores ({} in place), {} compactions, {} clears; {} entries, "
-                     "{} KiB",
-                     stats.hits, stats.slot_hits, stats.misses, stats.guard_failures, stats.stores,
-                     stats.overwrites, stats.compactions, stats.clears, native_memo.Size(),
-                     native_memo.ArenaWords() * 4 / 1024);
-        }
         native_memo.Synchronize(native_code_generation);
         if (decltype(native_memo)::Effects effects;
             native_memo.Find(method, parameters, *native_interpreter.active_dram, effects)) {

@@ -142,7 +142,7 @@ struct KeyboardSheet: View {
         let header = (request.header ?? "").isEmpty ? "Enter Text" : (request.header ?? "")
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("THE GAME ASKS").font(.eyebrow).tracking(1.2).foregroundStyle(.secondary)
+                Text("GAME INPUT").font(.eyebrow).tracking(1.2).foregroundStyle(.secondary)
                 Text(header).font(.display(18)).fixedSize(horizontal: false, vertical: true)
                 if let sub = request.sub, !sub.isEmpty {
                     Text(sub).font(.system(size: 12.5)).foregroundStyle(.secondary)
@@ -253,7 +253,7 @@ struct GuestErrorSheet: View {
                     .background(Circle().fill(Theme.amber))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("THE GAME REPORTS").font(.eyebrow).tracking(1.2).foregroundStyle(.secondary)
+                    Text("GAME ERROR").font(.eyebrow).tracking(1.2).foregroundStyle(.secondary)
                     Text("An error occurred").font(.display(18))
                     Text(model.text).font(.system(size: 13)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

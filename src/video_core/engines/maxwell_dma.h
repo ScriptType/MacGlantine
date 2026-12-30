@@ -46,6 +46,7 @@ static_assert(sizeof(Origin) == 4);
 struct ImageCopy {
     u32 length_x{};
     u32 length_y{};
+    bool remapped{}; ///< Lengths and widths are in elements, and its selectors say what is written
 };
 
 union BlockSize {

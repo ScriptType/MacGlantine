@@ -56,6 +56,11 @@ public:
     /// guest thread: a shutdown may end that thread anywhere once its server has stopped, before
     /// it unwound them. Created on AM's thread; blocks until AM's start took the application.
     WindowSystem& CreateLoop();
+    /// At a session's end, with AM's server stopped and the guest cores still running: ends the
+    /// observer thread and the button callbacks. Ending the cores ends the processes, which wakes
+    /// the observer while the sessions and applets it uses are being freed. A process the observer
+    /// is ending at that moment needs the cores to finish. EndSession frees the objects.
+    void StopLoop();
     /// At a session's end, with the guest cores joined and the services destroyed: tears down
     /// AM's loop objects (which clears the window system), then drops an application AM never
     /// took (while its kernel still exists). False: a guest thread was ended inside AM's start

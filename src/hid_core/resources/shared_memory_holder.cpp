@@ -23,7 +23,8 @@ Result SharedMemoryHolder::Initialize(Core::System& system) {
 
     is_created = true;
     is_mapped = true;
-    address = std::construct_at(reinterpret_cast<SharedMemoryFormat*>(shared_memory->GetPointer()));
+    address = std::construct_at(reinterpret_cast<SharedMemoryFormat*>(
+        Common::GuestBytes::ServiceMemory(shared_memory->GetPointer())));
     return ResultSuccess;
 }
 

@@ -93,12 +93,8 @@ void KAlignedSpinLock::Lock() {
     }
     const bool stats = Perf::DrawPrepStats();
     const u64 start = stats ? Ticks() : 0;
-    const bool slept = LockContended();
+    LockContended();
     if (stats) {
-        Perf::Add(Perf::Counter::SchedLockContended);
-        if (slept) {
-            Perf::Add(Perf::Counter::SchedLockSleeps);
-        }
         if (tick_frequency != 0) {
             Perf::Add(Perf::Counter::SchedLockWaitNs,
                       (Ticks() - start) * 1'000'000'000 / tick_frequency);

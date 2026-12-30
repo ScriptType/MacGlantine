@@ -11,12 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
 
-#include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <zlib.h>
 #include <zstd.h>
 #include <zstd_errors.h>
@@ -29,7 +30,15 @@ namespace {
 using Bytes = std::span<const u8>;
 
 constexpr u64 MaxAllocation = 512ULL * 1024 * 1024;
+/// Longer member names are a damaged archive.
+constexpr u64 MaxNameBytes = 4096;
+/// Bytes one file may take in all, unpacked, walked and handed on (members can share a range and
+/// containers can nest). The largest file seen takes 3.6 GiB.
+constexpr u64 MaxFileWork = 8ULL * 1024 * 1024 * 1024;
+/// Unpacked bytes count this often: nested containers hold them all at once.
+constexpr u64 UnpackWork = 8;
 constexpr std::array<u8, 8> ControlMagic{0x34, 0x12, 0x76, 0x98, 0xc9, 0x00, 0x00, 0x00};
+constexpr std::array<u8, 8> BnshMagic{'B', 'N', 'S', 'H', 0, 0, 0, 0};
 
 /// The `size` bytes of `data` at `offset`. Throws ArchiveError when they run past the end.
 Bytes Extent(Bytes data, u64 offset, u64 size) {
@@ -89,6 +98,21 @@ bool IsEffectSet(std::string_view name) {
     return false;
 }
 
+/// What is left of MaxFileWork for the file being walked. Running out ends the file, not only the
+/// member (no ArchiveError).
+struct Work {
+    const std::function<void()>& poll;
+    u64 left{MaxFileWork};
+
+    void Spend(u64 bytes) {
+        poll();
+        if (bytes > left) {
+            throw std::runtime_error("file takes too much work");
+        }
+        left -= bytes;
+    }
+};
+
 struct Record {
     ProgramStage stage;
     Bytes code;
@@ -101,11 +125,15 @@ struct Record {
 
 /// Decompresses one whole zstd frame, with the dictionary it names when it needs one. Throws on an
 /// unknown or oversized content size, a missing dictionary or trailing input.
-std::vector<u8> ZstdDecompress(Bytes data, const ZstdDictionaries* dictionaries) {
+std::vector<u8> ZstdDecompress(Bytes data, const ZstdDictionaries* dictionaries,
+                               Work* work = nullptr) {
     const unsigned long long size = ZSTD_getFrameContentSize(data.data(), data.size());
     if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR ||
         size > MaxAllocation) {
         throw ArchiveError("unknown or excessive zstd decompressed size");
+    }
+    if (work != nullptr) {
+        work->Spend(size * UnpackWork);
     }
     const unsigned id = ZSTD_getDictID_fromFrame(data.data(), data.size());
     const ZSTD_DDict* dictionary = nullptr;
@@ -222,8 +250,50 @@ std::vector<u8> ZlibDecompress(Bytes payload, u64 size) {
     return output;
 }
 
+/// Unpacks a Yaz0 file: a flag byte for every eight literals or back references. Throws on
+/// malformed input and on a size its input cannot give. Padding after the data is allowed.
+std::vector<u8> Yaz0Decompress(Bytes data, Work& work) {
+    const u32 size = Be32(data, 4);
+    const auto input = Extent(data, 0x10, data.size() < 0x10 ? 1 : data.size() - 0x10);
+    // Eight references of 3 bytes and their flag byte give at most 8 * 273 bytes.
+    constexpr u64 MaxRatio = 8 * 273 / 25 + 1;
+    if (size > MaxAllocation || size > input.size() * MaxRatio) {
+        throw ArchiveError("excessive Yaz0 allocation");
+    }
+    work.Spend(size * UnpackWork);
+    std::vector<u8> output(size);
+    size_t in = 0;
+    size_t out = 0;
+    const auto next = [&]() -> u32 {
+        if (in == input.size()) {
+            throw ArchiveError("truncated Yaz0 stream");
+        }
+        return input[in++];
+    };
+    while (out < size) {
+        const u32 flags = next();
+        for (u32 bit = 0x80; bit != 0 && out < size; bit >>= 1) {
+            if ((flags & bit) != 0) {
+                output[out++] = static_cast<u8>(next());
+                continue;
+            }
+            const u32 high = next();
+            const size_t distance = ((high & 0xf) << 8 | next()) + 1;
+            const size_t count = (high >> 4) != 0 ? (high >> 4) + 2 : next() + 0x12;
+            if (distance > out || count > size - out) {
+                throw ArchiveError("invalid Yaz0 match");
+            }
+            // Byte by byte: a match may overlap what it writes.
+            for (size_t i = 0; i < count; ++i, ++out) {
+                output[out] = output[out - distance];
+            }
+        }
+    }
+    return output;
+}
+
 /// Unpacks a DCX file (zstd or zlib payload) and checks the result against the header's size.
-std::vector<u8> DcxDecompress(Bytes data) {
+std::vector<u8> DcxDecompress(Bytes data, Work& work) {
     Extent(data, 0, 0x30);
     if (!Is(data, 0, std::string_view{"DCX\0", 4}) || !Is(data, 0x18, std::string_view{"DCS\0", 4}) ||
         !Is(data, 0x24, std::string_view{"DCP\0", 4})) {
@@ -238,8 +308,9 @@ std::vector<u8> DcxDecompress(Bytes data) {
     const auto payload = Extent(data, offset, compressed);
     std::vector<u8> result;
     if (Is(data, 0x28, "ZSTD")) {
-        result = ZstdDecompress(payload, nullptr);
+        result = ZstdDecompress(payload, nullptr, &work);
     } else if (Is(data, 0x28, "DFLT")) {
+        work.Spend(size * UnpackWork);
         result = ZlibDecompress(payload, size);
     } else {
         throw ArchiveError("unsupported DCX compressor");
@@ -254,13 +325,13 @@ std::vector<u8> DcxDecompress(Bytes data) {
 // Archives
 
 struct Member {
-    std::string name;
+    std::string_view name;
     Bytes payload;
 };
 
 /// The named members of a SARC archive (either byte order). Throws on any malformed header, name
 /// or member range.
-std::vector<Member> ParseSarc(Bytes data) {
+std::vector<Member> ParseSarc(Bytes data, Work* work = nullptr) {
     Extent(data, 0, 0x20);
     if (!Is(data, 0, "SARC")) {
         throw ArchiveError("not a SARC archive");
@@ -317,17 +388,22 @@ std::vector<Member> ParseSarc(Bytes data) {
         if (name_offset >= data_offset) {
             throw ArchiveError("SARC name outside string table");
         }
-        const auto name_area = data.subspan(static_cast<size_t>(name_offset),
-                                            static_cast<size_t>(data_offset - name_offset));
+        const auto name_area = data.subspan(
+            static_cast<size_t>(name_offset),
+            static_cast<size_t>(std::min(data_offset - name_offset, MaxNameBytes)));
         const auto terminator = std::find(name_area.begin(), name_area.end(), u8{0});
         if (terminator == name_area.end()) {
-            throw ArchiveError("unterminated SARC name");
+            throw ArchiveError("unterminated or excessive SARC name");
         }
-        std::string name(name_area.begin(), terminator);
+        const std::string_view name{reinterpret_cast<const char*>(name_area.data()),
+                                    static_cast<size_t>(terminator - name_area.begin())};
+        if (work != nullptr) {
+            work->Spend(name.size()); // Entries can share a name.
+        }
         if (end < start || end > file_size - data_offset) {
             throw ArchiveError("invalid SARC member range");
         }
-        result.push_back({std::move(name), Extent(data, data_offset + start, end - start)});
+        result.push_back({name, Extent(data, data_offset + start, end - start)});
     }
     return result;
 }
@@ -340,7 +416,7 @@ struct Bnd4Member {
 
 /// The members of a BND4 archive, with DCX compressed members unpacked. Throws on unsupported
 /// formats or sizes.
-std::vector<Bnd4Member> ParseBnd4(Bytes data) {
+std::vector<Bnd4Member> ParseBnd4(Bytes data, Work& work) {
     Extent(data, 0, 64);
     if (!Is(data, 0, "BND4") || !Is(data, 9, std::string_view{"\0\1\0", 3}) ||
         !Is(data, 48, std::string_view{"\1t\0\0", 4})) {
@@ -380,7 +456,7 @@ std::vector<Bnd4Member> ParseBnd4(Bytes data) {
             // Only used for suffix checks: non-ASCII characters become '?'.
             filename.push_back(unit < 0x80 ? static_cast<char>(unit) : '?');
             end += 2;
-            if (end - name > 65536) {
+            if (end - name > MaxNameBytes) {
                 throw ArchiveError("excessive BND4 filename");
             }
         }
@@ -392,7 +468,7 @@ std::vector<Bnd4Member> ParseBnd4(Bytes data) {
             if (unpacked_total > MaxAllocation) {
                 throw ArchiveError("BND4 members unpack beyond the size limit");
             }
-            member.owned = DcxDecompress(member.payload);
+            member.owned = DcxDecompress(member.payload, work);
             member.payload = member.owned;
         }
         if (member.payload.size() != unpacked) {
@@ -444,9 +520,13 @@ std::vector<Record> ParseBnsh(Bytes data) {
         throw ArchiveError("invalid BNSH file size");
     }
     const std::array<u8, 4> version{data[8], data[9], data[10], data[11]};
-    constexpr std::array<u8, 4> v0420{0, 4, 2, 0}, v1320{1, 3, 2, 0}, v1420{1, 4, 2, 0};
-    if (version != v0420 && version != v1320 && version != v1420) {
-        throw ArchiveError("unsupported BNSH version");
+    // One layout in all of them; only 1.4.2.0 adds the task and mesh slots.
+    constexpr std::array<u8, 4> v1420{1, 4, 2, 0};
+    constexpr std::array<std::array<u8, 4>, 5> versions{
+        {{0, 4, 2, 0}, {1, 2, 2, 0}, {1, 3, 2, 0}, v1420, {5, 1, 2, 0}}};
+    if (std::ranges::find(versions, version) == versions.end()) {
+        throw ArchiveError(
+            fmt::format("unsupported BNSH version {}", fmt::join(version, ".")));
     }
     if (Le<u16>(data, 0x70) != 4 || Le<u16>(data, 0x72) != 200) {
         throw ArchiveError("unsupported BNSH API");
@@ -513,25 +593,39 @@ std::vector<Record> ParseBnsh(Bytes data) {
     return result;
 }
 
-/// True when `data` holds the BNSH magic anywhere.
-bool HasEmbeddedBnsh(Bytes data) {
-    static constexpr std::array<u8, 8> magic{'B', 'N', 'S', 'H', 0, 0, 0, 0};
-    return std::search(data.begin(), data.end(), magic.begin(), magic.end()) != data.end();
+/// Where `data` holds the eight bytes of `magic` at or after `offset`, else data.size(). Polls
+/// during a long search.
+size_t Find(Bytes data, const std::array<u8, 8>& magic, size_t offset, const Work& work) {
+    constexpr size_t Step = 16 * 1024 * 1024;
+    const std::boyer_moore_horspool_searcher searcher(magic.begin(), magic.end());
+    for (; offset < data.size(); offset += Step) {
+        work.poll();
+        // Into the next step by all but one byte of the magic.
+        const auto part =
+            data.subspan(offset, std::min(data.size() - offset, Step + magic.size() - 1));
+        const auto it = std::search(part.begin(), part.end(), searcher);
+        if (it != part.end()) {
+            return offset + static_cast<size_t>(it - part.begin());
+        }
+    }
+    return data.size();
+}
+
+/// True when `data` holds the eight bytes of `magic` anywhere.
+bool Contains(Bytes data, const std::array<u8, 8>& magic, const Work& work) {
+    return Find(data, magic, 0, work) != data.size();
 }
 
 /// Every BNSH file embedded in `data` with its offset, each one validated. Throws when there is
 /// none.
-std::vector<std::pair<size_t, Bytes>> FindEmbeddedBnsh(Bytes data) {
-    static constexpr std::array<u8, 8> magic{'B', 'N', 'S', 'H', 0, 0, 0, 0};
+std::vector<std::pair<size_t, Bytes>> FindEmbeddedBnsh(Bytes data, const Work& work) {
     std::vector<std::pair<size_t, Bytes>> result;
     size_t offset = 0;
     for (;;) {
-        const auto it = std::search(data.begin() + static_cast<std::ptrdiff_t>(offset),
-                                    data.end(), magic.begin(), magic.end());
-        if (it == data.end()) {
+        offset = Find(data, BnshMagic, offset, work);
+        if (offset == data.size()) {
             break;
         }
-        offset = static_cast<size_t>(it - data.begin());
         const auto header = Extent(data, offset, 0x20);
         const u32 size = Le<u32>(header, 0x1c);
         if (size < 0x98) {
@@ -549,14 +643,14 @@ std::vector<std::pair<size_t, Bytes>> FindEmbeddedBnsh(Bytes data) {
 }
 
 /// The BNSH files of a BFSHA archive, after its header checks.
-std::vector<std::pair<size_t, Bytes>> FindBnsh(Bytes data) {
+std::vector<std::pair<size_t, Bytes>> FindBnsh(Bytes data, const Work& work) {
     if (data.size() < 0x20 || !Is(data, 0, "FSHA")) {
         throw ArchiveError("not a BFSHA archive");
     }
     if (!Is(data, 0xc, "\xff\xfe") || Le<u32>(data, 0x1c) != data.size()) {
         throw ArchiveError("invalid BFSHA byte order or size");
     }
-    return FindEmbeddedBnsh(data);
+    return FindEmbeddedBnsh(data, work);
 }
 
 /// The records of a CGSB container (one stage, up to 16 programs). Throws when the platform or
@@ -607,7 +701,8 @@ std::vector<Record> ParseCgsb(Bytes data) {
 
 /// The records of a SHN container, whose two LZ4 blocks are unpacked into `metadata` and `code`
 /// (the records point into them). Throws when it holds no supported record.
-std::vector<Record> ParseShn(Bytes data, std::vector<u8>& metadata, std::vector<u8>& code) {
+std::vector<Record> ParseShn(Bytes data, std::vector<u8>& metadata, std::vector<u8>& code,
+                             Work& work) {
     Extent(data, 0, 68);
     if (!Is(data, 0, "SHN!")) {
         throw ArchiveError("not a SHN shader container");
@@ -618,6 +713,7 @@ std::vector<Record> ParseShn(Bytes data, std::vector<u8>& metadata, std::vector<
         const u32 offset = Le<u32>(data, descriptor);
         const u32 compressed = Le<u32>(data, descriptor + 4);
         const u32 size = Le<u32>(data, descriptor + 8);
+        work.Spend(size * UnpackWork);
         blocks[i] = Lz4Block(Extent(data, offset, compressed), size);
     }
     metadata = std::move(blocks[0]);
@@ -667,7 +763,7 @@ std::vector<Record> ParseShn(Bytes data, std::vector<u8>& metadata, std::vector<
     return result;
 }
 
-/// NVN2 AGL BAHS v11 with its separate metadata and code pools.
+/// NVN2 AGL BAHS v9 or v11 (the same layout) with its separate metadata and code pools.
 std::vector<Record> ParseBahs(Bytes data) {
     Extent(data, 0, 32);
     const u32 version = Le<u32>(data, 4);
@@ -677,9 +773,11 @@ std::vector<Record> ParseBahs(Bytes data) {
     const u64 metadata_base = Le<u32>(data, 20);
     const u64 pool_size = Le<u32>(data, 24);
     const u64 pool = Le<u32>(data, 28);
-    if (!Is(data, 0, "BAHS") || version != 11 || platform != 5 || flags != 0 ||
+    if (!Is(data, 0, "BAHS") || (version != 9 && version != 11) || platform != 5 || flags != 0 ||
         size != data.size()) {
-        throw ArchiveError("unsupported BAHS version, platform or file size");
+        throw ArchiveError(fmt::format(
+            "unsupported BAHS version {}, platform {}, flags {} or file size", version, platform,
+            flags));
     }
     const u64 table = metadata_base + 0x150;
     if (metadata_base < 32 || table + 8 > pool || pool + pool_size != size) {
@@ -701,6 +799,8 @@ std::vector<Record> ParseBahs(Bytes data) {
             return SlotInfo{ProgramStage::Vertex, 0};
         case 1:
             return SlotInfo{ProgramStage::Fragment, 1};
+        case 2:
+            return SlotInfo{ProgramStage::Geometry, 2};
         case 3:
             return SlotInfo{ProgramStage::Compute, 5};
         case 4:
@@ -791,11 +891,14 @@ std::vector<Record> ParseBahs(Bytes data) {
 struct Walker {
     const ZstdDictionaries* dictionaries;
     const std::function<void(const ShaderRecord&)>& on_record;
-    const std::function<void(const std::string&)>& on_member_error;
+    const std::function<void(const std::string&, const std::string&)>& on_member_error;
+    Work& work;
 
     /// Passes every record to the caller's record callback.
     void Emit(const std::vector<Record>& records) const {
         for (const auto& record : records) {
+            // Records can share their code.
+            work.Spend(record.code.size() + record.control.size() + record.constants.size());
             on_record(ShaderRecord{record.stage, record.code, record.control, record.constants});
         }
     }
@@ -805,43 +908,45 @@ struct Walker {
         try {
             Walk(payload, name, depth);
         } catch (const ArchiveError& error) {
-            on_member_error(name + ": " + error.what());
+            on_member_error(name, error.what());
         }
     }
 
     /// Detects the container format by its magic and unpacks or parses it, recursing into members.
-    /// Known non-shader files are skipped; other unknown data throws.
+    /// Unknown data throws when a native shader control section is in it, else it is skipped:
+    /// most archive members are not shaders.
     void Walk(Bytes data, const std::string& name, int depth) const {
         if (depth > 12) {
             throw ArchiveError("excessive container nesting");
         }
+        work.Spend(data.size() + name.size());
         if (Is(data, 0, "\x28\xb5\x2f\xfd")) {
-            const auto inner = ZstdDecompress(data, dictionaries);
+            const auto inner = ZstdDecompress(data, dictionaries, &work);
             Walk(inner, name + "!zstd", depth + 1);
+        } else if (Is(data, 0, "Yaz0")) {
+            const auto inner = Yaz0Decompress(data, work);
+            Walk(inner, name + "!yaz0", depth + 1);
         } else if (Is(data, 0, std::string_view{"DCX\0", 4})) {
-            const auto inner = DcxDecompress(data);
+            const auto inner = DcxDecompress(data, work);
             Walk(inner, name + "!dcx", depth + 1);
         } else if (Is(data, 0, "SARC")) {
-            for (const auto& member : ParseSarc(data)) {
-                WalkMember(member.payload, name + "!" + member.name, depth + 1);
+            for (const auto& member : ParseSarc(data, &work)) {
+                WalkMember(member.payload, fmt::format("{}!{}", name, member.name), depth + 1);
             }
         } else if (Is(data, 0, "BND4")) {
-            for (const auto& member : ParseBnd4(data)) {
+            for (const auto& member : ParseBnd4(data, work)) {
                 WalkMember(member.payload, name + "!" + member.name, depth + 1);
             }
         } else if (Is(data, 0, "FSHA")) {
-            for (const auto& [offset, bnsh] : FindBnsh(data)) {
+            for (const auto& [offset, bnsh] : FindBnsh(data, work)) {
                 Walk(bnsh, name + fmt::format("!BNSH@{:x}", offset), depth + 1);
             }
-        } else if (Is(data, 0, std::string_view{"YB\x05\0", 4}) && IsEffectSet(Lower(name))) {
-            for (const auto& [offset, bnsh] : FindEmbeddedBnsh(data)) {
-                Walk(bnsh, name + fmt::format("!BNSH@{:x}", offset), depth + 1);
-            }
-        } else if (Is(data, 0, "VFXB")) {
-            // Particle effect binaries (Fire Emblem's Effect/Particle/*.ptcl): the GPU particle
-            // programs are embedded BNSH files; most effects have none.
-            if (HasEmbeddedBnsh(data)) {
-                for (const auto& [offset, bnsh] : FindEmbeddedBnsh(data)) {
+        } else if ((Is(data, 0, std::string_view{"YB\x05\0", 4}) && IsEffectSet(Lower(name))) ||
+                   Is(data, 0, "VFXB")) {
+            // Effect sets and particle effect binaries (Fire Emblem's Effect/Particle/*.ptcl): the
+            // GPU particle programs are embedded BNSH files; some effects have none.
+            if (Contains(data, BnshMagic, work)) {
+                for (const auto& [offset, bnsh] : FindEmbeddedBnsh(data, work)) {
                     Walk(bnsh, name + fmt::format("!BNSH@{:x}", offset), depth + 1);
                 }
             }
@@ -851,17 +956,10 @@ struct Walker {
             Emit(ParseCgsb(data));
         } else if (Is(data, 0, "SHN!")) {
             std::vector<u8> metadata, code;
-            Emit(ParseShn(data, metadata, code));
+            Emit(ParseShn(data, metadata, code, work));
         } else if (Is(data, 0, "BAHS")) {
             Emit(ParseBahs(data));
-        } else {
-            const auto lower = Lower(name);
-            for (const std::string_view skip :
-                 {".json", ".presetb", ".meminfo", ".tex", ".byml", ".yaml", ".raw"}) {
-                if (EndsWith(lower, skip)) {
-                    return;
-                }
-            }
+        } else if (Contains(data, ControlMagic, work)) {
             std::string magic;
             for (size_t i = 0; i < std::min<size_t>(4, data.size()); ++i) {
                 magic += fmt::format("{:02x}", data[i]);
@@ -895,12 +993,12 @@ void ZstdDictionaries::Load(std::span<const u8> pack) {
         }
         const unsigned id = ZSTD_getDictID_fromDict(member.payload.data(), member.payload.size());
         if (dictionaries.contains(id)) {
-            throw ArchiveError(fmt::format("duplicate zstd dictionary ID {} in {}", id, member.name));
+            continue; // An add-on's pack can repeat the base game's.
         }
         ZSTD_DDict* const dictionary =
             ZSTD_createDDict(member.payload.data(), member.payload.size());
         if (dictionary == nullptr) {
-            throw ArchiveError("invalid zstd dictionary " + member.name);
+            throw ArchiveError(fmt::format("invalid zstd dictionary {}", member.name));
         }
         dictionaries.emplace(id, dictionary);
     }
@@ -931,6 +1029,14 @@ GameFileKind ClassifyGameFile(std::string_view path) {
             return GameFileKind::ShaderArchive;
         }
     }
+    // Yaz0 archives hold most files of the games that use them: only the folders with shaders.
+    if (EndsWith(lower, ".szs")) {
+        for (const std::string_view folder : {"shaderdata/", "effectdata/", "systemdata/"}) {
+            if (lower.starts_with(folder)) {
+                return GameFileKind::ShaderArchive;
+            }
+        }
+    }
     if (path.starts_with("Effect/") && path.find('/', 7) == std::string_view::npos &&
         (EndsWith(Lower(path), ".vsetb.byml.zs") || EndsWith(Lower(path), ".esetb.byml.zs"))) {
         return GameFileKind::Effect;
@@ -944,8 +1050,11 @@ GameFileKind ClassifyGameFile(std::string_view path) {
 void WalkArchive(std::span<const u8> data, const std::string& name,
                  const ZstdDictionaries* dictionaries,
                  const std::function<void(const ShaderRecord&)>& on_record,
-                 const std::function<void(const std::string&)>& on_member_error) {
-    const Walker walker{dictionaries, on_record, on_member_error};
+                 const std::function<void(const std::string&, const std::string&)>&
+                     on_member_error,
+                 const std::function<void()>& poll) {
+    Work work{poll};
+    const Walker walker{dictionaries, on_record, on_member_error, work};
     walker.Walk(data, name, 0);
 }
 

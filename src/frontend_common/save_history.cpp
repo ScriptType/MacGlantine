@@ -1324,7 +1324,7 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
     for (const auto& rel : meta.paths) {
         if (!RealParents(title_dir / id, "save/" + rel) ||
             PresenceOf(title_dir / id / "save" / rel) != Presence::Folder) {
-            return "This saved copy is damaged, so nothing was changed.";
+            return "This backup save is corrupted, so nothing was changed.";
         }
     }
 
@@ -1352,7 +1352,7 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
     fs::create_directories(root, ec);
     if (FaultFails("fail_journal_intent") || !WriteJson(JournalPath(), ToJson(journal))) {
         clean_up();
-        return "The save history folder cannot be written.";
+        return "Save history folder isn't writable.";
     }
 
     // 1. The save that is replaced is kept first: the undo (under the journal, which names it).
@@ -1369,7 +1369,7 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
     undo.restored = id;
     if (Take(undo, nullptr, journal.undo_id) != SnapshotResult::Made) {
         clean_up();
-        return "Your current save could not be kept, so nothing was changed.";
+        return "Could not back up your current save, so nothing was changed.";
     }
     FaultPoint("after_undo");
 
@@ -1377,14 +1377,14 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
     fs::create_directories(staging, ec);
     if (ec || DevOf(staging) != staging_dev) {
         clean_up();
-        return "The saved copy could not be prepared. Nothing was changed.";
+        return "Could not prepare the backup save. Nothing was changed.";
     }
     std::vector<std::pair<std::string, fs::path>> staged;
     for (u32 n = 0; n < meta.paths.size(); ++n) {
         const fs::path dst = staging / std::to_string(n);
         if (!CloneTree(title_dir / id / "save" / meta.paths[n], dst)) {
             clean_up();
-            return "The saved copy could not be prepared (is the disk full?). Nothing was changed.";
+            return "Could not prepare the backup save (check free disk space). Nothing was changed.";
         }
         staged.emplace_back(meta.paths[n], dst);
     }
@@ -1392,7 +1392,7 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
                                    [](const auto& item) { return HasLinks(item.second); });
     if (links || TreeHash(staged) != meta.tree_hash) {
         clean_up();
-        return "This saved copy is damaged, so nothing was changed.";
+        return "This backup save is corrupted, so nothing was changed.";
     }
     std::set<fs::path> parents;
     for (u32 n = 0; n < targets.size(); ++n) {
@@ -1413,7 +1413,7 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
         }
         if (DevOf(live.parent_path()) != staging_dev) {
             clean_up();
-            return "Restore needs the save folders on one volume. Nothing was changed.";
+            return "Save folders must be on the same drive to restore. Nothing was changed.";
         }
         parents.insert(live.parent_path());
         journal.swaps.push_back(std::move(step));
@@ -1422,7 +1422,7 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
     if (!SyncDir(staging) || FaultFails("fail_journal_swaps") ||
         !WriteJson(JournalPath(), ToJson(journal))) {
         clean_up();
-        return "The save history folder cannot be written.";
+        return "Save history folder isn't writable.";
     }
     FaultPoint("after_stage");
 
@@ -1466,8 +1466,8 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
                 return reason;
             }
             return expected && (error == ENOTSUP || error == EXDEV)
-                       ? "Restore needs the save folder on an APFS volume. Nothing was changed."
-                       : "The save could not be replaced. Nothing was changed.";
+                       ? "Save restore requires an APFS volume. Nothing was changed."
+                       : "Could not replace the save. Nothing was changed.";
         }
         FaultPoint(fmt::format("after_swap_{}", i + 1));
     }
@@ -1496,7 +1496,7 @@ std::string Vault::Restore(u64 program_id, const std::string& id,
         Unsettled().insert(program_id);
         LOG_CRITICAL(Frontend, "Save history: the commit of {:016X} may not be on the disk; "
                                "journal and staging kept for the next start", program_id);
-        return "Finishing this restore needs a restart of MacGlantine.";
+        return "Restart MacGlantine to finish restoring this save.";
     }
     if (commit != WriteResult::Written) {
         journal.phase = Journal::Phase::Swaps;

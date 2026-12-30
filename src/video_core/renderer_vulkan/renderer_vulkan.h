@@ -59,6 +59,8 @@ public:
         return &rasterizer;
     }
 
+    void StopBuilds() override;
+
     [[nodiscard]] std::string GetDeviceVendor() const override {
         return device.GetDriverName();
     }
@@ -76,6 +78,8 @@ private:
     /// The encoding and luminances this frame is presented with; picks the swapchain format
     /// again when the HDR settings or the monitor's state changed.
     HdrPresent UpdateHdrPresent();
+    /// EDEN_NX2_EARLY_DONE: a picture would be read from guest memory that is not what was marked for it.
+    [[nodiscard]] bool RawPictureMoved(std::span<const Tegra::FramebufferConfig> framebuffers);
     /// SDR, with the luminances the game was told: screenshots and captures tone map HDR layers.
     HdrPresent CaptureHdrPresent() const;
 

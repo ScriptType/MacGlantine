@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_early_done.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 
@@ -24,6 +25,9 @@ Result KThreadLocalPage::Initialize(KernelCore& kernel, KProcess* process) {
     auto page_buf_guard = SCOPE_GUARD {
         KPageBuffer::Free(kernel, page_buf);
     };
+
+    // The kernel reads and writes it under the scheduler lock, where nobody may wait.
+    Common::EarlyDone::MarkForGood(page_buf, PageSize, Common::EarlyDone::Who::Shared);
 
     // Map the address in.
     const auto phys_addr = kernel.System().DeviceMemory().GetPhysicalAddr(page_buf);

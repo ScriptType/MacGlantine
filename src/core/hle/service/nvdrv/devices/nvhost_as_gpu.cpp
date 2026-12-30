@@ -232,13 +232,27 @@ void nvhost_as_gpu::Nx2GmmuChange(u64 gpu_address, u64 size, std::function<void(
     nx2_legacy_changes.push_back({gmmu.get(), gpu_address, size, std::move(func)});
 }
 
+DAddr nvhost_as_gpu::Nx2PinHandle(u32 handle) {
+    std::vector<std::pair<DAddr, size_t>> made;
+    const DAddr address = nvmap.PinHandle(handle, false, made);
+    std::scoped_lock lock(nx2_legacy_mutex);
+    nx2_untold.insert(nx2_untold.end(), made.begin(), made.end());
+    return address;
+}
+
 void nvhost_as_gpu::Nx2QueueLegacyChanges() {
     // Only ioctl threads take these: RunPageTableChange may wait for the GPU thread here.
     std::scoped_lock queue_lock(nx2_legacy_queue_mutex);
     std::vector<Nx2LegacyChange> changes;
+    std::vector<std::pair<DAddr, size_t>> untold;
     {
         std::scoped_lock lock(nx2_legacy_mutex);
         changes.swap(nx2_legacy_changes);
+        untold.swap(nx2_untold);
+    }
+    // Not under `mutex`: a landing takes it with a cache lock held (Nx2BackSparse), this takes the cache locks.
+    for (const auto& [begin, size] : untold) {
+        system.Host1x().MemoryManager().TellMapped(begin, size);
     }
     for (auto& change : changes) {
         system.GPU().RunPageTableChange(*change.target, change.gpu_address, change.size,
@@ -261,6 +275,7 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
     Tegra::MemoryManager* target = nullptr;
     DAddr device_address{};
     bool fresh = false; ///< Mapped to the current pages just now
+    std::vector<std::pair<DAddr, size_t>> made_ranges; ///< Device ranges mapped just now, not told yet
     Core::Asid asid{};
     // The process, kept alive for the check of a reused range on the GPU thread.
     std::shared_ptr<Kernel::KScopedAutoObject<Kernel::KProcess>> process;
@@ -288,7 +303,7 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
         } else if (const auto mapper = nx2_mapper.lock();
                    mapper && mapper->IsInBounds(cpu_address, size)) {
             // The mapper Nx2Release unmaps through (taken at OnOpen), not the session id's.
-            device_address = mapper->Map(cpu_address, size);
+            device_address = mapper->Map(cpu_address, size, made_ranges);
             made.heap = true;
         } else {
             const auto allocate = [&]() -> u64 {
@@ -297,6 +312,7 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
                 if (address != 0) {
                     smmu.Map(address, cpu_address, size, session->asid, true);
                     fresh = true;
+                    made_ranges.emplace_back(address, size);
                 }
                 return address;
             };
@@ -352,6 +368,11 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
         }
         nx2_gpu_views.Map(gpu_address, cpu_address, size);
         target = gmmu.get();
+    }
+    // Before the GPU mapping, so before anything new is drawn there. A second map of the memory can't overtake this:
+    // the registry keeps the calls in order.
+    for (const auto& [begin, bytes] : made_ranges) {
+        system.Host1x().MemoryManager().TellMapped(begin, bytes);
     }
     // A reused range is checked on the GPU thread, in order before the GMMU map, against the
     // pages the CPU range has now (Nx2RefreshBacking).
@@ -707,7 +728,6 @@ NvResult nvhost_as_gpu::AllocateSpace(IoctlAllocSpace& params) {
     if ((params.flags & MappingFlags::Fixed) != MappingFlags::None) {
         allocator.AllocateFixed(static_cast<u32>(params.offset >> page_size_bits), params.pages);
     } else {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::GpuVaAllocs);
         params.offset = static_cast<u64>(allocator.Allocate(params.pages)) << page_size_bits;
         if (!params.offset) {
             ASSERT_MSG(false, "Failed to allocate free space in the GPU AS!");
@@ -831,7 +851,7 @@ NvResult nvhost_as_gpu::Remap(std::span<IoctlRemapEntry> entries) {
                 return NvResult::BadValue;
             }
 
-            DAddr base = nvmap.PinHandle(entry.handle, false);
+            DAddr base = Nx2PinHandle(entry.handle);
             DAddr device_address{static_cast<DAddr>(
                 base + (static_cast<u64>(entry.handle_offset_big_pages) << vm.big_page_size_bits))};
 
@@ -890,7 +910,7 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         return NvResult::BadValue;
     }
 
-    DAddr device_address = DAddr(nvmap.PinHandle(params.handle, false) + params.buffer_offset);
+    DAddr device_address = DAddr(Nx2PinHandle(params.handle) + params.buffer_offset);
     u64 size{params.mapping_size ? params.mapping_size : handle->orig_size};
 
     bool big_page{[&]() {
@@ -928,7 +948,6 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         u32 page_size{big_page ? vm.big_page_size : VM::YUZU_PAGESIZE};
         u32 page_size_bits{big_page ? vm.big_page_size_bits : VM::PAGE_SIZE_BITS};
 
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::GpuVaAllocs);
         const u64 aligned_size{Common::AlignUp(size, page_size)};
         params.offset = u64(allocator.Allocate(u32(aligned_size >> page_size_bits))) << page_size_bits;
         if (!params.offset) {

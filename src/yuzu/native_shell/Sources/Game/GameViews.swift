@@ -40,7 +40,7 @@ struct LoadingView: View {
         .overlay(alignment: .bottom) {
             VStack(spacing: 12) {
                 if precache && state.precacheSkipped {
-                    Text("Starting after the shaders in progress. The rest is built at the next start.")
+                    Text("Finishing shaders already in progress. The rest will build on your next launch.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else if precache || session.state.firstBoot {
@@ -51,7 +51,7 @@ struct LoadingView: View {
                             .foregroundStyle(.secondary)
                         if precache {
                             // What Skip costs, one step quieter.
-                            Text("Skip to play now. The game may stutter at first; the rest is built at the next start.")
+                            Text("You can skip to play right away—the game may stutter briefly at first, and the rest will build next time.")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.tertiary)
                         }
@@ -72,7 +72,7 @@ struct LoadingView: View {
                         .background(Capsule().fill(.white.opacity(0.1)))
                         .contentShape(Capsule())
                         .disabled(session.state.phase == .stopping)
-                        .help("Stop the game and go back to the Library")
+                        .help("Stop launching and return to Library")
                     if precache && !state.precacheSkipped {
                         Button { shell.game.skipPrecache() } label: {
                             HStack(spacing: 6) {
@@ -91,9 +91,9 @@ struct LoadingView: View {
                         .contentShape(Capsule())
                         .disabled(session.state.phase == .stopping)
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Skip, start the game now")
+                        .accessibilityLabel("Skip, start game now")
                         .accessibilityAddTraits(.isButton)
-                        .help("Start the game now (Return); the remaining shaders are built at its next start")
+                        .help("Start playing now (Return); remaining shaders will build next time")
                     }
                 }
             }
@@ -108,7 +108,7 @@ struct LoadingView: View {
 
     /// Why a first start takes longer (shown from its first stage to the shader step).
     private static let firstStart =
-        "First start: MacGlantine builds this game's shaders once, so the game doesn't stutter while you play."
+        "First launch: preparing shaders once so gameplay stays smooth."
 
     /// The first-start shader step runs (it has a measure and can be skipped).
     private var precache: Bool { state.stage == LoadStage.precache }
@@ -452,14 +452,14 @@ struct GuestErrorBanner: View {
                 .font(.title)
                 .foregroundStyle(Theme.danger)
             VStack(alignment: .leading, spacing: 4) {
-                Text(state.guestErrorCount > 1 ? "The game hit fatal errors (\(state.guestErrorCount))"
-                                               : "The game hit a fatal error")
+                Text(state.guestErrorCount > 1 ? "The game encountered \(state.guestErrorCount) fatal errors"
+                                               : "The game encountered a fatal error")
                     .font(.headline)
                 Text(state.guestError)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("It may still run, or be stuck. Unsaved progress is lost when you stop it.")
+                Text("It may keep running or freeze. Stopping the game loses unsaved progress.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {
@@ -493,8 +493,8 @@ struct ClosingView: View {
                 Text("Stopping \(title.isEmpty ? "the game" : title)…").font(.headline)
             }
             if state.stopSlow {
-                Text("The game is taking long to stop.")
-                Text("Force Stop ends it now. If it still does not stop, MacGlantine has to terminate it and must be relaunched before the next game.")
+                Text("The game is taking a while to close.")
+                Text("Force Stop ends it immediately. If it still doesn't respond, MacGlantine will terminate it and ask you to relaunch before playing again.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

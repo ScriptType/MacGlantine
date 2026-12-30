@@ -187,7 +187,7 @@ MoveIn::Target Target() {
         return true;
     };
     target.progress = [](double fraction, const std::string& detail) {
-        TaskEvent(TaskKind, "running", fraction, "Moving in", detail);
+        TaskEvent(TaskKind, "running", fraction, "Importing", detail);
         NativeShell::Bridge::PumpEvents();
         return NativeShell::TaskCancelled();
     };
@@ -196,11 +196,13 @@ MoveIn::Target Target() {
 
 /// Move-in changes the core's content and the library: only while the app is idle.
 bool MayChange(const char* failed_title) {
-    if (GetHost().Idle()) {
+    const bool idle = GetHost().Idle();
+    if (idle && GetHost().OwnSaves()) {
         return true;
     }
     TaskEvent(TaskKind, "failed", -1.0, failed_title,
-              "Move-in works while no game is starting, running or stopping.");
+              idle ? GetHost().SavesInUse()
+                   : "Stop any running game before importing data.");
     return false;
 }
 
@@ -254,11 +256,11 @@ char* eg_movein_scan_json(void) {
 
 void eg_movein_run(const char* choice_json) {
     Queue([choice = ParseChoice(Str(choice_json))] {
-        if (!MayChange("Nothing was moved in")) {
+        if (!MayChange("Nothing was imported")) {
             return;
         }
         NativeShell::TaskBegin();
-        TaskEvent(TaskKind, "running", 0.0, "Moving in", "Looking at what is there…");
+        TaskEvent(TaskKind, "running", 0.0, "Importing", "Scanning files…");
         const auto outcome = MoveIn::Run(choice, Context(), Target());
         NativeShell::TaskEnd();
         std::string detail = outcome.summary;
@@ -266,10 +268,10 @@ void eg_movein_run(const char* choice_json) {
             detail += "\n" + note;
         }
         TaskEvent(TaskKind, outcome.ok ? "done" : "failed", 1.0,
-                  outcome.ok          ? "Moved in"
-                  : outcome.cancelled ? "Move-in stopped"
-                  : outcome.id.empty() ? "Nothing was moved in"
-                                       : "Move-in did not finish",
+                  outcome.ok          ? "Imported"
+                  : outcome.cancelled ? "Import stopped"
+                  : outcome.id.empty() ? "Nothing was imported"
+                                       : "Import did not finish",
                   detail);
         // Play time and last played are read by the library's scan.
         GetHost().LibraryRefresh();
@@ -279,24 +281,24 @@ void eg_movein_run(const char* choice_json) {
 
 void eg_movein_undo(void) {
     Queue([] {
-        if (!MayChange("The move-in was not undone")) {
+        if (!MayChange("The import was not undone")) {
             return;
         }
         NativeShell::TaskBegin();
-        TaskEvent(TaskKind, "running", -1.0, "Undoing the move-in", "Putting back what was here…");
+        TaskEvent(TaskKind, "running", -1.0, "Undoing the import", "Restoring previous files…");
         std::vector<std::string> kept;
         const auto error = MoveIn::Undo(Target(), &kept);
         NativeShell::TaskEnd();
         std::string detail = error;
         if (error.empty()) {
-            detail = kept.empty() ? "Everything is as it was before the move-in."
-                                  : "Undone, except saves played since the move-in:";
+            detail = kept.empty() ? "Everything has been restored to how it was before import."
+                                  : "Undone, except saves that were played after import:";
             for (const auto& note : kept) {
                 detail += "\n" + note;
             }
         }
         TaskEvent(TaskKind, error.empty() ? "done" : "failed", 1.0,
-                  error.empty() ? "Move-in undone" : "The move-in was not undone", detail);
+                  error.empty() ? "Import undone" : "The import was not undone", detail);
         GetHost().LibraryRefresh();
         NativeShell::SettingsChanged();
     });

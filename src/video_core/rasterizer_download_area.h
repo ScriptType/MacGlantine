@@ -10,7 +10,6 @@ namespace VideoCore {
 struct RasterizerDownloadArea {
     VAddr start_address;
     VAddr end_address;
-    bool preemtive;
     u64 completed_generation{};
     /// Read buffer wait: nonzero when the read was not done because its buffer download
     /// would have waited for this host GPU tick (nothing was flushed or invalidated).

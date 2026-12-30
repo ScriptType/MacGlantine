@@ -2470,6 +2470,8 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 (data != 255 && ((size == 5 && (data & 1)) || (size == 6 && (data & 3)) ||
                                  data + (size < 4 ? 1U : 1U << (size - 4)) > 246)))
                 return fail(index, "native global store size");
+            // The computed address pair: not the scratch registers that hold the zeros below.
+            const u32 address_pair = data == 255 && size > 4 ? 252U : 250U;
             if (data == 255 && size > 4) {
                 // Zeros wider than one register: store from zeroed scratch registers (aligned to the
                 // access: R248-R251 for 128 bits, R250-R251 for 64).
@@ -2504,11 +2506,12 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 else {
                     if (insn.Bits(90, 1) && ((address & 1) || address >= 254))
                         return fail(index, "native global store register address pair");
-                    emit(0x5c10000000000000ULL | predicate | 250 | (u64{uniform_address} << 8) |
-                        (u64{address} << 20) | (u64{1} << 47));
-                    emit(0x5c10000000000000ULL | predicate | 251 | (u64{uniform_address + 1} << 8) |
+                    emit(0x5c10000000000000ULL | predicate | address_pair |
+                        (u64{uniform_address} << 8) | (u64{address} << 20) | (u64{1} << 47));
+                    emit(0x5c10000000000000ULL | predicate | (address_pair + 1) |
+                        (u64{uniform_address + 1} << 8) |
                         (u64{insn.Bits(90, 1) ? address + 1 : 255} << 20) | (u64{1} << 43));
-                    address = 250;
+                    address = address_pair;
                 }
             } else if ((insn.words[2] & ~0xe00U) != 0x0010a100) {
                 return fail(index, "native global store register addressing mode");
@@ -4514,6 +4517,13 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             if (source == ~0U) return fail(index, "native uniform computed branch source");
             emit(0xe25000000000000fULL | predicate | (u64{source} << 8) |
                  ((static_cast<u64>(offset) & 0xffffff) << 20));
+            if (geometry_exit && !computed_branch) {
+                // The table is read later: no entry may enter the exit setup or the handler.
+                for (u32 setup = 0; setup < GeometryExitSetupInstructions; ++setup)
+                    result.indirect_barred.push_back(setup);
+                for (u32 tail = geometry_exit->handler / sizeof(Instruction); tail < code.size(); ++tail)
+                    result.indirect_barred.push_back(tail);
+            }
             computed_branch = true;
             break;
         }

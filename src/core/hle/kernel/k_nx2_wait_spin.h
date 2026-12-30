@@ -69,31 +69,21 @@ inline s64 LoadExclusive(const u8* pointer, bool is_64_bit) {
 /// thread is terminating (the normal path reports that). The raw word read bypasses the
 /// rasterizer download (GetPointerSilent), so a change it sees is only a hint: the word is read
 /// again the coherent way the normal path reads it (Read32/Read64) before the wait ends, and a
-/// word that still satisfies the wait there sleeps as before. Counts hit / timeout / interrupted
-/// / credit skip / stale (that re-read still satisfied the wait) at `first`..`first + 4` with
-/// EDEN_NX2_DRAWPREP_STATS.
-// Spin's counters: five, in this order.
-static_assert(static_cast<u32>(VideoCommon::Nx2Perf::Counter::LockSpinStale) ==
-              static_cast<u32>(VideoCommon::Nx2Perf::Counter::LockSpinHit) + 4);
+/// word that still satisfies the wait there sleeps as before.
 
 template <typename StillWaits>
 bool Spin(KernelCore& kernel, KThread* thread, KThread::Nx2SpinCredit& credit,
-          u64 ticks, VideoCommon::Nx2Perf::Counter first, u64 addr, bool is_64_bit,
+          u64 ticks, u64 addr, bool is_64_bit,
           StillWaits&& still_waits) {
     namespace Perf = VideoCommon::Nx2Perf;
 #if defined(__aarch64__)
     if (!kernel.IsMulticore() || (addr & (is_64_bit ? 7 : 3)) != 0) {
         return false;
     }
-    const auto count = [first](u32 offset) {
-        if (Perf::DrawPrepStats()) {
-            Perf::Add(static_cast<Perf::Counter>(static_cast<u32>(first) + offset));
-        }
-    };
     if (credit.credit == 0 && (++credit.probe & 15) != 0) {
-        count(3);
         return false;
     }
+    GetCurrentMemory(kernel).AskBeforeLock(addr, is_64_bit ? sizeof(u64) : sizeof(u32), false);
     const u8* const pointer = GetCurrentMemory(kernel).GetPointerSilent(addr);
     if (pointer == nullptr) {
         return false;
@@ -109,11 +99,9 @@ bool Spin(KernelCore& kernel, KThread* thread, KThread::Nx2SpinCredit& credit,
             const s64 coherent = is_64_bit ? static_cast<s64>(memory.Read64(addr))
                                            : static_cast<s64>(static_cast<s32>(memory.Read32(addr)));
             if (still_waits(coherent)) {
-                count(4);
                 return false;
             }
             credit.credit = static_cast<u8>(credit.credit + 2 > 16 ? 16 : credit.credit + 2);
-            count(0);
             return !thread->IsTerminationRequested();
         }
         if (wfe) {
@@ -123,14 +111,12 @@ bool Spin(KernelCore& kernel, KThread* thread, KThread::Nx2SpinCredit& credit,
         }
         __asm__ volatile("clrex" ::: "memory");
         if (core.IsInterrupted()) {
-            count(2);
             return false;
         }
         if (Now() >= deadline) {
             if (credit.credit > 0) {
                 --credit.credit;
             }
-            count(1);
             return false;
         }
     }

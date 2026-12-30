@@ -55,8 +55,15 @@ public:
     /// than the screen allows; the top left corner stays.
     void ResetSize(bool docked);
     void Show(bool activate);
+    /// At once, whatever macOS is doing with the window: for a quit.
     void Hide();
+    /// Puts the window away for good, until Show. In full screen it leaves that first, and it goes
+    /// when macOS says that it has left. `gone` runs once, on the main thread: at once for an
+    /// ordinary window, else then; after 3 s in any case, the window still being wanted gone.
+    void PutAway(std::function<void()> gone);
+    /// On screen, and not on its way out (PutAway).
     bool IsVisible() const;
+    /// The window's style: already off while macOS still leaves full screen.
     bool IsFullScreen() const;
     /// The window's content view (NSView*), as the shell takes it.
     void* View() const;

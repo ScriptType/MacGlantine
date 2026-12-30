@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Per-frame critical path from an EDEN_NX2_FRAME_TIMELINE dump (src/common/nx2_frame_timeline.h).
+"""Per-frame critical path from an EDEN_NX2_FRAME_TIMELINE dump (src/common/nx2_frame_timeline.h), and what each thread did.
+
+`frame_timeline.py DUMP --slow` answers in JSON lines which thread worked, waited or is unexplained in the slow pictures.
 
 usage: frame_timeline.py frame_timeline.bin [--frames N] [--first PRESENT] [--example PRESENT]
                           [--classify] [--jsonl OUT]
@@ -28,14 +30,47 @@ by GPUBack by what the back did meanwhile (idle, HostBlock kinds, busy). A per-f
 section (fence signal to fence signal) shows the submit-list push times, the back idle, the front
 idle and both together by position in the frame, and the back's final busy stretch before the fence.
 --jsonl writes these split sections as JSON lines (section, id, values).
+
+Books: what every thread did, in ms per picture. They stand beside the critical path and do not depend on it.
+    length = work + recorded waits (slept, spun) + idle + unexplained
+- Work is the kernel's CPU time of the thread, never what is left over. Unexplained is the rest, with its sign: positive = a wait
+  without a record, or macOS gave a ready thread no CPU; negative = the records or the clock are wrong.
+- A thread with more than 0.5 ms unexplained per picture, either sign, is NOT DECIDABLE: do not use its waiting times.
+- CPU time inside the dump (CpuStamp records) needs a build with NX2_TIMELINE_WAITS. For an older dump the work comes from the
+  `nx2perf thread` lines of the boot's log (--log, or DUMP's folder: X-timeline.bin -> X/log.txt). That sum contains what a core
+  spends polling while idle and spinning in waits, so unexplained comes out too low there.
+- A wait that spins without a record is CPU time: it counts as work and never shows as unexplained.
+- The limit is for the mean. `pictures_over_limit` (--test) and `--slow` show a thread that is unexplained in some pictures only.
+- Without either there are no books, and the path calls the time `CPU or a wait without a record`.
+- To find the place of an unexplained wait: a boot with EDEN_NX2_PC_SAMPLE=CPUCore_n prints the call chains of that thread
+  (one thread per boot, averages, not for timing).
+Critical path: inferred from who woke whom; the books do not prove it.
+- One table of waits (Dump.waits) serves every part: HostBlock, the two waits of a present, the macro's wait for query results,
+  the cache lock retry. A wait inside another one belongs to the outer one.
+- A wait for the host GPU is split by the submit and completion records of the tick it waited for: `not submitted yet` (the
+  Vulkan worker still had it), `queued behind earlier GPU work`, `GPU time of the awaited work`, `after the GPU was done` (wake-up).
+  Assumed: submissions run one after the other. A tick starts at its submit or when the tick before it was done, whichever is
+  later; its time contains gaps inside the submission. A tick without a completion record counts as done at the next one.
+- A guest wait ended by the fencing thread: only that thread's last chip wait before the wake is chip time on the path. An earlier
+  fence inside the same guest wait passed while GPUBack still worked; its time belongs to `wait: ... (from GPUFencingThread)`:
+  the commands were still on their way through GPU, GPUBack and the Vulkan worker.
+- GPU thread: with CPU stamps its work between two records is measured; without them a gap under 0.85 ms counts as work (a guess).
+Not known: what the stamps cost in a game (compare picture length with the timeline on and off); which part of unexplained is a
+ready thread without a CPU.
+With a log everything but the path is about its perf window only; without one about the last KEEP records.
+Memory: the books read their part of the dump as arrays, the path a slice of RECORDS records (about 600 bytes each), so under 2 GB.
+`DUMP --test` checks the tool on this dump; exit 1: failed. `waiting_times` in its answer says whether the books close.
 """
 
 import argparse
 import bisect
 import collections
 import json
+import os
+import re
 import struct
 import sys
+import tempfile
 
 import numpy as np
 
@@ -45,9 +80,17 @@ EV = ['None', 'ThreadRun', 'WaitBegin', 'WaitEnd', 'Signal', 'ThreadName', 'HleB
       'FenceReleased', 'SyncptGuest', 'SyncptHost', 'SyncptPoll', 'PresentEnter', 'PresentWaited',
       'PresentComposited', 'PresentPaced', 'HostPresent', 'OcclReadWaitBegin', 'OcclReadWaitEnd',
       'AcquirePark', 'AcquireResume', 'BackIdleBegin', 'BackIdleEnd', 'HostWake',
-      'XferRetryBegin', 'XferRetryEnd']
+      'XferRetryBegin', 'XferRetryEnd', 'CpuStamp']
 E = {name: i for i, name in enumerate(EV)}
-HOST_BLOCK = ['gpu-thread sync', 'host GPU wait', 'frame fence']
+HOST_BLOCK = ['gpu-thread sync', 'host GPU wait', 'frame fence', 'buffer read (WaitReadTick)', 'query fence']
+SYNC, VK_WAIT, READ_TICK = HOST_BLOCK[0], HOST_BLOCK[1], HOST_BLOCK[3]
+# Other waits: (begin event, end event) -> name
+WAIT_PAIRS = {('PresentEnter', 'PresentWaited'): 'present: frame fence', ('PresentComposited', 'PresentPaced'): 'present: vblank pacing',
+              ('OcclReadWaitBegin', 'OcclReadWaitEnd'): 'query results for a macro'}
+RETRY = 'cache lock retry'
+RECORDS, PIECE, KEEP = 1_000_000, 100_000, 16_000_000  # records for the critical path, read at once, for the books without a log
+LIMIT = 0.5  # ms per picture unexplained; more: NOT DECIDABLE
+FENCE_WAKE = 1.5  # ms: a chip wait of the fencing thread that ended longer before the wake did not hold the waiter
 # Nx2Perf::HostWait (EDEN_NX2_WAKE_STAMPS HostWake records).
 HOST_WAIT = ['GPU thread queue pop', 'GPU thread semaphore park', 'back thread sleep',
              'GPU thread ring sleep', 'guest core pushed command', 'Vulkan worker', 'fencing thread']
@@ -71,22 +114,20 @@ def svc_name(svc):
     return SVC.get(svc, f'svc{svc:#x}') if svc else 'no svc'
 
 
-class Timeline:
-    def __init__(self, path):
-        data = open(path, 'rb').read()
-        assert data[:8] == b'NX2FTL01', 'not a frame timeline dump'
-        numer, denom, calib_t, calib_ns, count, head = struct.unpack_from('<6Q', data, 8)
-        off = 8 + 48
-        recs = np.frombuffer(data, REC, count, off)
-        text = data[off + count * REC.itemsize:].decode('utf8', 'replace')
-        self.count, self.head = count, head
-        order = np.argsort(recs['t'], kind='stable')
-        recs = recs[order]
-        recs = recs[recs['ev'] != 0]
-        self.t0 = int(recs['t'][0])
-        # ms since the first record
-        self.ms = (recs['t'].astype(np.float64) - self.t0) * numer / denom / 1e6
-        self.recs = recs
+WAIT_NAMES = HOST_BLOCK + list(WAIT_PAIRS.values()) + [RETRY]
+
+
+class Dump:
+    """The dump as arrays, from 1 s before the log's perf window on. All times in ms since its first record; `drop` leaves records
+    out (a control)."""
+
+    def __init__(self, path, drop=None, log=None, everything=False):
+        with open(path, 'rb') as file:
+            assert file.read(8) == b'NX2FTL01', 'not a frame timeline dump'
+            numer, denom, calib_t, calib_ns, self.count, self.head = struct.unpack('<6Q', file.read(48))
+            file.seek(56 + self.count * REC.itemsize)
+            text = file.read().decode('utf8', 'replace')
+        self.path = path
         self.host_names, self.guest_names, self.obj_names, self.strings = {}, {}, {}, {}
         for line in text.splitlines():
             parts = line.split(' ', 2)
@@ -104,8 +145,154 @@ class Timeline:
         # Split GPU thread: 'GPU' is the front stage, 'GPUBack' the back (executes, signals).
         self.gpu_host = next((h for h, n in self.host_names.items() if n == 'GPU'), None)
         self.back_host = next((h for h, n in self.host_names.items() if n == 'GPUBack'), None)
+        first = self.records(0, 10000)['t']
+        self.t0 = int(first[first > 0].min())
+        self.scale = numer / denom / 1e6
+        self.calib = self.time(np.array([calib_t], '<u8'))[0], calib_ns  # the same moment here and in the log's mono_ns
+        # Read in pieces; the records of one thread are in order, those of different threads only nearly.
+        wanted = np.zeros(65536, bool)
+        wanted[[1, 8, 9, 24, 33, 34, 36, 37, E['CpuStamp']] + [E[x] for pair in WAIT_PAIRS for x in pair]] = True
+        by_host, self.piece_end = collections.defaultdict(list), []
+        for at in range(0, self.count, PIECE):
+            piece = self.records(at, PIECE)
+            self.piece_end.append(float(self.time(piece['t'].max(keepdims=True))[0]))
+            if not everything and (self.piece_end[-1] < log_window(self, log)[0] - 1000.0 if log else at < self.count - KEEP):
+                continue
+            piece = piece[wanted[piece['ev']]]
+            if drop is not None:
+                piece = piece[~drop(piece)]
+            piece = piece[np.argsort(piece['host'], kind='stable')]
+            for r in np.split(piece, np.flatnonzero(np.diff(piece['host'])) + 1):
+                if len(r):
+                    by_host[int(r['host'][0])].append(r)
+        self.end = max(self.piece_end)
+        self.runs, self.waits, self.cpu, self.back_idle, enters = {}, {}, {}, np.zeros((0, 2)), []
+        for h in list(by_host):
+            r = np.concatenate(by_host.pop(h))  # one thread, in its order
+            ev = r['ev']
+            s = r[ev == E['CpuStamp']]
+            if len(s):
+                self.cpu[h] = self.time(s['t']), s['a'] / 1e6
+            if h in self.core_hosts:
+                s = r[ev == E['ThreadRun']]
+                t = self.time(s['t'])
+                self.runs[h] = np.stack([t[:-1], t[1:]], 1)[s['b'][:-1] != 0]
+            elif h == self.back_host:
+                self.back_idle = self.pairs(r, E['BackIdleBegin'], E['BackIdleEnd'])[0]
+            s = r[ev == E['PresentEnter']]
+            enters.append(np.stack([self.time(s['t']), s['a'].astype(np.float64)], 1))
+            self.waits[h] = self.table(r)
+        self.presents = np.concatenate(enters)
+        self.presents = self.presents[np.argsort(self.presents[:, 0])]  # (ms, present id)
+        self._wait_cpu = {}
+
+    def records(self, at, count):
+        return np.fromfile(self.path, REC, min(count, self.count - at), offset=56 + at * REC.itemsize)
+
+    def time(self, t):
+        return (t.astype(np.int64) - self.t0) * self.scale
+
+    def pairs(self, r, begin, end, key=None):
+        """Begin and end records of one thread that follow each other: (n x 2 times, end records)."""
+        r = r[(r['ev'] == begin) | (r['ev'] == end)]
+        if key is not None:
+            r = r[r['a'] == key]
+        at = np.flatnonzero((r['ev'][:-1] == begin) & (r['ev'][1:] == end))
+        return np.stack([self.time(r['t'][at]), self.time(r['t'][at + 1])], 1), r[at + 1]
+
+    def table(self, r):
+        """Every recorded wait of one thread, none inside another: (n x 2 times, index in WAIT_NAMES, tick or 0)."""
+        rows = []
+        for kind in range(len(HOST_BLOCK)):
+            times, ends = self.pairs(r, E['HostBlockBegin'], E['HostBlockEnd'], kind)
+            rows.append((times, np.full(len(times), kind), ends['b'] if kind in (1, 3) else np.zeros(len(times), '<u8')))
+        for (begin, end), name in WAIT_PAIRS.items():
+            times, ends = self.pairs(r, E[begin], E[end])
+            rows.append((times, np.full(len(times), WAIT_NAMES.index(name)), ends['b'] if begin == 'OcclReadWaitBegin' else np.zeros(len(times), '<u8')))
+        times, ends = self.pairs(r, E['XferRetryBegin'], E['XferRetryEnd'])
+        times[:, 1] = np.minimum(times[:, 1], times[:, 0] + ends['b'] / 1e6)
+        rows.append((times, np.full(len(times), WAIT_NAMES.index(RETRY)), np.zeros(len(times), '<u8')))
+        times, names, ticks = (np.concatenate(x) for x in zip(*rows))
+        order = np.lexsort((-times[:, 1], times[:, 0]))
+        times, names, ticks = times[order], names[order], ticks[order]
+        keep = times[:, 0] >= np.concatenate([[-1.0], np.maximum.accumulate(times[:, 1])[:-1]]) if len(times) else np.zeros(0, bool)
+        return times[keep], names[keep], ticks[keep]
+
+    def hname(self, host):
+        return self.host_names.get(host, f'host{host}')
+
+    def cpu_at(self, host, t):
+        return np.interp(t, *self.cpu[host])
+
+    def wait_cpu(self, host):
+        if host not in self._wait_cpu:
+            times = self.waits[host][0]
+            self._wait_cpu[host] = cumulative(times, np.diff(self.cpu_at(host, times), axis=1)[:, 0])
+        return self._wait_cpu[host]
+
+    def running(self, host):
+        """When the thread was not idle; None: its idle time has no records."""
+        if host in self.core_hosts:
+            return self.runs.get(host)
+        if host == self.back_host and len(self.back_idle):
+            edges = np.concatenate([[0.0], self.back_idle.reshape(-1), [self.end]]).reshape(-1, 2)
+            return edges[edges[:, 1] > edges[:, 0]]
+        return None
+
+    def wait_time(self, host, name=None):
+        """t -> ms in recorded waits (of one name) before t, as far as the thread was not idle."""
+        times, names, _ = self.waits[host]
+        if name is not None:
+            times = times[names == WAIT_NAMES.index(name)]
+        return cumulative(times, np.diff(cumulative(self.running(host))(times), axis=1)[:, 0] if len(times) else None)
+
+    def books(self, host, edges, kernel_ms=None):
+        """Between neighbouring edges: arrays (work, slept, spun, idle, unexplained). kernel_ms: CPU time from the log, one interval."""
+        runs = self.running(host)
+        if runs is None or (host not in self.cpu and kernel_ms is None):
+            return None
+        run, waits = np.diff(cumulative(runs)(edges)), np.diff(self.wait_time(host)(edges))
+        if host in self.cpu:
+            spun = np.diff(self.wait_cpu(host)(edges))
+            work = np.diff(cumulative(runs, np.diff(self.cpu_at(host, runs), axis=1)[:, 0])(edges)) - spun
+        else:
+            spun = np.diff(self.wait_time(host, RETRY)(edges))  # the one wait known to spin all the time
+            work = kernel_ms - spun
+        return work, waits - spun, spun, np.diff(edges) - run, run - waits - work
+
+
+class Timeline:
+    """A slice of the dump in detail, for the critical path: its end, or from present id `first` on."""
+
+    def __init__(self, dump, first=0):
+        self.dump = dump
+        for name in ('host_names', 'obj_names', 'strings', 'core_hosts', 'gpu_host', 'back_host'):
+            setattr(self, name, getattr(dump, name))
+        self.guest_names = dict(dump.guest_names)
+        start = max(0, dump.count - RECORDS)
+        at = dump.presents[dump.presents[:, 1] >= first, 0] if first else ()
+        if len(at):  # from 100 ms before that present; the records are nearly in the order of time
+            start = min(start, PIECE * int(np.searchsorted(np.maximum.accumulate(dump.piece_end), at[0] - 100.0)))
+        recs = dump.records(start, RECORDS)
+        recs = recs[recs['ev'] != 0]
+        recs = recs[np.argsort(recs['t'], kind='stable')]
+        self.ms, self.recs = dump.time(recs['t']), recs
         self.timing_hosts = {h for h, n in self.host_names.items() if n == 'HostTiming'}
+        self.late_wakes = 0  # guest waits whose last chip wait ended more than FENCE_WAKE before the wake
         self.build()
+
+    def done_index(self, tick):
+        if tick is None:
+            return None
+        k = bisect.bisect_left(self.done_ticks, (tick, -1))
+        return self.done_ticks[k][1] if k < len(self.done_ticks) else None
+
+    def work(self, host, lo, hi):
+        """CPU time outside the recorded waits in [lo, hi], None without stamps."""
+        if host not in self.dump.cpu:
+            return None
+        whole, waits = self.dump.cpu_at(host, [lo, hi]), self.dump.wait_cpu(host)([lo, hi])
+        return float(whole[1] - whole[0] - waits[1] + waits[0])
 
     def tname(self, tid):
         name = self.guest_names.get(tid, '')
@@ -126,8 +313,6 @@ class Timeline:
         self.hle = collections.defaultdict(list)      # host -> [[begin, end, name, cmd, client]]
         open_hle = {}
         self.client_hle = collections.defaultdict(list)  # client tid -> [hle record]
-        self.blocks = collections.defaultdict(list)   # host -> [(begin, end, kind)]
-        open_block = {}
         self.cmds = []          # GPU thread: [begin, end, fence, kind]
         # By fence: with the GPU thread split the front records the begin and the back the end,
         # and the front pops further commands meanwhile.
@@ -142,8 +327,6 @@ class Timeline:
         self.vk_flush = {}      # tick -> ms
         self.host_present = []
         self.host_waits = []    # HostWake: (end ms, site, blocked ms, notify-to-running ms or None)
-        self.back_idle = []     # split back thread: [(begin, end)] with nothing published to run
-        idle_start = None
         # XferRetry: host -> [(begin ms, retry end ms, call end ms, outcome)]
         self.xfer_retries = collections.defaultdict(list)
         open_retry = {}
@@ -178,12 +361,6 @@ class Timeline:
                 rec = open_hle.pop(h, None)
                 if rec is not None:
                     rec[1] = t
-            elif e == 8:
-                open_block[(h, int(a[i]))] = t
-            elif e == 9:
-                start = open_block.pop((h, int(a[i])), None)
-                if start is not None:
-                    self.blocks[h].append((start, t, int(a[i])))
             elif e == 12:
                 open_cmds[int(a[i])] = [t, None, int(a[i]), int(b[i])]
             elif e == 13:
@@ -214,12 +391,6 @@ class Timeline:
                 self.vk_flush[int(a[i])] = t
             elif e == 28:
                 self.host_present.append(t)
-            elif e == 33:  # BackIdleBegin
-                idle_start = t
-            elif e == 34:  # BackIdleEnd
-                if idle_start is not None:
-                    self.back_idle.append((idle_start, t))
-                idle_start = None
             elif e == 35:  # HostWake
                 self.host_waits.append((t, int(a[i]), int(b[i]) / 1e6,
                                         int(c[i]) / 1e6 if int(c[i]) else None))
@@ -231,7 +402,6 @@ class Timeline:
                     self.xfer_retries[h].append((start, min(t, start + int(b[i]) / 1e6), t,
                                                  int(a[i])))
         self.cmds.sort()
-        self.back_idle_starts = [x[0] for x in self.back_idle]
         # Split commands overlap (begin on the front, end on the back): busy is their union.
         self.cmd_busy = []
         for begin, end, *_ in self.cmds:
@@ -239,9 +409,15 @@ class Timeline:
                 self.cmd_busy[-1][1] = max(self.cmd_busy[-1][1], end)
             else:
                 self.cmd_busy.append([begin, end])
-        for h in self.blocks:
-            self.blocks[h].sort()
-        self.block_starts = {h: [x[0] for x in v] for h, v in self.blocks.items()}
+        lo, hi = float(ms[0]), float(ms[-1])
+        part = lambda x: x[(x[:, 1] > lo) & (x[:, 0] < hi)]
+        self.back_idle = [tuple(x) for x in part(self.dump.back_idle).tolist()]
+        self.back_idle_starts = [x[0] for x in self.back_idle]
+        self.waits = {}  # host -> [(begin, end, name, tick or None)]
+        for h, (times, names, ticks) in self.dump.waits.items():
+            at = (times[:, 1] > lo) & (times[:, 0] < hi)
+            self.waits[h] = [(a, b, WAIT_NAMES[k], tick or None) for (a, b), k, tick in zip(times[at].tolist(), names[at].tolist(), ticks[at].tolist())]
+        self.wait_starts = {h: [x[0] for x in v] for h, v in self.waits.items()}
         self.xfer_retry_starts = {h: [x[0] for x in v] for h, v in self.xfer_retries.items()}
         for h in self.hle:
             self.hle[h] = [x for x in self.hle[h] if x[1] is not None]
@@ -253,8 +429,12 @@ class Timeline:
         self.sig_times = {h: [x[0] for x in v] for h, v in self.signals.items()}
         self.cmd_starts = [x[0] for x in self.cmds]
         self.gpu_times = ms[host == self.gpu_host].tolist() if self.gpu_host is not None else []
-        self.gpu_blocks = sorted(x for x in self.blocks.get(self.gpu_host, []) if x[2] == 1)
-        self.gpu_block_starts = [x[0] for x in self.gpu_blocks]
+        self.vk_done.sort()
+        # One completion record can stand for several ticks (the observer sees the newest): a tick was done at the first record
+        # of its own or a later tick.
+        self.done_ticks = sorted((tick, i) for i, (_, tick) in enumerate(self.vk_done))
+        self.fence_host = next((h for h, n in self.host_names.items() if n == 'GPUFencingThread'), None)
+        self.host_of_core = {core: h for h, core in self.core_hosts.items()}
         self.push_list = sorted((v[0], f, v[1], v[2]) for f, v in self.push.items())
         self.push_times = [x[0] for x in self.push_list]
         self.sp_times = [x[0] for x in self.syncpt_guest]
@@ -396,19 +576,18 @@ class Timeline:
         i = bisect.bisect_right(self._pend_starts, t) - 1
         return i >= 0 and self.pending[i][1] >= t
 
-    def block_overlap(self, host, lo, hi, kind):
-        """Time host spent in HostBlock kind inside [lo, hi]."""
-        lst = self.blocks.get(host, [])
-        # Blocks of one host are sequential except a sync around a host GPU wait: two entries of
-        # slack cover a block that began before lo.
-        i = max(0, bisect.bisect_left(self.block_starts.get(host, []), lo) - 2)
-        total = 0.0
-        while i < len(lst) and lst[i][0] < hi:
-            b0, b1, k = lst[i]
-            i += 1
-            if b1 > lo and k == kind:
-                total += min(b1, hi) - max(b0, lo)
-        return total
+    def waits_in(self, host, lo, hi):
+        """The recorded waits of host inside [lo, hi], cut to it, latest first."""
+        waits, out = self.waits.get(host, []), []
+        k = bisect.bisect_left(self.wait_starts.get(host, []), hi) - 1
+        while k >= 0 and waits[k][1] > lo:
+            out.append((max(waits[k][0], lo), min(waits[k][1], hi), *waits[k][2:]))
+            k -= 1
+        return out
+
+    def block_overlap(self, host, lo, hi, name):
+        """Time host spent in the recorded wait `name` inside [lo, hi]."""
+        return sum(b - a for a, b, x, _ in self.waits_in(host, lo, hi) if x == name)
 
     def xfer_retry_overlap(self, host, lo, hi):
         """Time host spent retrying the cache locks inside [lo, hi], by XferRetryEnd outcome."""
@@ -427,6 +606,16 @@ class Timeline:
         if i >= 0 and self.cmds[i][1] >= t - 1e-9:
             return i
         return None
+
+
+def cumulative(x, gain=None):
+    """t -> the part before t of sorted, separate intervals (n x 2), in ms or in `gain` per interval."""
+    if not len(x):
+        return lambda t: np.zeros(np.shape(t))
+    y = np.zeros(2 * len(x))
+    y[1::2] = x[:, 1] - x[:, 0] if gain is None else gain
+    edges, y = x.reshape(-1), np.cumsum(y)
+    return lambda t: np.interp(t, edges, y)
 
 
 def overlap(intervals, lo, hi):
@@ -482,7 +671,7 @@ class Walker:
         self.back_waits = back_waits
 
     def add(self, cat, dur, note=None):
-        if dur <= 0:
+        if dur == 0:
             return
         self.out[cat] += dur
         if self.steps is not None:
@@ -499,7 +688,7 @@ class Walker:
         tl = self.tl
         if hi <= lo:
             return
-        vk = overlap(tl.gpu_blocks, lo, hi)
+        vk = sum(b - a for a, b, *_ in tl.waits_in(tl.gpu_host, lo, hi))
         pend = overlap(tl.pending, lo, hi)
         busy = overlap(tl.cmd_busy, lo, hi)
         busy_net = max(0.0, busy - vk - pend)
@@ -515,25 +704,66 @@ class Walker:
     GAP = 0.85
     SLEEP_GAP = 1.3
 
+    def host_gpu(self, lo, hi, tick, who):
+        """A wait for `tick` of the host GPU in [lo, hi]."""
+        tl = self.tl
+        if hi <= lo:
+            return
+        submit, k = tl.vk_submit.get(tick), tl.done_index(tick)
+        if submit is None or k is None:
+            self.add(f'host GPU: tick without submit or completion record ({who})', hi - lo)
+            return
+        done = min(tl.vk_done[k][0], hi)  # its observer can write the completion after the waiter woke
+        start = min(max(submit, tl.vk_done[k - 1][0]) if k > 0 else submit, done)
+        cuts = [lo, min(max(submit, lo), hi), min(max(start, lo), hi), min(max(done, lo), hi), hi]
+        for name, a, b in zip(('not submitted yet', 'queued behind earlier GPU work', 'GPU time of the awaited work',
+                               'after the GPU was done'), cuts, cuts[1:]):
+            self.add(f'host GPU: {name} ({who})', b - a)
+
+    def recorded(self, lo, hi, name, tick, who):
+        """One entry of the table of waits, cut to [lo, hi]."""
+        if tick is not None:
+            self.host_gpu(lo, hi, tick, who if name == VK_WAIT else f'{who}, {name}')
+        else:
+            self.add(f'{who} waits: {name}', hi - lo)
+
+    def other_wait(self, lo, hi, host, label, note):
+        """A wait ended by GPUBack or the fencing thread: its parts blocked on the host GPU split, the rest under `label`."""
+        tl, rest = self.tl, hi - lo
+        waits = tl.waits_in(host, lo, hi)
+        if host == tl.fence_host:
+            # It passes its fences in their order while GPUBack still records: only the last one held the waiter.
+            last = [w for w in waits if w[2] == VK_WAIT][:1]
+            waits = [w for w in last if hi - w[1] <= FENCE_WAKE]
+            tl.late_wakes += len(last) - len(waits)
+        for a, b, name, tick in waits:
+            self.recorded(a, b, name, tick, tl.hname(host))
+            rest -= b - a
+        self.add(label, rest, note)
+
     def gpu_walk(self, w, floor, back_tid):
-        """Back along the GPU thread from a signal it made at w. Blocked on the host GPU, busy (a
-        record at most GAP ms earlier), in a pending-channel sleep, or idle; idle ends the GPU part: at the work's push when
+        """Back along the GPU thread from a signal it made at w. Blocked on the host GPU, busy (CPU
+        time; without stamps a record at most GAP ms earlier), in a pending-channel sleep, or idle; idle ends the GPU part: at the work's push when
         one came in during the idle gap (continue on the pushing guest thread), else on back_tid
         (the waiter) at the start of the gap. Returns (tid, t)."""
         tl = self.tl
         t = w
         while t > floor + 1e-9:
-            k = bisect.bisect_left(tl.gpu_block_starts, t) - 1
-            if k >= 0 and tl.gpu_blocks[k][1] >= t - 1e-9:
-                b0 = max(tl.gpu_blocks[k][0], floor)
-                self.add('GPU thread blocked on host GPU (MasterSemaphore wait)', t - b0)
-                t = b0
+            now = tl.waits_in(tl.gpu_host, max(t - 1e-6, floor), t)
+            if now and now[0][1] >= t - 1e-9:
+                a, b, name, tick = tl.waits_in(tl.gpu_host, floor, t)[0]
+                self.recorded(a, b, name, tick, 'GPU')
+                t = a
                 continue
             k = bisect.bisect_left(tl.gpu_times, t - 1e-6) - 1
             prev = tl.gpu_times[k] if k >= 0 else floor
-            if t - prev <= self.GAP:
-                p0 = max(prev, floor)
-                self.add('GPU thread processing', t - p0)
+            work, p0 = tl.work(tl.gpu_host, max(prev, floor), t), max(prev, floor)
+            q = bisect.bisect_right(tl.push_times, t) - 1
+            starved = (q >= 0 and tl.push_list[q][0] > prev) or tl.in_pending(prev)
+            if (t - prev <= self.GAP) if work is None else (work >= 0.5 * (t - p0) or not starved):
+                self.add('GPU thread processing', t - p0 if work is None else work)
+                if work is not None:
+                    self.add('GPU thread: no CPU time, no record', t - p0 - work)
                 t = p0
                 continue
             if t - prev <= self.SLEEP_GAP and tl.in_pending(prev):
@@ -582,16 +812,13 @@ class Walker:
                 self.add('present: stats/reply', clip(he) - clip(pp))
                 return
         # Generic service: carve out host blocks.
-        blocks = [x for x in tl.blocks.get(host, []) if x[1] > hb and x[0] < he]
         inner = clip(he) - clip(hb)
-        for kind in (0, 1, 2):
-            dur = overlap([x for x in blocks if x[2] == kind], clip(hb), clip(he))
-            if dur > 0:
-                if kind == 0:
-                    self.gpu_split(clip(hb), clip(he), f'HLE {name} sync')
-                else:
-                    self.add(f'HLE {name}#{cmd}: {HOST_BLOCK[kind]}', dur)
-                inner -= dur
+        for a, b, wait, _ in tl.waits_in(host, clip(hb), clip(he)):
+            if wait == SYNC:
+                self.gpu_split(a, b, f'HLE {name} sync')
+            else:
+                self.add(f'HLE {name}#{cmd}: {wait}', b - a)
+            inner -= b - a
         self.add(f'HLE {name}#{cmd}', max(0.0, inner))
 
     def walk(self, tid, t, floor, limit=20000):
@@ -609,7 +836,16 @@ class Walker:
             if state == 'RUN':
                 if t > lo:
                     self.on_run(tid, seg, lo, t)
-                self.add(f'guest CPU: {who}', t - lo, f'{who} ran {t - lo:.3f} ms')
+                rest, host = t - lo, tl.host_of_core.get(core)
+                for a, b, name, tick in tl.waits_in(host, lo, t):  # its core stood in the emulator meanwhile
+                    self.recorded(a, b, name, tick, 'guest core')
+                    rest -= b - a
+                work = tl.work(host, lo, t)
+                if work is None:
+                    self.add(f'guest core, CPU or a wait without a record: {who}', rest, f'{who} ran {rest:.3f} ms')
+                else:
+                    self.add(f'guest CPU: {who}', work, f'{who} worked {work:.3f} ms')
+                    self.add('guest core: no CPU time, no record', rest - work)
                 t = lo
                 continue
             if state in ('READY', 'UNKNOWN'):
@@ -697,8 +933,11 @@ class Walker:
                 continue
             if whost == tl.back_host and self.back_waits is not None:
                 self.back_waits.append((tid, start, wake, lo, t))
-            self.add(f'wait: {obj} (from {wname})', t - lo,
-                     f'{who} waited {t - lo:.3f} ms in {svc_name(svc)} on {obj}, signalled by {wname}')
+            note = f'{who} waited {t - lo:.3f} ms in {svc_name(svc)} on {obj}, signalled by {wname}'
+            if whost is not None and whost in (tl.back_host, tl.fence_host):
+                self.other_wait(lo, t, whost, f'wait: {obj} (from {wname})', note)
+            else:
+                self.add(f'wait: {obj} (from {wname})', t - lo, note)
             t = lo
         if n >= limit:
             self.add('walk limit', t - floor)
@@ -719,8 +958,8 @@ class ClassifyWalker(Walker):
         tl, acc = self.tl, self.acc
         host = acc['host_of_core'].get(seg[4])
         acc['run']['RUN total'] += t - lo
-        acc['run']['  blocked in GPU-thread sync'] += tl.block_overlap(host, lo, t, 0)
-        acc['run']['  blocked in host GPU wait'] += tl.block_overlap(host, lo, t, 1)
+        acc['run']['  blocked in GPU-thread sync'] += tl.block_overlap(host, lo, t, SYNC)
+        acc['run']['  blocked in host GPU wait'] += tl.block_overlap(host, lo, t, VK_WAIT)
         retry = tl.xfer_retry_overlap(host, lo, t)
         acc['run']['  in transfer cache-lock retry'] += sum(retry.values())
         acc['xfer_path'].update(retry)
@@ -751,8 +990,8 @@ class ClassifyWalker(Walker):
             d = min(e, t) - max(a, lo)
             other += d
             acc['ready_who'][tl.guest_names.get(x, '?')] += d
-        sync = tl.block_overlap(host, lo, t, 0)
-        vk = tl.block_overlap(host, lo, t, 1)
+        sync = tl.block_overlap(host, lo, t, SYNC)
+        vk = tl.block_overlap(host, lo, t, VK_WAIT)
         ready['core runs another guest thread'] += other
         ready['  of which that core blocked in GPU-thread sync'] += min(sync, other)
         ready['  of which that core blocked in host GPU wait'] += min(vk, other)
@@ -805,7 +1044,7 @@ def print_classify(tl, acc, frames, ready_total):
     print('\nclassify: vCPU host blocks in GPU-thread sync (window)')
     for core in sorted(acc['host_of_core']):
         host = acc['host_of_core'][core]
-        d = [b1 - b0 for b0, b1, k in tl.blocks.get(host, []) if k == 0 and b0 >= w0 and b1 <= w1]
+        d = [b1 - b0 for b0, b1, k, _ in tl.waits.get(host, []) if k == SYNC and b0 >= w0 and b1 <= w1]
         if d:
             print(f'  core {core}: {len(d) / n:.1f}/frame {sum(d) / n:.3f} ms/frame '
                   f'{100 * sum(d) / (w1 - w0):.1f} % of wall, mean {1000 * sum(d) / len(d):.0f} us, '
@@ -813,8 +1052,8 @@ def print_classify(tl, acc, frames, ready_total):
 
     # Host GPU waits of the non-vCPU threads (the back's is the macro readback) and how much of
     # the vCPUs' sync blocks they cover: no thread serves the ordered reads while they last.
-    waits = sorted((b0, b1, tl.hname(h)) for h, v in tl.blocks.items() if h not in tl.core_hosts
-                   for b0, b1, k in v if k == 1 and b0 >= w0 and b1 <= w1)
+    waits = sorted((b0, b1, tl.hname(h)) for h, v in tl.waits.items() if h not in tl.core_hosts
+                   for b0, b1, k, _ in v if k == VK_WAIT and b0 >= w0 and b1 <= w1)
     by_host = collections.defaultdict(list)
     for b0, b1, name in waits:
         by_host[name].append(b1 - b0)
@@ -839,8 +1078,8 @@ def print_classify(tl, acc, frames, ready_total):
 
     tot, cnt = collections.Counter(), collections.Counter()
     for host in tl.core_hosts:
-        for b0, b1, k in tl.blocks.get(host, []):
-            if k != 0 or b0 < w0 or b1 > w1:
+        for b0, b1, k, _ in tl.waits.get(host, []):
+            if k != SYNC or b0 < w0 or b1 > w1:
                 continue
             d = b1 - b0
             cls = 'long(>1ms)' if d > 1.0 else 'mid(0.3-1ms)' if d > 0.3 else 'short(<0.3ms)'
@@ -910,14 +1149,13 @@ def print_split_wait(tl, frame_back_waits, emit):
             count += 1
             total += t - lo
             idle += sorted_overlap(tl.back_idle, tl.back_idle_starts, lo, t)
-            for kind in range(len(HOST_BLOCK)):
-                blocks[kind] += tl.block_overlap(tl.back_host, lo, t, kind)
+            for a, b, name, _ in tl.waits_in(tl.back_host, lo, t):
+                blocks[name] += b - a
     busy = max(0.0, total - idle - sum(blocks.values()))
     print(f'\nclassify: critical waits signalled by GPUBack (split back stage), by back state (ms/frame)')
     print(f'  total {total / n:.3f} in {count / n:.2f} waits/frame')
     rows = [('back_idle', 'back idle (BackIdleBegin..End: nothing published)', idle)]
-    rows += [(f'back_host_block_{kind}', f'back host block: {HOST_BLOCK[kind]}', blocks[kind])
-             for kind in range(len(HOST_BLOCK))]
+    rows += [(f'back_wait_{name}', f'back waits: {name}', dur) for name, dur in blocks.items()]
     rows.append(('back_busy', 'back busy (not idle, not host-blocked)', busy))
     emit('split_wait', 'total', ms_per_frame=total / n, waits_per_frame=count / n)
     for key, label, v in rows:
@@ -1045,6 +1283,277 @@ def print_split_structure(tl, frames, frame_back_waits, emit):
         emit('split_frame', 'both_idle_running', ms_per_frame=dict(top))
 
 
+ANSI = re.compile(rb'\x1b\[[0-9;]*m')
+
+
+def default_log(dump):
+    path = dump.replace('-timeline.bin', '/log.txt')
+    return path if path != dump and os.path.exists(path) else None
+
+
+def read_log(path):
+    """The perf window of a boot's log: dict(begin, end: mono ns; cpu: thread name -> ms), None without one."""
+    if path is None:
+        return None
+    text = ANSI.sub(b'', open(path, 'rb').read()).decode(errors='replace')
+    begin, end = (re.findall(rf'nx2perf window_{x}[^\n]*?mono_ns=(\d+)', text) for x in ('begin', 'end'))
+    cpu = collections.Counter()
+    for name, us in re.findall(r'nx2perf thread name=(\S+) tid=\d+ cpu_us=(\d+)', text):
+        cpu[name] += int(us) / 1e3
+    return dict(begin=int(begin[-1]), end=int(end[-1]), cpu=cpu) if begin and end and cpu else None
+
+
+def log_window(dump, log):
+    return [dump.calib[0] + (log[x] - dump.calib[1]) / 1e6 for x in ('begin', 'end')]
+
+
+def pictures(dump, log):
+    """When the pictures begin: those of the log's perf window, if the dump holds it, else all that were read."""
+    at = dump.presents[:, 0]
+    if log is not None:
+        lo, hi = log_window(dump, log)
+        if 0 <= lo and hi <= dump.end:
+            return at[(at >= lo) & (at <= hi)]
+    return at
+
+
+def all_books(dump, log):
+    """[(host, pictures, sums, share of pictures over the limit or None)], sums = work, slept, spun, idle, unexplained in ms per picture.
+    With stamps: the pictures one by one. Without: one sum over the window of the log."""
+    rows, at = [], pictures(dump, log)
+    for host in sorted(dump.core_hosts, key=dump.core_hosts.get) + [dump.back_host]:
+        if host in dump.cpu and len(at) > 1:
+            parts, n = dump.books(host, at), len(at) - 1
+        elif log is not None and not dump.cpu:
+            edges = np.array(log_window(dump, log))
+            inside = 0 <= edges[0] and edges[1] <= dump.end  # else it is not the log of this dump
+            parts, n = dump.books(host, edges, log['cpu'].get(dump.hname(host), 0.0)), int(np.sum((at >= edges[0]) & (at < edges[1]))) * inside
+        else:
+            continue
+        if parts is not None and n:
+            over = float(np.mean(np.abs(parts[4]) > LIMIT)) if host in dump.cpu else None
+            rows.append((host, n, [float(np.sum(x)) / n for x in parts], over))
+    return rows
+
+
+def no_books(dump, rows):
+    """GPU threads the books say nothing about: no records of their idle time, or no CPU time."""
+    judged = {row[0] for row in rows}
+    return [name for h, name in dump.host_names.items() if name in ('GPU', 'GPUBack', 'VulkanWorker', 'GPUFencingThread') and h not in judged]
+
+
+def print_books(dump, rows):
+    if not rows:
+        print('\nbooks: none. The dump has no CPU stamps, and no log whose window lies inside the dump. Waiting times: NOT DECIDABLE')
+        return
+    print(f'\nbooks (ms per picture, {rows[0][1]} pictures; work = CPU time from '
+          f'{"the stamps in the dump" if dump.cpu else "the log, with polling while idle in it"})')
+    print(f'  {"thread":<18}{"length":>8}{"work":>8}{"slept":>8}{"spun":>8}{"idle":>8}{"unexplained":>13}')
+    for host, n, sums, over in rows:
+        verdict = 'ok' if abs(sums[4]) <= LIMIT else 'NOT DECIDABLE'
+        print(f'  {dump.hname(host):<18}{sum(sums):8.2f}' + ''.join(f'{x:8.2f}' for x in sums[:4]) + f'{sums[4]:+13.2f}  {verdict}'
+              + (f', {100 * over:.0f} % of the pictures over the limit' if over is not None else ''))
+    print(f'  no books (never judged): {", ".join(no_books(dump, rows))}')
+    if not dump.cpu:
+        print('  spun: without stamps only the cache lock retry is known; the rest is inside work')
+
+
+def print_slow(dump, log, percent):
+    """JSON lines: the slowest pictures against the others, per thread, in ms per picture; the verdict first."""
+    at = pictures(dump, log)
+    if not dump.cpu or len(at) < 21:
+        print(json.dumps(dict(verdict='NOT DECIDABLE', why='no CPU stamps in the dump (a build with NX2_TIMELINE_WAITS writes them)'
+                              if not dump.cpu else 'under 20 pictures')))
+        return 1
+    length = np.diff(at)
+    slow = np.zeros(len(length), bool)
+    slow[np.argsort(-length)[:max(1, round(len(length) * percent / 100))]] = True
+    mean = lambda x: [round(float(x[slow].mean()), 2), round(float(x[~slow].mean()), 2)]
+    lines, bad = [], []
+    for host in sorted(dump.core_hosts, key=dump.core_hosts.get) + [h for h in dump.cpu if h not in dump.core_hosts]:
+        name = dump.hname(host)
+        parts = dump.books(host, at)
+        if host not in dump.cpu:
+            bad.append(name)
+            lines.append(dict(thread=name, verdict='NOT DECIDABLE', why='no CPU stamps'))
+        elif parts is None:  # no records of its idle time
+            work = np.diff(dump.cpu_at(host, at))
+            lines.append(dict(thread=name, work=mean(work), waiting_or_idle_not_split=mean(length - work)))
+        else:
+            row = dict(thread=name, verdict='ok', **{k: mean(x) for k, x in zip(('work', 'slept', 'spun', 'idle', 'unexplained'), parts)})
+            row['unexplained_share_slow'] = round(float(np.abs(parts[4][slow]).sum() / length[slow].sum()), 3)
+            row['waits'] = {w: m for w in WAIT_NAMES if max(m := mean(np.diff(dump.wait_time(host, w)(at)))) >= 0.05}
+            if max(map(abs, row['unexplained'])) > LIMIT:
+                row['verdict'] = 'NOT DECIDABLE'
+                bad.append(name)
+            lines.append(row)
+    kernel = ('no log', -1.0) if log is None else worst_cpu_difference(dump, log)
+    print(json.dumps(dict(verdict='NOT DECIDABLE' if bad or abs(kernel[1]) > 0.02 else 'ok', threads_not_decidable=bad, pictures=[int(slow.sum()), int((~slow).sum())],
+                          length=mean(length), values='[slow pictures, the others], ms per picture', cpu_against_log=kernel,
+                          slow_presents=dump.presents[np.searchsorted(dump.presents[:, 0], at[1:]), 1][slow].astype(int).tolist()[:20])))
+    for line in sorted(lines, key=lambda x: x.get('work', [0, 0])[1] - x.get('work', [0, 0])[0]):  # most added work first
+        print(json.dumps(line))
+    return 0
+
+
+def made_up():
+    """A made-up dump with CPU stamps, read back by Timeline. ms, and the CPU time of the thread at each stamp:
+    core 0: thread 1 runs 0-10 (sync 1-2, of it 0.2 spun; query fence 2.5-3; a wait of 0.5 without a record; buffer read for tick 1 4-9.5
+    with a scheduler wait inside), idle 10-20 (0.3 polled), runs a service 20-22 (frame fence 20.5-21, pacing 21.2-21.6).
+    GPU thread: woken by a push, works 1, waits for tick 2 12-19, works 1. Fencing thread: waits for tick 2, 12-19, wakes thread 1."""
+    ms, records = 1_000_000, []
+    def put(t, name, host, a=0, b=0, c=0, cpu=None):
+        records.append((int(t * ms) + 1, a, b, c, E[name], host))
+        if cpu is not None:
+            records.append((int(t * ms) + 1, int(cpu * ms), 0, 0, E['CpuStamp'], host))
+    def wait(host, kind, tick, lo, hi, cpu_lo, cpu_hi):
+        put(lo, 'HostBlockBegin', host, kind, tick, 0, cpu_lo)
+        put(hi, 'HostBlockEnd', host, kind, tick, 0, cpu_hi)
+    put(0, 'ThreadRun', 10, 0, 1, 0, 0)
+    wait(10, 0, 0, 1, 2, 1.0, 1.2)
+    wait(10, 4, 7, 2.5, 3, 1.7, 1.7)
+    wait(10, 3, 1, 4, 9.5, 2.2, 2.2)
+    wait(10, 1, 1, 5, 9, 2.2, 2.2)
+    put(10, 'WaitBegin', 10, 1, 0, 0x34)
+    put(10, 'ThreadRun', 10, 0, 0, 1, 2.7)
+    put(10.5, 'GpuQueuePush', 10, 5, 1)
+    put(11, 'GpuCmdBegin', 1, 5, 1, 0, 0.1)
+    wait(1, 1, 2, 12, 19, 1.1, 1.1)
+    put(20, 'GpuCmdEnd', 1, 5, 1, 0, 2.1)
+    wait(9, 1, 1, 10.2, 11.5, 0, 0)  # an earlier fence inside the same guest wait: not chip time of the path
+    wait(9, 1, 2, 12, 19, 0, 0)
+    put(20, 'WaitEnd', 9, 1)
+    put(20, 'ThreadRun', 10, 0, 1, 0, 3.0)
+    put(20.1, 'HleBegin', 10, 77, 5, 2)
+    for t, name, cpu in ((20.5, 'PresentEnter', 3.5), (21, 'PresentWaited', 3.5), (21.2, 'PresentComposited', 3.7), (21.6, 'PresentPaced', 3.7)):
+        put(t, name, 10, 1, 0, 0, cpu)
+    put(21.9, 'HleEnd', 10, 77, 5, 2)
+    put(22, 'ThreadRun', 10, 0, 0, 1, 4.1)
+    for tick, t in ((1, 5), (2, 6), (3, 7), (4, 12)):
+        put(t, 'VkSubmit', 11, tick)
+    for t, tick in ((10, 1), (20, 3), (30, 4)):  # tick 2 has no completion record of its own
+        put(t, 'VkTickDone', 12, tick)
+    text = 'H 1 GPU\nH 2 GPUBack\nH 9 GPUFencingThread\nH 10 CPUCore_0\nH 11 VulkanWorker\nH 12 VkSemaphore\nG 1 game\nG 2 client\nS 77 svc\n'
+    records.sort(key=lambda x: x[0])
+    with tempfile.NamedTemporaryFile(suffix='.bin') as file:
+        file.write(b'NX2FTL01' + struct.pack('<6Q', 1, 1, 0, 0, len(records), len(records)))
+        file.write(np.array(records, REC).tobytes() + text.encode())
+        file.flush()
+        return Timeline(Dump(file.name))
+
+
+def planted():
+    """Every name and amount in the made-up dump; false as soon as one differs."""
+    tl = made_up()
+    def rows(run):
+        out = collections.Counter()
+        run(Walker(tl, out, None, None, []))
+        return {k: round(v, 5) for k, v in out.items() if round(v, 5)}
+    parts = ('not submitted yet', 'queued behind earlier GPU work', 'GPU time of the awaited work', 'after the GPU was done')
+    gpu = lambda who, *ms: {f'host GPU: {x} ({who})': v for x, v in zip(parts, ms) if v}
+    books = [round(float(x[0]), 5) for x in tl.dump.books(10, np.array([0.0, 22.0]))]
+    return (books == [3.6, 7.7, 0.2, 10, 0.5]
+            and rows(lambda w: w.host_gpu(4.0, 21.0, 2, 'x')) == gpu('x', 2, 4, 10, 1)
+            and rows(lambda w: w.host_gpu(4.0, 31.0, 4, 'x')) == gpu('x', 8, 8, 10, 1)
+            and rows(lambda w: w.host_gpu(4.0, 21.0, 5, 'x')) == {'host GPU: tick without submit or completion record (x)': 17}
+            and rows(lambda w: w.walk(1, 20.0, 0.0)) == {
+                'guest CPU: game[1]': 2.5, 'guest core: no CPU time, no record': 0.5, 'guest core waits: gpu-thread sync': 1,
+                'guest core waits: query fence': 0.5, **gpu('guest core, buffer read (WaitReadTick)', 1, 0, 4.5),
+                **gpu('GPUFencingThread', 0, 0, 7), 'wait: WaitForAddress 0x0 (from GPUFencingThread)': 3}
+            and rows(lambda w: w.other_wait(10.0, 21.0, 9, 'late wake', None)) == {'late wake': 11} and tl.late_wakes == 1
+            and rows(lambda w: w.gpu_walk(20.0, 0.0, 1)) == {'GPU thread processing': 2, **gpu('GPU', 0, 0, 7), 'GPU thread wake after push': 0.5}
+            and rows(lambda w: w.ipc(2, (20.0, 22.0), 20.0, 22.0)) == {
+                'IPC request latency': 0.1, 'IPC reply latency': 0.1, 'HLE svc#5': 0.9, 'HLE svc#5: present: frame fence': 0.5,
+                'HLE svc#5: present: vblank pacing': 0.4})
+
+
+FAULTS = [  # (what is broken, the text, its replacement): planted() must notice each
+    ('names of the parts rotated', "zip(('not submitted yet', 'queued behind earlier GPU work'", "zip(('queued behind earlier GPU work', 'not submitted yet'"),
+    ('waits of a guest core left out', "for a, b, name, tick in tl.waits_in(host, lo, t):  # its core", "for a, b, name, tick in []:  # its core"),
+    ('waits of the far thread not split', 'if whost is not None and whost in (tl.back_host, tl.fence_host):', 'if False:'),
+    ('an earlier fence counted with the last one', 'if w[2] == VK_WAIT][:1]', 'if w[2] == VK_WAIT]'),
+    ('a chip wait long before the wake counted', 'if hi - w[1] <= FENCE_WAKE]', 'if True]'),
+]
+
+
+def missed_faults():
+    source = open(__file__).read()
+    cut, end, missed = source.index('FAULTS = ['), source.index('def missed_faults'), []
+    for what, old, new in FAULTS:
+        if source[:cut].count(old) + source[end:].count(old) != 1:
+            missed.append(f'{what}: the text to break is not there exactly once')
+            continue
+        space = {'__name__': 'broken', '__file__': __file__}
+        exec(compile(source[:cut].replace(old, new) + source[cut:end] + source[end:].replace(old, new), 'broken', 'exec'), space)
+        if space['planted']():
+            missed.append(what)
+    return missed
+
+
+def longest_wait(dump, rows, log):
+    """The kind of wait, present waits aside, in which the threads of the books slept longest."""
+    at = pictures(dump, log)[[0, -1]] if dump.cpu else np.array(log_window(dump, log))
+    total = {name: sum(float(np.diff(dump.wait_time(row[0], name)(at))[0]) for row in rows) for name in WAIT_NAMES
+             if name != RETRY and not name.startswith('present')}
+    return max(total, key=total.get)
+
+
+def without(path, rows, log, name):
+    """The books again without the records of one wait: (ok, text). Work must stay, unexplained must rise by the time slept in it."""
+    events = [E[x] for pair, x_name in WAIT_PAIRS.items() if x_name.startswith(name) for x in pair if x != 'PresentEnter']
+    less = Dump(path, (lambda r: np.isin(r['ev'], events)) if events else (lambda r: np.isin(r['ev'], (8, 9)) & (r['a'] == HOST_BLOCK.index(name))), log)
+    ok, moved = True, 0.0
+    for (host, n, old, _), (_, _, new, _) in zip(rows, all_books(less, log)):
+        gone = old[1] + old[2] - new[1] - new[2]
+        moved += gone
+        # Spinning in a deleted wait is CPU time without a wait: it becomes work.
+        ok &= abs(new[0] - old[0] - (old[2] - new[2])) < 0.01 and abs(new[4] - old[4] - (old[1] - new[1])) < 0.01
+    text = f'without the records of "{name}": {moved:.2f} ms per picture (all threads) go to unexplained, none to work'
+    return ok, text if moved > 0.05 else text + ' (NOT EXERCISED: hardly any in this dump)'
+
+
+def worst_cpu_difference(dump, log):
+    """(text, share): CPU time by the stamps in the log's window against the log; threads with 50 ms and more."""
+    lo, hi = log_window(dump, log)
+    if lo < 0 or hi > dump.end:
+        return 'the window of the log is not inside the dump: a larger EDEN_NX2_FRAME_TIMELINE_EVENTS or a shorter window', -1.0
+    found = {dump.hname(h): float(np.diff(dump.cpu_at(h, [lo, hi]))[0]) / log['cpu'][dump.hname(h)] - 1
+             for h in dump.cpu if log['cpu'].get(dump.hname(h), 0) >= 50}
+    return max(((k, round(v, 4)) for k, v in found.items()), key=lambda x: abs(x[1]), default=('no thread', -1.0))
+
+
+def run_test(path, tl, adds_up, rows, log):
+    dump = tl.dump
+    # Independent of the split: a wait must end when the tick it waited for was done. Only ticks with a completion record of their own.
+    own = {tick: t for t, tick in reversed(tl.vk_done)}
+    gap = [abs(own[x[3]] - x[1]) for v in tl.waits.values() for x in v if x[2] == VK_WAIT and x[3] in own]
+    near = sum(g < 0.2 for g in gap) / len(gap) if gap else 0.0
+    tl.__dict__.clear()  # the path is checked; the dumps read below need its memory
+    missed = missed_faults()
+    checks = [(f'{len(gap)} waits for the GPU end within 0.2 ms of the completion record of their own tick: {near:.1%}, at least 90 %', near >= 0.9),
+              ('rows of the path add up to the picture lengths', adds_up),
+              ('made-up dump: names and amounts', planted()),
+              (f'{len(FAULTS)} broken copies are noticed' + (f'; missed: {missed}' if missed else ''), not missed)]
+    if rows:
+        for name in (longest_wait(dump, rows, log), 'present'):
+            ok, text = without(path, rows, log, name)
+            checks.append((text, ok))
+    open_points = [f'{dump.hname(host)}: {sums[4]:+.2f} ms unexplained' for host, _, sums, _ in rows if abs(sums[4]) > LIMIT]
+    if not dump.cpu:
+        open_points.append('no CPU stamps in the dump: polling while idle is not separated')
+    elif log is None:
+        open_points.append('no log: the CPU time is not compared with the kernel\'s sum')
+    else:
+        thread, worst = worst_cpu_difference(dump, log)
+        checks.append((f'CPU time per thread against the log: largest difference {worst:+.1%} ({thread}), at most 2 %', abs(worst) <= 0.02))
+    ok = all(good for _, good in checks)
+    print(json.dumps(dict(verdict='PASS' if ok else 'FAIL', waiting_times='NOT DECIDABLE' if open_points or not ok else 'usable', open=open_points,
+                          no_books=no_books(dump, rows), pictures_over_limit={dump.hname(h): round(x, 3) for h, _, _, x in rows if x},
+                          not_exercised=[c for c, _ in checks if 'NOT EXERCISED' in c],
+                          checks=[dict(check=c, ok=bool(good)) for c, good in checks])))
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('dump')
@@ -1053,11 +1562,18 @@ def main():
     ap.add_argument('--example', type=int, default=0, help='present id to print the chain of')
     ap.add_argument('--exclude', default='PlayReport', help='thread name part never used as presenter')
     ap.add_argument('--classify', action='store_true', help='also classify the path by host state')
+    ap.add_argument('--log', help="the boot's log.txt (CPU time per thread); default: the folder named like the dump")
+    ap.add_argument('--slow', nargs='?', const=5.0, type=float, metavar='PERCENT', help='what the threads did in the slowest PERCENT of the pictures (5)')
+    ap.add_argument('--test', action='store_true', help='check the tool on this dump; exit 1: failed')
     ap.add_argument('--jsonl', help='also write the split GPU thread sections as JSON lines here')
     args = ap.parse_args()
-    tl = Timeline(args.dump)
+    log = read_log(args.log or default_log(args.dump))
+    dump = Dump(args.dump, None, log, bool(args.first))
+    if args.slow:
+        sys.exit(print_slow(dump, log, args.slow))
+    tl = Timeline(dump, args.first)
     span = tl.ms[-1] - tl.ms[0]
-    print(f'{len(tl.recs)} records ({tl.head} recorded) over {span / 1000:.2f} s; '
+    print(f'path: {len(tl.recs)} of {dump.count} records ({dump.head} recorded), {span / 1000:.2f} s; '
           f'{len(tl.guest_names)} guest threads named, {len(tl.host_names)} host threads')
 
     # Presenting thread and frame boundaries: the IPC send of each PresentClientBuffer.
@@ -1123,12 +1639,28 @@ def main():
         per_frame.append((pid, s1 - s0, out))
         examples[pid] = steps
         totals.update(out)
+    rows = all_books(dump, log)
+    print_books(dump, rows)
     n = len(frames)
     periods = np.array([p for _, p, _ in per_frame])
     print(f'frame period: mean {periods.mean():.2f} ms, median {np.median(periods):.2f} ms, '
           f'p95 {np.percentile(periods, 95):.2f} ms')
     covered = sum(totals.values()) / n
-    print(f'\ncritical path per frame (mean ms; attributed {covered:.2f} of {periods.mean():.2f} ms)')
+    print(f'\ncritical path per frame, inferred (mean ms; attributed {covered:.2f} of {periods.mean():.2f} ms)')
+    off = max(abs(sum(out.values()) - period) for _, period, out in per_frame)
+    left = sum(out.get(c, 0.0) for _, _, out in per_frame for c in ('no data', 'unknown state', 'walk limit'))
+    print(f'rows add up: {"yes" if off < 0.001 else "NO"} (largest difference {off:.6f} ms in {n} pictures; '
+          f'not explained {left / n:.2f} ms per picture)')
+    ticks = [x[3] for v in tl.waits.values() for x in v if x[2] == VK_WAIT]
+    own = {tick for _, tick in tl.vk_done}
+    if ticks:
+        print(f'GPU waits: {100 * sum(t not in own for t in ticks) / len(ticks):.0f} % of {len(ticks)} end at the completion record of a later '
+              f'submission; there "GPU time of the awaited work" also holds other work')
+    if tl.late_wakes:
+        print(f'{tl.late_wakes} waits ended by the fencing thread came more than {FENCE_WAKE} ms after its last chip wait: that chip time is in '
+              f'"wait: ... (from GPUFencingThread)"')
+    if args.test:
+        sys.exit(run_test(args.dump, tl, off < 0.001, rows, log))
     groups = collections.Counter()
     for cat, v in totals.items():
         groups[cat] += v

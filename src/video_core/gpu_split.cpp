@@ -22,9 +22,11 @@
 #endif
 #include <cstdio>
 
+#include "common/nx2_early_done.h"
 #include "common/nx2_host_fault.h"
 #include "common/nx2_direct_hook.h"
 #include "common/logging.h"
+#include "common/cpu_features.h"
 #include "common/nx2_frame_timeline.h"
 #include "common/scope_exit.h"
 #include "common/spin_recursive_mutex.h"
@@ -38,11 +40,6 @@
 #include "video_core/nx2_gpu_census.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_perf_counters.h"
-#include "video_core/nx2_profile.h"
-
-#ifdef NX2_COH_MEASURE
-#include "video_core/nx2_coh_measure.inc"
-#endif
 
 namespace VideoCommon {
 
@@ -66,7 +63,7 @@ std::atomic<bool> g_back_busy{};
 /// The host's own counter (mach_absolute_time on Apple), not steady_clock's
 /// mach_continuous_time; only read for sampled waits and batches (perf on).
 u64 NowNs() {
-    return Nx2Profile::Now();
+    return static_cast<u64>(Common::g_wall_clock.GetTimeNS().count());
 }
 
 /// Waits: one of 16 is timed (perf on), counted 16 times; drains all, once. Back batches: one
@@ -239,7 +236,6 @@ void GpuSplit::Start(Core::System& system_, bool worker) {
     ring = std::make_unique<u64[]>(RingWords);
     queued = true;
     inline_mode = !worker;
-    handoff_stats = worker && Nx2Perf::HandoffStats();
     if (worker) {
         back_thread = std::jthread([this](std::stop_token stop_token) { BackLoop(stop_token); });
         active = true;
@@ -311,7 +307,6 @@ void GpuSplit::CommitLag() {
     // through without waiting (at the cap itself the front woke and slept again for each entry).
     const u32 slack = lag_cap / 4;
     const u64 target = lag_positions[(index - lag_cap + slack) % MaxLagCap];
-    Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
     Nx2Perf::Add(Nx2Perf::Counter::SplitLagWaits);
     Nx2Perf::Add(Nx2Perf::Counter::SplitSpaceNs,
                  WaitForConsumed(target, 4096,
@@ -345,7 +340,6 @@ void GpuSplit::WaitForSpace(size_t words) {
     // past what was published), else a full ring wakes the front for each entry the back runs.
     const u64 required = write_position + words - RingWords;
     const u64 target = (std::min<u64>)(write_position, required + RingWords / 8);
-    Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
     Nx2Perf::Add(Nx2Perf::Counter::SplitSpaceNs,
                  WaitForConsumed(target, 4096,
                                  static_cast<u32>(Nx2Perf::Counter::SplitSleepsSpace)));
@@ -390,13 +384,7 @@ u64 GpuSplit::WaitForConsumed(u64 target, u32 spins, u32 sleep_counter, bool exa
         // A safety net on Apple (elsewhere an untimed wait): a 1 ms sleep at most. One that runs
         // out with the target met and the flag unclaimed is a lost wake, or the back between its
         // store and its wake.
-        if (WaitOnWordFor(front_wake, wake_seen, 1'000'000)) [[unlikely]] {
-            Nx2Perf::Add(Nx2Perf::Counter::SplitWakeTimeouts);
-            if (consumed.load(std::memory_order_seq_cst) >= target &&
-                front_sleeping.load(std::memory_order_seq_cst)) {
-                Nx2Perf::Add(Nx2Perf::Counter::SplitWakeTargetMetAfterTimeout);
-            }
-        }
+        static_cast<void>(WaitOnWordFor(front_wake, wake_seen, 1'000'000));
         if (wait_begin != 0) [[unlikely]] {
             Nx2Perf::HostWaitEnd(Nx2Perf::HostWait::FrontSpace, wait_begin);
         }
@@ -417,7 +405,6 @@ void GpuSplit::StoreConsumed(u64 position) {
     if (front_sleeping.load(std::memory_order_seq_cst) &&
         position >= front_target.load(std::memory_order_seq_cst)) [[unlikely]] {
         if (front_sleeping.exchange(false, std::memory_order_seq_cst)) {
-            Nx2Perf::Add(Nx2Perf::Counter::SplitBackWakes);
             front_wake.fetch_add(1, std::memory_order_seq_cst);
             if (Nx2Perf::wake_stamps) [[unlikely]] {
                 Nx2Perf::HostWaitNotify(Nx2Perf::HostWait::FrontSpace);
@@ -429,7 +416,6 @@ void GpuSplit::StoreConsumed(u64 position) {
     // this stores `consumed`, then reads it): the GPU thread looks at its pending channels now.
     if (u64 gate = wake_at.load(std::memory_order_seq_cst); position >= gate) [[unlikely]] {
         if (wake_at.compare_exchange_strong(gate, ~0ULL, std::memory_order_seq_cst)) {
-            Nx2Perf::Add(Nx2Perf::Counter::PrepGateWakes);
             Tegra::Nx2SemaphoreWaiters::Get().Wake();
         }
     }
@@ -446,7 +432,6 @@ void GpuSplit::WakeBack() {
     // `wake`, then reads back_waiting: one of them sees the other.
     if (waiting == BackPolling &&
         back_waiting.load(std::memory_order_seq_cst) == BackPolling) {
-        Nx2Perf::Add(Nx2Perf::Counter::SplitWakeSyscallsSkipped);
         return;
     }
     if (Nx2Perf::wake_stamps) [[unlikely]] {
@@ -612,21 +597,12 @@ u64 GpuSplit::DrainTo(u64 position, u32 reason) {
         Publish();
         return 0;
     }
-    // Whether the back was asleep (read before Publish wakes it).
-    const bool back_asleep =
-        Nx2Perf::enabled && back_waiting.load(std::memory_order_relaxed) != BackBusy;
     Publish();
     if (Consumed(position)) {
         return 0;
     }
-    Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
-    Nx2Perf::Add(Nx2Perf::Counter::SplitDrains);
     if (Nx2Perf::enabled) {
         Nx2Perf::Add(Nx2Perf::Counter::PrepDrainBacklogWords, write_position - consumed_cache);
-        Nx2Perf::Add(Nx2Perf::Counter::PrepDrainTargetWords, position - consumed_cache);
-        if (back_asleep) {
-            Nx2Perf::Add(Nx2Perf::Counter::PrepDrainBackAsleep);
-        }
     }
     if (reason != ~0U) {
         Nx2Perf::Add(static_cast<Nx2Perf::Counter>(reason));
@@ -678,38 +654,8 @@ void GpuSplit::RunEntries(u64& read_position, u64 available) {
         if (inline_mode) {
             consumed.store(read_position, std::memory_order_relaxed);
         }
-        if (Nx2Perf::enabled) {
-            Nx2Perf::LcPacketBegin(); // legacycost: lc_pkt_*
-        }
-        if (handoff_stats) [[unlikely]] {
-            // EDEN_NX2_HANDOFF_STATS: the entry's time by the front's state when it began.
-            const u8 front = hs_front_state.load(std::memory_order_relaxed);
-            hs_entry_kind = 7;
-            const u64 start = NowNs();
-            reinterpret_cast<Thunk>(entry[1])(entry + 2);
-            const u64 ns = NowNs() - start; // the entry only, not the service hook after it
-            if (Nx2Perf::enabled) {
-                Nx2Perf::LcPacketEnd();
-            }
-            Service();
-            constexpr u32 kinds = 8;
-            static_assert(static_cast<u32>(Nx2Perf::Counter::HsBackParkNsDraw) -
-                              static_cast<u32>(Nx2Perf::Counter::HsBackRunNsDraw) ==
-                          2 * kinds);
-            static_assert(static_cast<u32>(Nx2Perf::Counter::HsBackIdleNRing) -
-                              static_cast<u32>(Nx2Perf::Counter::HsBackRunNsDraw) + 1 ==
-                          6 * kinds);
-            const u32 base = static_cast<u32>(Nx2Perf::Counter::HsBackRunNsDraw) +
-                             (front < 3 ? front : 0) * 2 * kinds + (hs_entry_kind & 7);
-            Nx2Perf::Add(static_cast<Nx2Perf::Counter>(base), ns);
-            Nx2Perf::Add(static_cast<Nx2Perf::Counter>(base + kinds));
-        } else {
-            reinterpret_cast<Thunk>(entry[1])(entry + 2);
-            if (Nx2Perf::enabled) {
-                Nx2Perf::LcPacketEnd();
-            }
-            Service();
-        }
+        reinterpret_cast<Thunk>(entry[1])(entry + 2);
+        Service();
         // Hand ring space back now and then while working through a long batch (no wake below
         // the front's target), and once the entries reach the target the front waits for.
         if (!inline_mode && read_position != available &&
@@ -741,7 +687,6 @@ void GpuSplit::RunEntriesGuarded(u64& read_position, u64 available) {
 void GpuSplit::PaySubmitDebt() {
     switch (system->GPU().PayCommandEpoch()) {
     case VideoCore::EpochPay::Paid:
-        Nx2Perf::Add(Nx2Perf::Counter::PrepParkOwedPaidIdle);
         submit_owed = false;
         break;
     case VideoCore::EpochPay::None:
@@ -753,6 +698,8 @@ void GpuSplit::PaySubmitDebt() {
 void GpuSplit::BackLoop(std::stop_token stop_token) {
     back_thread_context = true;
     Common::SetCurrentThreadName("GPUBack");
+    Common::EarlyDone::t_self.commands = true;
+    const Common::Nx2Direct::CommandThread command_thread;
     // The back records GPU work: its guest memory reads wait for pending direct GPU writes.
     Common::Nx2Direct::t_reader_mode = Common::Nx2Direct::ReaderMode::Recorder;
     Common::SpinRecursiveMutex::t_wait_class = 1; // EDEN_NX2_GPU_CENSUS: the back's lock waits
@@ -775,21 +722,12 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     const bool census = GpuCensus::On();
     const bool stats = Nx2Perf::DrawPrepStats(); // sem_resume_back_idle_ns (StatsResume)
     bool stats_idle = false; // stats_idle_since is set (only this thread sets or clears it)
-    u64 tier_present = 0; // EDEN_NX2_WAKE_STAMPS: CountCpuTierPerPresent
     // Eager publish: whether back_waiting may be left at BackPolling (cleared before a batch).
     bool polling = false;
-#ifdef NX2_COH_MEASURE
-    CohMeasure::Recording recording;
-#endif
     while (!stop_token.stop_requested()) {
         Common::SchedClass::Tick(sched_slot);
-#ifdef NX2_COH_MEASURE
-        if (sched_slot) recording.Tick(sched_slot->seen_frame);
-#endif
-        Nx2Profile::Report("GPU back thread");
         u64 available = published.load(std::memory_order_acquire);
         if (available == read_position) {
-            Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
             if (!polling) {
                 // The front publishes each packet at once from now on (Commit).
                 polling = true;
@@ -926,11 +864,6 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 census_idle_since.store(0, std::memory_order_relaxed);
                 census_idle_seq.store(seq + 2, std::memory_order_release);
             }
-        }
-        if (Nx2Perf::wake_stamps) [[unlikely]] {
-            Nx2Perf::CountCpuTierPerPresent(
-                Core::g_nx2_present_count.load(std::memory_order_relaxed), tier_present,
-                Nx2Perf::Counter::BackTier0);
         }
         const bool timed = batch_end != 0;
         const u64 batch_start = timed ? NowNs() : 0;

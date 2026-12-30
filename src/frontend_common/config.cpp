@@ -934,6 +934,10 @@ void Config::ReadSettingGeneric(Settings::BasicSetting* const setting) {
         const bool is_default = ReadBooleanSetting(std::string(key).append("\\default"), std::make_optional(true));
         if (!is_default) {
             setting->LoadString(ReadStringSetting(key, default_value));
+        } else if (!global) {
+            // A game's own value is a choice, even one that was the default when it was saved: it
+            // stays when the default changes. (For all games the two look the same in the file.)
+            setting->LoadString(ReadStringSetting(key, std::nullopt));
         } else {
             // Empty string resets the Setting to default
             setting->LoadString("");

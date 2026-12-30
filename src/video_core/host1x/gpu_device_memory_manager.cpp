@@ -14,6 +14,10 @@ struct MaxwellDeviceMethods {
         interface->RasterizerMarkRegionCached(address, size, caching);
     }
 
+    static inline void MarkRegionShut(Core::Memory::Memory* interface, VAddr address, size_t size) {
+        interface->RasterizerMarkRegionShut(address, size);
+    }
+
     static inline void MarkRegionReadTrap(Core::Memory::Memory* interface, VAddr address,
                                           size_t size) {
         interface->RasterizerArmReadTraps(address, size);
@@ -45,13 +49,9 @@ template struct Core::DeviceMemoryManagerAllocator<Tegra::MaxwellDeviceTraits>;
 template class Core::DeviceMemoryManager<Tegra::MaxwellDeviceTraits>;
 
 template const u8* Tegra::MaxwellDeviceMemoryManager::GetPointer<u8>(DAddr addr) const;
-template u8* Tegra::MaxwellDeviceMemoryManager::GetPointer<u8>(DAddr addr);
+template const u8* Tegra::MaxwellDeviceMemoryManager::GetPointer<u8>(DAddr addr);
 
 template u8 Tegra::MaxwellDeviceMemoryManager::Read<u8>(DAddr addr) const;
 template u16 Tegra::MaxwellDeviceMemoryManager::Read<u16>(DAddr addr) const;
 template u32 Tegra::MaxwellDeviceMemoryManager::Read<u32>(DAddr addr) const;
 template u64 Tegra::MaxwellDeviceMemoryManager::Read<u64>(DAddr addr) const;
-template void Tegra::MaxwellDeviceMemoryManager::Write<u8>(DAddr addr, u8 data);
-template void Tegra::MaxwellDeviceMemoryManager::Write<u16>(DAddr addr, u16 data);
-template void Tegra::MaxwellDeviceMemoryManager::Write<u32>(DAddr addr, u32 data);
-template void Tegra::MaxwellDeviceMemoryManager::Write<u64>(DAddr addr, u64 data);

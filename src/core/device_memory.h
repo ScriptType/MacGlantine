@@ -7,9 +7,11 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 
 #include "common/host_memory.h"
+#include "common/nx2_guest_writable.h"
 #include "common/typed_address.h"
 
 namespace Core {
@@ -46,31 +48,35 @@ public:
                                   reinterpret_cast<uintptr_t>(buffer.BackingBasePointer()));
     }
 
+    // Guest memory by pointer is read only; writers: common/nx2_guest_writable.h.
     template <typename T>
-    T* GetPointer(Common::PhysicalAddress addr) {
-        return reinterpret_cast<T*>(buffer.BackingBasePointer() +
+    const T* GetPointer(Common::PhysicalAddress addr) {
+        return reinterpret_cast<const T*>(buffer.BackingBasePointer() +
                                     (GetInteger(addr) - DramMemoryMap::Base));
     }
 
     template <typename T>
     const T* GetPointer(Common::PhysicalAddress addr) const {
-        return reinterpret_cast<T*>(buffer.BackingBasePointer() +
+        return reinterpret_cast<const T*>(buffer.BackingBasePointer() +
                                     (GetInteger(addr) - DramMemoryMap::Base));
     }
 
     template <typename T>
-    T* GetPointerFromRaw(PAddr addr) {
-        return reinterpret_cast<T*>(buffer.BackingBasePointer() + addr);
+    const T* GetPointerFromRaw(PAddr addr) {
+        return reinterpret_cast<const T*>(buffer.BackingBasePointer() + addr);
     }
 
     template <typename T>
     const T* GetPointerFromRaw(PAddr addr) const {
-        return reinterpret_cast<T*>(buffer.BackingBasePointer() + addr);
+        return reinterpret_cast<const T*>(buffer.BackingBasePointer() + addr);
     }
 
     Common::HostMemory buffer;
     /// Common::Nx2Direct::g_map_refs: guest mappings per backing page.
     std::unique_ptr<std::atomic<u8>[]> map_refs;
+    /// Common::PageGate::g_words: why a backing page is closed to guest stores, and its guest address.
+    /// calloc: only the words of pages in use become resident (8 bytes for each 4 KiB page).
+    std::unique_ptr<std::atomic<u64>[], decltype(&std::free)> gate_words{nullptr, &std::free};
 };
 
 } // namespace Core

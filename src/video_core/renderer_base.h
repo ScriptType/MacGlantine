@@ -61,6 +61,10 @@ public:
 
     [[nodiscard]] virtual RasterizerInterface* ReadRasterizer() = 0;
 
+    /// The session ends: pipeline builds still wanted are dropped, so that no thread waits for
+    /// one while the guest is suspended. Any thread, before the guest is paused.
+    virtual void StopBuilds() {}
+
     [[nodiscard]] virtual std::string GetDeviceVendor() const = 0;
 
     // Getter/setter functions:

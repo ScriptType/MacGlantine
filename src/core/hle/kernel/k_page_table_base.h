@@ -749,7 +749,7 @@ public:
 
 public:
     // Linear mapped
-    static u8* GetLinearMappedVirtualPointer(KernelCore& kernel, KPhysicalAddress addr) {
+    static const u8* GetLinearMappedVirtualPointer(KernelCore& kernel, KPhysicalAddress addr) {
         return kernel.System().DeviceMemory().GetPointer<u8>(addr);
     }
 
@@ -764,7 +764,7 @@ public:
     }
 
     // Heap
-    static u8* GetHeapVirtualPointer(KernelCore& kernel, KPhysicalAddress addr) {
+    static const u8* GetHeapVirtualPointer(KernelCore& kernel, KPhysicalAddress addr) {
         return kernel.System().DeviceMemory().GetPointer<u8>(addr);
     }
 
@@ -777,7 +777,7 @@ public:
     }
 
     // Member heap
-    u8* GetHeapVirtualPointer(KPhysicalAddress addr) {
+    const u8* GetHeapVirtualPointer(KPhysicalAddress addr) {
         return GetHeapVirtualPointer(m_system.Kernel(), addr);
     }
 

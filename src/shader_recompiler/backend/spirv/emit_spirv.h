@@ -14,6 +14,8 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 
+namespace Shader { struct PointerWords; }
+
 namespace Shader::Backend::SPIRV {
 
 constexpr u32 NUM_TEXTURE_SCALING_WORDS = 4;
@@ -39,10 +41,10 @@ constexpr u32 STORAGE_BASES_OFFSET = 48;
 constexpr u32 MAX_STORAGE_BASES = (256 - STORAGE_BASES_OFFSET) / 4;
 static_assert(STORAGE_BASES_OFFSET >= sizeof(RescalingLayout) + sizeof(RenderAreaLayout));
 
-[[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
-[[nodiscard]] inline std::vector<u32> EmitSPIRV(const Profile& profile, IR::Program& program) {
+[[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings, PointerWords* words = nullptr);
+[[nodiscard]] inline std::vector<u32> EmitSPIRV(const Profile& profile, IR::Program& program, PointerWords* words = nullptr) {
     Bindings binding;
-    return EmitSPIRV(profile, {}, program, binding);
+    return EmitSPIRV(profile, {}, program, binding, words);
 }
 
 } // namespace Shader::Backend::SPIRV

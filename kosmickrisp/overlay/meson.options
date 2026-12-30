@@ -945,3 +945,12 @@ option(
                 'that KosmicKrisp links for its direct AIR emitter; empty ' +
                 'builds without it (MSL only)',
 )
+
+option(
+  'kosmickrisp-diag',
+  type : 'boolean',
+  value : false,
+  description : 'KosmicKrisp diagnostics (KK_DIAG): render pass split and ' +
+                'AIR fallback attribution, MESA_KK_DIAG_FLAT_FIRST. Never ' +
+                'for release builds',
+)

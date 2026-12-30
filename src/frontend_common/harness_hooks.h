@@ -7,8 +7,7 @@
 
 #pragma once
 
-#include <optional>
-#include <string>
+#include "common/common_types.h"
 
 namespace Core {
 class System;
@@ -32,10 +31,17 @@ void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, double elapsed);
 /// frontend quits as if its window were closed, so a driver ends a run without a signal.
 bool QuitTriggerFound();
 
-/// EDEN_NX2_BOOT_SEQUENCE="<game>|<game>|..." (test): the games to boot one after another in
-/// this process once the first one stops. Returns the next one and removes the quit trigger
-/// file, so the driver can set it again for that game; nullopt once the sequence is used up.
-std::optional<std::string> TakeNextBoot();
+/// Where a run stands: the window app's new instance for a further game (common/start_request.h)
+/// goes on from there instead of starting the scripts over. The clock and the picture count of
+/// EDEN_NX2_KEY_SCRIPT start over with each game: a key for 300 s that is still to come is pressed
+/// 300 s into the next game. (The command line program runs one game; a script starts the next.)
+struct Position {
+    u64 key_live_offset{};
+    u64 key_script_next{};
+};
+[[nodiscard]] Position CurrentPosition();
+/// Before the first use of the hooks above.
+void Resume(Position position);
 
 /// EDEN_NX2_PAUSE_TRIGGER=<file> (test): while that file exists (checked about every 200 ms) the
 /// emulation is paused, and it runs again once the file is gone.

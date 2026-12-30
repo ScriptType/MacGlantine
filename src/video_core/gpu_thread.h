@@ -18,7 +18,6 @@
 #include "video_core/dma_pusher.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/rasterizer_download_area.h"
-#include "video_core/readback_dependency_diagnostics.h"
 
 namespace Tegra {
 struct FramebufferConfig;
@@ -83,7 +82,12 @@ struct CpuReadCommand final {
     DAddr addr;
     u64 size;
     VideoCore::RasterizerDownloadArea* result;
-    ReadbackDependencyDiagnostics::Record* diagnostic{};
+    /// Only for qrw_ordered_idle_ns, owned by the waiting reader until this command returns.
+    struct Timing {
+        u64 before_lock{}, flush_end{};
+        bool pipeline_idle{};
+    };
+    Timing* timing{};
     /// Also invalidates [addr, addr + size) in the same command, after the flush (a read fault
     /// of a page the GPU caches protect: no GPU work can land in between).
     bool invalidate{};
@@ -111,13 +115,7 @@ struct CommandDataContainer {
     explicit CommandDataContainer(CommandData&& data_, u64 next_fence_, bool block_,
                                   u64 published_work_sequence_)
         : data{std::move(data_)}, fence{next_fence_}, block(block_),
-          published_work_sequence{published_work_sequence_} {
-        if (const auto* read = std::get_if<CpuReadCommand>(&data); read && read->diagnostic) {
-            read->diagnostic->fence = fence;
-            read->diagnostic->published_sequence = published_work_sequence;
-            read->diagnostic->enqueued = ReadbackDependencyDiagnostics::Now();
-        }
-    }
+          published_work_sequence{published_work_sequence_} {}
 
     CommandData data;
     u64 fence{};

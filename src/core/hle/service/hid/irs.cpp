@@ -53,7 +53,7 @@ IRS::IRS(Core::System& system_) : ServiceFramework{system_, "irs"} {
     };
     // clang-format on
 
-    u8* raw_shared_memory = system.Kernel().GetIrsSharedMem().GetPointer();
+    u8* raw_shared_memory = Common::GuestBytes::ServiceMemory(system.Kernel().GetIrsSharedMem().GetPointer());
     RegisterHandlers(functions);
     shared_memory = std::construct_at(reinterpret_cast<StatusManager*>(raw_shared_memory));
 

@@ -15,17 +15,20 @@
 #include <libkern/OSCacheControl.h>
 #include <sys/mman.h>
 
+#include "common/awake_wait.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/cpu_features.h"
 #include "common/fiber_tls.h"
 #include "common/logging.h"
 #include "common/nx2_direct_hook.h"
+#include "common/nx2_early_done.h"
 #include "common/nx2_env.h"
 #include "core/arm/hypervisor/hv_vm.h"
 #include "core/device_memory.h"
+#include "video_core/nx2_gate_diag.h"
 #include "video_core/nx2_coh.h"
-#include "video_core/nx2_coh_hold.h"
+#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_perf_counters.h"
 
 namespace Core::Hv {
@@ -189,13 +192,6 @@ const TlbiVerify tlbi_verify = [] {
     return TlbiVerify::Off;
 }();
 
-// The api path inside KickDeferScopes: the pages this thread's MarkCached calls revoked since the
-// scope opened (one covering invalidation at its end), and whether a kick-path re-protect owes the
-// old kick.
-thread_local u64 t_owed_lo = ~u64{0};
-thread_local u64 t_owed_hi = 0;
-thread_local bool t_owed_kick = false;
-
 u32 IpsFor(u32 bits) {
     if (bits <= 32) return 0;
     if (bits <= 36) return 1;
@@ -283,45 +279,6 @@ Vm::Vm() {
     // The api path (hv_vcpu_invalidate_tlb, macOS 27, the minimum).
     VideoCommon::Nx2Perf::hv_tlbi_api.store(true, std::memory_order_relaxed);
     VideoCommon::Nx2Perf::hv_tlbi_usable.store(true, std::memory_order_relaxed);
-    // The api path, a KickDeferScope's end: one invalidation over the pages its api-mode
-    // re-protects revoked, and the kick a kick-mode one (an A/B phase change) owes.
-    Common::Nx2Direct::g_kick_owed = [] {
-        auto& vm = Get();
-        if (t_owed_lo < t_owed_hi) {
-            // Api debt: its pages have no bump.
-            const u64 lo = std::exchange(t_owed_lo, ~u64{0});
-            const u64 hi = std::exchange(t_owed_hi, 0);
-            if (tlbi_verify == TlbiVerify::Control) {
-                static std::atomic<u32> control{};
-                if ((control.fetch_add(1, std::memory_order_relaxed) & 15) == 0) {
-                    vm.VerifyRevoked(lo, hi, true);
-                }
-            }
-            vm.RevokeFinish(vm.Invalidate(lo, hi), lo, hi, KickSource::Cached);
-        }
-        if (std::exchange(t_owed_kick, false)) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::LcKickBatched);
-            vm.KickRunning(KickSource::Cached);
-        }
-        // EDEN_NX2_COH: the revocation is in effect, so the write epochs of the pages this
-        // thread protected again meanwhile close
-        VideoCommon::Coh::CloseDeferred();
-        // EDEN_NX2_COH_HOLD: ... and the holds this thread set under its debt are certified
-        VideoCommon::CohHold::CertifyOwed();
-    };
-    // Another thread owes one: its range is unknown here, so everything (api) or a kick.
-    Common::Nx2Direct::g_kick_cross = [] {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::LcKickCross);
-        auto& vm = Get();
-        if (VideoCommon::Nx2Perf::hv_tlbi_usable.load(std::memory_order_relaxed) &&
-            vm.InvalidateAll()) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HvTlbiCross);
-            return;
-        }
-        // An api-mode owed range has no bump yet.
-        vm.tlb_generation.fetch_add(1, std::memory_order_acq_rel);
-        vm.KickRunning(KickSource::Cached);
-    };
 }
 
 Vm& Vm::Get() {
@@ -378,21 +335,19 @@ bool Vm::CreateVm() {
 }
 
 void Vm::Detach(const Common::PageTable& table) {
-    std::scoped_lock lk{mutex};
-    if (attached_table.load(std::memory_order_relaxed) != &table) {
+    std::scoped_lock attachment{attach_mutex};
+    if (attached_table.load(std::memory_order_relaxed) != &table) { // (changes under attach_mutex only)
         return;
     }
-    ready.store(false, std::memory_order_release);
     // No lease protects the process's pages any more: direct windows stop reaching them
     // (DeviceMemoryManager::HostSpan compares the registration's incarnation; the generation
-    // bump makes the memos look again).
-    SetLeaseDomain(0);
+    // bump makes the memos look again). Before the VM's lock: this takes the device memory's
+    // mapping lock, which is held while pages are closed under the VM's (gate rule 1, Map).
+    Common::Nx2Direct::SetLeaseDomain(0);
+    std::scoped_lock lk{mutex};
+    ready.store(false, std::memory_order_release);
     attached_table.store(nullptr, std::memory_order_release);
     LOG_INFO(Core_ARM, "Hypervisor: detached the application address space");
-}
-
-void Vm::SetLeaseDomain(u64 domain) {
-    Common::Nx2Direct::SetLeaseDomain(domain);
 }
 
 u64 Vm::LeaseDomainFor(const Common::PageTable& table) const {
@@ -406,9 +361,22 @@ u64 Vm::LeaseDomainFor(const Common::PageTable& table) const {
 
 bool Vm::Attach(Common::PageTable& table, size_t address_space_bits, u8* backing,
                 size_t backing_size) {
+    std::scoped_lock attachment{attach_mutex};
+    // 0 until the table is attached: a reader never pairs it with the last one's domain, and
+    // attached with domain 0 means no leases yet. (Outside the VM's lock: see Detach.)
+    Common::Nx2Direct::SetLeaseDomain(0);
+    u64 domain{};
+    if (!AttachLocked(table, address_space_bits, backing, backing_size, domain)) {
+        return false;
+    }
+    Common::Nx2Direct::SetLeaseDomain(domain);
+    return true;
+}
+
+bool Vm::AttachLocked(Common::PageTable& table, size_t address_space_bits, u8* backing,
+                      size_t backing_size, u64& domain) {
     std::scoped_lock lk{mutex};
     ready.store(false, std::memory_order_release);
-    SetLeaseDomain(0);
     attached_table.store(nullptr, std::memory_order_release);
 
     if (address_space_bits > 48 || address_space_bits < 32) {
@@ -512,9 +480,7 @@ bool Vm::Attach(Common::PageTable& table, size_t address_space_bits, u8* backing
     trace_hi = 0;
     selftest_tries = 0;
 
-    // The new incarnation before the table: a reader that sees this table attached never pairs it
-    // with the last one's incarnation.
-    SetLeaseDomain(++attach_incarnation);
+    domain = ++attach_incarnation; // (LeaseDomainFor reads it with the table, under this lock)
     attached_table.store(&table, std::memory_order_release);
     tlb_generation.fetch_add(1, std::memory_order_acq_rel);
     code_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -690,6 +656,12 @@ u64 Vm::AllocateTable() {
 }
 
 void Vm::StoreEntry(u64* entry, u64 value) {
+    // EDEN_NX2_COH_CENSUS: the one place where a page becomes writable to the guest, whatever closed
+    // it (a cache, a lease, a trace, the kernel's permissions, another mapping); before it can store
+    if (VideoCommon::CohCensus::on && Writable(value) &&
+        (!Writable(*entry) || ((*entry ^ value) & DescAddressMask) != 0)) {
+        VideoCommon::CohCensus::NoteWritable((value & DescAddressMask) - DramMemoryMap::Base);
+    }
     __atomic_store_n(entry, value, __ATOMIC_RELEASE);
 }
 
@@ -757,11 +729,7 @@ struct LostLeases {
 };
 } // Anonymous namespace
 
-void Vm::KickRunning(KickSource source) {
-    using VideoCommon::Nx2Perf::Counter;
-    VideoCommon::Nx2Perf::Add(static_cast<Counter>(static_cast<u32>(Counter::HvKicksMap) +
-                                                   static_cast<u32>(source)));
-    const VideoCommon::Nx2Perf::ScopedNs kick_ns{Counter::HvKickNs, VideoCommon::Nx2Perf::enabled};
+void Vm::KickRunning() {
     // The running vCPUs (each slot read once), one call.
     std::array<hv_vcpu_t, Core::Hardware::NUM_CPU_CORES> ids;
     u32 count = 0;
@@ -772,7 +740,6 @@ void Vm::KickRunning(KickSource source) {
         }
     }
     if (count != 0) {
-        VideoCommon::Nx2Perf::Add(Counter::BackTrimKickBatches);
         if (hv_vcpus_exit(ids.data(), count) != HV_SUCCESS) {
             // One id no longer valid fails the call for all: each one alone.
             for (u32 i = 0; i < count; ++i) {
@@ -788,7 +755,6 @@ bool Vm::Invalidate(u64 begin, u64 end, bool raw) {
     HostVcpu* const vcpu =
         raw || Perf::hv_tlbi_usable.load(std::memory_order_relaxed) ? CurrentHostVcpu() : nullptr;
     if (vcpu == nullptr) {
-        Perf::Add(Perf::Counter::HvTlbiFallbacks);
         return false;
     }
     const u64 pages = (end - begin) / PageSize;
@@ -808,7 +774,6 @@ bool Vm::Invalidate(u64 begin, u64 end, bool raw) {
     }
     static std::atomic<u32> consecutive_failures{};
     if (result != HV_SUCCESS) {
-        Perf::Add(Perf::Counter::HvTlbiFallbacks);
         // Refused for good, or failing every time: the kick path without the failing call.
         if (result == HV_UNSUPPORTED || result == HV_DENIED ||
             consecutive_failures.fetch_add(1, std::memory_order_relaxed) + 1 >= 64) {
@@ -828,7 +793,6 @@ bool Vm::Invalidate(u64 begin, u64 end, bool raw) {
         return true;
     }
     Perf::Add(Perf::Counter::HvTlbiCalls);
-    Perf::Add(Perf::Counter::HvTlbiPages, op == TlbiVmalle1is ? 0 : pages);
     tlbi_revocations.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
@@ -873,16 +837,15 @@ bool Vm::RevokeLocked(u64 begin, u64 end, KickSource source) {
     return false;
 }
 
-void Vm::RevokeFinish(bool done, u64 begin, u64 end, KickSource source) {
+void Vm::RevokeFinish(bool done, u64 begin, u64 end) {
     if (done) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HvTlbiKicksAvoided);
         if (tlbi_verify != TlbiVerify::Off) {
             VerifyRevoked(begin, end, false);
         }
         return;
     }
     tlb_generation.fetch_add(1, std::memory_order_acq_rel);
-    KickRunning(source);
+    KickRunning();
 }
 
 void Vm::FlushLeaseRevocations() {
@@ -905,7 +868,6 @@ void Vm::FlushLeaseRevocations() {
     }
     if (lo < hi) {
         if (Invalidate(lo, hi)) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HvTlbiKicksAvoided);
             if (tlbi_verify != TlbiVerify::Off) {
                 VerifyRevoked(lo, hi, false);
             }
@@ -997,12 +959,6 @@ int Vm::SelfTestLocked(HostVcpu& vcpu) {
     const int cleared = ProbeLocked(vcpu, VerifyScratchVa, true);
     StoreEntry(verify_scratch_entry, 0);
     Invalidate(VerifyScratchVa, VerifyScratchVa + PageSize, true);
-    if (fresh == 1 && stale == 1) {
-        Perf::Add(Perf::Counter::HvTlbiVerifySelfStale);
-    }
-    if (stale == 1 && invalidated && cleared == 0) {
-        Perf::Add(Perf::Counter::HvTlbiVerifySelfCleared);
-    }
     LOG_INFO(Core_ARM,
              "hvtlbi self-test: writable probe {}, after read-only without invalidation {}, "
              "after the API call {} (1 went through, 0 faulted, -1 inconclusive)",
@@ -1022,11 +978,9 @@ void Vm::VerifyRevoked(u64 begin, u64 end, bool control) {
 
 void Vm::VerifyRevokedLocked(u64 begin, u64 end, bool control) {
     namespace Perf = VideoCommon::Nx2Perf;
-    using Counter = Perf::Counter;
     HostVcpu* const vcpu = CurrentHostVcpu();
     if (vcpu == nullptr || vcpu->runs_guest) {
         // A guest core's vCPU holds the guest's registers between its runs.
-        Perf::Add(Counter::HvTlbiVerifySkipped);
         return;
     }
     const u64 pages = (end - begin) / PageSize;
@@ -1049,14 +1003,11 @@ void Vm::VerifyRevokedLocked(u64 begin, u64 end, bool control) {
         const bool write = valid && Readable(desc);
         const int result = ProbeLocked(*vcpu, page, write);
         if (result < 0) {
-            Perf::Add(Counter::HvTlbiVerifySkipped);
             continue;
         }
-        Perf::Add(control ? Counter::HvTlbiVerifyControl : Counter::HvTlbiVerifyProbes);
         if (result == 0) {
             continue;
         }
-        Perf::Add(control ? Counter::HvTlbiVerifyControlHits : Counter::HvTlbiVerifyHits);
         if (control) {
             continue;
         }
@@ -1067,9 +1018,6 @@ void Vm::VerifyRevokedLocked(u64 begin, u64 end, bool control) {
         }
         const u64 now = entry != nullptr ? __atomic_load_n(entry, __ATOMIC_ACQUIRE) : 0;
         const bool stale = now == desc && ProbeLocked(*vcpu, page, write) == 1;
-        if (stale) {
-            Perf::Add(Counter::HvTlbiVerifyStale);
-        }
         static std::atomic<u32> logged{};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
             LOG_CRITICAL(Core_ARM,
@@ -1088,7 +1036,6 @@ Common::Nx2Direct::LeaseMiss Vm::MarkLeased(u64 vaddr, u64 size, u8 mode_flags,
     const u64 begin = Common::AlignDown(vaddr, PageSize);
     const u64 end = Common::AlignUp(vaddr + size, PageSize);
     bool lost = false;
-    u64 changed = 0;
     Common::Nx2Direct::LeaseMiss miss{};
     const bool api = VideoCommon::Nx2Perf::HvTlbiApiOn();
     {
@@ -1167,13 +1114,11 @@ Common::Nx2Direct::LeaseMiss Vm::MarkLeased(u64 vaddr, u64 size, u8 mode_flags,
                 }
             }
             StoreEntry(entry, value);
-            ++changed;
         }
         if (lost && api) {
             lease_revoked_seq.store(++lease_revoked, std::memory_order_release);
         }
     }
-    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HvLeasePtes, changed);
     if (lost && !api) {
         // No kick: a lease counts only once AcknowledgeRevocation ran (before the GPU work it
         // protects is submitted, or a fence the guest sees), which kicks every vCPU still in the
@@ -1181,6 +1126,19 @@ Common::Nx2Direct::LeaseMiss Vm::MarkLeased(u64 vaddr, u64 size, u8 mode_flags,
         tlb_generation.fetch_add(1, std::memory_order_seq_cst);
     }
     return miss;
+}
+
+void Vm::LiftStaleLease(u64 vaddr, u64 backing_offset) {
+    const u64 page = Common::AlignDown(vaddr, PageSize), offset = Common::AlignDown(backing_offset, PageSize);
+    (void)MarkLeased(page, PageSize, 0, offset);
+    if constexpr (VideoCommon::GateDiag::On) {
+        using VideoCommon::GateDiag::Key;
+        VideoCommon::GateDiag::Add(Key::LeaseLifts);
+        if (const PageState now = Query(page); now.mapped && Common::AlignDown(now.paddr, PageSize) != DramMemoryMap::Base + offset) {
+            VideoCommon::GateDiag::Add(Key::LeaseLiftsMoved);
+            VideoCommon::GateDiag::Add(Key::LeaseLiftsSpared, now.leased);
+        }
+    }
 }
 
 void Vm::AcknowledgeRevocation() {
@@ -1194,8 +1152,9 @@ void Vm::AcknowledgeRevocation() {
     // kick makes it leave the guest wakes the WFE, else the event stream does (about 1 us on
     // Apple; also for an EnterGuest store, which is on another line). The clock is read after
     // every step and the kicks go by it, at the start and every 20 us, not by a wake count, which
-    // other events inflate. Past 30 us the steps yield, so a vCPU that is runnable but descheduled
-    // gets the core (more threads than cores). Where a bare WFE sleeps far longer than the event
+    // other events inflate. Past 30 us the steps are short sleeps
+    // (AwakeWait::Nap), so a vCPU that is runnable but descheduled gets the core (more threads
+    // than cores). Where a bare WFE sleeps far longer than the event
     // stream's tick, or before the probe ran (WfeEventStreamUsable), the steps yield throughout.
     namespace Perf = VideoCommon::Nx2Perf;
     // The api path: the leases' revocations are invalidated here, in place; the wait
@@ -1232,9 +1191,7 @@ void Vm::AcknowledgeRevocation() {
                 const u64 vcpu = running[core].load(std::memory_order_acquire);
                 if (vcpu != ~u64{0}) {
                     hv_vcpu_t id = static_cast<hv_vcpu_t>(vcpu);
-                    const Perf::ScopedNs kick_ns{Perf::Counter::HvKickNs, Perf::enabled};
                     hv_vcpus_exit(&id, 1);
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HvKicksAck);
                 }
             }
             ++spins;
@@ -1256,7 +1213,11 @@ void Vm::AcknowledgeRevocation() {
                 continue;
             }
 #endif
-            std::this_thread::yield();
+            if (wfe) {
+                std::this_thread::sleep_for(Common::AwakeWait::Nap);
+            } else {
+                std::this_thread::yield();
+            }
         }
         if (spins != 0 && Perf::enabled) {
             // ack_waits, ack_wait_ns: the waits for one vCPU, and their time.
@@ -1338,7 +1299,6 @@ void Vm::Map(u64 vaddr, u64 size, u64 paddr, Common::MemoryPermission perms) {
             if (!api_done) {
                 tlb_generation.fetch_add(1, std::memory_order_acq_rel); // before the lock drops
             }
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HvTlbiBbm, remapped.size());
         }
         for (const auto& [entry, value] : remapped) {
             StoreEntry(entry, value);
@@ -1352,13 +1312,12 @@ void Vm::Map(u64 vaddr, u64 size, u64 paddr, Common::MemoryPermission perms) {
         code_generation.fetch_add(1, std::memory_order_acq_rel);
     }
     if (api_done) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HvTlbiKicksAvoided);
         if (tlbi_verify != TlbiVerify::Off) {
             VerifyRevoked(lost_lo, lost_hi, false);
         }
     } else if (lost) {
         tlb_generation.fetch_add(1, std::memory_order_acq_rel);
-        KickRunning(KickSource::Map);
+        KickRunning();
     }
 }
 
@@ -1391,12 +1350,12 @@ void Vm::Unmap(u64 vaddr, u64 size) {
     dropped.Report(Common::Nx2Direct::LeaseLoss::GuestUnmap);
     if (api) {
         if (lost_lo < lost_hi) {
-            RevokeFinish(done, lost_lo, lost_hi, KickSource::Unmap);
+            RevokeFinish(done, lost_lo, lost_hi);
         }
         return;
     }
     tlb_generation.fetch_add(1, std::memory_order_acq_rel);
-    KickRunning(KickSource::Unmap);
+    KickRunning();
 }
 
 void Vm::Protect(u64 vaddr, u64 size, Common::MemoryPermission perms) {
@@ -1427,10 +1386,6 @@ void Vm::Protect(u64 vaddr, u64 size, Common::MemoryPermission perms) {
                 lost_lo = std::min(lost_lo, vaddr + offset);
                 lost_hi = vaddr + offset + PageSize;
             }
-            if (old & (SwLeaseNoWrite | SwLeaseNoRead)) {
-                // Kept (lease bits survive a protection change): counted only.
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::LeaseLostProtect);
-            }
             if ((software & SwExecute) && !(old_sw & SwExecute)) {
                 gained_execute = true;
             }
@@ -1442,7 +1397,7 @@ void Vm::Protect(u64 vaddr, u64 size, Common::MemoryPermission perms) {
         SyncInstructionCache(vaddr, size);
     }
     if (lost) {
-        RevokeFinish(done, lost_lo, lost_hi, KickSource::Protect);
+        RevokeFinish(done, lost_lo, lost_hi);
     }
 }
 
@@ -1450,121 +1405,25 @@ namespace {
 constexpr u64 CachedPermission(bool block_reads) {
     return SwCachedNoWrite | (block_reads ? SwCachedNoRead : 0);
 }
-constexpr u64 AfterHeldRead(u64 software, u64 token, u64 current, bool completed) {
-    return completed && token == current && (software & SwCachedNoWrite)
-               ? software & ~SwCachedNoRead : software;
-}
-// Refused transfer: no access before the ordered flush, then read-only. Re-arming a
-// read, deferring it or blocking a lease must never be undone by this completion.
-constexpr u64 HeldFault = SwRead | SwWrite | SwCachedNoRead | SwCachedNoWrite;
-static_assert(!Readable(AfterHeldRead(HeldFault, 1, 1, false)));
-static_assert(!Readable(AfterHeldRead(HeldFault, 1, 2, true)));
-static_assert(!Readable(AfterHeldRead(HeldFault | SwLeaseNoRead, 1, 1, true)));
-static_assert(Readable(AfterHeldRead(HeldFault, 1, 1, true)) &&
-              !Writable(AfterHeldRead(HeldFault, 1, 1, true)));
 } // Anonymous namespace
 
-void Vm::NoteReadArm(u64 begin, u64 end, bool cached, bool block) noexcept {
-    if (cached && block && VideoCommon::CohHold::live.load(std::memory_order_acquire)) {
-        for (u64 page = begin; page < end; page += PageSize) {
-            ++read_arms[(page >> 12) % read_arms.size()];
-        }
-    }
-}
-
-u64 Vm::BeginHeldRead(u64 page) noexcept {
-    if (!VideoCommon::CohHold::HeldGuest(page)) {
-        return 0;
-    }
-    std::scoped_lock lk{mutex};
-    return 1 + read_arms[(page >> 12) % read_arms.size()];
-}
-
-void Vm::FinishHeldRead(u64 page, u64 physical, u64 token) noexcept {
-    if (!VideoCommon::CohHold::HeldGuest(page)) {
-        return;
-    }
-    std::scoped_lock lk{mutex};
-    GrantHeldRead(TableFor(page, false), physical, token, 1 + read_arms[(page >> 12) % read_arms.size()]);
-}
-
-void Vm::GrantHeldRead(u64* entry, u64 physical, u64 token, u64 current) {
-    if (!entry || (*entry & (DescValid | DescAddressMask)) != (DescValid | physical)) {
-        return;
-    }
-    const u64 old = *entry & SwMask;
-    const u64 next = AfterHeldRead(old, token, current, true);
-    if (old != next) {
-        StoreEntry(entry, Descriptor(physical, next)); // gained access: fault return flushes this page
-    }
-}
-
-// Option A: real hold lifecycle, permission encoding, slow-read ordering and PTE grant.
-// Only the mapping and the GPU producer are synthetic: no guest mapping or vCPU is touched.
-void Vm::HeldReadSelfTest() {
-    constexpr u64 page = 0x4000;
-    struct Probe {
-        u64 pte = Descriptor(page, SwRead | SwWrite);
-        u64 ram = 0x1111111111111111ULL;
-        u64 gpu = 0x9ca54e670d2bb6f1ULL;
-        u32 deferred = 0, grants = 0, reads = 0, mismatch = 0, trapped = 0;
-    } probe;
-    const bool passed = VideoCommon::CohHold::TestHeldRead({
-        .count = [](void* context, u64, s32 delta) {
-            auto& p = *static_cast<Probe*>(context);
-            StoreEntry(&p.pte, Descriptor(page, SwRead | SwWrite |
-                (delta > 0 ? CachedPermission(true) : 0)));
-        },
-        .guest_page = [](void*, u64 addr) { return addr; },
-        .owes = [](void*) { return false; },
-        .context = &probe,
-    }, [](void* context) {
-        auto& p = *static_cast<Probe*>(context);
-        const auto grant = [&](u64 token) {
-            GrantHeldRead(&p.pte, page, token, 1);
-            ++p.grants;
-            // Observe the bytes at the instant access is granted, not after a later copy.
-            if (Readable(p.pte)) {
-                ++p.reads;
-                p.mismatch += p.ram != p.gpu;
-            }
-            p.trapped += !Writable(p.pte) && ((p.pte >> DescApShift) & 3) == 3;
-        };
-        ReadAfterRefusal(1, [] { return false; }, grant); // deferred: GPU still owns the bytes
-        if (!Readable(p.pte) && !Writable(p.pte) && p.ram != p.gpu && !p.grants) {
-            ++p.deferred;
-        }
-        ReadAfterRefusal(1, [&] {
-            if (Readable(p.pte) || p.ram == p.gpu) {
-                return false;
-            }
-            std::memcpy(&p.ram, &p.gpu, sizeof(p.ram)); // ordered GPU readback completes
-            return true;
-        }, grant);
-        return p.deferred == 1 && p.grants == 1 && p.reads == 1 && !p.mismatch && p.trapped == 1;
-    }, page) && Writable(probe.pte);
-    VideoCommon::Coh::SelftestFailed(!passed);
-    LOG_INFO(Core_ARM, "EDEN_NX2_COH_HOLD read_proof A: {} deferred={} grants={} reads={} "
-             "mismatch={} write_trapped={}", passed ? "passed" : "FAILED", probe.deferred,
-             probe.grants, probe.reads, probe.mismatch, probe.trapped);
-}
-
 void Vm::MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads) {
+    Mark(vaddr, size, cached ? Marks::Closed : Marks::Open, block_reads);
+}
+
+void Vm::MarkShut(u64 vaddr, u64 size, bool block_reads) {
+    Mark(vaddr, size, Marks::Shut, block_reads);
+}
+
+void Vm::Mark(u64 vaddr, u64 size, Marks what, bool block_reads) {
     const u64 begin = Common::AlignDown(vaddr, PageSize);
     const u64 end = Common::AlignUp(vaddr + size, PageSize);
     bool lost = false;
-    u64 lost_pages = 0; // legacycost: pages that lost access (lc_round_pages)
     u64 lost_lo = ~u64{0};
     u64 lost_hi = 0;
     bool done = false;
-    // Inside a KickDeferScope (opened on the api path with EDEN_NX2_HV_TLBI_BATCH=1):
-    // api mode defers; kick mode (an A/B phase change since it opened) defers its kick too.
-    const bool api = VideoCommon::Nx2Perf::HvTlbiApiOn();
-    const bool defer =
-        Common::Nx2Direct::t_kick_defer != 0 && (!api || VideoCommon::Nx2Perf::hv_tlbi_batch);
     {
         std::scoped_lock lk{mutex};
-        NoteReadArm(begin, end, cached, block_reads);
         if (!ready.load(std::memory_order_relaxed)) {
             return;
         }
@@ -1575,9 +1434,17 @@ void Vm::MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads) {
             }
             const u64 old = *entry;
             u64 software = old & SwMask;
-            software &= ~(SwCachedNoWrite | SwCachedNoRead);
-            if (cached) {
-                software |= CachedPermission(block_reads);
+            // The one place where the reasons of the gate become a protection. Whoever closes or opens the page to stores leaves it closed
+            // to reads as long as it is shut.
+            const u64 at = old & DescAddressMask;
+            const bool shut = Common::EarlyDone::on && at >= DramMemoryMap::Base &&
+                              Common::PageGate::Load((at - DramMemoryMap::Base) / PageSize).IsShut();
+            if (what == Marks::Shut) {
+                const bool closed = shut || (block_reads && (software & SwCachedNoWrite) != 0);
+                software = (software & ~SwCachedNoRead) | (closed ? SwCachedNoRead : 0);
+            } else {
+                software &= ~(SwCachedNoWrite | SwCachedNoRead);
+                software |= what == Marks::Closed ? CachedPermission(block_reads || shut) : shut ? SwCachedNoRead : 0;
             }
             const u64 value = Descriptor(old & DescAddressMask, software);
             if (value == old) {
@@ -1587,36 +1454,18 @@ void Vm::MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads) {
             // entry, and the fault handler flushes.
             if ((Readable(old) && !Readable(value)) || (Writable(old) && !Writable(value))) {
                 lost = true;
-                ++lost_pages;
                 lost_lo = std::min(lost_lo, page);
                 lost_hi = page + PageSize;
             }
             StoreEntry(entry, value);
         }
-        if (lost && !defer) {
+        if (lost) {
             done = RevokeLocked(lost_lo, lost_hi, KickSource::Cached);
         }
     }
     if (lost) {
-        VideoCommon::Nx2Perf::LcRound(lost_pages);
-        if (defer) {
-            // The api path (one covering invalidation per sync): the scope's end
-            // invalidates or kicks, before its caller reads the pages.
-            if (api) {
-                t_owed_lo = std::min(t_owed_lo, lost_lo);
-                t_owed_hi = std::max(t_owed_hi, lost_hi);
-            } else {
-                tlb_generation.fetch_add(1, std::memory_order_acq_rel);
-                t_owed_kick = true;
-            }
-            if (!Common::Nx2Direct::t_kick_owed) {
-                Common::Nx2Direct::t_kick_owed = true;
-                Common::Nx2Direct::g_kicks_owed.fetch_add(1, std::memory_order_seq_cst);
-            }
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::LcKickDeferred);
-        } else {
-            RevokeFinish(done, lost_lo, lost_hi, KickSource::Cached);
-        }
+        VideoCommon::Nx2Perf::LcRound();
+        RevokeFinish(done, lost_lo, lost_hi);
     }
 }
 
@@ -1672,10 +1521,10 @@ void Vm::CommitReadTraces() {
         done = lo < hi && RevokeLocked(lo, hi, KickSource::Trace);
     }
     if (lo < hi) {
-        RevokeFinish(done, lo, hi, KickSource::Trace);
+        RevokeFinish(done, lo, hi);
     } else {
         tlb_generation.fetch_add(1, std::memory_order_acq_rel);
-        KickRunning(KickSource::Trace);
+        KickRunning();
     }
 }
 
@@ -1763,6 +1612,14 @@ bool Vm::WriteProtected(u64 vaddr) const {
     if (!entry) return false;
     const u64 value = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
     return (value & (DescValid | SwCachedNoWrite)) == (DescValid | SwCachedNoWrite);
+}
+
+bool Vm::GuestWritable(u64 vaddr) const {
+    if (!ready.load(std::memory_order_acquire)) return false;
+    auto* entry = const_cast<Vm*>(this)->TableFor(vaddr, false);
+    if (!entry) return false;
+    const u64 value = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
+    return (value & (DescValid | SwWrite)) == (DescValid | SwWrite);
 }
 
 Vm::PageState Vm::Query(u64 vaddr) const {

@@ -77,7 +77,8 @@ enum AppBridge {
     /// The single termination path (queued; the user may still decline it).
     static func quit() { eg_app_quit() }
     static func relaunch() { eg_app_relaunch() }
-    /// The updater starts the new version itself: no settings relaunch after this quit.
+    static func answerNext(stop: Bool) { eg_app_next_answer(stop) }
+    /// An update is being installed: no other instance is opened, for a game or for settings.
     static func updateRelaunch() { eg_app_update_relaunch() }
     /// The update session aborted: settings relaunches work again.
     static func updateRelaunchCancelled() { eg_app_update_relaunch_cancelled() }
@@ -198,7 +199,7 @@ struct LoadFailure: Decodable {
     var reason: String
     var code: String
     var detail: String
-    /// Which help fits: "keys", "file", "format", "driver", "relaunch", "busy" or "".
+    /// Which help fits: "keys", "file", "format", "driver", "relaunch", "busy", "later" or "".
     var kind: String?
 }
 
@@ -565,6 +566,10 @@ enum SettingsBridge {
 
     /// EDEN_NX2_UI_SCRIPT (Settings/UIScript.swift); "" when unset.
     static var uiScript: String { Bridge.take(eg_settings_ui_script()) }
+    static var uiScriptNext: Int {
+        get { Int(eg_settings_ui_script_next()) }
+        set { eg_settings_set_ui_script_next(UInt64(newValue)) }
+    }
 
     static func gameFolders() -> [GameFolder] {
         Bridge.decode([GameFolder].self, eg_settings_game_folders_json()) ?? []

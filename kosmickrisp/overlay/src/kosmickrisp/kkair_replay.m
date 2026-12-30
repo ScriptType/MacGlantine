@@ -54,6 +54,16 @@ enum {
    STAB_SIZE = 32768,
    MAX_KINDS = 64,
    LOOP_CAP = 4096,
+   /* Buffer textures: a window of TEXBUF_WIN elements per invocation (at
+    * most TEXBUF_INV of them: two workgroups of up to 1024 threads), so
+    * buffer image atomics of two invocations never race and their returned
+    * values compare. One element behind them takes every coordinate whose
+    * bits are a float NaN: nir_to_msl prints a NaN constant as NAN (its
+    * payload lost), nir_to_air keeps the guest's bits, so the builds
+    * disagree on those values by construction. */
+   TEXBUF_WIN = 8,
+   TEXBUF_INV = 2048,
+   TEXBUF_ELEMS = TEXBUF_WIN * TEXBUF_INV,
 };
 
 struct tex_kind {
@@ -121,6 +131,25 @@ access_bytes(nir_intrinsic_instr *in)
    return in->src[0].ssa->num_components * MAX2(in->src[0].ssa->bit_size, 8) / 8;
 }
 
+/* The invocation of a replay: the pixel (fragment), the vertex, or the
+ * thread of the two workgroups (compute) */
+static nir_def *
+replay_invocation(nir_builder *b)
+{
+   const unsigned threads = b->shader->info.workgroup_size[0] * b->shader->info.workgroup_size[1] *
+                            b->shader->info.workgroup_size[2];
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_def *fc = nir_load_frag_coord(b);
+      nir_def *x = nir_umin(b, nir_f2u32(b, nir_channel(b, fc, 0)), nir_imm_int(b, GFX_W - 1));
+      nir_def *y = nir_umin(b, nir_f2u32(b, nir_channel(b, fc, 1)), nir_imm_int(b, GFX_H - 1));
+      return nir_iadd(b, nir_imul_imm(b, y, GFX_W), x);
+   } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
+      return nir_umin(b, nir_load_vertex_id(b), nir_imm_int(b, GFX_INV - 1));
+   }
+   return nir_iadd(b, nir_load_local_invocation_index(b),
+                   nir_imul_imm(b, nir_channel(b, nir_load_workgroup_id(b), 0), threads));
+}
+
 static nir_def *
 safe_addr(nir_builder *b, nir_def *addr, bool device, unsigned bytes)
 {
@@ -130,20 +159,7 @@ safe_addr(nir_builder *b, nir_def *addr, bool device, unsigned bytes)
       nir_def *off = nir_iand_imm(b, addr, HALF / 2 - span);
       return nir_iadd(b, root_ptr(b), off);
    }
-   const unsigned threads = b->shader->info.workgroup_size[0] * b->shader->info.workgroup_size[1] *
-                            b->shader->info.workgroup_size[2];
-   nir_def *inv;
-   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
-      nir_def *fc = nir_load_frag_coord(b);
-      nir_def *x = nir_umin(b, nir_f2u32(b, nir_channel(b, fc, 0)), nir_imm_int(b, GFX_W - 1));
-      nir_def *y = nir_umin(b, nir_f2u32(b, nir_channel(b, fc, 1)), nir_imm_int(b, GFX_H - 1));
-      inv = nir_iadd(b, nir_imul_imm(b, y, GFX_W), x);
-   } else if (b->shader->info.stage == MESA_SHADER_VERTEX) {
-      inv = nir_umin(b, nir_load_vertex_id(b), nir_imm_int(b, GFX_INV - 1));
-   } else {
-      inv = nir_iadd(b, nir_load_local_invocation_index(b),
-                     nir_imul_imm(b, nir_channel(b, nir_load_workgroup_id(b), 0), threads));
-   }
+   nir_def *inv = replay_invocation(b);
    nir_def *off = nir_iadd(b, nir_iand_imm(b, addr, dev_window - span),
                            nir_u2u64(b, nir_imul_imm(b, inv, dev_window)));
    return nir_iadd(b, root_ptr(b), nir_iadd_imm(b, off, HALF));
@@ -164,6 +180,35 @@ clamp_off(nir_builder *b, nir_intrinsic_instr *in, nir_def *off, unsigned size, 
    unsigned lim = size > base + bytes ? size - base - bytes : 0;
    lim = lim >= aoff ? (lim - aoff) / mul * mul + aoff : 0;
    return nir_umin(b, off, nir_imm_intN_t(b, lim, off->bit_size));
+}
+
+/* Component 0 of a buffer texture coordinate into the invocation's window
+ * of [0, TEXBUF_ELEMS), or TEXBUF_ELEMS (uncompared) when its bits are a
+ * float NaN */
+static nir_def *
+mask_texbuf_coord(nir_builder *b, nir_def *coord)
+{
+   nir_def *x = nir_u2u32(b, nir_channel(b, coord, 0));
+   nir_def *inv = nir_umin(b, replay_invocation(b), nir_imm_int(b, TEXBUF_INV - 1));
+   nir_def *m = nir_iadd(b, nir_imul_imm(b, inv, TEXBUF_WIN), nir_iand_imm(b, x, TEXBUF_WIN - 1));
+   nir_def *nan = nir_ugt_imm(b, nir_iand_imm(b, x, 0x7fffffff), 0x7f800000);
+   m = nir_bcsel(b, nan, nir_imm_int(b, TEXBUF_ELEMS), m);
+   x = nir_u2uN(b, m, coord->bit_size);
+   return coord->num_components == 1 ? x : nir_vector_insert_imm(b, coord, x, 0);
+}
+
+/* Texel fetches from buffer textures: the coordinate as for buffer images */
+static bool
+sanitize_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+      return false;
+   int i = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (i < 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_src_rewrite(&tex->src[i].src, mask_texbuf_coord(b, tex->src[i].src.ssa));
+   return true;
 }
 
 static bool
@@ -253,6 +298,15 @@ sanitize_intrin(nir_builder *b, nir_intrinsic_instr *in, void *data)
    }
    case nir_intrinsic_load_sampler_handle_kk:
       nir_src_rewrite(&in->src[0], nir_iand_imm(b, in->src[0].ssa, 7));
+      return true;
+   /* Buffer images: the coordinate into the buffer texture */
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      if (nir_intrinsic_image_dim(in) != GLSL_SAMPLER_DIM_BUF)
+         return false;
+      nir_src_rewrite(&in->src[1], mask_texbuf_coord(b, in->src[1].ssa));
       return true;
    case nir_intrinsic_load_texture_handle_kk:
    case nir_intrinsic_load_depth_texture_kk: {
@@ -523,6 +577,8 @@ rnd_word(int seed)
 
 struct texset {
    id<MTLTexture> tex[MAX_KINDS];
+   /* Buffer textures: the buffer they view (filled and read through it) */
+   id<MTLBuffer> buf[MAX_KINDS];
    unsigned n;
 };
 
@@ -555,6 +611,29 @@ make_textures(struct san *s, struct texset *ts, int seed)
       td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
       if (k->access == MSL_ACCESS_READ_WRITE)
          td.usage |= MTLTextureUsageShaderAtomic;
+      if (k->dim == GLSL_SAMPLER_DIM_BUF) {
+         if (k->array || k->depth)
+            return "texture dim";
+         /* A texture view of a shared buffer, rows aligned as Metal wants */
+         const unsigned bpp = k->access == MSL_ACCESS_READ_WRITE ? 4 : 16;
+         const size_t align = MAX2([dev minimumTextureBufferAlignmentForPixelFormat:td.pixelFormat], 1);
+         const size_t row = ((size_t)(TEXBUF_ELEMS + 1) * bpp + align - 1) / align * align;
+         if (!ts->buf[i]) {
+            MTLTextureDescriptor *bd =
+               [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:td.pixelFormat
+                                                                      width:TEXBUF_ELEMS + 1
+                                                            resourceOptions:MTLResourceStorageModeShared
+                                                                      usage:td.usage];
+            ts->buf[i] = [dev newBufferWithLength:row options:MTLResourceStorageModeShared];
+            ts->tex[i] = [ts->buf[i] newTextureWithDescriptor:bd offset:0 bytesPerRow:row];
+         }
+         if (!ts->buf[i] || !ts->tex[i])
+            return "texture creation";
+         uint32_t *px = ts->buf[i].contents;
+         for (size_t j = 0; j < (size_t)(TEXBUF_ELEMS + 1) * bpp / 4; j++)
+            px[j] = k->type == nir_type_float32 ? rnd_word(1) : rnd_word(seed);
+         continue;
+      }
       switch (k->dim) {
       case GLSL_SAMPLER_DIM_2D:
          td.textureType = k->array ? MTLTextureType2DArray : MTLTextureType2D;
@@ -619,6 +698,10 @@ read_textures(struct texset *ts, struct san *s, NSMutableData *out)
          continue;
       id<MTLTexture> t = ts->tex[i];
       unsigned bpp = s->kinds[i].access == MSL_ACCESS_READ_WRITE ? 4 : 16;
+      if (s->kinds[i].dim == GLSL_SAMPLER_DIM_BUF) {
+         [out appendBytes:ts->buf[i].contents length:(size_t)TEXBUF_ELEMS * bpp];
+         continue;
+      }
       const unsigned slices = (unsigned)(t.arrayLength * (t.textureType == MTLTextureTypeCube ||
                                                          t.textureType == MTLTextureTypeCubeArray ? 6 : 1));
       for (unsigned l = 0; l < t.mipmapLevelCount; l++) {
@@ -708,8 +791,11 @@ run_once(id<MTLComputePipelineState> pso, struct san *s, struct texset *tsp, int
    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
    [rs addAllocation:mem];
    [rs addAllocation:stab];
-   for (unsigned i = 0; i < ts.n; i++)
+   for (unsigned i = 0; i < ts.n; i++) {
       [rs addAllocation:ts.tex[i]];
+      if (ts.buf[i])
+         [rs addAllocation:ts.buf[i]];
+   }
    [rs commit];
    [q addResidencySet:rs];
    id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
@@ -1250,8 +1336,11 @@ run_gfx(id<MTLRenderPipelineState> pso, struct san *s, struct texset *tsp, int s
    [rs addAllocation:vwords];
    [rs addAllocation:vpos];
    [rs addAllocation:capb];
-   for (unsigned i = 0; i < ts.n; i++)
+   for (unsigned i = 0; i < ts.n; i++) {
       [rs addAllocation:ts.tex[i]];
+      if (ts.buf[i])
+         [rs addAllocation:ts.buf[i]];
+   }
    for (unsigned i = 0; i < 8; i++)
       if (g->rt[i] != MTLPixelFormatInvalid)
          [rs addAllocation:rts[i]];
@@ -1511,6 +1600,13 @@ replay_gfx(const char *base, nir_shader *nir, uint64_t wa, uint32_t flat_vertex,
       stats[1]++;
       return;
    }
+   /* KKAIR_REPLAY_PLAIN=<prefix>: the AIR of the shader as KK builds it
+    * (<prefix>.metallib), as for compute */
+   if (getenv("KKAIR_REPLAY_PLAIN")) {
+      char p[1024];
+      snprintf(p, sizeof(p), "%s.metallib", getenv("KKAIR_REPLAY_PLAIN"));
+      write_artifact(p, ar.metallib, ar.size);
+   }
    free(ar.metallib);
 
    struct san s = {0};
@@ -1529,6 +1625,7 @@ replay_gfx(const char *base, nir_shader *nir, uint64_t wa, uint32_t flat_vertex,
    }
    if (!pso_only) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, sanitize_intrin, nir_metadata_control_flow, &s);
+      NIR_PASS(_, nir, nir_shader_tex_pass, sanitize_tex, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_shader_alu_pass, sanitize_alu, nir_metadata_control_flow, NULL);
       cap_loops(nir);
       sanitize_undef(nir);
@@ -1540,7 +1637,7 @@ replay_gfx(const char *base, nir_shader *nir, uint64_t wa, uint32_t flat_vertex,
       return;
    }
    for (unsigned i = 0; i < s.nkinds; i++) {
-      if (s.kinds[i].dim == GLSL_SAMPLER_DIM_MS || s.kinds[i].dim == GLSL_SAMPLER_DIM_BUF ||
+      if (s.kinds[i].dim == GLSL_SAMPLER_DIM_MS ||
           s.kinds[i].dim == GLSL_SAMPLER_DIM_SUBPASS || s.kinds[i].dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
          printf("%s status=harness-unsupported why=\"texture dim %d\"\n", base, s.kinds[i].dim);
          stats[2]++;
@@ -1921,6 +2018,7 @@ replay_mesh(const char *base, nir_shader *nir, uint64_t wa, unsigned *stats, voi
       while (dev_window * threads * 2 > HALF)
          dev_window >>= 1;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, sanitize_intrin, nir_metadata_control_flow, &s);
+      NIR_PASS(_, nir, nir_shader_tex_pass, sanitize_tex, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_shader_alu_pass, sanitize_alu, nir_metadata_control_flow, NULL);
       cap_loops(nir);
       sanitize_undef(nir);
@@ -2182,6 +2280,92 @@ read_file(const char *path)
    return [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
 }
 
+/* KKAIR_REPLAY_VARY=1: per vertex or fragment shader one JSON line about flat
+ * inputs (msl_nir_flat_vary.c, as the driver runs it on this very NIR), then
+ * whether the pass left the NIR as it was and the MSL equals the dump's
+ * FILE.msl. No Metal. */
+static void
+replay_vary(const char *path, const char *base, nir_shader *nir, uint64_t wa, uint32_t flat_vertex,
+            const uint8_t *rts, unsigned *stats, void *mem_ctx)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX && nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+   struct blob before, after;
+   blob_init(&before);
+   blob_init(&after);
+   nir_serialize(&before, nir, false);
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      struct msl_flat_vary v;
+      msl_nir_gather_flat_vary(nir, &v);
+      printf("{\"file\": \"%s\", \"stage\": \"vs\", \"known\": %s, \"unknown\": \"%s\", \"written\": %u, "
+             "\"per_vertex\": %u, \"attribs\": {",
+             base, v.known ? "true" : "false", v.unknown ? v.unknown : "", v.written, v.per_vertex);
+      const char *sep = "";
+      for (unsigned i = 0; i < 32; i++) {
+         if (v.attribs[i]) {
+            printf("%s\"%u\": %u", sep, i, v.attribs[i]);
+            sep = ", ";
+         }
+      }
+      printf("}");
+   } else {
+      uint32_t vars = 0;
+      bool unknown = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               uint32_t var;
+               unknown |= msl_nir_flat_input(nir_instr_as_intrinsic(instr), &var) == MSL_FLAT_INPUT_UNKNOWN;
+               vars |= var;
+            }
+         }
+      }
+      printf("{\"file\": \"%s\", \"stage\": \"fs\", \"flat\": %u, \"unknown\": %s", base, vars,
+             unknown ? "true" : "false");
+   }
+   nir_serialize(&after, nir, false);
+   const bool same = before.size == after.size && !memcmp(before.data, after.data, before.size);
+   blob_finish(&before);
+   blob_finish(&after);
+
+   /* As kk_msl_from_nir (kk_shader.c) */
+   msl_finalize_nir(nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      nir->info.inputs_read = 0;
+   } else {
+      if (nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE)
+         nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+      BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL);
+      BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_PERSP_SAMPLE);
+      BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID);
+      BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL);
+      BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID);
+      BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE);
+   }
+   struct nir_to_msl_options mo = {.mem_ctx = mem_ctx, .disabled_workarounds = wa, .flat_vertex = flat_vertex};
+   memcpy(mo.rts_component_count, rts, sizeof(mo.rts_component_count));
+   const char *msl = nir_to_msl(nir, &mo);
+   const size_t len = strlen(msl);
+   NSString *file = [[[NSString stringWithUTF8String:path] stringByDeletingPathExtension]
+      stringByAppendingPathExtension:@"msl"];
+   NSData *want = [NSData dataWithContentsOfFile:file];
+   const char *w = want.bytes, *tag = "// kk fast math: library relaxed\n";
+   size_t wn = want.length;
+   if (w && wn > strlen(tag) && !memcmp(w, tag, strlen(tag))) {
+      w += strlen(tag);
+      wn -= strlen(tag);
+   }
+   /* The dump may end in a "// kknonce" line */
+   const bool equal = w && wn >= len && !memcmp(w, msl, len) &&
+                      (wn == len || !strncmp(w + len, "// kknonce ", MIN2(wn - len, 11)));
+   printf(", \"nir_same\": %s, \"msl\": \"%s\"}\n", same ? "true" : "false",
+          !w ? "none" : equal ? "same" : "differs");
+   stats[same && (!w || equal) ? 6 : 5]++;
+}
+
 static void
 replay(const char *path, unsigned *stats)
 {
@@ -2232,6 +2416,11 @@ replay(const char *path, unsigned *stats)
       /* KKAIR_REPLAY_PRINT=1: the NIR as loaded, on stderr */
       if (getenv("KKAIR_REPLAY_PRINT"))
          nir_print_shader(nir, stderr);
+      if (getenv("KKAIR_REPLAY_VARY")) {
+         replay_vary(path, base, nir, wa, flat_vertex, rts, stats, mem_ctx);
+         ralloc_free(mem_ctx);
+         return;
+      }
       bool presplit;
       replay_hmma_hw = replay_scan_hmma(nir, &presplit);
       if (presplit && getenv("KKAIR_REPLAY_NOHMMAFWD")) {
@@ -2319,6 +2508,7 @@ replay(const char *path, unsigned *stats)
          }
       }
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, sanitize_intrin, nir_metadata_control_flow, &s);
+      NIR_PASS(_, nir, nir_shader_tex_pass, sanitize_tex, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_shader_alu_pass, sanitize_alu, nir_metadata_control_flow, NULL);
       cap_loops(nir);
       /* After cap_loops: its vars-to-SSA can add undefs */
@@ -2338,7 +2528,7 @@ replay(const char *path, unsigned *stats)
          return;
       }
       for (unsigned i = 0; i < s.nkinds; i++) {
-         if (s.kinds[i].dim == GLSL_SAMPLER_DIM_MS || s.kinds[i].dim == GLSL_SAMPLER_DIM_BUF ||
+         if (s.kinds[i].dim == GLSL_SAMPLER_DIM_MS ||
              s.kinds[i].dim == GLSL_SAMPLER_DIM_SUBPASS || s.kinds[i].dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
             printf("%s status=harness-unsupported why=\"texture dim %d\"\n", base, s.kinds[i].dim);
             stats[2]++;

@@ -21,7 +21,6 @@ struct PushConstants {
     u32 input_encoding;
     u32 output_encoding;
     f32 reference_white;
-    f32 peak;
     f32 nits_per_unit;
     u32 premultiplied;
 };
@@ -57,7 +56,6 @@ HdrConvertParams MakeHdrConvertParams(const Tegra::FramebufferConfig& framebuffe
         .input = EncodingOf(framebuffer.color_space),
         .output = EncodingOf(output.color_space),
         .reference_white = output.reference_white,
-        .peak = output.peak,
         .nits_per_unit = framebuffer.linear_unit_luminance != 0
                              ? static_cast<f32>(framebuffer.linear_unit_luminance)
                              : ScrgbNits,
@@ -125,7 +123,6 @@ void HdrConvertPass::Record(const Device& device, Scheduler& scheduler, size_t i
         .input_encoding = static_cast<u32>(params.input),
         .output_encoding = static_cast<u32>(params.output),
         .reference_white = params.reference_white,
-        .peak = params.peak,
         .nits_per_unit = params.nits_per_unit,
         .premultiplied = params.premultiplied ? 1U : 0U,
     };

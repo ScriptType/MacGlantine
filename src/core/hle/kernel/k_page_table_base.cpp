@@ -4,8 +4,10 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/nx2_early_done.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "core/nx2_kernel_stores.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #ifdef HAS_HYPERVISOR
@@ -16,6 +18,7 @@
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_system_resource.h"
 #include "video_core/nx2_perf_counters.h"
+#include "video_core/nx2_gate_diag.h"
 
 namespace Kernel {
 
@@ -95,9 +98,8 @@ void InvalidateInstructionCache(KernelCore& kernel, KPageTableBase* table, Addre
 }
 
 void ClearBackingRegion(Core::System& system, KPhysicalAddress addr, u64 size, u32 fill_value) {
-    Core::Memory::BackingWriteScope backing_write;
-    system.DeviceMemory().buffer.ClearBackingRegion(GetInteger(addr) - Core::DramMemoryMap::Base,
-                                                    size, fill_value);
+    Core::Memory::ClearBacking(system, GetInteger(addr) - Core::DramMemoryMap::Base, size,
+                               fill_value);
 }
 
 template <typename AddressType>
@@ -471,6 +473,7 @@ void KPageTableBase::HoldInFlight(const Common::Nx2Direct::InFlightList& in_flig
     auto& mm = m_system.Kernel().MemoryManager();
     // The mapping's own reference is still open here, so Open's precondition holds.
     const auto hold = [&](KPhysicalAddress addr, size_t pages, u64 tick) {
+        VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::OldPagesHeld, pages);
         mm.Open(addr, pages);
         mm.DeferClose(addr, pages, tick);
     };
@@ -497,9 +500,8 @@ void KPageTableBase::HoldInFlight(const Common::Nx2Direct::InFlightList& in_flig
             i = j;
         }
     }
+    VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::OldPagesUnheld, unheld);
     if (unheld != 0) [[unlikely]] {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RetireUnheldKib,
-                                  unheld * (PageSize >> 10));
         static std::atomic<bool> logged{};
         if (!logged.exchange(true, std::memory_order_relaxed)) {
             LOG_CRITICAL(Kernel, "nx2direct: {} unmapped pages with GPU work in flight are not "
@@ -545,6 +547,10 @@ void KPageTableBase::Finalize() {
     {
         KScopedLightLock lk(m_general_lock);
         m_memory_block_manager.Finalize(m_memory_block_slab_manager, std::move(BlockCallback));
+    }
+
+    if (m_memory != nullptr) {
+        m_memory->ForgetAddresses(); // (its entries still lead to the pages)
     }
 
     // Free any unsafe mapped memory.
@@ -1709,7 +1715,8 @@ Result KPageTableBase::AllocateAndMapPagesImpl(PageLinkedList* page_list, KProce
         pg.Close(m_system.Kernel());
     };
 
-    // Clear all pages.
+    // Clear all pages. (Under the table lock, unlike the other clears; only the code and the main
+    // stack of a process that is being started come here, before the GPU can work for it.)
     for (const auto& it : pg) {
         ClearBackingRegion(m_system, it.GetAddress(), it.GetSize(), m_heap_fill_value);
     }
@@ -2073,6 +2080,9 @@ Result KPageTableBase::SetProcessMemoryPermission(KProcessAddress addr, size_t s
                                                   Svc::MemoryPermission svc_perm) {
     const size_t num_pages = size / PageSize;
 
+    if ((ConvertToKMemoryPermission(svc_perm) & KMemoryPermission::UserExecute) == KMemoryPermission::UserExecute) {
+        m_memory->AskBeforeLock(addr, size, false);
+    }
     // Lock the table.
     KScopedLightLock lk(m_general_lock);
 
@@ -3261,6 +3271,7 @@ Result KPageTableBase::ReadDebugMemory(KProcessAddress dst_address, KProcessAddr
     // Lightly validate the region is in range.
     R_UNLESS(this->Contains(src_address, size), ResultInvalidCurrentMemory);
 
+    m_memory->AskBeforeLock(src_address, size, false);
     // Lock the table.
     KScopedLightLock lk(m_general_lock);
 
@@ -3300,6 +3311,7 @@ Result KPageTableBase::ReadDebugMemory(KProcessAddress dst_address, KProcessAddr
         if (cur_size >= sizeof(u32)) {
             const size_t copy_size = Common::AlignDown(cur_size, sizeof(u32));
             const void* copy_src = GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr);
+            Common::EarlyDone::MarkChunk(copy_src, copy_size);
             FlushDataCache(copy_src, copy_size);
             R_UNLESS(dst_memory.WriteBlock(dst_address, copy_src, copy_size), ResultInvalidPointer);
 
@@ -3311,6 +3323,7 @@ Result KPageTableBase::ReadDebugMemory(KProcessAddress dst_address, KProcessAddr
         // Copy remaining data.
         if (cur_size > 0) {
             const void* copy_src = GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr);
+            Common::EarlyDone::MarkChunk(copy_src, cur_size);
             FlushDataCache(copy_src, cur_size);
             R_UNLESS(dst_memory.WriteBlock(dst_address, copy_src, cur_size), ResultInvalidPointer);
         }
@@ -3357,6 +3370,7 @@ Result KPageTableBase::WriteDebugMemory(KProcessAddress dst_address, KProcessAdd
     // Lightly validate the region is in range.
     R_UNLESS(this->Contains(dst_address, size), ResultInvalidCurrentMemory);
 
+    m_memory->AskBeforeLock(dst_address, size, true);
     // Lock the table.
     KScopedLightLock lk(m_general_lock);
 
@@ -3396,7 +3410,9 @@ Result KPageTableBase::WriteDebugMemory(KProcessAddress dst_address, KProcessAdd
         // Copy as much aligned data as we can.
         if (cur_size >= sizeof(u32)) {
             const size_t copy_size = Common::AlignDown(cur_size, sizeof(u32));
-            void* copy_dst = GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr);
+            void* copy_dst = Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr));
+            Common::EarlyDone::MarkChunk(copy_dst, copy_size);
+            Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Copy, copy_dst, copy_size);
             R_UNLESS(src_memory.ReadBlock(src_address, copy_dst, copy_size),
                      ResultInvalidCurrentMemory);
 
@@ -3409,7 +3425,9 @@ Result KPageTableBase::WriteDebugMemory(KProcessAddress dst_address, KProcessAdd
 
         // Copy remaining data.
         if (cur_size > 0) {
-            void* copy_dst = GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr);
+            void* copy_dst = Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr));
+            Common::EarlyDone::MarkChunk(copy_dst, cur_size);
+            Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Copy, copy_dst, cur_size);
             R_UNLESS(src_memory.ReadBlock(src_address, copy_dst, cur_size),
                      ResultInvalidCurrentMemory);
 
@@ -3870,6 +3888,7 @@ Result KPageTableBase::CopyMemoryFromLinearToUser(
 
     // Copy the memory.
     {
+        m_memory->AskBeforeLock(src_addr, size, false);
         // Lock the table.
         KScopedLightLock lk(m_general_lock);
 
@@ -3900,6 +3919,7 @@ Result KPageTableBase::CopyMemoryFromLinearToUser(
             // Copy as much aligned data as we can.
             if (cur_size >= sizeof(u32)) {
                 const size_t copy_size = Common::AlignDown(cur_size, sizeof(u32));
+                Common::EarlyDone::MarkChunk(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), copy_size);
                 R_UNLESS(dst_memory.WriteBlock(dst_addr,
                                                GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr),
                                                copy_size),
@@ -3912,6 +3932,7 @@ Result KPageTableBase::CopyMemoryFromLinearToUser(
 
             // Copy remaining data.
             if (cur_size > 0) {
+                Common::EarlyDone::MarkChunk(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size);
                 R_UNLESS(dst_memory.WriteBlock(
                              dst_addr, GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size),
                          ResultInvalidCurrentMemory);
@@ -3964,6 +3985,7 @@ Result KPageTableBase::CopyMemoryFromLinearToKernel(
 
     // Copy the memory.
     {
+        m_memory->AskBeforeLock(src_addr, size, false);
         // Lock the table.
         KScopedLightLock lk(m_general_lock);
 
@@ -3992,6 +4014,7 @@ Result KPageTableBase::CopyMemoryFromLinearToKernel(
             R_UNLESS(IsLinearMappedPhysicalAddress(cur_addr), ResultInvalidCurrentMemory);
 
             // Copy the data.
+            Common::EarlyDone::MarkChunk(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size);
             std::memcpy(buffer, GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size);
 
             R_SUCCEED();
@@ -4044,6 +4067,8 @@ Result KPageTableBase::CopyMemoryFromUserToLinear(
 
     // Copy the memory.
     {
+        src_memory.AskBeforeLock(src_addr, size, false);
+        m_memory->AskBeforeLock(dst_addr, size, true);
         // Lock the table.
         KScopedLightLock lk(m_general_lock);
 
@@ -4075,8 +4100,10 @@ Result KPageTableBase::CopyMemoryFromUserToLinear(
             // Copy as much aligned data as we can.
             if (cur_size >= sizeof(u32)) {
                 const size_t copy_size = Common::AlignDown(cur_size, sizeof(u32));
+                Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Copy, GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), copy_size);
+                Common::EarlyDone::MarkChunk(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), copy_size);
                 R_UNLESS(src_memory.ReadBlock(src_addr,
-                                              GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr),
+                                              Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr)),
                                               copy_size),
                          ResultInvalidCurrentMemory);
                 src_addr += copy_size;
@@ -4086,8 +4113,12 @@ Result KPageTableBase::CopyMemoryFromUserToLinear(
 
             // Copy remaining data.
             if (cur_size > 0) {
+                Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Copy, GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size);
+                Common::EarlyDone::MarkChunk(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size);
                 R_UNLESS(src_memory.ReadBlock(
-                             src_addr, GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size),
+                             src_addr,
+                             Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr)),
+                             cur_size),
                          ResultInvalidCurrentMemory);
             }
 
@@ -4140,6 +4171,7 @@ Result KPageTableBase::CopyMemoryFromKernelToLinear(KProcessAddress dst_addr, si
 
     // Copy the memory.
     {
+        m_memory->AskBeforeLock(dst_addr, size, true);
         // Lock the table.
         KScopedLightLock lk(m_general_lock);
 
@@ -4169,7 +4201,9 @@ Result KPageTableBase::CopyMemoryFromKernelToLinear(KProcessAddress dst_addr, si
             R_UNLESS(IsLinearMappedPhysicalAddress(cur_addr), ResultInvalidCurrentMemory);
 
             // Copy the data.
-            std::memcpy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), buffer, cur_size);
+            Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Copy, GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size);
+            Common::EarlyDone::MarkChunk(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr), cur_size);
+            std::memcpy(Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr)), buffer, cur_size);
 
             R_SUCCEED();
         };
@@ -4224,6 +4258,8 @@ Result KPageTableBase::CopyMemoryFromHeapToHeap(
 
     // Copy the memory.
     {
+        src_page_table.m_memory->AskBeforeLock(src_addr, size, false);
+        dst_page_table.m_memory->AskBeforeLock(dst_addr, size, true);
         // Acquire the table locks.
         KScopedLightLockPair lk(src_page_table.m_general_lock, dst_page_table.m_general_lock);
 
@@ -4321,7 +4357,10 @@ Result KPageTableBase::CopyMemoryFromHeapToHeap(
 
                 // Copy the data.
                 Core::Memory::BackingWriteScope backing_write; // into guest backing
-                std::memcpy(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr),
+                Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Copy, GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr), cur_copy_size);
+                Common::EarlyDone::MarkChunk(GetHeapVirtualPointer(m_system.Kernel(), cur_src_addr), cur_copy_size);
+                Common::EarlyDone::MarkChunk(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr), cur_copy_size);
+                std::memcpy(Common::GuestBytes::KernelCopy(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr)),
                             GetHeapVirtualPointer(m_system.Kernel(), cur_src_addr), cur_copy_size);
 
                 // Update.
@@ -4360,6 +4399,8 @@ Result KPageTableBase::CopyMemoryFromHeapToHeapWithoutCheckDestination(
 
     // Copy the memory.
     {
+        src_page_table.m_memory->AskBeforeLock(src_addr, size, false);
+        dst_page_table.m_memory->AskBeforeLock(dst_addr, size, true);
         // Acquire the table locks.
         KScopedLightLockPair lk(src_page_table.m_general_lock, dst_page_table.m_general_lock);
 
@@ -4456,7 +4497,10 @@ Result KPageTableBase::CopyMemoryFromHeapToHeapWithoutCheckDestination(
 
                 // Copy the data.
                 Core::Memory::BackingWriteScope backing_write; // into guest backing
-                std::memcpy(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr),
+                Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Copy, GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr), cur_copy_size);
+                Common::EarlyDone::MarkChunk(GetHeapVirtualPointer(m_system.Kernel(), cur_src_addr), cur_copy_size);
+                Common::EarlyDone::MarkChunk(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr), cur_copy_size);
+                std::memcpy(Common::GuestBytes::KernelCopy(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr)),
                             GetHeapVirtualPointer(m_system.Kernel(), cur_src_addr), cur_copy_size);
 
                 // Update.
@@ -4720,7 +4764,9 @@ Result KPageTableBase::SetupForIpcServer(KProcessAddress* out_addr, size_t size,
     // Map the start page, if we have one.
     if (start_partial_page != 0) {
         // Ensure the page holds correct data.
-        u8* const start_partial_virt = GetHeapVirtualPointer(m_system.Kernel(), start_partial_page);
+        u8* const start_partial_virt =
+            Common::GuestBytes::KernelCopy(GetHeapVirtualPointer(m_system.Kernel(), start_partial_page));
+        Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::EdgePage, start_partial_virt, PageSize);
         if (Core::Memory::BackingWriteScope backing_write; send) {
             const size_t partial_offset = src_start - aligned_src_start;
             size_t copy_size, clear_size;
@@ -4733,6 +4779,7 @@ Result KPageTableBase::SetupForIpcServer(KProcessAddress* out_addr, size_t size,
             }
 
             std::memset(start_partial_virt, fill_val, partial_offset);
+            Common::EarlyDone::MarkChunk(GetHeapVirtualPointer(m_system.Kernel(), cur_block_addr) + partial_offset, copy_size);
             std::memcpy(start_partial_virt + partial_offset,
                         GetHeapVirtualPointer(m_system.Kernel(), cur_block_addr) + partial_offset,
                         copy_size);
@@ -4823,9 +4870,12 @@ Result KPageTableBase::SetupForIpcServer(KProcessAddress* out_addr, size_t size,
     // Map the end page, if we have one.
     if (end_partial_page != 0) {
         // Ensure the page holds correct data.
-        u8* const end_partial_virt = GetHeapVirtualPointer(m_system.Kernel(), end_partial_page);
+        u8* const end_partial_virt =
+            Common::GuestBytes::KernelCopy(GetHeapVirtualPointer(m_system.Kernel(), end_partial_page));
+        Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::EdgePage, end_partial_virt, PageSize);
         if (Core::Memory::BackingWriteScope backing_write; send) {
             const size_t copy_size = src_end - mapping_src_end;
+            Common::EarlyDone::MarkChunk(GetHeapVirtualPointer(m_system.Kernel(), cur_block_addr), copy_size);
             std::memcpy(end_partial_virt, GetHeapVirtualPointer(m_system.Kernel(), cur_block_addr),
                         copy_size);
             std::memset(end_partial_virt + copy_size, fill_val, PageSize - copy_size);
@@ -4861,6 +4911,10 @@ Result KPageTableBase::SetupForIpc(KProcessAddress* out_dst_addr, size_t size,
                                    KMemoryPermission test_perm, KMemoryState dst_state, bool send) {
     // For convenience, alias this.
     KPageTableBase& dst_page_table = *this;
+
+    if (send) {
+        src_page_table.m_memory->AskBeforeLock(src_addr, size, false); // (its first and last page are copied)
+    }
 
     // Acquire the table locks.
     KScopedLightLockPair lk(src_page_table.m_general_lock, dst_page_table.m_general_lock);
@@ -5886,9 +5940,15 @@ Result KPageTableBase::Operate(PageLinkedList* page_list, KProcessAddress virt_a
     case OperationType::Map: {
         ASSERT(virt_addr != 0);
         ASSERT(Common::IsAligned(GetInteger(virt_addr), PageSize));
+        Common::Nx2Direct::InFlightList replaced;
         R_UNLESS(m_memory->MapMemoryRegion(m_impl, virt_addr, num_pages * PageSize, phys_addr,
-                                           ConvertToMemoryPermission(properties.perm), false),
+                                           ConvertToMemoryPermission(properties.perm), false, &replaced),
                  ResultInvalidCurrentMemory);
+        // The old pages' own references: nobody closes them at a replacement (Operate only opens those of the new pages), so they
+        // are still open here, as HoldInFlight needs it. No caller of today maps over a range that shows memory.
+        if (!replaced.empty()) [[unlikely]] {
+            this->HoldInFlight(replaced);
+        }
 
         // A sample may have observed a stale device run while this VA was
         // absent. Publish maps too, including direct backing replacements.
@@ -5942,8 +6002,9 @@ Result KPageTableBase::Operate(PageLinkedList* page_list, KProcessAddress virt_a
             const size_t size{node.GetNumPages() * PageSize};
 
             // Map the pages.
+            Common::Nx2Direct::InFlightList replaced;
             if (!m_memory->MapMemoryRegion(m_impl, virt_addr, size, node.GetAddress(),
-                                           ConvertToMemoryPermission(properties.perm), separate_heap))
+                                           ConvertToMemoryPermission(properties.perm), separate_heap, &replaced))
                 [[unlikely]] {
                 // Only the prefix was published. Hold its in-flight backing before spg
                 // closes the whole group once; Operate(Unmap) would close the prefix twice.
@@ -5954,6 +6015,9 @@ Result KPageTableBase::Operate(PageLinkedList* page_list, KProcessAddress virt_a
                     this->HoldInFlight(in_flight);
                 }
                 R_THROW(ResultInvalidCurrentMemory);
+            }
+            if (!replaced.empty()) [[unlikely]] {
+                this->HoldInFlight(replaced);
             }
 
             m_preserve_epoch.fetch_add(1, std::memory_order_release);

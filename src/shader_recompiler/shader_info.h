@@ -12,6 +12,7 @@
 #include <vector>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <string>
 
 #include "common/common_types.h"
@@ -164,6 +165,8 @@ enum class Interpolation {
     NoPerspective,
 };
 
+struct WriteReachProgram;
+
 struct ConstantBufferDescriptor {
     u32 index;
     u32 count;
@@ -172,7 +175,7 @@ struct ConstantBufferDescriptor {
 };
 
 /// Operations of StorageBufferDescriptor::written_bound, a postfix program over unsigned 32-bit
-/// intervals [lo, hi] that the buffer cache evaluates for every dispatch (write_bound.h). A value
+/// intervals [lo, hi] that the buffer cache evaluates for every dispatch or draw (write_bound.h). A value
 /// that could wrap past 2^32 - 1 (or below 0) is unknown, [0, 2^32 - 1], unless it is exact
 /// (lo == hi), where the modular result is exact too.
 enum class WriteBoundOp : u32 {
@@ -204,6 +207,8 @@ enum class WriteBoundOp : u32 {
     Vertex,   ///< the vertex index (gl_VertexIndex): [first, first + count - 1] of a non-indexed
               ///< draw, unknown for an indexed one or a dispatch
     Instance, ///< the instance id (from 0): [0, instances - 1], unknown for a dispatch
+    Primitive, ///< the input primitive's id in a geometry program: [0, primitives - 1], unknown
+               ///< for a dispatch
 };
 
 /// StorageBufferDescriptor::written_bound_reject: why a written buffer has no bound. Below
@@ -212,7 +217,7 @@ constexpr u32 WRITE_BOUND_REJECT_SPECIAL = 0x10000;
 constexpr u32 WRITE_BOUND_REJECT_CANDIDATES = 0x10001;  ///< a write picks its buffer at run time
 constexpr u32 WRITE_BOUND_REJECT_LOADED = 0x10002;      ///< a write through a loaded pointer
 constexpr u32 WRITE_BOUND_REJECT_UNTRACKED = 0x10003;   ///< global stores may route to it
-constexpr u32 WRITE_BOUND_REJECT_STAGE = 0x10004;       ///< not compute, or joined stages
+constexpr u32 WRITE_BOUND_REJECT_STAGE = 0x10004;       ///< joined stages (vertex A and B)
 constexpr u32 WRITE_BOUND_REJECT_SIZE = 0x10005;        ///< the program grew too long
 constexpr u32 WRITE_BOUND_REJECT_IMMEDIATE = 0x10006;   ///< an immediate that is not a u32
 constexpr u32 WRITE_BOUND_REJECT_LOOP = 0x10007;        ///< a value carried around a loop
@@ -233,8 +238,9 @@ struct StorageBufferDescriptor {
     /// offset (or none is written), so the shader may write anywhere in the binding. The buffer
     /// cache marks only this much as GPU-written: a native binding runs to the end of its mapping.
     u32 written_size{};
-    /// A written compute buffer whose writes are at computed offsets that bounded values make up
-    /// (constant buffer words, workgroup and invocation ids, early-exit guards on them): a
+    /// A written buffer whose writes are at computed offsets that bounded values make up (constant
+    /// buffer words, workgroup and invocation ids, a draw's vertex, instance and primitive ids,
+    /// early-exit guards on them): a
     /// WriteBoundOp program giving, past every written byte, its offset from the binding's
     /// aligned base. Empty: unknown (written_size, else the whole binding).
     std::vector<u32> written_bound;
@@ -255,12 +261,24 @@ struct StorageBufferDescriptor {
     /// access is at a computed offset, so the shader may touch the whole binding. The buffer cache
     /// binds and keeps in sync only this much: a native binding runs to the end of its mapping.
     u32 access_size{};
+    /// Whether the program may read bytes of the buffer. False only where ProveStorageUnread shows
+    /// that it stores to it, or combines it with atomics whose result nothing takes, and no more.
+    bool is_read{true};
+    /// The program never takes a byte that stood in the buffer before: no load and no atomic, whatever becomes of its result (an atomic needs the old value).
+    /// Set only where ProveStorageNeverLoaded shows it (never for two vertex programs in one); false says "perhaps loaded". A fact of the translated program, never stored.
+    bool never_loaded{};
     /// One side of a constant buffer pointer and a pointer loaded from it (upstream 9b48ab45ae):
     /// global accesses try this binding's real range before any other buffer, and the program is
     /// not routed by nearest base for it.
     bool paired_range{};
 
     auto operator<=>(const StorageBufferDescriptor&) const = default;
+};
+
+/// A program's storage bindings it takes no byte through, a bit by index.
+struct StoresOnly {
+    u64 known{};     ///< Its stores end where a bound says that takes nothing from guest memory but the pointer: behind that end the chip touches nothing
+    u64 by_memory{}; ///< The bound takes more, or it is a constant and nobody looks whether the pointer is still the same
 };
 
 struct TextureBufferDescriptor {
@@ -330,6 +348,8 @@ struct TextureDescriptor {
     /// and extent, which an image with trimmed top levels does not have (the memory profile
     /// binds such a texture whole).
     bool is_fetched{};
+    /// Something other than a size query uses it: only then its texels are read.
+    bool is_read{};
 
     auto operator<=>(const TextureDescriptor&) const = default;
 };
@@ -504,6 +524,9 @@ struct Info {
     /// pointer candidate, and of those the stores and atomics.
     u32 untracked_global_accesses{};
     u32 untracked_global_stores{};
+    /// The stores of a compute program to buffers without written_size or written_bound
+    /// (HostTranslateInfo::keep_write_reach; null: none, or too many): write_reach.h.
+    std::shared_ptr<const WriteReachProgram> write_reach;
     /// Native compute translations shared across decoded local layouts.
     bool shared_native_compute{};
     /// A compute rebuild after a watched pointer fills may bind additional writers.
@@ -623,6 +646,27 @@ struct Info {
     /// and storage buffer words (see EvaluateHandleProgram), evaluated for each draw.
     std::vector<std::vector<u32>> handle_programs;
     ImageDescriptors image_descriptors;
+    /// Bytes of each constant buffer the program can read: constant_buffer_used_sizes (which is what is bound), but shorter
+    /// where a changing offset has an upper limit in the program itself (a jump table's index).
+    std::array<u32, MAX_CBUFS> constant_buffer_read_sizes{};
+    // Sufficient coverage proofs from this very translation, never guessed from a shader hash.
+    std::array<u32, 3> paper_group{};
+    std::shared_ptr<const WriteReachProgram> paper_images;
+    bool paper_triangle{}, paper_fragment{};
+    struct PaperCoordinate {
+        enum Source : u8 { Literal, Attribute, Uniform } source{};
+        u32 index{}, offset{};
+        float factor{1}, add{};
+    };
+    std::array<PaperCoordinate, 4> paper_position{};
+    bool paper_position_known{}, paper_signed_xy{};
+    std::array<std::array<u32, 2>, 4> paper_depth_words{};
+    struct PaperMatrix {
+        u32 attribute{}, cbuf{}, offset{};
+        bool known{};
+    } paper_matrix;
+    /// A program whose storage pointers stand in NVN's descriptors (translate_program.cpp): a size follows each.
+    bool nvn_storage_slots{};
 };
 
 template <typename Descriptors>

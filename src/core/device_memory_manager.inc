@@ -18,6 +18,7 @@
 #include <boost/container/deque.hpp>
 #include <boost/container/small_vector.hpp>
 
+#include "common/awake_wait.h"
 #include "common/address_space.h"
 #include "common/address_space.inc"
 #include "common/alignment.h"
@@ -25,6 +26,9 @@
 #include "common/div_ceil.h"
 #include "common/paged_scalar.h"
 #include "common/nx2_direct_hook.h"
+#include "video_core/nx2_held_words.h"
+#include "video_core/nx2_inval_skip.h"
+#include "common/nx2_page_gate.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/device_memory.h"
@@ -35,8 +39,8 @@
 #include "video_core/cache_types.h"
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_coh_ingress.h"
-#include "video_core/nx2_coh_measure.h"
-#include "video_core/nx2_coh_hold.h"
+#include "video_core/nx2_coh_book_feed.h"
+#include "video_core/nx2_gate_diag.h"
 #include "video_core/nx2_perf_counters.h"
 
 namespace Core {
@@ -67,6 +71,13 @@ public:
             index = add_value(current->value, index);
         }
         buffer.resize(index);
+    }
+
+    template <typename Func>
+    void ForEachValue(u32 start_entry, Func&& func) const {
+        for (u32 entry = start_entry; entry != 0; entry = storage[entry - 1].next_entry) {
+            func(storage[entry - 1].value);
+        }
     }
 
     u32 Register(u32 value) {
@@ -258,10 +269,27 @@ DeviceMemoryManager<Traits>::DeviceMemoryManager(const DeviceMemory& device_memo
                     test_foreign_begin, test_foreign_end, Common::Nx2Direct::Test().stale);
     }
     AllocPhysCached(); // (last: nothing after it can throw and leave it unfreed)
+    std::scoped_lock lock{Common::PageGate::g_close_mapped_mutex};
+    Common::PageGate::g_close_mapped_self = this;
+    Common::PageGate::g_close_mapped = [](void* self, void* memory, u64 vaddr, u64 size, u64 offset) {
+        static_cast<DeviceMemoryManager*>(self)->CloseMapped(static_cast<Memory::Memory*>(memory), vaddr, size,
+                                                             offset);
+    };
+    Common::PageGate::g_closings_over = [](void* self) {
+        std::scoped_lock over{static_cast<DeviceMemoryManager*>(self)->alias_guard};
+    };
 }
 
 template <typename Traits>
 DeviceMemoryManager<Traits>::~DeviceMemoryManager() {
+    {
+        std::scoped_lock lock{Common::PageGate::g_close_mapped_mutex};
+        if (Common::PageGate::g_close_mapped_self == this) {
+            Common::PageGate::g_close_mapped = nullptr;
+            Common::PageGate::g_closings_over = nullptr;
+            Common::PageGate::g_close_mapped_self = nullptr;
+        }
+    }
     {
         std::scoped_lock lock{Common::Nx2Direct::g_lease_domain_mutex};
         if (Common::Nx2Direct::g_lease_domain_target == this) {
@@ -374,28 +402,13 @@ void DeviceMemoryManager<Traits>::PreserveDevice(DAddr address, size_t size, boo
 }
 
 template <typename Traits>
-void DeviceMemoryManager<Traits>::ObservePreserve(const VideoCommon::Preserve::Run& run, bool add) {
-    const auto [addr, size] = run.device;
-    const DAddr first = Common::AlignDown(addr, Memory::YUZU_PAGESIZE);
-    const DAddr end = Common::AlignUp(addr + size, Memory::YUZU_PAGESIZE);
-    Common::ScopedRangeLock lk(counter_guard, first, static_cast<size_t>(end - first));
-    if (run.observed == add || (add && run.Revoked())) return;
-    UpdatePagesCachedCountNoLock(addr, size, add ? 1 : -1);
-    run.observed = add;
-    if (add) {
-        VideoCommon::Coh::Reprotect(addr, size);
-        NoteTrackedAgain();
-    }
-}
-
-template <typename Traits>
 void DeviceMemoryManager<Traits>::Free(DAddr start, size_t size) {
     // Free may cover a wider aligned interval than its preceding Unmap.
     std::unique_lock lk{mapping_guard};
     if (preserves.Conflicts({start, size})) {
         ++retiring_mappings;
         lk.unlock();
-        preserves.OffRecorder({start, size}, false, [this](const auto& run) { ObservePreserve(run, false); });
+        preserves.OffRecorder({start, size}, false);
         lk.lock();
         --retiring_mappings;
     }
@@ -414,7 +427,7 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     if (preserves.Conflicts({address, size}, true)) {
         ++retiring_mappings;
         lk.unlock();
-        preserves.OffRecorder({address, size}, true, [this](const auto& run) { ObservePreserve(run, false); });
+        preserves.OffRecorder({address, size}, true);
         lk.lock();
         --retiring_mappings;
     }
@@ -424,6 +437,7 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     }
     mapping_generation.fetch_add(1, std::memory_order_acq_rel);
 
+    VideoCommon::CohBook::Feed::Remapped(address, size, true);
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages);
     CutContinuityAt(start_page_d);
     // Direct bits of pages given an owner no lease protects go before the rewrite is published
@@ -441,59 +455,97 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
             retire_count = 0;
         }
     };
-    for (size_t i = 0; i < num_pages; i++) {
-        const VAddr new_vaddress = virtual_address + i * Memory::YUZU_PAGESIZE;
-        auto* ptr = process_memory->GetPointerSilent(Common::ProcessAddress(new_vaddress));
-        // One page per run unless tracked below: a run left from an earlier mapping of these
-        // device pages would make WalkBlock copy the host memory that followed that mapping.
-        StoreContinuity(start_page_d + i, 0);
-        if (!keep_test && (retire_all || ptr == nullptr ||
-                           TestForeign((start_page_d + i) << Memory::YUZU_PAGEBITS,
-                                       Memory::YUZU_PAGESIZE))) [[unlikely]] {
-            if (retire_count == 0) {
-                retire_first = start_page_d + i;
+    // Gate rule 1: a page a cache counted as a hole (or before its memory moved here), or whose memory is owed bytes, is
+    // closed in the same hold of alias_guard that maps it: no debt is taken and no store runs in between. In blocks: one
+    // hold over a map of gigabytes would stop every page edge.
+    constexpr size_t Block = 512;
+    std::array<const u8*, Block> pointers;
+    bool any_counted = false;
+    size_t close_first = 0;
+    size_t close_count = 0;
+    const auto close_run = [&] {
+        if (close_count != 0) {
+            VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::MapProtects);
+            const VAddr begin = (virtual_address & ~VAddr{Memory::YUZU_PAGEMASK}) + close_first * Memory::YUZU_PAGESIZE;
+            DeviceMethods::MarkRegionCaching(process_memory, begin, close_count * Memory::YUZU_PAGESIZE, true);
+            close_count = 0;
+        }
+    };
+    for (size_t first = 0; first < num_pages; first += Block) {
+        const size_t last = (std::min)(num_pages, first + Block);
+        for (size_t i = first; i < last; i++) {
+            auto* const ptr = process_memory->GetPointerSilent(
+                Common::ProcessAddress(virtual_address + i * Memory::YUZU_PAGESIZE));
+            pointers[i - first] = ptr;
+            if (!keep_test && (retire_all || ptr == nullptr ||
+                               TestForeign((start_page_d + i) << Memory::YUZU_PAGEBITS,
+                                           Memory::YUZU_PAGESIZE))) [[unlikely]] {
+                if (retire_count == 0) {
+                    retire_first = start_page_d + i;
+                }
+                ++retire_count;
+            } else {
+                retire_run();
             }
-            ++retire_count;
-        } else {
-            retire_run();
         }
-        // Atomic release stores of what MarkLeased reads without the lock (a seqlock read).
-        if (ptr == nullptr) [[unlikely]] {
-            std::atomic_ref<u32>(tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr)
-                .store(0, std::memory_order_release);
-            continue;
+        retire_run();
+        std::scoped_lock alias_lock{alias_guard};
+        for (size_t i = first; i < last; i++) {
+            const size_t page = start_page_d + i;
+            auto* const ptr = pointers[i - first];
+            // One page per run unless tracked below: a run left from an earlier mapping of these
+            // device pages would make WalkBlock copy the host memory that followed that mapping.
+            StoreContinuity(page, 0);
+            // Atomic release stores of what MarkLeased reads without the lock (a seqlock read).
+            if (ptr == nullptr) [[unlikely]] {
+                std::atomic_ref<u32>(tracked_entries.GetUnchecked(page).compressed_physical_ptr)
+                    .store(0, std::memory_order_release);
+                continue;
+            }
+            const auto phys_addr = static_cast<u32>(GetRawPhysicalAddr(ptr) >> Memory::YUZU_PAGEBITS) + 1U;
+            std::atomic_ref<u32>(tracked_entries.GetUnchecked(page).compressed_physical_ptr)
+                .store(phys_addr, std::memory_order_release);
+            InsertCPUBacking(page, virtual_address + i * Memory::YUZU_PAGESIZE, asid);
+            AddDevicePage(phys_addr - 1U, static_cast<u32>(page));
+            const bool counted =
+                cached_pages->at(page >> subentries_shift).Count(page).load(std::memory_order_seq_cst) != 0;
+            if (!counted && !Common::PageGate::Load(phys_addr - 1U).Owed()) [[likely]] {
+                continue;
+            }
+            VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::MapCounted, counted ? 1 : 0);
+            any_counted |= counted;
+            if (close_first + close_count != i) {
+                close_run();
+            }
+            if (close_count++ == 0) {
+                close_first = i;
+            }
+            CloseOtherAddresses(page, process_memory, (virtual_address >> Memory::YUZU_PAGEBITS) + i);
         }
-        auto phys_addr = static_cast<u32>(GetRawPhysicalAddr(ptr) >> Memory::YUZU_PAGEBITS) + 1U;
-        std::atomic_ref<u32>(tracked_entries.GetUnchecked(start_page_d + i).compressed_physical_ptr)
-            .store(phys_addr, std::memory_order_release);
-        InsertCPUBacking(start_page_d + i, new_vaddress, asid);
-        const u32 base_dev = compressed_device_addr[phys_addr - 1U];
-        const u32 new_dev = static_cast<u32>(start_page_d + i);
-        if (base_dev == 0) [[likely]] {
-            StoreDeviceOf(phys_addr - 1U, new_dev);
-            continue;
-        }
-        u32 start_id = base_dev & MULTI_MASK;
-        if ((base_dev >> MULTI_FLAG_BITS) == 0) {
-            start_id = impl->multi_dev_address.Register(base_dev);
-            StoreDeviceOf(phys_addr - 1U, MULTI_FLAG | start_id);
-        }
-        impl->multi_dev_address.Register(new_dev, start_id);
+        close_run();
     }
-    retire_run();
     translation_generation.fetch_add(1, std::memory_order_release);
+    VideoCommon::CohBook::Feed::Remapped(address, size, false);
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
     }
     // Even again: the rewrite is done (odd from the bump at the start, see MappingGeneration).
     mapping_generation.fetch_add(1, std::memory_order_acq_rel);
     lk.unlock(); // the lease-loss report never runs under mapping_guard (g_lease_lost)
+    if (any_counted) {
+        // (No epoch opens over a hole, so nothing is published here: a map takes no number.) A guest store before the map
+        // is not seen by the cache that counts the page: right only because the caller tells the caches after this
+        // (TellMapped, or the unmap in the same packet marked them), so they read again. Only Nx2BackSparse tells nobody:
+        // its memory is cleared before the map (BackSparseWrite), as the hole read, and no guest code knows its address
+        // (formal-v3/hole-back.tla).
+        NoteTrackedAgain();
+    }
     if (auto* const hook = Common::Nx2Direct::g_lease_lost) {
         hook(address, size, Common::Nx2Direct::LeaseLoss::Device);
     }
     if (const auto note = Common::Nx2Direct::g_device_map_note.load(std::memory_order_acquire))
         [[unlikely]] {
-        note(address, size, true); // legacycost census (EDEN_NX2_LC_MAPS)
+        note(address, size, true);
     }
 }
 
@@ -501,10 +553,12 @@ template <typename Traits>
 void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     if (const auto note = Common::Nx2Direct::g_device_map_note.load(std::memory_order_acquire))
         [[unlikely]] {
-        note(address, size, false); // legacycost census (EDEN_NX2_LC_MAPS)
+        note(address, size, false);
     }
+    // Whole pages leave, so the caches give up whole pages: no GPU-modified mark stays on one.
+    size = Common::AlignUp(size, Memory::YUZU_PAGESIZE);
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
-    size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
+    size_t num_pages = size >> Memory::YUZU_PAGEBITS;
     // EDEN_NX2_COH: an unmap retires the range, it writes nothing. Said to the invalidation,
     // wherever it runs, and after it here: the write epochs the invalidation opened on the
     // pages (the caches give them up) go with the range.
@@ -512,7 +566,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         std::scoped_lock lock{mapping_guard};
         ++retiring_mappings;
     }
-    preserves.OffRecorder({address, size}, false, [this](const auto& run) { ObservePreserve(run, false); });
+    preserves.OffRecorder({address, size}, false);
     VideoCommon::Coh::BeginRetire(address, size);
     device_inter->InvalidateRegion(address, size,
                                    VideoCommon::CacheType::All | VideoCommon::CacheType::Retire);
@@ -525,6 +579,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     }
     mapping_generation.fetch_add(1, std::memory_order_acq_rel); // odd: rewriting
 
+    VideoCommon::CohBook::Feed::Remapped(address, size, true);
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages); // should already be committed, but just in case
     CutContinuityAt(start_page_d);
     for (size_t i = 0; i < num_pages; i++) {
@@ -539,6 +594,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
                 StoreDeviceOf(phys_addr - 1U, 0);
                 continue;
             }
+            const Common::PageGate::ListLock list_lock{device_list_guard};
             const auto [more_entries, new_start] = impl->multi_dev_address.Unregister(
                 static_cast<u32>(start_page_d + i), base_dev & MULTI_MASK);
             if (!more_entries) {
@@ -549,9 +605,9 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         }
     }
     translation_generation.fetch_add(1, std::memory_order_release);
+    VideoCommon::CohBook::Feed::Unmapped();
     mapping_generation.fetch_add(1, std::memory_order_acq_rel); // even: done
     lk.unlock(); // the lease-loss report never runs under mapping_guard (g_lease_lost)
-    VideoCommon::CohHold::EndRetire(address, size);
     if (auto* const hook = Common::Nx2Direct::g_lease_lost) {
         hook(address, size, Common::Nx2Direct::LeaseLoss::Device);
     }
@@ -598,7 +654,7 @@ void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtu
     }
 }
 template <typename Traits>
-u8* DeviceMemoryManager<Traits>::HostSpan(const DAddr src_addr, const std::size_t size,
+const u8* DeviceMemoryManager<Traits>::HostSpan(const DAddr src_addr, const std::size_t size,
                                           bool& unleasable) {
     unleasable = false;
     if (size == 0) {
@@ -649,8 +705,11 @@ size_t DeviceMemoryManager<Traits>::HostContiguousPrefix(const DAddr src_addr,
 }
 
 template <typename Traits>
-u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) {
+const u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) {
     Common::Nx2Direct::BeforeGuestRead(src_addr, size);
+    if (VideoCommon::HeldWords::In(src_addr, size)) [[unlikely]] {
+        return nullptr; // (a copy, with the word laid over)
+    }
     size_t page_index = src_addr >> page_bits;
     size_t subbits = src_addr & page_mask;
     if ((static_cast<size_t>(LoadContinuity(page_index) + 1) << page_bits) >= size + subbits) {
@@ -662,6 +721,9 @@ u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t
 template <typename Traits>
 const u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) const {
     Common::Nx2Direct::BeforeGuestRead(src_addr, size);
+    if (VideoCommon::HeldWords::In(src_addr, size)) [[unlikely]] {
+        return nullptr; // (a copy, with the word laid over)
+    }
     size_t page_index = src_addr >> page_bits;
     size_t subbits = src_addr & page_mask;
     if ((static_cast<size_t>(LoadContinuity(page_index) + 1) << page_bits) >= size + subbits) {
@@ -671,11 +733,33 @@ const u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::
 }
 
 template <typename Traits>
+void DeviceMemoryManager<Traits>::AddDevicePage(size_t backing_page, u32 device_page) {
+    const u32 before = compressed_device_addr[backing_page];
+    if (before == 0) [[likely]] {
+        StoreDeviceOf(backing_page, device_page);
+        return;
+    }
+    // Before the page's word says it: a store there goes the full way (StoreShort::WhoActs).
+    VideoCommon::InvalSkip::PageFlags kept{VideoCommon::InvalSkip::ReportBit};
+    if ((before >> MULTI_FLAG_BITS) == 0) {
+        kept.Mark(DAddr{before} << page_bits, page_size);
+    }
+    kept.Mark(DAddr{device_page} << page_bits, page_size);
+    const Common::PageGate::ListLock lock{device_list_guard};
+    u32 start_id = before & MULTI_MASK;
+    if ((before >> MULTI_FLAG_BITS) == 0) {
+        start_id = impl->multi_dev_address.Register(before);
+        StoreDeviceOf(backing_page, MULTI_FLAG | start_id);
+    }
+    impl->multi_dev_address.Register(device_page, start_id);
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::InnerGatherDeviceAddresses(Common::ScratchBuffer<u32>& buffer,
                                                              PAddr address) {
     size_t phys_addr = address >> page_bits;
-    std::scoped_lock lk(mapping_guard);
-    u32 backing = compressed_device_addr[phys_addr];
+    const Common::PageGate::ListLock lk{device_list_guard};
+    const u32 backing = LoadDeviceOf(phys_addr); // (a first address is stored without the lock)
     if ((backing >> MULTI_FLAG_BITS) != 0) {
         impl->multi_dev_address.GatherValues(backing & MULTI_MASK, buffer);
         return;
@@ -685,8 +769,78 @@ void DeviceMemoryManager<Traits>::InnerGatherDeviceAddresses(Common::ScratchBuff
 }
 
 template <typename Traits>
+size_t DeviceMemoryManager<Traits>::OtherAddresses(DAddr addr, size_t size, DeviceRanges& ranges) {
+    size_t several = 0;
+    Common::ScratchBuffer<u32> aliases;
+    const size_t end = size == 0 ? 0 : ((addr + size - 1) >> page_bits) + 1;
+    for (size_t page = addr >> page_bits; page < end; ++page) {
+        const u32 physical = LoadPhysical(page);
+        if (physical == 0 || (LoadDeviceOf(physical - 1U) >> MULTI_FLAG_BITS) == 0) [[likely]] {
+            continue;
+        }
+        ++several;
+        InnerGatherDeviceAddresses(aliases, PAddr(physical - 1U) << page_bits);
+        const DAddr lo = (std::max)(addr, DAddr(page) << page_bits);
+        const size_t part = static_cast<size_t>((std::min)(addr + size, DAddr(page + 1) << page_bits) - lo);
+        for (const u32 other : aliases) {
+            if (other == page || other == 0) {
+                continue;
+            }
+            const DAddr begin = (DAddr(other) << page_bits) + (lo & page_mask);
+            // It goes on where the page before had it, or begins a run of its own.
+            const auto last = ranges.end();
+            const auto run = std::find_if(last - static_cast<std::ptrdiff_t>((std::min<size_t>)(ranges.size(), 8)), last,
+                                          [&](const auto& range) { return range.first + range.second == begin; });
+            if (run != last) {
+                run->second += part;
+            } else {
+                ranges.emplace_back(begin, part);
+            }
+        }
+    }
+    return several;
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::GatherOtherAddresses(DAddr addr, size_t size,
+                                                       DeviceRanges& ranges) {
+    constexpr size_t LockPages = 256; // pages a lock is held for
+    const size_t before = ranges.size();
+    const size_t end = size == 0 ? 0 : ((addr + size - 1) >> page_bits) + 1;
+    for (size_t page = addr >> page_bits; page < end;) {
+        std::scoped_lock lk(mapping_guard);
+        for (const size_t stop = (std::min)(end, page + LockPages); page < stop; ++page) {
+            const u32 physical = LoadPhysical(page);
+            const u32 device = physical != 0 ? compressed_device_addr[physical - 1U] : 0; // (the lock)
+            if ((device >> MULTI_FLAG_BITS) == 0) {
+                continue;
+            }
+            const DAddr lo = (std::max)(addr, DAddr(page) << page_bits);
+            const size_t part =
+                static_cast<size_t>((std::min)(addr + size, DAddr(page + 1) << page_bits) - lo);
+            impl->multi_dev_address.ForEachValue(device & MULTI_MASK, [&](u32 other) {
+                if (other == page) {
+                    return;
+                }
+                // It goes on where the page before had it, or begins a run of its own.
+                const DAddr begin = (DAddr(other) << page_bits) + (lo & page_mask);
+                const auto last = ranges.end();
+                const auto run = std::find_if(
+                    last - static_cast<std::ptrdiff_t>((std::min<size_t>)(ranges.size() - before, 8)),
+                    last, [&](const auto& range) { return range.first + range.second == begin; });
+                if (run != last) {
+                    run->second += part;
+                } else {
+                    ranges.emplace_back(begin, part);
+                }
+            });
+        }
+    }
+}
+
+template <typename Traits>
 template <typename T>
-T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) {
+const T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) {
     const size_t index = address >> Memory::YUZU_PAGEBITS;
     const size_t offset = address & Memory::YUZU_PAGEMASK;
     auto phys_addr = LoadPhysical(index);
@@ -704,28 +858,6 @@ const T* DeviceMemoryManager<Traits>::GetPointer(DAddr address) const {
     if (phys_addr == 0)
         return nullptr;
     return GetPointerFromRaw<T>((PAddr(phys_addr - 1) << Memory::YUZU_PAGEBITS) + offset);
-}
-
-template <typename Traits>
-template <typename T>
-void DeviceMemoryManager<Traits>::Write(DAddr address, T value) {
-    if (!Common::Nx2Direct::BeforeGuestWrite(address, sizeof(T))) [[unlikely]] {
-        return;
-    }
-    Memory::BackingWriteScope backing_write;
-    if ((address & Memory::YUZU_PAGEMASK) + sizeof(T) > Memory::YUZU_PAGESIZE) [[unlikely]] {
-        // A pointer is only good inside its 4 KiB page, and the next page may be elsewhere or
-        // unmapped: each part is written on its own, an unmapped one dropped.
-        Common::WritePagedScalar(address, value, [this](DAddr part) {
-            return part < device_as_size ? GetPointer<u8>(part) : nullptr;
-        });
-        return;
-    }
-    T* ptr = GetPointer<T>(address);
-    if (!ptr) [[unlikely]] {
-        return;
-    }
-    std::memcpy(ptr, &value, sizeof(T));
 }
 
 template <typename Traits>
@@ -798,6 +930,8 @@ template <typename Traits>
 void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, size_t size) {
     Common::Nx2Direct::BeforeGuestRead(address, size);
     device_inter->FlushRegion(address, size);
+    const VideoCommon::HeldWords::Laid held{address, size};
+    void* const copy = dest_pointer;
     const std::size_t page_offset = address & Memory::YUZU_PAGEMASK;
     if (size <= Memory::YUZU_PAGESIZE - page_offset) {
         const DAddr guest_page = address & ~static_cast<DAddr>(Memory::YUZU_PAGEMASK);
@@ -805,6 +939,7 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
         for (const TranslationEntry& entry : cache.slots) {
             if (entry.guest_page == guest_page && entry.host_ptr != nullptr) {
                 std::memcpy(dest_pointer, entry.host_ptr + page_offset, size);
+                held.Over(copy);
                 return;
             }
         }
@@ -816,6 +951,7 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
             cache.slots[cache.cursor] = TranslationEntry{.guest_page = guest_page, .host_ptr = mem_ptr};
             cache.cursor = (cache.cursor + 1) & 3U;
             std::memcpy(dest_pointer, mem_ptr + page_offset, size);
+            held.Over(copy);
             return;
         }
     }
@@ -839,39 +975,14 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
         [&](const std::size_t copy_amount) {
             dest_pointer = static_cast<u8*>(dest_pointer) + copy_amount;
         });
-}
-
-template <typename Traits>
-void DeviceMemoryManager<Traits>::WriteBlock(DAddr address, const void* src_pointer, size_t size) {
-    if (!Common::Nx2Direct::BeforeGuestWrite(address, size)) [[unlikely]] {
-        return;
-    }
-    Memory::BackingWriteScope backing_write;
-    bool counted{};
-    WalkBlock(
-        address, size,
-        [&](size_t copy_amount, DAddr current_vaddr) {
-            NoteUnmappedDevice(true, counted, current_vaddr, address, size, copy_amount);
-            static std::atomic<u32> reported{};
-            if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
-                LOG_ERROR(
-                    HW_Memory,
-                    "Unmapped Device WriteBlock @ {:#016x} (start address = {:#016x}, size = {})",
-                    current_vaddr, address, size);
-            }
-        },
-        [&](size_t copy_amount, u8* const dst_ptr) {
-            std::memcpy(dst_ptr, src_pointer, copy_amount);
-        },
-        [&](const std::size_t copy_amount) {
-            src_pointer = static_cast<const u8*>(src_pointer) + copy_amount;
-        });
-    device_inter->InvalidateRegion(address, size);
+    held.Over(copy);
 }
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_pointer, size_t size) {
     Common::Nx2Direct::BeforeGuestRead(address, size);
+    const VideoCommon::HeldWords::Laid held{address, size};
+    void* const copy = dest_pointer;
     const std::size_t page_offset = address & Memory::YUZU_PAGEMASK;
     if (size <= Memory::YUZU_PAGESIZE - page_offset) {
         const DAddr guest_page = address & ~static_cast<DAddr>(Memory::YUZU_PAGEMASK);
@@ -879,6 +990,7 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
         for (const TranslationEntry& entry : cache.slots) {
             if (entry.guest_page == guest_page && entry.host_ptr != nullptr) {
                 std::memcpy(dest_pointer, entry.host_ptr + page_offset, size);
+                held.Over(copy);
                 return;
             }
         }
@@ -890,6 +1002,7 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
             cache.slots[cache.cursor] = TranslationEntry{.guest_page = guest_page, .host_ptr = mem_ptr};
             cache.cursor = (cache.cursor + 1) & 3U;
             std::memcpy(dest_pointer, mem_ptr + page_offset, size);
+            held.Over(copy);
             return;
         }
     }
@@ -913,6 +1026,7 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
         [&](const std::size_t copy_amount) {
             dest_pointer = static_cast<u8*>(dest_pointer) + copy_amount;
         });
+    held.Over(copy);
 }
 
 template <typename Traits>
@@ -935,8 +1049,8 @@ bool DeviceMemoryManager<Traits>::WriteBlockUnsafe(DAddr address, const void* sr
                     current_vaddr, address, size);
             }
         },
-        [&](size_t copy_amount, u8* const dst_ptr) {
-            std::memcpy(dst_ptr, src_pointer, copy_amount);
+        [&](size_t copy_amount, const u8* const dst_ptr) {
+            std::memcpy(Common::GuestBytes::Landing(dst_ptr), src_pointer, copy_amount);
         },
         [&](const std::size_t copy_amount) {
             src_pointer = static_cast<const u8*>(src_pointer) + copy_amount;
@@ -1014,31 +1128,368 @@ void DeviceMemoryManager<Traits>::UnregisterProcess(Asid asid) {
 }
 
 template <typename Traits>
-bool DeviceMemoryManager<Traits>::GuestCachedLocked(PAddr offset, VAddr guest, Memory::Memory* owner,
-                                                     size_t skip_page) {
+template <typename F>
+bool DeviceMemoryManager<Traits>::AnyDevicePageOf(PAddr offset, F&& func) {
     const u32 first = LoadDeviceOf(offset >> page_bits);
-    if (!first || first == skip_page) return false;
-    const auto backing = [&](u32 page) {
-        const auto [asid, va] = ExtractCPUBacking(page);
-        return std::pair{Process(asid.id), va};
-    };
-    const auto cached = [&](u32 page) {
-        return cached_pages->at(page >> subentries_shift).Count(page).load(std::memory_order_relaxed) != 0;
-    };
-    if (!(first & MULTI_FLAG))
-        return VideoCommon::CohHold::CachedAlias(std::array{first}, skip_page, owner, guest, backing, cached);
+    if (first == 0) {
+        return false;
+    }
+    if ((first & MULTI_FLAG) == 0) {
+        return func(size_t{first});
+    }
     thread_local Common::ScratchBuffer<u32> aliases;
     InnerGatherDeviceAddresses(aliases, offset);
-    return VideoCommon::CohHold::CachedAlias(aliases, skip_page, owner, guest, backing, cached);
+    return std::ranges::any_of(aliases, [&](u32 page) { return page != 0 && func(size_t{page}); });
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::GateClosedLocked(PAddr offset) {
+    const auto word = Common::PageGate::Load(offset >> page_bits);
+    return word.Owed() || (word.IsShut() && Common::EarlyDone::WindowPromised(offset >> page_bits)) || AnyDevicePageOf(offset, [&](size_t page) {
+        return cached_pages->at(page >> subentries_shift).Count(page).load(std::memory_order_seq_cst) != 0;
+    });
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::GateClosedHint(PAddr offset) {
+    const u32 first = LoadDeviceOf(offset >> page_bits);
+    return Common::PageGate::Load(offset >> page_bits).Owed() ||
+           (first != 0 && (first & MULTI_FLAG) == 0 &&
+            cached_pages->at(first >> subentries_shift).Count(first).load(std::memory_order_relaxed) != 0);
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::CloseOtherAddresses(size_t page, const Memory::Memory* owner, u64 vpage) {
+    const u32 phys = LoadPhysical(page);
+    if (phys == 0) {
+        return;
+    }
+    Common::PageGate::ForEachAddress(phys - 1U, [&](void* memory, u64 other) {
+        auto* const at = static_cast<Memory::Memory*>(memory);
+        if (at != owner || other != vpage) [[unlikely]] {
+            VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::OtherClosed);
+            DeviceMethods::MarkRegionCaching(at, other << Memory::YUZU_PAGEBITS, Memory::YUZU_PAGESIZE, true);
+        }
+    });
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::CloseMapped(Memory::Memory* memory, VAddr vaddr, u64 size, PAddr offset) {
+    u64 begin = 0;
+    u64 bytes = 0;
+    const auto close = [&] {
+        if (bytes != 0) {
+            DeviceMethods::MarkRegionCaching(memory, begin, bytes, true);
+            bytes = 0;
+        }
+    };
+    std::unique_lock lock{alias_guard, std::defer_lock};
+    for (u64 at = 0; at < size; at += Memory::YUZU_PAGESIZE) {
+        // Most pages have no device page and owe nothing: two loads. A device page made and counted after them
+        // finds the address (all of these are seq_cst) and closes it itself.
+        if (const auto word = Common::PageGate::Load((offset + at) >> page_bits);
+            LoadDeviceOf((offset + at) >> page_bits) == 0 && !word.Owed() && !word.IsShut()) [[likely]] {
+            if (lock.owns_lock()) {
+                close(); // the run's pages were looked at under this lock (rule 2)
+                lock.unlock();
+            }
+            continue;
+        }
+        if (!lock.owns_lock()) {
+            lock.lock();
+        }
+        if (!GateClosedLocked(offset + at)) {
+            close();
+            if (Common::PageGate::Load((offset + at) >> page_bits).IsShut()) {
+                DeviceMethods::MarkRegionShut(memory, vaddr + at, Memory::YUZU_PAGESIZE); // shut means: at every address
+            }
+            continue;
+        }
+        if (bytes == 0) {
+            begin = vaddr + at;
+        }
+        bytes += Memory::YUZU_PAGESIZE;
+    }
+    close();
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::TellMapped(DAddr addr, size_t size) {
+    if constexpr (VideoCommon::GateDiag::On) {
+        for (size_t page = addr >> Memory::YUZU_PAGEBITS; page < Common::DivCeil(addr + size, Memory::YUZU_PAGESIZE);
+             ++page) {
+            VideoCommon::GateDiag::Add(
+                VideoCommon::GateDiag::Key::MapGameCounted,
+                cached_pages->at(page >> subentries_shift).Count(page).load(std::memory_order_relaxed) != 0 ? 1 : 0);
+        }
+    }
+    device_inter->InvalidateRegion(addr, size, VideoCommon::CacheType::All | VideoCommon::CacheType::Retire);
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::TakeDebtUnnoted(DAddr addr, size_t size, Common::PageGate::Debt& debt) {
+    const size_t first = addr >> Memory::YUZU_PAGEBITS;
+    const size_t end = Common::DivCeil(addr + size, Memory::YUZU_PAGESIZE);
+    if (size == 0 || end > device_as_size >> Memory::YUZU_PAGEBITS) {
+        return;
+    }
+    debt.Cover(first, end);
+    {
+        std::scoped_lock lock{alias_guard};
+        for (size_t page = first; page < end; ++page) {
+            const u32 phys = LoadPhysical(page);
+            // Closed: a cache counts it, or another download owes it bytes (that one's end opens nothing)
+            if (phys != 0 && !debt.Has(page) &&
+                (cached_pages->at(page >> subentries_shift).Count(page).load(std::memory_order_seq_cst) != 0 ||
+                 Common::PageGate::Load(phys - 1U).Owed())) {
+                debt.Take(page, phys - 1U);
+#ifdef NX2_COH_DIAG
+                Common::PageGate::PeekAddresses(phys - 1U, [&](void* memory, u64 vpage) {
+                    using VideoCommon::GateDiag::Key;
+                    // (Protected asks the attached process's page table)
+                    const bool attached = static_cast<Memory::Memory*>(memory)->RasterizerLeaseDomain() != 0;
+                    VideoCommon::GateDiag::Add(Key::DebtElsewhere, attached ? 0 : 1);
+                    if (!attached || VideoCommon::GateDiag::Protected(vpage << Memory::YUZU_PAGEBITS)) {
+                        return;
+                    }
+                    // Asked after the protection: an unmap takes the kernel's entry out before the hypervisor's.
+                    // The count of the mappings goes down after both (RetireBacking): one is the dying one's own. With more,
+                    // the page has an address the gate does not name.
+                    const u32 refs = Common::Nx2Direct::MapRefs(phys - 1U);
+                    const bool gone = !Common::PageGate::g_maps({memory, 0, vpage}, phys - 1U) && refs <= 1;
+                    VideoCommon::GateDiag::Add(gone ? Key::DebtOnGone : Key::DebtOnOpen);
+                    static std::array<std::atomic<u32>, 2> logged{}; // (each kind by itself)
+                    if (logged[gone].fetch_add(1, std::memory_order_relaxed) < 20) {
+                        LOG_INFO(HW_GPU, "gate debt on {} page={:#x} backing={:#x} gate={:#x} device={:#x} refs={} count={}",
+                                 gone ? "gone" : "open", page << Memory::YUZU_PAGEBITS, u64{phys - 1U} << Memory::YUZU_PAGEBITS,
+                                 vpage << Memory::YUZU_PAGEBITS, ExtractCPUBacking(page).second,
+                                 refs,
+                                 u32{cached_pages->at(page >> subentries_shift).Count(page).load(std::memory_order_relaxed)});
+                    }
+                });
+#endif
+            }
+        }
+    }
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::TakeDebt(DAddr addr, size_t size, Common::PageGate::Debt& debt) {
+    TakeDebtUnnoted(addr, size, debt);
+    NoteTrackedAgain();
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::OwePages(std::span<const u64> pages, ReportDebts& debts) {
+    using Common::PageGate::Word;
+    debts.owner = this;
+    debts.fence = ++report_fences; // (only the recorder comes here)
+    for (const u64 page : pages) {
+        // One page in each hold: cores, landings and the end of older debts get in between.
+        std::scoped_lock lock{alias_guard};
+        // A count that reaches its limit stays there for good: the page would never open again. So the last step is not taken.
+        if ((Common::PageGate::Load(page).raw & Word::OwedMask) >= Word::OwedMask - Word::OwedOne) {
+            return false;
+        }
+        // Owed before the addresses are asked: one that comes later is born closed (CloseMapped).
+        reports_on[page].due.push_back(debts.fence);
+        debts.pages.push_back(page);
+        const Word word = Common::PageGate::Owe(page, true);
+        u32 names = 0;
+        bool closable = (word.raw & Word::Marked) == 0;
+        Common::PageGate::ForEachAddress(page, [&](void* memory, u64 vpage) {
+            ++names;
+            closable = closable && LeasesReach(memory);
+            if (closable) {
+                DeviceMethods::MarkRegionCaching(static_cast<Memory::Memory*>(memory), vpage << Memory::YUZU_PAGEBITS, Memory::YUZU_PAGESIZE, true);
+            }
+        });
+        if (!closable || names < Common::Nx2Direct::MapRefs(page)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::EndReports(std::span<const u64> pages, u64 fence) {
+    for (const u64 page : pages) {
+        std::scoped_lock lock{alias_guard}; // (one page in each hold, as above)
+        const auto it = reports_on.find(page);
+        it->second.due.erase(std::ranges::find(it->second.due, fence));
+        if (it->second.due.empty()) {
+            reports_on.erase(it);
+        }
+        Common::PageGate::Owe(page, false);
+    }
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::OnlyLaterReportsLocked(u64 page) const {
+    // (A save that lands meanwhile only lowers the count: too high is answered with no.)
+    const u64 owed = (Common::PageGate::Load(page).raw & Common::PageGate::Word::OwedMask) >> Common::PageGate::Word::OwedShift;
+    const auto it = reports_on.find(page);
+    return it != reports_on.end() && owed == it->second.due.size() && it->second.due.front() > it->second.covered;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::ReadsWait(u64 page) {
+    if (!Common::PageGate::Load(page).Owed()) {
+        return false;
+    }
+    std::scoped_lock lock{alias_guard};
+    return Common::PageGate::Load(page).Owed() && !OnlyLaterReportsLocked(page);
+}
+
+template <typename Traits>
+u32 DeviceMemoryManager<Traits>::CloseToReads(u64 first, u64 last) {
+    using Common::PageGate::Word;
+    struct Run {
+        void* memory{};
+        u64 vpage{}, count{};
+    } run;
+    const auto close = [&] {
+        if (run.count != 0) { // (one call, one round of the cores)
+            DeviceMethods::MarkRegionShut(static_cast<Memory::Memory*>(run.memory), run.vpage << Memory::YUZU_PAGEBITS,
+                                          run.count << Memory::YUZU_PAGEBITS);
+        }
+        run = {};
+    };
+    u32 closed = 0;
+    std::scoped_lock lock{alias_guard};
+    for (u64 page = first; page <= last; ++page) {
+        const Word word = Common::PageGate::Load(page);
+        if (word.Owed()) { // (also of a page that is still shut: whoever waits there waits for these too now)
+            if (const auto it = reports_on.find(page); it != reports_on.end()) {
+                it->second.covered = it->second.due.back();
+            }
+        }
+        if (word.IsShut()) {
+            continue;
+        }
+        // Set before the addresses are asked: one that comes later is born closed (CloseMapped).
+        Common::PageGate::Change(page, [](u64 old) { return old | Word::Shut; });
+        ++closed;
+        Common::PageGate::ForEachAddress(page, [&](void* memory, u64 vpage) {
+            if (memory != run.memory || vpage != run.vpage + run.count) {
+                close();
+                run = {memory, vpage, 0};
+            }
+            ++run.count;
+        });
+    }
+    close();
+    return closed;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::LeasesReach(const void* memory) {
+    // Asking takes the lock of the page tables, and a look asks for each page. The answer holds as long as the domain is the same one: attaching and
+    // detaching an address space set it to 0 first, and no number comes twice. (The attached table and Hv::Vm::ready change only while it is 0:
+    // whoever changes one of them elsewhere breaks this.)
+    const u64 domain = Common::Nx2Direct::g_lease_domain.load(std::memory_order_seq_cst);
+    if (domain != 0 && reached_domain == domain && reached_memory == memory) [[likely]] {
+        return true;
+    }
+    const u64 own = DeviceMethods::LeaseDomain(static_cast<const Memory::Memory*>(memory));
+    if (own != 0 && own == domain) {
+        reached_memory = memory;
+        reached_domain = domain;
+    }
+    return own != 0;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::ClosedToReads(u64 first, u64 last) {
+    using Common::PageGate::Word;
+    std::scoped_lock lock{alias_guard};
+    for (u64 page = first; page <= last; ++page) {
+        if ((Common::PageGate::Load(page).raw & (Word::Shut | Word::Marked)) != Word::Shut) {
+            return false;
+        }
+        // A process that does not run on the hypervisor meets no closed page, nor does an address the gate cannot name.
+        u32 names = 0;
+        bool closable = true;
+        Common::PageGate::ForEachAddress(page, [&](void* memory, u64) {
+            ++names;
+            closable = closable && LeasesReach(memory);
+        });
+        if (!closable || names < Common::Nx2Direct::MapRefs(page)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::EndShutLocked(u64 page) {
+    if (!Common::PageGate::Load(page).IsShut()) [[likely]] {
+        return true;
+    }
+    // The asking notes that something will be opened before it reads what is announced, and who tells announces before he looks for that note
+    // (DirectMemory::TellEarly): it is seen here that he has promised the write, or he sees the note and closes after this hold of the lock.
+    if (Common::EarlyDone::WindowPromised(page)) {
+        return false;
+    }
+    Common::PageGate::EndShut(page);
+    return true;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::OpenToReads(u64 page) {
+    std::scoped_lock lock{alias_guard};
+    const auto open = [this](u64 at, bool neighbour) {
+        const auto word = Common::PageGate::Load(at);
+        if ((neighbour && (!word.IsShut() || word.Owed())) || (word.Owed() && !OnlyLaterReportsLocked(at)) || !EndShutLocked(at)) {
+            return false;
+        }
+#ifdef NX2_COH_DIAG
+        Common::EarlyDone::g_saves.opened_past += Common::PageGate::Load(at).Owed();
+#endif
+        Common::PageGate::ForEachAddress(at, [](void* memory, u64 vpage) { // (stores stay as they are: the next one asks why)
+            DeviceMethods::MarkRegionShut(static_cast<Memory::Memory*>(memory), vpage << Memory::YUZU_PAGEBITS, Memory::YUZU_PAGESIZE);
+        });
+        return true;
+    };
+    if (!open(page, false)) {
+        return false;
+    }
+    // Each page opened is one that the next "done" over it has to close again, on the recorder; one opened too little costs its reader a fault, never
+    // a wrong value. So few are opened, and more only for a reader who comes to where a run ended: he has read on.
+    const auto known = std::ranges::find(read_runs, page, &ReadRun::next);
+    const bool goes_on = known != read_runs.end();
+    ReadRun& run = goes_on ? *known : read_runs[read_run_at++ % read_runs.size()];
+    run.pages = goes_on ? (std::min)(run.pages * 4, 64U) : 4;
+    u64 at = page + 1;
+    while (at < page + run.pages && open(at, true)) {
+        ++at;
+    }
+    run.next = at;
+#ifdef NX2_COH_DIAG
+    Common::EarlyDone::g_saves.opened_beside += at - page - 1;
+    Common::EarlyDone::g_saves.runs_gone_on += goes_on;
+#endif
+    return true;
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::GateOpenLocked(PAddr offset) {
+    (void)EndShutLocked(offset >> page_bits); // (stays closed to reads: the protection comes from the word)
+    // Opened for a guest store, as in the caches' WriteMemory (Coh::t_edge_reason): the epoch's close mints.
+    ++VideoCommon::Coh::t_edge_reason;
+    AnyDevicePageOf(offset, [](size_t page) {
+        VideoCommon::Coh::EdgeOpen(page);
+        return false;
+    });
+    --VideoCommon::Coh::t_edge_reason;
 }
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta) {
     // The device range guard alone cannot order conflicting permission changes through
-    // two aliases. Serialize their final guest-page transitions while holds are enabled.
+    // two aliases. Gate rule 2: testing a page and changing its protection is one step, always.
     std::unique_lock alias_lock{alias_guard, std::defer_lock};
-    if (VideoCommon::CohHold::GetMode() != VideoCommon::CohHold::Mode::Off) {
-        COH_SCOPE(AliasLock);
+    {
         alias_lock.lock();
     }
     u64 uncache_begin = 0;
@@ -1053,32 +1504,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
     auto [asid, base_vaddress] = ExtractCPUBacking(page);
     auto* memory_device_inter = Process(asid.id);
     size_t old_vpage = (base_vaddress >> Memory::YUZU_PAGEBITS) - 1;
-#ifndef NX2_COH_LEGACY_HOLD_WORDS
-    // Only already-positive counts: under alias_guard nobody can observe a
-    // new zero edge or a permission callback between these joins. Membership
-    // can still change; take a fresh snapshot at the end of the actual run.
-    size_t joined = 0;
-    const auto flush_joins = [&] {
-        const size_t end = old_vpage + 1;
-        const size_t first = end - joined;
-        joined = 0;
-        if (VideoCommon::CohHold::NoHeldGuests(first, end - first)) return;
-        for (size_t p = first; p < end; ++p) {
-            if (VideoCommon::CohHold::HeldGuest(p << Memory::YUZU_PAGEBITS)) {
-                if (!cache_bytes) cache_begin = p;
-                cache_bytes += Memory::YUZU_PAGESIZE;
-            } else if (cache_bytes) {
-                MarkRegionCaching(memory_device_inter, cache_begin << Memory::YUZU_PAGEBITS,
-                                  cache_bytes, true);
-                cache_bytes = 0;
-            }
-        }
-    };
-#endif
     const auto release_pending = [&] {
-#ifndef NX2_COH_LEGACY_HOLD_WORDS
-        if (joined) flush_joins();
-#endif
         if (uncache_bytes > 0) {
             if (memory_device_inter != nullptr) {
                 MarkRegionCaching(memory_device_inter, uncache_begin << Memory::YUZU_PAGEBITS,
@@ -1096,11 +1522,19 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
     };
     for (; page != page_end; ++page) {
         CounterAtomicType& count = cached_pages->at(page >> subentries_shift).Count(page);
+#ifdef NX2_COH_DIAG
+        if (delta < 0 && count.load(std::memory_order_relaxed) == 0) [[unlikely]] {
+            VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::CountBelowZero);
+        }
+#endif
         auto [asid_2, vpage] = ExtractCPUBacking(page);
         vpage >>= Memory::YUZU_PAGEBITS;
 
         if (vpage == 0) [[unlikely]] {
+            // A hole: its references are counted, nothing else (formal-v3/hole-map.tla). Memory mapped here later
+            // finds the count (Map), and giving the reference back then takes away what was added here.
             release_pending();
+            count.fetch_add(static_cast<CounterType>(delta), std::memory_order_seq_cst);
             continue;
         }
 
@@ -1114,49 +1548,36 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
             release_pending();
         }
 
-        // Zero returns a borrowed protection: the last ordinary untrack may have
-        // been suppressed while held. Never debit a count that the hold did not take.
-        if (delta != 0) count.fetch_add(static_cast<CounterType>(delta), std::memory_order_release);
+        // seq_cst: a guest mapping that finds no count here is found by the look at the word below.
+        count.fetch_add(static_cast<CounterType>(delta), std::memory_order_seq_cst);
 
         // Assume delta is either -1 or 1
         const auto after = count.load(std::memory_order_relaxed);
-        const u64 guest = vpage << Memory::YUZU_PAGEBITS;
-        COH_COUNT(AliasPages);
-#ifndef NX2_COH_LEGACY_HOLD_WORDS
-        if (delta == 1 && alias_lock.owns_lock()) {
-            if (after > 1 && !cache_bytes && memory_device_inter) {
-                ++joined;
-                old_vpage = vpage;
-                continue;
-            }
-            if (joined) flush_joins();
-        }
-#endif
         old_vpage = vpage;
-        const bool held = alias_lock.owns_lock() && (after == 0 || (delta > 0 && after > 1)) &&
-                          VideoCommon::CohHold::HeldGuest(guest);
-        // A final borrowed recheck, a paid release or an ordinary last debit can
-        // all leave a different device alias owning this very same guest PTE.
+        // Gate rule 1: the memory page stays closed while any other device page of it is counted or a
+        // download owes it bytes. Not opened when that ends: the next store does it (rule 7). The guest address
+        // here is the one the device page was made for. Only the page's own word says that it still leads to this
+        // memory: after a move it can map other memory that is closed. In doubt the page stays closed too.
         bool other_cached = false;
-        if (after == 0 && !held && alias_lock.owns_lock()) {
-            COH_SCOPE(AliasCheck);
-            COH_COUNT(AliasEdges);
+        if (after == 0) {
             const u32 phys = LoadPhysical(page);
-            other_cached = phys && GuestCachedLocked(PAddr(phys - 1U) << page_bits, guest,
-                                                        memory_device_inter, page);
+            const Common::PageGate::Word word = Common::PageGate::Load(u64{phys} - 1);
+            other_cached = phys == 0 || !word.HasAddress() || word.IsMany() || word.VPage() != vpage ||
+                           Common::PageGate::g_processes[word.Process()].load(std::memory_order_acquire) !=
+                               memory_device_inter ||
+                           GateClosedLocked(PAddr(phys - 1U) << page_bits);
         }
-        COH_COUNT(AliasOther, other_cached);
-        COH_COUNT(AliasHeld, held);
-        if (after == 0 && (held || other_cached)) {
-            release_pending(); // do not extend either adjacent run through a held alias
-            if (delta != 0) NoteCachedTransition(page, false);
+        if (after == 0 && other_cached) {
+            release_pending(); // do not extend either adjacent run through a page that stays closed
+            NoteCachedTransition(page, false);
             continue;
         }
         if (after == 0) {
             // EDEN_NX2_COH: the one place a page becomes writable to the guest. Its write
             // epoch opens before it loses its protection.
+            (void)EndShutLocked(u64{LoadPhysical(page)} - 1);
             VideoCommon::Coh::EdgeOpen(page);
-            if (delta != 0) NoteCachedTransition(page, false);
+            NoteCachedTransition(page, false);
             if (uncache_bytes == 0) {
                 uncache_begin = vpage;
             }
@@ -1166,12 +1587,13 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
                               uncache_bytes, false);
             uncache_bytes = 0;
         }
-        // An ordinary reference joining the hold rearms a read released by a completed
-        // ordered flush. A hold joining an alias reasserts the guest write protection.
-        if ((after == 1 || held) && delta > 0) {
-            if (after == 1) {
-                NoteCachedTransition(page, true);
-            }
+        if (after == 1 && delta > 0) {
+            // Gate rule 1: the memory can be mapped at other guest addresses too, or only elsewhere by now (moved after
+            // the device map).
+            CloseOtherAddresses(page, memory_device_inter, vpage);
+        }
+        if (after == 1 && delta > 0) {
+            NoteCachedTransition(page, true);
             if (cache_bytes == 0) {
                 cache_begin = vpage;
             }
@@ -1233,52 +1655,8 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCount(DAddr addr, size_t size
     Common::ScopedRangeLock lk(counter_guard, lock_begin, static_cast<size_t>(lock_end - lock_begin));
     UpdatePagesCachedCountNoLock(addr, size, delta);
     if (delta > 0) {
-        // EDEN_NX2_COH: protected again, so what was stored meanwhile is published (once the
-        // revocation is in effect: Coh::CloseDeferred)
+        // EDEN_NX2_COH: protected again, so what was stored meanwhile is published.
         VideoCommon::Coh::Reprotect(addr, size);
-        NoteTrackedAgain(); // before the caller reads the pages
-    }
-}
-
-template <typename Traits>
-void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta) {
-    if (ranges.empty()) {
-        return;
-    }
-    // Make a local copy and sort by address
-    std::vector<std::pair<DAddr, size_t>> tmp(ranges.begin(), ranges.end());
-    std::sort(tmp.begin(), tmp.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    // Coalesce adjacent/overlapping ranges
-    std::vector<std::pair<DAddr, size_t>> coalesced;
-    DAddr cur_addr = tmp[0].first;
-    size_t cur_size = tmp[0].second;
-    for (size_t i = 1; i < tmp.size(); ++i) {
-        DAddr next_addr = tmp[i].first;
-        size_t next_size = tmp[i].second;
-        if (cur_addr + cur_size >= next_addr) {
-            // overlapping or contiguous
-            const DAddr end = std::max(cur_addr + cur_size, next_addr + next_size);
-            cur_size = end - cur_addr;
-        } else {
-            coalesced.emplace_back(cur_addr, cur_size);
-            cur_addr = next_addr;
-            cur_size = next_size;
-        }
-    }
-    coalesced.emplace_back(cur_addr, cur_size);
-
-    // (whole device pages, as UpdatePagesCachedCount)
-    const DAddr lock_begin = Common::AlignDown(coalesced.front().first, Memory::YUZU_PAGESIZE);
-    const DAddr lock_end = Common::AlignUp(coalesced.back().first + coalesced.back().second,
-                                           Memory::YUZU_PAGESIZE);
-    Common::ScopedRangeLock lk(counter_guard, lock_begin, static_cast<size_t>(lock_end - lock_begin));
-
-    for (const auto& [addr, size] : coalesced) {
-        UpdatePagesCachedCountNoLock(addr, size, delta);
-    }
-    if (delta > 0) {
-        VideoCommon::Coh::ReprotectRanges(coalesced); // EDEN_NX2_COH
         NoteTrackedAgain(); // before the caller reads the pages
     }
 }
@@ -1299,14 +1677,15 @@ Common::Nx2Direct::LeaseMiss DeviceMemoryManager<Traits>::MarkLeased(DAddr addr,
     const bool counts_miss = (mode & Common::Nx2Direct::LEASE_MODE_MASK) != 0;
     // The owners and backing pages as one Map/Unmap left them: a snapshot validated by the
     // mapping generation (a seqlock read: atomic loads of the entries, retried while a rewrite
-    // ran, yielding between tries). No lock: a Map storm on a service thread never stalls the
-    // GPU's ownership lock this runs under. A snapshot still torn after the retries is safe too:
+    // ran, with a short pause between tries). No lock: a Map storm on a service thread never
+    // stalls the GPU's ownership lock this runs under. A snapshot still torn after the retries is safe too:
     // the VM checks every entry against the expected backing page and refuses aliased ones, and
     // a refusal it causes is a raced one for a caller that sampled the generation before its
     // resolve (DirectMemory::NoteGpuAccess: nothing demoted, resolved again).
+    Common::AwakeWait wait;
     for (int attempt = 0;; ++attempt) {
         if (attempt != 0) {
-            std::this_thread::yield(); // a Map/Unmap is rewriting entries: let it finish
+            wait.Step(); // a Map/Unmap is rewriting entries: let it finish
         }
         const u64 generation = mapping_generation.load(std::memory_order_acquire);
         runs.clear();

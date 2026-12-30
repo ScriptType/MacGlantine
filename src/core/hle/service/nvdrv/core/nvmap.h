@@ -12,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
+#include <vector>
 #include "common/container/unordered_map.h"
 #include <assert.h>
 
@@ -139,6 +141,9 @@ public:
      * @return The SMMU virtual address that the handle has been mapped to
      */
     DAddr PinHandle(Handle::Id handle, bool low_area_pin);
+    /// ... for a caller that holds a lock: it calls DeviceMemoryManager::TellMapped for the device ranges `made`
+    /// after it released the lock. The form above does so itself.
+    DAddr PinHandle(Handle::Id handle, bool low_area_pin, std::vector<std::pair<DAddr, size_t>>& made);
 
     /**
      * @brief When this has been called an equal number of times to `PinHandle` for the supplied

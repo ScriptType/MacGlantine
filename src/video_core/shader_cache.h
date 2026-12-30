@@ -22,7 +22,9 @@
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/draw_prep.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/nx2_coh_book.h"
 #include "video_core/nx2_inval_skip.h"
+#include "video_core/nx2_kept_programs.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/shader_environment.h"
 
@@ -47,10 +49,12 @@ struct ShaderInfo {
     /// (local, shared and attribute stores are allowed) and the control flow stays inside the
     /// scanned code. False when unproven (fail-closed).
     bool store_free{};
-    /// Why not (prep counters): 0 proven, 1 a store, 2 control flow, 3 decode, 4 not scanned.
-    u8 store_proof{4};
     /// Draw prep: set when its entry is marked for removal (Register makes it).
     std::shared_ptr<ProgramToken> token;
+    /// Set: the lowering refused the program for this key. An entry without code, only for Refused; it goes as every entry goes.
+    std::exception_ptr refused;
+    KeptPrograms::Key refused_for;
+    CohBook::View book_view; ///< Borrowed before publication; holds no copy of the book's flags.
 };
 
 /// What task and mesh programs are translated with besides their code: SET_MESH_SHADER_A,
@@ -79,31 +83,23 @@ class ShaderCache : public VideoCommon::ChannelSetupCaches<VideoCommon::ChannelI
     };
 
 public:
+#ifdef NX2_COH_DIAG
+    /// False while a temporary shader count could skew the comparison.
+    [[nodiscard]] bool SampleCounts(VAddr page, u32& shaders, u32& device);
+#endif
     /// @brief Removes shaders inside a given region
     /// @note Checks for ranges
     /// @param addr Start address of the invalidation
     /// @param size Number of bytes of the invalidation
     void InvalidateRegion(VAddr addr, size_t size);
 
-    /// InvalidateRegion for each range, under one lock.
-    void InvalidateRegions(std::span<const std::pair<VAddr, std::size_t>> ranges);
-
-    /// EDEN_NX2_INVAL_SKIP=verify: InvalidateRegions of one range, counting the entries, rejected
-    /// and prep-failed programs it hit.
-    u64 InvalidateRegionCounted(VAddr addr, size_t size);
-
     /// @brief Unmarks a memory region as cached and marks it for removal
     /// @param addr Start address of the CPU write operation
     /// @param size Number of bytes of the CPU write operation
     void OnCacheInvalidation(VAddr addr, size_t size);
 
-    /// @brief Flushes delayed removal operations
-    void SyncGuestHost();
-
-    /// Draw prep tripwire: whether every program of the current stages (RefreshStages), or the
-    /// compute program, has a store-free proof.
+    /// Whether every program of the current stages (RefreshStages) has a store-free proof.
     [[nodiscard]] bool StagesStoreFree() const;
-    [[nodiscard]] bool ComputeStoreFree() const;
 
     /// Draw prep: the programs of the current stages (RefreshStages) or the compute program
     /// (ComputeShader), and the mapping generation read before they were looked up.
@@ -183,11 +179,18 @@ private:
     /// @return Pointer to a valid shader, nullptr when nothing is found
     std::shared_ptr<const ShaderInfo> TryGet(VAddr addr) const;
 
+    /// Why this program was refused, while the same reading would meet the same bytes; else null.
+    std::exception_ptr Refused(VAddr addr, const KeptPrograms::Key& key) const;
+
     /// @brief Register in the cache a given entry
     /// @param data Shader to store in the cache
     /// @param addr Start address of the shader that will be registered
     /// @param size Size in bytes of the shader
-    void Register(std::shared_ptr<ShaderInfo> data, VAddr addr, size_t size);
+    bool Register(std::shared_ptr<ShaderInfo> data, VAddr addr, size_t size);
+    template <class Environment>
+    std::shared_ptr<const ShaderInfo> ReadBookProgram(VAddr addr, const KeptPrograms::Key& key, Environment make);
+    /// The program thrown away last at this address, if its bytes are still the same: watched first, then compared. Null: it has to be read.
+    std::shared_ptr<const ShaderInfo> TakeKept(VAddr addr, const KeptPrograms::Key& key);
 
     /// @brief Invalidate pages in a given region; returns the entries, rejected and prep-failed
     /// programs it hit
@@ -219,22 +222,17 @@ private:
     /// @pre lookup_mutex is locked
     Entry* NewEntry(VAddr addr, VAddr addr_end, std::shared_ptr<const ShaderInfo> data);
 
-    /// @brief Create a new shader entry and register it
-    std::shared_ptr<const ShaderInfo> MakeShaderInfo(GenericEnvironment& env, VAddr cpu_addr);
-    /// MakeShaderInfo without the registration: the info and the bytes to register.
+    /// A new program info, not registered, and the bytes to register.
     std::pair<std::shared_ptr<ShaderInfo>, size_t> BuildShaderInfo(GenericEnvironment& env);
 
-    /// Rethrows the error a native program at this address was rejected with, if any.
-    void RethrowIfRejected(VAddr addr);
-    /// Whether a native program at this address was rejected.
-    bool IsRejected(VAddr addr);
-    /// Remembers the exception being handled as this address's rejection.
-    void RememberRejection(VAddr addr);
     /// Hash of the state task and mesh programs are translated with.
     u64 MeshStateHash() const;
 
     mutable std::mutex lookup_mutex;
     std::mutex invalidation_mutex;
+#ifdef NX2_COH_DIAG
+    std::atomic<u64> count_reads_started{}, count_reads_ended{};
+#endif
 
     ::Common::unordered_map<u64, std::unique_ptr<Entry>> lookup_cache;
     ::Common::unordered_map<u64, std::vector<Entry*>> invalidation_cache;
@@ -242,6 +240,7 @@ private:
     u64 lowest_page = ~u64{0};
     u64 highest_page = 0;
     std::vector<Entry*> marked_for_removal;
+    KeptPrograms kept_programs;
     /// The program ComputeShader() returned last, kept alive while its pipeline is built.
     std::shared_ptr<const ShaderInfo> compute_info;
     /// Its GPU address, and the mapping generation read before its lookup (draw prep).
@@ -251,13 +250,7 @@ private:
     /// (under invalidation_mutex).
     ::Common::unordered_map<VAddr, u64> marked_hashes;
 
-    /// Native programs the lowering rejected, by address, so each draw or dispatch rethrows the
-    /// first error instead of lowering again; dropped when guest memory there is written.
     std::mutex rejected_mutex;
-    ::Common::unordered_map<u64, std::exception_ptr> rejected_native;
-    /// Bounds of every address ever rejected (never shrinks): a quick test for invalidations.
-    std::atomic<VAddr> rejected_lowest{~VAddr{}};
-    std::atomic<VAddr> rejected_highest{};
     /// PrepMakeStages: programs whose info could not be made, not tried again until guest
     /// memory there is written (under rejected_mutex).
     bool PrepFailed(VAddr addr);
@@ -265,7 +258,7 @@ private:
     std::unordered_set<VAddr> prep_failed_programs;
     std::atomic<bool> prep_failed_any{};
 
-    /// EDEN_NX2_INVAL_SKIP: the 4 KiB pages invalidation_cache's entries cover (under
+    /// The 4 KiB pages invalidation_cache's entries cover (under
     /// invalidation_mutex) and the pages of rejected and prep-failed program addresses (under
     /// rejected_mutex).
     InvalSkip::PageFlags inval_entry_pages{InvalSkip::ShaderBit};

@@ -102,6 +102,7 @@ namespace Core {
 
 std::atomic<u64> g_nx2_present_count{};
 std::atomic<u64> g_nx2_skipped_draws{};
+std::atomic<u64> g_nx2_waiting_draws{};
 std::atomic<bool> g_nx2_trace_draw{};
 std::atomic<bool> g_nx2_trace_active{};
 std::atomic<u64> g_nx2_current_cs_hash{};
@@ -450,9 +451,12 @@ struct System::Impl {
     }
 
     SystemResultStatus Load(System& system, Frontend::EmuWindow& emu_window, const std::string& filepath, Service::AM::FrontendAppletParameters& params) {
-        if (restart_required) {
-            LOG_CRITICAL(Core, "Not loading {}: the emulator must be restarted first", filepath);
-            return SystemResultStatus::ErrorUnknown;
+        // One game per process: statics, memory and libraries still hold the last one's state. The
+        // frontends start every further game in a new process (common/start_request.h).
+        static std::atomic_bool used{};
+        if (used.exchange(true)) {
+            LOG_CRITICAL(Core, "Not loading {}: this process has had a game", filepath);
+            return SystemResultStatus::ErrorUsed;
         }
         if (params.launch_type == Service::AM::LaunchType::FrontendInitiated) {
             fs_controller.InitTempStorage();
@@ -671,8 +675,8 @@ struct System::Impl {
     }
 
     /// The precache's view of a process's game files. `mods` changes when a mod folder of the
-    /// title gains, loses or changes a file (path, size, write time) or an add-on is switched
-    /// off or on, so a mod swap of the same RomFS size builds again.
+    /// title gains, loses or changes a file (path, size, write time) or an add-on is added,
+    /// updated or switched off or on, so a mod swap of the same RomFS size builds again.
     VideoCommon::ShaderPrecache::GameFiles OpenPrecacheGameFiles(u64 process_id) {
         VideoCommon::ShaderPrecache::GameFiles files;
         std::shared_ptr<Service::FileSystem::SaveDataController> save_data;
@@ -684,6 +688,13 @@ struct System::Impl {
         }
         files.romfs = romfs->OpenRomFSCurrentProcess();
         std::string identity;
+        if (app_loader->GetFileType() == Loader::FileType::NUP) {
+            const auto& nup = static_cast<const Loader::AppLoader_NUP&>(*app_loader);
+            for (auto& [id, version, add_on] : nup.GetSeparateAddOns()) {
+                identity += fmt::format("add-on:{:016x}:{}:{};", id, version, add_on->GetSize());
+                files.add_ons.emplace_back(id, std::move(add_on));
+            }
+        }
         const auto add_dir = [&identity](auto&& self, const FileSys::VirtualDir& dir,
                                          const std::string& prefix) -> void {
             if (!dir) {
@@ -753,6 +764,7 @@ struct System::Impl {
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
         kernel.CloseServices();
+        applet_manager->StopLoop();
         kernel.ShutdownCores();
         // Join the guest core threads: ShutdownCores only makes each core's shutdown thread
         // runnable, and service processes (psc, glue, sm, ... on RunOnGuestCoreProcess) are not

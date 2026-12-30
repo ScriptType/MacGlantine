@@ -76,7 +76,8 @@ private:
 /// What the precache builder does with a RomFS file.
 enum class GameFileKind : u8 {
     Other,            ///< Not read
-    ShaderArchive,    ///< *.bfsha, *.sarc, *.bnsh, *.cgsb, *.shn or *.sharcb, raw or zstd (.zs)
+    ShaderArchive,    ///< *.bfsha, *.sarc, *.bnsh, *.cgsb, *.shn or *.sharcb, raw or zstd (.zs);
+                      ///< *.szs in ShaderData, EffectData and SystemData
     Effect,           ///< Effect/*.vsetb.byml.zs or *.esetb.byml.zs and *.ptcl (raw or zstd), read
                       ///< after every shader archive
     ZstdDictionaries, ///< Pack/ZsDic.pack.zs
@@ -85,13 +86,18 @@ enum class GameFileKind : u8 {
 /// Kind of the RomFS file at `path` ('/' separated, file extensions in any case).
 [[nodiscard]] GameFileKind ClassifyGameFile(std::string_view path);
 
-/// Walks one archive file (zstd, DCX, SARC, BND4, BFSHA, BNSH, effect bundles, CGSB, SHN, BAHS)
-/// and calls `on_record` for every shader program found. Errors inside a SARC or BND4 member
-/// go to `on_member_error` and the walk goes on; other errors throw ArchiveError (programs
-/// already reported stay valid, like the Python generator).
+/// Walks one archive file (zstd, Yaz0, DCX, SARC, BND4, BFSHA, BNSH, effect bundles, CGSB, SHN,
+/// BAHS) and calls `on_record` for every shader program found. Errors inside a SARC or BND4
+/// member go to `on_member_error` (its name, the reason) and the walk goes on; other errors throw
+/// ArchiveError (programs already reported stay valid, like the Python generator). Data of an
+/// unknown format is an error only when it holds a native shader control section. `poll` is called
+/// for every member and record and during long searches; it may throw to end the walk. A file
+/// that takes too much work throws std::runtime_error.
 void WalkArchive(std::span<const u8> data, const std::string& name,
                  const ZstdDictionaries* dictionaries,
                  const std::function<void(const ShaderRecord&)>& on_record,
-                 const std::function<void(const std::string&)>& on_member_error);
+                 const std::function<void(const std::string&, const std::string&)>&
+                     on_member_error,
+                 const std::function<void()>& poll);
 
 } // namespace VideoCommon::ShaderPrecache

@@ -148,7 +148,6 @@ void CountGuestSleep(u64 requested, u64 start, u64 ran, u64 runnable) {
                                       : Counter::GuestSleepOverGe1Ms);
     if (runnable > 1 && runnable >= start) {
         const u64 to_runnable = runnable - start;
-        Perf::Add(Counter::GuestSleepWoken);
         Perf::Add(Counter::GuestSleepRunnableNs, to_runnable);
         Perf::Add(Counter::GuestSleepWakeOvershootNs,
                   to_runnable > requested ? to_runnable - requested : 0);
@@ -198,8 +197,6 @@ void SleepThread(Core::System& system, s64 ns) {
         KScheduler::YieldWithCoreMigration(kernel);
     } else if (yield_type == Svc::YieldType::ToAnyThread) {
         KScheduler::YieldToAnyThread(kernel);
-    } else {
-        // Nintendo does nothing at all if an otherwise invalid value is passed.
     }
 }
 

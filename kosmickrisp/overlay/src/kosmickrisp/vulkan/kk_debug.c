@@ -17,6 +17,8 @@ const struct debug_named_value debug_flags[] = {
    {"hmmaprobe", KK_DEBUG_HMMA_PROBE},
    {"hmmaprobefail", KK_DEBUG_HMMA_PROBE_FAIL},
    {"hmmaprobefailfwd", KK_DEBUG_HMMA_PROBE_FAIL_FWD},
+   {"gsfoldprobe", KK_DEBUG_GS_FOLD_PROBE},
+   {"gsfoldprobefail", KK_DEBUG_GS_FOLD_PROBE_FAIL},
    {NULL, 0},
 };
 

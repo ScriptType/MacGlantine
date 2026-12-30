@@ -34,7 +34,7 @@ class KCodeMemory final
 public:
     explicit KCodeMemory(KernelCore& kernel);
 
-    Result Initialize(KernelCore& kernel, Core::DeviceMemory& device_memory, KProcessAddress address, size_t size);
+    Result Initialize(KernelCore& kernel, KProcessAddress address, size_t size);
     void Finalize(KernelCore& kernel) override;
 
     Result Map(KernelCore& kernel, KProcessAddress address, size_t size);

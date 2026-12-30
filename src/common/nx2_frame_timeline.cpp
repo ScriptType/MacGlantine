@@ -107,6 +107,37 @@ u16 HostIndex(Timeline& tl) {
     return t_host;
 }
 
+#ifdef NX2_TIMELINE_WAITS
+/// The records after which the thread's CPU time is stored: what begins or ends a run, a wait, an
+/// idle time or a command. frame_timeline.py takes work from it instead of from what is left over.
+constexpr bool IsStamped(Ev ev) {
+    switch (ev) {
+    case Ev::ThreadRun:
+    case Ev::HostBlockBegin:
+    case Ev::HostBlockEnd:
+    case Ev::GpuCmdBegin:
+    case Ev::GpuCmdEnd:
+    case Ev::GpuPendingBegin:
+    case Ev::GpuPendingEnd:
+    case Ev::VkSubmit:
+    case Ev::FenceReleased:
+    case Ev::PresentEnter:
+    case Ev::PresentWaited:
+    case Ev::PresentComposited:
+    case Ev::PresentPaced:
+    case Ev::OcclReadWaitBegin:
+    case Ev::OcclReadWaitEnd:
+    case Ev::BackIdleBegin:
+    case Ev::BackIdleEnd:
+    case Ev::XferRetryBegin:
+    case Ev::XferRetryEnd:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
+
 void WriteDump(Timeline& tl) {
     // Let recorders that passed the frozen check finish their slot.
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
@@ -180,6 +211,13 @@ void RecordSlow(Ev ev, u64 a, u64 b, u64 c) {
     const u16 host = HostIndex(tl);
     const u64 slot = tl.head.fetch_add(1, std::memory_order_relaxed) & tl.mask;
     tl.ring[slot] = {Now(), a, b, static_cast<u32>(c), static_cast<u16>(ev), host};
+#if defined(NX2_TIMELINE_WAITS) && defined(__APPLE__)
+    if (IsStamped(ev)) {
+        const u64 cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        const u64 stamp = tl.head.fetch_add(1, std::memory_order_relaxed) & tl.mask;
+        tl.ring[stamp] = {tl.ring[slot].t, cpu, 0, 0, static_cast<u16>(Ev::CpuStamp), host};
+    }
+#endif
 }
 
 void NameHostThread(const char* name) {

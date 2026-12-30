@@ -9,6 +9,8 @@
 #include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <ranges>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -21,11 +23,7 @@
 #include "video_core/cache_types.h"
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_coh_census.h"
-#include "video_core/nx2_coh_dir.h"
-#include "shader_recompiler/coh_witness.h"
-#include "video_core/nx2_dep_census.h"
-#include "video_core/surface.h"
-#include "video_core/texture_cache/util.h"
+#include "video_core/nx2_dep_edges.h"
 
 namespace VideoCommon::CohCensus {
 
@@ -100,6 +98,9 @@ void* phys_context = nullptr;
 /// One byte per page of the backing: the oracle may hold state there (an image covers it, or
 /// a buffer copy was written by the GPU there). Set, never cleared: a filter for store notes.
 std::unique_ptr<std::atomic<u8>[]> interest;
+/// ... a store fault was noted there (StoreTrap), also set before the note and never cleared: a
+/// filter for NoteWritable
+std::unique_ptr<std::atomic<bool>[]> faulted;
 u64 interest_pages = 0;
 
 struct Seg {
@@ -159,39 +160,6 @@ bool AnyInterest(u64 phys, u64 size) noexcept {
 
 // ---- Registry (any thread) --------------------------------------------------------------------
 
-// Worker-only. Empty spans mean strict whole-range comparison (including on
-// unsupported layouts). Only an independently swizzled marker can exclude bytes.
-struct Payload {
-    std::vector<std::pair<u64, u64>> spans;
-
-    template <class Visit>
-    u64 Each(u64 begin, u64 end, Visit visit) const {
-        if (begin >= end) return 0;
-        if (spans.empty()) {
-            visit(begin, end);
-            return end - begin;
-        }
-        u64 bytes = 0;
-        auto it = std::lower_bound(spans.begin(), spans.end(), begin,
-                                   [](auto span, u64 at) { return span.second <= at; });
-        for (; it != spans.end() && it->first < end; ++it) {
-            const u64 lo = (std::max)(begin, it->first), hi = (std::min)(end, it->second);
-            visit(lo, hi);
-            bytes += hi - lo;
-        }
-        return bytes;
-    }
-    // Judge once per piece, even if it straddles several padding runs. Watches
-    // below still get the exact intersections rather than that piece's hull.
-    template <class Judge>
-    u64 Compare(u64 lo, u64 hi, Judge judge) const {
-        u64 first = hi;
-        const u64 live = Each(lo, hi, [&](u64 a, u64) { first = (std::min)(first, a); });
-        if (live) judge(first, hi);
-        return live;
-    }
-};
-
 struct Res {
     u8 type = 0; ///< 1: buffer cache copy, 2: image
     u64 rid = 0;
@@ -200,9 +168,6 @@ struct Res {
     u64 size = 0;
     std::vector<Seg> segs;
     ImageDesc image;
-    mutable std::optional<Payload> payload;
-    std::atomic<u8> order{0};          ///< 0: as born; 1 native, 2 Maxwell (ImageOrder, any thread)
-    mutable u8 payload_order = 0;      ///< worker only: the order `payload` was computed for
     // Worker only
     u32 index = 0;        ///< image index (from 1) once the oracle saw it
     bool gone = false;    ///< its death was processed
@@ -231,6 +196,8 @@ enum EventKind : u8 {
     EvGuestOp,   ///< a guest operation begins: its number in `aux`, its kind in `sub`
     EvGuestEmpty, ///< the open guest operation's draw or dispatch does nothing (a zero count)
     EvGuestBytes, ///< the open guest operation writes these bytes by a copy out of staging
+    EvWritable,   ///< the guest can write the page of the backing at `a` from now on
+    EvEpoch,      ///< the write epochs of `b` device pages from `a` opened (`sub` 1) or closed
 };
 /// EvLanding's source (Event::sub)
 enum LandKind : u8 { LandBuffer, LandImage, LandMirror };
@@ -251,6 +218,7 @@ std::atomic<u64> gop_off_recorder{0};
 /// the emits it sends now are that section's publishes
 thread_local u32 t_section = 0;
 thread_local bool t_section_publish = false;
+thread_local u32 t_trap = 0; ///< the calling thread's last StoreTrap note (NoteStillClosed)
 std::atomic<u32> next_section{0};
 u32 rec_clear_slots = 0;
 
@@ -308,6 +276,12 @@ void PushRange(u8 kind, u8 sub, u16 flags, u32 aux, u64 device_addr, u64 size,
     u64 run_addr = 0;
     u64 run_size = 0;
     const auto flush = [&] {
+        if (kind == EvStore && sub == StoreTrap && run_size != 0 && faulted) {
+            for (u64 page = run_phys >> PAGE_BITS; page <= (run_phys + run_size - 1) >> PAGE_BITS;
+                 ++page) {
+                faulted[page].store(true);
+            }
+        }
         if (run_size != 0 && (!filter || AnyInterest(run_phys, run_size))) {
             Push({kind, sub, flags, aux, run_phys, run_size, run_addr});
         }
@@ -461,36 +435,10 @@ struct Img {
     u8 m_bridge = 0;
 };
 std::vector<Img> images; ///< index - 1
-/// EDEN_NX2_COH_DIR: the last clear command through the image (a load op's: the pass's
-/// area as its rect), for the comparison of a constant entry
-struct ImgClear {
-    u64 seq = 0; ///< the number its cells were minted at (0: none yet)
-    s32 x = 0;
-    s32 y = 0;
-    u32 width = 0;
-    u32 height = 0;
-    u32 area_width = 0; ///< the host pass's render area
-    u32 area_height = 0;
-    u32 level = 0;
-    u32 layer_begin = 0;
-    u32 layer_end = 0;
-    bool command = false; ///< a clear command inside the pass (not a load op)
-    bool full = false;    ///< by the oracle it covers the image
-    bool zero = false;    ///< its texels are zero: a colour value that is zero in every
-                          ///< channel the image's format stores (and certain to be
-                          ///< written: not a predicated command's)
-    std::array<u32, 4> value{}; ///< a colour clear's value (raw words, RGBA)
-};
-/// (kept beside the images, not in Img: the functions that make and move images keep the
-/// shape their profile has)
-std::unordered_map<u32, ImgClear> image_clears; ///< by image index
-const ImgClear& ClearOf(u32 index) {
-    static const ImgClear none{};
-    const auto it = image_clears.find(index);
-    return it != image_clears.end() ? it->second : none;
-}
-
 std::unordered_map<u64, u32> image_by_rid;
+/// The live images under a handle and under a device address, the newest last (an emit and a
+/// landing name an image so)
+std::unordered_map<u64, std::vector<u32>> images_at;
 std::unordered_map<u64, std::shared_ptr<Res>> worker_cache;
 u64 worker_cache_epoch = 0;
 
@@ -575,10 +523,6 @@ u32 pass_area_height = 0;
 struct CaptureRef {
     const SiteTable* sites = nullptr;
     std::vector<u16> ordinals;
-    std::vector<DepCensus::DirPiece> dir; ///< EDEN_NX2_COH_DIR: its verdicts of the reads
-    u32 dir_handovers = 0;                ///< ... and the hand-overs before them
-    std::vector<DepCensus::WitnessCandidates> witness; ///< EDEN_NX2_COH_WITNESS: the candidates
-    u32 witness_id = 0;                                ///< ... and the row they went into
     size_t accesses = 0;
     bool set = false;
 
@@ -588,16 +532,8 @@ struct CaptureRef {
         accesses = set ? capture->accesses.size() : 0;
         if (set) {
             ordinals = capture->ordinals;
-            dir = capture->dir;
-            dir_handovers = capture->dir_handovers;
-            witness = capture->witness;
-            witness_id = capture->witness_id;
         } else {
             ordinals.clear();
-            dir.clear();
-            dir_handovers = 0;
-            witness.clear();
-            witness_id = 0;
         }
     }
 };
@@ -942,6 +878,8 @@ struct GopWrite {
     u64 begin;   ///< else: its backing range
     u64 end;
     u32 site;
+    u32 src_image; ///< a copy's source, for its line: an image, or (0) a backing address
+    u64 src_phys;  ///< (~0: neither)
 };
 /// An emit through a GPU view that reached the worker in the open guest operation
 struct GopEmit {
@@ -998,7 +936,17 @@ u64 gop_staged_offset = 0;
 ///   Dropped: its section ended without that publish (a missing publish, whatever consumes).
 /// ObUndecidedCovered: undecided, and a publish of unproven extent went over its bytes; that
 /// cover holds only if the store turns out collected (a marked one waits for its section).
-enum ObState : u8 { ObOther, ObUndecided, ObCollected, ObMarked, ObDropped, ObUndecidedCovered };
+/// ObClosed: a store fault's note over its whole page, which stayed closed (NoteStillClosed): no
+/// store. The page's next opening makes it ObOther again, as of then.
+enum ObState : u8 {
+    ObOther,
+    ObUndecided,
+    ObCollected,
+    ObMarked,
+    ObDropped,
+    ObUndecidedCovered,
+    ObClosed
+};
 struct Obligation {
     u64 begin; ///< backing range, inside the page
     u64 end;
@@ -1006,10 +954,14 @@ struct Obligation {
     u32 section;
     u8 state;
     u8 kind; ///< the store's kind
+    u32 trap = 0; ///< StoreTrap: the note's number (t_trap)
+    u8 reopened = 0; ///< taken back into the count by an opening (PageWritable): 1 for a guest write,
+                     ///< 2 without a reason (such a write epoch closes without a publish)
 };
 struct PagePending {
     u64 dev = 0;   ///< the page's device address (of the last store noted there)
     u64 noted = 0; ///< the newest clock a consumer was noted for
+    u64 opened = 0; ///< the clock of the page's last opening (NoteWritable)
     std::vector<Obligation> obs;
     /// (diagnostics for an mp line) publishes over the page, and the last of them
     u32 pubs = 0;
@@ -1020,6 +972,8 @@ std::unordered_map<u64, PagePending> pages_pending;
 /// The pages where a section has undecided or marked host stores (its end decides them)
 std::unordered_map<u32, std::vector<u64>> section_pages;
 u64 page_clock = 0;
+/// The device pages whose write epoch is open for a guest write, by the notes (NoteEpoch)
+std::set<u64> epochs_open;
 /// Guest memory consumed while a CPU store on it was pending: judged once it can be (8 guest
 /// operations on, and no host store it waits for is still in its section; all that are left
 /// at the end of the run)
@@ -1043,6 +997,8 @@ u8 gop_kind = 0;
 bool gop_suppress = false; ///< the write being applied is matched by its own rule
 bool gop_op_cmd = false;   ///< the guest operation's own draw or dispatch is being applied
 u8 gop_bounded = 0;        ///< the write being applied has an upper bound for its range (GopWrite)
+u32 gop_src_image = 0;     ///< the source of the copy being applied (GopWrite)
+u64 gop_src_phys = ~u64{0};
 constexpr size_t FabricKinds = 12;
 struct Coverage {
     u64 gops = 0;
@@ -1074,6 +1030,8 @@ struct Coverage {
     /// stage 2 makes a consumer close first.
     u64 mp_open = 0;
     std::array<u64, 12> mp_open_by{};
+    /// Both of them all, logged or not, by Obligation::reopened: none, 1, 2, both (3)
+    std::array<u64, 4> mp_reopened{}, mp_open_reopened{};
     /// ... pending only by collected host stores at the end of the run (their gather never
     /// came). Not counted in mp: listed.
     u64 mp_collected = 0;
@@ -1090,7 +1048,7 @@ struct Coverage {
 } cov;
 
 void GopLine(const char* cls, u32 gop, u8 view, u32 image, u64 begin, u64 end, u32 site,
-             u32 kind, const std::string& others);
+             u32 kind, const std::string& others, bool apart = false);
 
 template <typename F>
 void ForPages(u64 begin, u64 end, F&& f) {
@@ -1150,13 +1108,16 @@ void PageStore(u64 begin, u64 end, u64 device_addr, u8 kind, bool host, u32 sect
     }
     ++cov.cpu_stores;
     ++cov.cpu_by[(std::min<size_t>)(kind, cov.cpu_by.size() - 1)];
+    // P already struck the views. A native retry needs no later publish; an emulated
+    // store has its own note. Never discharge another store on the same page here.
+    if (kind == StoreBookOpen) return;
     ++page_clock;
     ForPages(begin, end, [&](u64 page) {
         PagePending& p = pages_pending[page];
         p.dev = (device_addr & ~(PAGE_SIZE - 1)) + ((page - (begin >> PAGE_BITS)) << PAGE_BITS);
         const auto [b, e] = InPage(page, begin, end);
-        p.obs.push_back({b, e, page_clock, section,
-                         host ? u8{ObUndecided} : u8{ObOther}, kind});
+        p.obs.push_back({b, e, page_clock, host ? section : 0,
+                         host ? u8{ObUndecided} : u8{ObOther}, kind, host ? 0 : section});
         if (host && section != 0) {
             std::vector<u64>& pages = section_pages[section];
             if (pages.empty() || pages.back() != page) {
@@ -1182,11 +1143,78 @@ void PageVoid(u64 begin, u64 end, u32 section) {
         const size_t before = it->second.obs.size();
         const auto [b, e] = InPage(page, begin, end);
         Cover(it->second, b, e, [&](const Obligation& ob) {
-            return ob.state != ObOther && ob.section == section ? ObGone : ob.state;
+            return ob.state != ObOther && ob.state != ObClosed && ob.section == section
+                       ? ObGone
+                       : ob.state;
         });
         cov.cpu_void += before != it->second.obs.size() ? 1 : 0;
         ErasePageIfDone(it);
     });
+}
+
+/// The page of store fault note `trap` stayed closed. A page that opened since the note keeps
+/// it, whatever its protection is now: the guest could store there.
+void PageStillClosed(u64 begin, u64 end, u32 trap) {
+    ForPages(begin, end, [&](u64 page) {
+        const auto it = pages_pending.find(page);
+        if (it == pages_pending.end()) {
+            return;
+        }
+        bool set_aside = false;
+        for (Obligation& ob : it->second.obs) {
+            if (trap != 0 && ob.trap == trap && ob.state == ObOther &&
+                ob.clock > it->second.opened) {
+                ob.state = ObClosed;
+                set_aside = true;
+            }
+        }
+        if (set_aside) {
+            // The notes set aside before it say nothing more: each took the whole page as well, and
+            // whatever covered bytes of this one covered them there too
+            std::erase_if(it->second.obs, [trap](const Obligation& ob) {
+                return ob.state == ObClosed && ob.trap != trap;
+            });
+        }
+    });
+}
+
+/// The page has just opened, so no note on it can be set aside any more (PageStillClosed): the older ones under the newest go.
+/// Else a page whose stores are told without a publish of its whole range (EDEN_NX2_BOOK=decide) collects the pieces of all its
+/// notes, and every publish walks them. Only what no consumer can tell apart: the same kind and reason, bytes under the newest
+/// note, and no waiting candidate between the two.
+void DropCovered(u64 page, PagePending& p) {
+    const auto newest = std::ranges::find(p.obs.rbegin(), p.obs.rend(), u8{ObOther}, &Obligation::state);
+    if (p.obs.size() < 2 || newest == p.obs.rend()) {
+        return;
+    }
+    const Obligation top = *newest;
+    u64 seen = 0; // the newest store a waiting candidate met here before `top`
+    for (const PublishCandidate& cand : publish_candidates) {
+        if (cand.begin >> PAGE_BITS == page && cand.store < top.clock) {
+            seen = (std::max)(seen, cand.store);
+        }
+    }
+    std::erase_if(p.obs, [&](const Obligation& ob) {
+        return ob.state == ObOther && ob.clock < top.clock && ob.clock > seen && ob.kind == top.kind &&
+               ob.reopened == top.reopened && ob.begin >= top.begin && ob.end <= top.end;
+    });
+}
+
+/// The guest can write the page from now on
+void PageWritable(u64 page) {
+    const auto it = pages_pending.find(page);
+    if (it == pages_pending.end()) {
+        return;
+    }
+    it->second.opened = ++page_clock;
+    for (Obligation& ob : it->second.obs) {
+        if (ob.state == ObClosed) {
+            ob.state = ObOther;
+            ob.clock = page_clock;
+            ob.reopened = epochs_open.contains(it->second.dev >> PAGE_BITS) ? 1 : 2;
+        }
+    }
+    DropCovered(page, it->second);
 }
 
 /// The host stores of section `section` on [begin, end) are marked
@@ -1273,6 +1301,7 @@ void PagePublish(u64 begin, u64 end, bool certain, u8 kind, u32 section) {
             }
             switch (ob.state) {
             case ObOther:
+            case ObClosed:
                 return ObGone;
             case ObCollected:
                 return certain ? ob.state : ObGone;
@@ -1314,6 +1343,9 @@ void PagesConsumed(u64 begin, u64 end, u32 site, bool proven = true) {
             if (ob.end <= b || e <= ob.begin) {
                 continue; // (other bytes of the page)
             }
+            if (ob.state == ObClosed) {
+                continue; // (no store)
+            }
             if (ob.clock > newest) {
                 newest = ob.clock;
                 kind = ob.state == ObOther ? ob.kind : u8{StoreHost};
@@ -1349,7 +1381,8 @@ void GopWrote(u32 view, u32 image, u64 begin, u64 end, u32 site, bool proven) {
             return;
         }
     }
-    gop_writes.push_back({v, proven, gop_op_cmd, gop_bounded, image, begin, end, site});
+    gop_writes.push_back({v, proven, gop_op_cmd, gop_bounded, image, begin, end, site,
+                          gop_src_image, gop_src_phys});
 }
 
 struct BufferView;
@@ -1360,16 +1393,17 @@ constexpr const char* GOP_VIEW = "rbi";
 /// `others`: what stood on the other side in the operation (a missing emit: its emits; an
 /// extra one: its writes), the first few as view, image or backing address, and kind
 void GopLine(const char* cls, u32 gop, u8 view, u32 image, u64 begin, u64 end, u32 site,
-             u32 kind, const std::string& others) {
-    // (the first of each class, view, operation kind and kind in full; 600 lines in all)
+             u32 kind, const std::string& others, bool apart) {
+    // (the first of each class, view, operation kind and kind in full; 600 lines in all;
+    // apart: 40 of the class beside all these)
     static std::map<u64, u32> seen;
     const u64 key = (u64{static_cast<u8>(cls[1])} << 40) | (u64{static_cast<u8>(cls[2])} << 32) |
-                    (u64{view} << 24) |
-                    (u64{gop_kind} << 16) | kind;
-    if (cov.lines >= 600 || ++seen[key] > 40) {
+                    (apart ? u64{1} << 48
+                           : (u64{view} << 24) | (u64{gop_kind} << 16) | kind);
+    if ((!apart && cov.lines >= 600) || ++seen[key] > 40) {
         return;
     }
-    ++cov.lines;
+    cov.lines += apart ? 0 : 1;
     Out(fmt::format(R"({{"t":"gop","c":"{}","op":{},"ok":{},"v":"{}","i":{},"ph":"{:x}","n":{},)"
                     R"("s":{},"k":{},"p":{},"o":"{}"}})",
                     cls, gop, gop_kind, GOP_VIEW[view], image, begin, end - begin, site, kind,
@@ -1404,14 +1438,16 @@ void GopSettle() {
             }
             const PagePending& p = it->second;
             bool in_section = false, other = false, collected = false, dropped = false;
-            u8 kind = 0;
+            u8 kind = 0, reopened = 0;
             for (const Obligation& ob : p.obs) {
-                if (ob.clock > cand.store || ob.end <= cand.begin || cand.end <= ob.begin) {
-                    continue; // (a later store, or other bytes: not what the consumer met)
+                if (ob.clock > cand.store || ob.end <= cand.begin || cand.end <= ob.begin ||
+                    ob.state == ObClosed) {
+                    continue; // (a later store, other bytes, or none: not what the consumer met)
                 }
                 in_section |= ob.state == ObUndecided || ob.state == ObMarked ||
                               ob.state == ObUndecidedCovered;
                 other |= ob.state == ObOther;
+                reopened |= ob.reopened; // (3: both, of two notes)
                 collected |= ob.state == ObCollected;
                 dropped |= ob.state == ObDropped;
                 kind = ob.state == ObOther ? ob.kind : u8{StoreHost};
@@ -1423,6 +1459,13 @@ void GopSettle() {
                 publish_candidates[kept++] = cand; // (its section or its gather has to come)
                 continue;
             }
+            if (!gop_final && (Coh::EpochStateAt(cand.dev) & 1) == 0 &&
+                epochs_open.contains(cand.dev >> PAGE_BITS)) {
+                // Closed by now, but the note of it, and before it the close's publish, is still
+                // on its way here: judged when it has come
+                publish_candidates[kept++] = cand;
+                continue;
+            }
             const size_t by = (std::min<size_t>)(kind, cov.mp_by.size() - 1);
             // An open guest epoch at the consumer and now excuses only other stores
             const bool open = !in_section && !dropped && !collected &&
@@ -1432,6 +1475,7 @@ void GopSettle() {
             if (open) {
                 ++cov.mp_open;
                 ++cov.mp_open_by[by];
+                ++cov.mp_open_reopened[reopened];
                 cls = "mpo";
             } else if (only_collected) {
                 ++cov.mp_collected;
@@ -1440,6 +1484,7 @@ void GopSettle() {
                 ++cov.mp;
                 cov.mp_final += gop_final ? 1 : 0;
                 ++cov.mp_by[by];
+                ++cov.mp_reopened[reopened];
             }
             std::string obs;
             for (size_t i = 0; i < p.obs.size() && i < 4; ++i) {
@@ -1448,11 +1493,15 @@ void GopSettle() {
                                    ob.begin & (PAGE_SIZE - 1), ob.end - ob.begin, ob.section,
                                    ob.state, ob.kind, ob.clock <= cand.store ? "<=" : ">");
             }
+            if (reopened != 0) {
+                obs += fmt::format(" | reopened {}", reopened);
+            }
             gop_kind = cand.op_kind; // (the line names the consumer's operation kind)
             GopLine(cls, cand.gop, V_RAM, 0, cand.begin, cand.end, cand.site, kind,
                     fmt::format("dev {:x} epoch {}/{} pubs {} last k{} f{} | {}", cand.dev,
                                 cand.epoch, Coh::EpochStateAt(cand.dev), p.pubs, p.pub_kind,
-                                p.pub_flags, obs));
+                                p.pub_flags, obs),
+                    (reopened & 1) != 0);
             gop_kind = kind_now;
         }
         publish_candidates.resize(kept);
@@ -1498,6 +1547,20 @@ void GopSettle() {
                                      w.proven ? "" : "u")
                        : fmt::format("{}{}{:x}+{}{}", out.empty() ? "" : " ", GOP_VIEW[w.view],
                                      w.begin, w.end - w.begin, w.proven ? "" : "u");
+        }
+        return out;
+    };
+    // A missing emit's target and source: which images, and whether they were dead already
+    const auto copy_text = [](const GopWrite& w) {
+        const auto dead = [](u32 image) { return images[image - 1].alive ? "" : " dead"; };
+        std::string out;
+        if (w.image != 0) {
+            out += fmt::format(" | i{}{}", w.image, dead(w.image));
+        }
+        if (w.src_image != 0) {
+            out += fmt::format(" | src i{}{}", w.src_image, dead(w.src_image));
+        } else if (w.src_phys != ~u64{0}) {
+            out += fmt::format(" | src {:x}", w.src_phys);
         }
         return out;
     };
@@ -1578,7 +1641,8 @@ void GopSettle() {
             ++cov.ome;
             const u32 kind = site_kind;
             ++cov.ome_by[fmt::format("{}{}", GOP_VIEW[w.view], kind)];
-            GopLine("ome", gop_cur, w.view, w.image, w.begin, w.end, w.site, kind, emits_text());
+            GopLine("ome", gop_cur, w.view, w.image, w.begin, w.end, w.site, kind,
+                    emits_text() + copy_text(w));
         }
     }
     for (size_t i = 0; i < gop_emits.size(); ++i) {
@@ -1682,7 +1746,7 @@ void CoverageLine() {
         }
         return out;
     };
-    const auto list12 = [](const std::array<u64, 12>& values) {
+    const auto list12 = [](const auto& values) {
         std::string out;
         for (const u64 value : values) {
             out += fmt::format("{}{}", out.empty() ? "" : ",", value);
@@ -1704,6 +1768,7 @@ void CoverageLine() {
         R"("cpu_consumed_pending":{},"mp":{},"mp_by":[{}],"cpu_pending_end":{},"cpu_by":[{}],)"
         R"("cpu_pub_by":[{}],"omp_extent":{},"mp_final":{},"cpu_consumed_unproven":{},)"
         R"("cpu_cand_dropped":{},"mp_open":{},"mp_open_by":[{}],"mp_collected":{},)"
+        R"("mp_reopened":[{}],"mp_open_reopened":[{}],)"
         R"("rep_waiting":{},"rep_realised":{},"rep_unrealised_end":{},"staged_taken":{},)"
         R"("gop_off_recorder":{},"sec_dropped":{},"pages_obligations_end":{},)"
         R"("rep_expired":{},"rep_evicted":{},"rep_superseded":{}}})",
@@ -1716,7 +1781,8 @@ void CoverageLine() {
         cov.cpu_published, cov.cpu_void, cov.cpu_consumed_pending, cov.mp, mp_by, pending_end,
         list12(cov.cpu_by), list12(cov.cpu_pub_by), cov.omp_extent, cov.mp_final,
         cov.cpu_consumed_unproven, cov.cpu_cand_dropped, cov.mp_open, list12(cov.mp_open_by),
-        cov.mp_collected, cov.reports_waiting, cov.reports_realised, pending_reports.size(),
+        cov.mp_collected, list12(cov.mp_reopened), list12(cov.mp_open_reopened),
+        cov.reports_waiting, cov.reports_realised, pending_reports.size(),
         cov.staged_taken, gop_off_recorder.load(std::memory_order_relaxed), cov.sec_dropped,
         [] {
             u64 n = 0;
@@ -1804,634 +1870,9 @@ void MintCell(u64 begin, Cell& cell, u32 v, bool full, u32 site, bool constant, 
 }
 
 /// Returns whether it reported anything.
-// ---- EDEN_NX2_COH_DIR: the ownership directory against the oracle (design-2Cb section 6a)
-
-/// The colour channels a format stores (1 to 4, RGBA order): a clear's value counts in those
-/// only (a one-channel image cleared to (0, 0, 0, 1) holds zero bytes).
-u32 ColorChannels(u32 format) {
-    using PF = VideoCore::Surface::PixelFormat;
-    switch (static_cast<PF>(format)) {
-    case PF::R8_UNORM:
-    case PF::R8_SNORM:
-    case PF::R8_SINT:
-    case PF::R8_UINT:
-    case PF::R16_FLOAT:
-    case PF::R16_UNORM:
-    case PF::R16_SNORM:
-    case PF::R16_UINT:
-    case PF::R16_SINT:
-    case PF::R32_FLOAT:
-    case PF::R32_UINT:
-    case PF::R32_SINT:
-        return 1;
-    case PF::R8G8_UNORM:
-    case PF::R8G8_SNORM:
-    case PF::R8G8_SINT:
-    case PF::R8G8_UINT:
-    case PF::R16G16_UNORM:
-    case PF::R16G16_FLOAT:
-    case PF::R16G16_UINT:
-    case PF::R16G16_SINT:
-    case PF::R16G16_SNORM:
-    case PF::R32G32_FLOAT:
-    case PF::R32G32_SINT:
-    case PF::R32G32_UINT:
-        return 2;
-    case PF::R5G6B5_UNORM:
-    case PF::B5G6R5_UNORM:
-    case PF::B10G11R11_FLOAT:
-    case PF::R32G32B32_FLOAT:
-    case PF::R16G16B16X16_FLOAT:
-    case PF::E5B9G9R9_FLOAT:
-        return 3;
-    default:
-        return 4;
-    }
-}
-
-/// The captured read being replayed: the directory's pieces for it (device addresses), and
-/// where the cells it meets lie in the device address space.
-struct DirCtx {
-    const std::vector<DepCensus::DirPiece>* pieces = nullptr;
-    u32 access = 0;
-    u64 run_phys = 0;
-    u64 run_size = 0;
-    u64 run_device = 0;
-    const Res* image = nullptr; ///< a read through an image: its backing runs give the address
-    bool active = false;
-    bool mapped = false; ///< run_phys / run_size / run_device are set (a buffer copy's run)
-    u32 handovers = 0;   ///< the capture's (CaptureRef::dir_handovers)
-    /// EDEN_NX2_COH_WITNESS: the capture's candidates and row (0: none), and the access's
-    /// site code (its storage binding's index)
-    const std::vector<DepCensus::WitnessCandidates>* witness = nullptr;
-    u32 witness_id = 0;
-    u16 code = 0;
-};
-DirCtx dir_ctx;
-u32 dir_value_lines = 0;
-
-// ---- EDEN_NX2_COH_WITNESS: the cells a guessed access leaves unchecked (design-witness.md)
-
-/// A cell of a guessed access past the image the base lies in, kept until the operation's
-/// witness row is read: which of the row's intervals lie over it, and what a hit would mean.
-struct Parked {
-    u64 begin;   ///< the cell
-    u64 device;  ///< its first byte the access's bound covers (device address)
-    u32 site;
-    u32 op;      ///< the oracle's number of the operation
-    u16 binding; ///< the row binding (a graphics stage's: stage * MAX_SSBOS + binding)
-    u8 mask;     ///< the slots whose interval meets the cell
-    bool hull;   ///< the last slot holds a hull of several candidates
-    bool write;  ///< the access is a write binding's
-    bool stale;  ///< a GPU writer's bytes that neither the access's view nor guest memory held
-    bool skipped = false; ///< the comparison counted this read of the cell as skipped
-};
-std::unordered_map<u32, std::vector<Parked>> witness_parked;
-/// The cell WitnessPark was last asked about (the comparison's skip of the same read comes
-/// right after it): parked as witness_parked[id][index], or not parked.
-struct WitnessLast {
-    u64 begin = 0;
-    u32 v = 0;
-    u32 id = 0;
-    size_t index = 0;
-    bool asked = false;
-    bool parked = false;
-} witness_last;
-
-/// The comparison counted the read of cell `begin` through view `v` as skipped: tied to the
-/// witness's verdict for that read (given when the row is read; none if it was not parked).
-void WitnessSkipped(u64 begin, u32 v) {
-    if (!CohDir::WitnessOn()) {
-        return;
-    }
-    const WitnessLast last = witness_last;
-    witness_last = {};
-    if (last.asked && last.parked && last.begin == begin && last.v == v) {
-        const auto it = witness_parked.find(last.id);
-        if (it != witness_parked.end() && last.index < it->second.size()) {
-            it->second[last.index].skipped = true;
-            return;
-        }
-    }
-    CohDir::NoteWitness(CohDir::Witness::SkippedNoVerdict);
-}
-size_t witness_parked_cells = 0;
-constexpr size_t WitnessParkedCap = size_t{1} << 21;
-u32 witness_lines = 0;
-u32 witness_unobserved_lines = 0;
-
-/// The cell `begin` of the access in dir_ctx, whose bytes [lo, hi) (offsets from the access's
-/// base, `device` the first one's address) the access's bound covers, lies past the image the
-/// base lies in: the oracle cannot say whether the shader touched it. Parked for the row.
-void WitnessPark(u64 begin, const Cell& cell, u32 v, u32 site, bool write, u64 lo, u64 hi,
-                 u64 device) {
-    using CohDir::Witness;
-    witness_last = {};
-    if (!CohDir::WitnessOn() || hi <= lo) {
-        return;
-    }
-    witness_last.begin = begin;
-    witness_last.v = v;
-    witness_last.asked = true;
-    const DepCensus::WitnessCandidates* row = nullptr;
-    // (the access's storage binding and stage: 5 compute, its own row; 0 to 4 a draw's row)
-    const u32 stage = (dir_ctx.code >> 8) & 7;
-    const u32 row_binding =
-        (stage == 5 ? 0U : stage * Shader::CohWitness::BINDINGS) + (dir_ctx.code & 0xff);
-    if (dir_ctx.witness_id != 0 && dir_ctx.witness != nullptr && (dir_ctx.code >> 11) == KindSsbo &&
-        (dir_ctx.code & 0xff) < Shader::CohWitness::BINDINGS &&
-        (stage == 5 || stage < Shader::CohWitness::GSTAGES)) {
-        for (const DepCensus::WitnessCandidates& candidates : *dir_ctx.witness) {
-            if (candidates.access == dir_ctx.access) {
-                row = &candidates;
-                break;
-            }
-        }
-    }
-    u8 mask = 0;
-    DepCensus::WitnessSlots slots;
-    if (row != nullptr) {
-        slots = DepCensus::SlotsOf(*row);
-        for (u32 i = 0; i < DepCensus::WitnessK; ++i) {
-            if (slots.at[i].first < hi && lo < slots.at[i].second) {
-                mask |= static_cast<u8>(1U << i);
-            }
-        }
-    }
-    if (mask == 0 || witness_parked_cells >= WitnessParkedCap) {
-        // No row for the operation (a pipeline without the witness, more rows in flight than
-        // are kept), an access that is no storage binding, or the cell's image was no
-        // candidate when the operation was set up (born since, or not one the feed knows):
-        // never taken as "no hit". Counted by reason; the first ones written down
-        const bool storage = (dir_ctx.code >> 11) == KindSsbo &&
-                             (stage == 5 || stage < Shader::CohWitness::GSTAGES);
-        const Witness reason = dir_ctx.witness_id == 0 || witness_parked_cells >= WitnessParkedCap
-                                   ? Witness::UnobservedNoRow
-                               : !storage ? Witness::UnobservedNotStorage
-                                          : Witness::UnobservedNoCandidate;
-        CohDir::NoteWitness(Witness::Unobserved);
-        CohDir::NoteWitness(reason);
-        if (witness_unobserved_lines < 60) {
-            ++witness_unobserved_lines;
-            Out(fmt::format(
-                R"({{"t":"witness","r":"unobserved","why":"{}","ph":"{:x}","da":"{:x}","lo":{},)"
-                R"("hi":{},"code":{},"v":{},"wr":{},"row":{},"cands":{},"site":{},"op":{}}})",
-                reason == Witness::UnobservedNoRow        ? "no_row"
-                : reason == Witness::UnobservedNotStorage ? "not_storage"
-                                                          : "no_candidate",
-                begin, device, lo, hi, dir_ctx.code, v, write ? 1 : 0, dir_ctx.witness_id,
-                row != nullptr ? static_cast<int>(row->count) : -1, site, seq));
-        }
-        return;
-    }
-    {
-        // The candidate should cover the cell's bytes (an image's range against the cell under
-        // that image): one that only meets them is misplaced (a direct window's candidate
-        // comes from a device address the binder gave; nothing else checks that it is the
-        // access's first byte)
-        bool covered = false;
-        for (u32 i = 0; i < DepCensus::WitnessK; ++i) {
-            covered |= ((mask >> i) & 1) != 0 && slots.at[i].first <= lo && hi <= slots.at[i].second;
-        }
-        if (!covered) {
-            CohDir::NoteWitness(Witness::ParkedPartial);
-        }
-    }
-    const CellState& s = cell.s;
-    u32 newest = 0;
-    for (u32 w = 1; w < NV; ++w) {
-        newest = s.mint[w] > s.mint[newest] ? w : newest;
-    }
-    const bool stale = newest != V_RAM && s.mint[newest] != 0 &&
-                       s.have[V_RAM][newest] < s.mint[newest] && s.have[v][newest] < s.mint[newest];
-    std::vector<Parked>& cells = witness_parked[dir_ctx.witness_id];
-    cells.push_back({begin, device, site, static_cast<u32>(seq), static_cast<u16>(row_binding),
-                     mask, slots.hull, write, stale});
-    witness_last.id = dir_ctx.witness_id;
-    witness_last.index = cells.size() - 1;
-    witness_last.parked = true;
-    ++witness_parked_cells;
-    CohDir::NoteWitness(Witness::Parked);
-}
-std::unordered_map<u64, u64> dir_judged; ///< per cell: the newest write it was judged for
-std::unordered_map<u64, u64> dir_skipped; ///< ... it was left unchecked for
-std::map<std::string, u32> dir_class_lines; ///< lines written to the census file, per class
-
-struct PayloadStats {
-    u64 layouts{}, fallback{}, bytes{}, pieces{}, mixed{}, details{}, pure{};
-} payload_stats;
-
-// Alias copies carry cell-wide history, but an image read cannot observe its
-// padding. Recover the destination texel mask from the readback reference, not
-// the directory's copy-span calculation. Never infer occupancy from holder bits.
-Payload ReadPayload(const ImageDesc& desc) {
-    constexpr auto unsupported = ImageFlagBits::Converted | ImageFlagBits::TrimmedLevels |
-                                 ImageFlagBits::Rescaled | ImageFlagBits::Unbacked;
-    if (desc.scattered || desc.type != static_cast<u8>(ImageType::e2D) ||
-        desc.layers != 1 || desc.levels != 1 || desc.depth != 1 || desc.samples != 1 ||
-        !desc.width || !desc.height || !desc.guest_size || desc.guest_size > (16ULL << 20) ||
-        True(static_cast<ImageFlagBits>(desc.flags) & unsupported)) return {};
-    ImageInfo info{};
-    info.type = ImageType::e2D;
-    info.format = static_cast<VideoCore::Surface::PixelFormat>(desc.format);
-    info.size = {desc.width, desc.height, 1};
-    info.block = {0, desc.block_height, desc.block_depth};
-    info.tile_width_spacing = desc.tile_spacing;
-    info.native_tiling = desc.native_tiling != 0;
-    if (CalculateGuestSizeInBytes(info) != desc.guest_size) return {};
-    const u64 size = CalculateUnswizzledSizeBytes(info);
-    if (!size || size >= desc.guest_size) return {};
-    std::vector<u8> texels(size, 1), mask(desc.guest_size);
-    SwizzleImageToSpan(info, FullDownloadCopies(info), texels, mask, info.native_tiling);
-    Payload result;
-    u64 covered = 0;
-    for (size_t i = 0; i < mask.size();) {
-        if (!mask[i]) { ++i; continue; }
-        const size_t first = i;
-        while (i < mask.size() && mask[i]) ++i;
-        if (result.spans.size() == 65536) return {};
-        result.spans.emplace_back(desc.cpu_addr + first, desc.cpu_addr + i);
-        covered += i - first;
-    }
-    if (covered != size) return {};
-    return result;
-}
-
-bool MissingHolder(bool pair, u8 bridge, u8 held, bool view_has) {
-    return (pair || bridge == BridgeCopy) && !held && view_has;
-}
-
-void PayloadControl() {
-    const auto test = [](u32 width, u32 height, u32 pitch) {
-        const ImageDesc desc{.cpu_addr = 0x10000, .guest_size = u64{pitch} * 128,
-            .width = width, .height = height, .depth = 1,
-            .format = static_cast<u32>(VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM),
-            .levels = 1, .layers = 1, .type = static_cast<u8>(ImageType::e2D),
-            .block_height = 4, .samples = 1, .native_tiling = 1};
-        const auto mask = ReadPayload(desc);
-        u64 padding = 0, mismatches = 0;
-        const auto missing = [&](u64, u64) { mismatches += MissingHolder(false, BridgeCopy, 0, true); };
-        for (u64 k = 0; k < 4; ++k) {
-            const u64 base = desc.cpu_addr + 8192 * k;
-            const u64 tail = base + 64 * height;
-            const u64 end = base + 8192;
-            if (mask.Compare(tail, end, missing) || mismatches != k) return u64{0};
-            padding += end - tail;
-            if (mask.Compare(tail - 1, end, missing) != 1 || mismatches != k + 1) return u64{0};
-        }
-        return padding;
-    };
-    const u64 a = test(933, 112, 3776), b = test(500, 120, 2048);
-    if (a != 4096 || b != 2048) {
-        LOG_ERROR(Render_Vulkan, "EDEN_NX2_COH_CENSUS payload self-test: failed a={} b={}", a, b);
-    } else {
-        LOG_INFO(Render_Vulkan, "EDEN_NX2_COH_CENSUS payload self-test: passed padding={}+{} "
-                 "straddling_holder=8", a, b);
-    }
-}
-
-/// The cell `begin` is read through view `v` by the captured read in dir_ctx. Its newest
-/// guest write by the oracle against every piece the directory left for the cell's bytes,
-/// once per cell and write: the writer's kind and identity, whether the read's view holds
-/// the content, whether guest memory does. Only where two views are in play (the cell's
-/// image and the buffer copy, by a use or by a write the cell imported), and not where the
-/// oracle itself is unsure: a write whose extent it could not prove, a read of guessed size
-/// past the image its base lies in (`proven` false: the oracle lists such a read as of
-/// unknown extent; the directory's reach rule ends the read with that image). Those are
-/// counted as left unchecked.
-void DirCompare(u64 begin, const Cell& cell, u32 v, u32 site, bool proven) {
-    const CellState& s = cell.s;
-    if (!dir_ctx.active || v == V_RAM) {
-        return;
-    }
-    // The cell's bytes the read covers, in device addresses
-    u64 device = ~u64{0};
-    u64 size = 0;
-    if (dir_ctx.image != nullptr) {
-        for (const Seg& seg : dir_ctx.image->segs) {
-            if (begin >= seg.phys && begin < seg.phys + seg.size) {
-                device = dir_ctx.image->device_addr + seg.off + (begin - seg.phys);
-                size = (std::min)(cell.end, seg.phys + seg.size) - begin;
-                break;
-            }
-        }
-    } else if (dir_ctx.mapped) {
-        const u64 lo = (std::max)(begin, dir_ctx.run_phys);
-        const u64 hi = (std::min)(cell.end, dir_ctx.run_phys + dir_ctx.run_size);
-        if (lo < hi) {
-            device = dir_ctx.run_device + (lo - dir_ctx.run_phys);
-            size = hi - lo;
-        }
-    }
-    const auto meets = [&](const DepCensus::DirPiece& piece) {
-        return piece.access == dir_ctx.access && piece.begin < device + size &&
-               device < piece.end;
-    };
-    // A read through an image, for the hand-overs before it (read; judged or not comes below)
-    const bool successor_read =
-        dir_ctx.image != nullptr && dir_ctx.handovers != 0 && device != ~u64{0};
-    static const Payload strict;
-    const Payload* payload = &strict;
-    if (dir_ctx.image && s.bridge[v] == BridgeCopy && device != ~u64{0}) {
-        auto& cached = dir_ctx.image->payload;
-        const u8 order = dir_ctx.image->order.load(std::memory_order_acquire);
-        if (!cached || dir_ctx.image->payload_order != order) {
-            cached.emplace(); // allocation failure also keeps whole-range judgment
-            dir_ctx.image->payload_order = order;
-            try {
-                ImageDesc desc = dir_ctx.image->image;
-                if (order) desc.native_tiling = order == 1;
-                *cached = ReadPayload(desc);
-            } catch (const std::bad_alloc&) {
-                ++payload_stats.fallback;
-            }
-            if (!cached->spans.empty()) ++payload_stats.layouts;
-        }
-        payload = &*cached;
-    }
-    if (successor_read) {
-        payload->Each(device, device + size, [&](u64 lo, u64 hi) {
-            CohDir::NoteSuccessorRead(dir_ctx.image->handle, lo, hi, dir_ctx.handovers,
-                                      CohDir::Compared::Count);
-        });
-    }
-    // Judged: where two view kinds are in play by the oracle (the cell's image and the buffer
-    // copy, by a use or by a write the cell imported), and where the directory has an entry
-    // (a constant under an image alone: its writer, its holders and its settlement are
-    // claims too). An image that nobody else looks at, without an entry, claims nothing.
-    const bool two_views = v == V_BUF || s.buf_used || s.mint[V_BUF] != 0;
-    bool has_entry = false;
-    if (!two_views && device != ~u64{0} && dir_ctx.pieces != nullptr) {
-        for (const DepCensus::DirPiece& piece : *dir_ctx.pieces) {
-            if (piece.kind != 0 && meets(piece)) {
-                has_entry = true;
-                break;
-            }
-        }
-    }
-    if (!two_views && !has_entry) {
-        return;
-    }
-    u32 newest = 0;
-    for (u32 w = 1; w < NV; ++w) {
-        newest = s.mint[w] > s.mint[newest] ? w : newest;
-    }
-    if (s.mint[newest] == 0 || ((s.unproven_mask >> newest) & 1) != 0) {
-        return;
-    }
-    if (!proven) {
-        // Left unchecked, and counted as the compared ones are: once per cell and write
-        u64& skipped = dir_skipped[(begin << 5) | v];
-        if (skipped != s.mint[newest]) {
-            skipped = s.mint[newest];
-            CohDir::NoteCompared(CohDir::Compared::Skipped);
-            WitnessSkipped(begin, v);
-        }
-        return;
-    }
-    // By the oracle: guest memory holds the newest content; the read's view does
-    const bool ram_has = s.have[V_RAM][newest] >= s.mint[newest];
-    const bool view_has = s.have[v][newest] >= s.mint[newest];
-    // Once per cell, reading view and state: judged again when the newest write changed, or
-    // what the directory says of the cell's bytes did (a later read through another view, a
-    // hand-over, a landing or a refresh in between is a new judgement), or what the oracle
-    // says of the read's view and of guest memory did (a copy the directory did not hear of
-    // changes only that)
-    u64 signature = s.mint[newest] ^ (u64{ram_has} << 62) ^ (u64{view_has} << 61) ^
-                    (u64{s.bridge[v]} << 56);
-    if (device != ~u64{0} && dir_ctx.pieces != nullptr) {
-        for (const DepCensus::DirPiece& piece : *dir_ctx.pieces) {
-            if (meets(piece)) {
-                const u64 word = piece.writer ^ (u64{piece.kind} << 56) ^ (u64{piece.held} << 52) ^
-                                 (u64{piece.ram} << 51) ^ (u64{piece.unordered} << 49) ^
-                                 (u64{piece.announced} << 47) ^
-                                 (piece.begin * 0x9E3779B97F4A7C15ULL);
-                signature = (signature ^ word) * 0xFF51AFD7ED558CCDULL;
-            }
-        }
-    }
-    u64& judged = dir_judged[(begin << 5) | v];
-    if (judged == signature) {
-        return;
-    }
-    judged = signature;
-    using CohDir::Compared;
-    using CohDir::Kind;
-    const bool gpu = newest != V_RAM;
-    const u32 newest_index = newest >= V_IMG ? s.img[newest - V_IMG] : 0;
-    const u64 newest_image = newest_index != 0 ? images[newest_index - 1].res->handle : 0;
-    // (`clear`: with the newest image's last clear command, for a constant entry's dispute)
-    const auto line = [&](const char* what, u64 device, const DepCensus::DirPiece* piece,
-                          bool clear) {
-        // (a budget per class: one class with many lines does not crowd out the others; the
-        // epoch-suppressed ones, a known carry-over, get fewer)
-        u32& class_lines = dir_class_lines[what];
-        if (class_lines < (std::string_view{what} == "suppressed_epoch" ? 50U : 300U)) {
-            ++class_lines;
-            std::string more;
-            if (clear && newest_index != 0) {
-                const ImgClear& clear_of = ClearOf(newest_index);
-                const ImageDesc& d = images[newest_index - 1].res->image;
-                more = fmt::format(
-                    R"(,"pat":{},"clr":{{"seq":{},"cmd":{},"x":{},"y":{},"w":{},"h":{},"aw":{},)"
-                    R"("ah":{},"lv":{},"l0":{},"l1":{},"full":{},"zero":{},)"
-                    R"("val":["{:x}","{:x}","{:x}","{:x}"]}},)"
-                    R"("im":{{"w":{},"h":{},"d":{},"lv":{},"ly":{},"fmt":{},"ch":{}}})",
-                    piece != nullptr ? piece->pattern : 0, clear_of.seq,
-                    clear_of.command ? 1 : 0, clear_of.x, clear_of.y, clear_of.width,
-                    clear_of.height, clear_of.area_width, clear_of.area_height,
-                    clear_of.level, clear_of.layer_begin, clear_of.layer_end,
-                    clear_of.full ? 1 : 0, clear_of.zero ? 1 : 0, clear_of.value[0],
-                    clear_of.value[1], clear_of.value[2], clear_of.value[3], d.width,
-                    d.height, d.depth, d.levels, d.layers, d.format, ColorChannels(d.format));
-            }
-            Out(fmt::format(
-                R"({{"t":"dir","r":"{}","ph":"{:x}","n":{},"da":"{:x}","v":{},"newest":{},)"
-                R"("mint":{},"ws":{},"ram_has":{},"view_has":{},"img":"{:x}","dir":{},)"
-                R"("dw":"{:x}","held":{},"dram":{},"marks":{},"br":"{}","site":{},"op":{}{}}})",
-                what, begin, cell.end - begin, device, v, newest, s.mint[newest],
-                s.msite[newest], ram_has ? 1 : 0, view_has ? 1 : 0, newest_image,
-                piece != nullptr ? static_cast<int>(piece->kind) : -1,
-                piece != nullptr ? piece->writer : 0, piece != nullptr ? piece->held : 0,
-                piece != nullptr && piece->ram ? 1 : 0,
-                piece != nullptr ? piece->announced | (piece->unordered ? 4 : 0) : 0,
-                BRIDGE_NAMES[s.bridge[v]], site, seq, more));
-        }
-    };
-    // By the oracle: the image `handle` is one of the cell's and holds the newest content
-    // because a copy brought it there (the trace a hand-over leaves; an upload or a landing
-    // does not make another image the writer)
-    const auto holds_newest = [&](u64 handle) {
-        for (u32 w = V_IMG; w < NV; ++w) {
-            const u32 index = s.img[w - V_IMG];
-            if (index != 0 && images[index - 1].res->handle == handle) {
-                return s.have[w][newest] >= s.mint[newest] && s.bridge[w] == BridgeCopy;
-            }
-        }
-        return false;
-    };
-    const auto judge = [&](u64 device, u64 limit, const DepCensus::DirPiece* piece) {
-        Compared outcome = gpu ? Compared::AgreeGpu : Compared::Agree;
-        // A constant entry's dispute: 1 the image was written after its last clear command;
-        // 2 that clear is the newest write, and by the oracle it does not cover the image or
-        // its value is not the entry's (zero against non-zero: other values are not compared)
-        u8 const_dispute = 0;
-        if (piece == nullptr) {
-            if (!gpu || ram_has || !two_views) {
-                return; // (nothing the directory would have to know)
-            }
-            outcome = Compared::Unjudged;
-        } else {
-            const Kind kind = static_cast<Kind>(piece->kind);
-            const bool dir_gpu =
-                kind == Kind::Image || kind == Kind::BufCopy || kind == Kind::Const;
-            // A repair serves the pair: the buffer copy reads what a constant or an image owns,
-            // or an image reads what the buffer copy owns
-            const bool pair = v == V_BUF ? kind == Kind::Const || kind == Kind::Image
-                                         : kind == Kind::BufCopy;
-            if (kind == Kind::Unknown) {
-                // A retained veto is neither a gap nor proof that RAM is current.
-                outcome = Compared::Unjudged;
-            } else if (kind == Kind::None && !two_views) {
-                return; // (one view kind and no entry here: nothing is claimed)
-            } else if (gpu) {
-                if (kind == Kind::None) {
-                    outcome = ram_has ? Compared::Settled : Compared::Miss;
-                } else if (!dir_gpu) {
-                    outcome = ram_has ? Compared::Settled : Compared::DisagreeKind;
-                } else if ((kind == Kind::BufCopy) != (newest == V_BUF)) {
-                    outcome = Compared::DisagreeKind;
-                } else if (kind == Kind::Const && newest_index != 0 &&
-                           ClearOf(newest_index).seq != s.mint[newest]) {
-                    // A constant entry, but the oracle's newest write through the image is no
-                    // clear command: the image was written after its clear and the entry did
-                    // not hear it
-                    outcome = Compared::DisagreeKind;
-                    const_dispute = 1;
-                } else if (kind == Kind::Const && newest_index != 0 &&
-                           (!ClearOf(newest_index).full ||
-                            ClearOf(newest_index).zero != (piece->pattern == 0))) {
-                    // The clear is the newest write, and the two differ on what it covers
-                    // (the oracle goes by the host pass's area, the record by the game's rect)
-                    // or on its value: the line carries the clear's rect and the image's size
-                    outcome = Compared::DisagreeKind;
-                    const_dispute = 2;
-                } else if (newest != V_BUF && piece->writer != 0 && newest_image != 0 &&
-                           piece->writer != newest_image && !holds_newest(piece->writer)) {
-                    // An image, but another one, and by the oracle that one does not hold the
-                    // newest content. (After a hand-over the directory names the successor
-                    // while the oracle still names the source: the same content, no dispute)
-                    outcome = Compared::DisagreeWriter;
-                } else if (piece->held == 1 && !view_has) {
-                    // The directory takes the read's view for a holder; the oracle calls it
-                    // stale: a repair would be withheld
-                    outcome = Compared::DisagreeHolder;
-                } else if (MissingHolder(pair, s.bridge[v], piece->held, view_has)) {
-                    // A repair nobody needs; or a copy made the read's image current and the
-                    // directory was not told (a hand-over that did not happen)
-                    outcome = Compared::DisagreeHolder;
-                } else if (piece->held == 2 && view_has) {
-                    // A holder by a predicted repair only, and the oracle calls the view
-                    // current: something real brought the bytes and the directory did not hear
-                    outcome = Compared::DisagreeHolder;
-                } else if (piece->ram != ram_has) {
-                    // Guest memory holds the content by one and not by the other (by the
-                    // directory only: a settlement that did not happen; by the oracle only:
-                    // a landing the directory did not hear, an extra write-back later)
-                    outcome = Compared::DisagreeSettled;
-                } else if (pair && piece->held == 0 && (piece->announced || piece->unordered)) {
-                    // The view is stale and a repair serves the pair, but the entry's mark
-                    // withholds the prediction: counted by the mark (a write epoch's alone is
-                    // the state the settlement before an epoch ends: no disagreement)
-                    outcome = piece->unordered               ? Compared::SuppressedUnordered
-                              : (piece->announced & 1) != 0 ? Compared::SuppressedStore
-                                                             : Compared::SuppressedEpoch;
-                }
-            } else if (dir_gpu) {
-                outcome = Compared::DisagreeKind; // (the oracle's newest write is guest memory's)
-            }
-            if (outcome >= Compared::DisagreeKind && outcome <= Compared::DisagreeSettled) {
-                if (piece->announced) {
-                    outcome = Compared::Announced;
-                } else if (piece->unordered) {
-                    outcome = Compared::Unordered;
-                }
-            }
-        }
-        CohDir::NoteCompared(outcome);
-        if (outcome == Compared::AgreeGpu && piece != nullptr && newest_index != 0 &&
-            static_cast<Kind>(piece->kind) == Kind::Const && dir_value_lines < 8) {
-            // A constant entry agrees with a clear whose value is zero only in the channels
-            // the format stores: the first ones are written down with the value (no dispute)
-            const std::array<u32, 4>& value = ClearOf(newest_index).value;
-            if (piece->pattern == 0 && (value[0] | value[1] | value[2] | value[3]) != 0) {
-                ++dir_value_lines;
-                line("info_clear_value", device, piece, true);
-            }
-        }
-        if (successor_read) {
-            payload->Each(device, limit, [&](u64 lo, u64 hi) {
-                CohDir::NoteSuccessorRead(dir_ctx.image->handle, lo, hi, dir_ctx.handovers, outcome);
-            });
-        }
-        if (outcome == Compared::Miss || outcome == Compared::Unjudged ||
-            outcome == Compared::Announced || outcome == Compared::Unordered ||
-            outcome == Compared::SuppressedEpoch || outcome == Compared::SuppressedStore ||
-            outcome == Compared::SuppressedUnordered ||
-            (outcome >= Compared::DisagreeKind && outcome <= Compared::DisagreeSettled)) {
-            line(outcome == Compared::Miss                  ? "miss"
-                 : outcome == Compared::Unordered           ? "unordered"
-                 : outcome == Compared::SuppressedEpoch     ? "suppressed_epoch"
-                 : outcome == Compared::SuppressedStore     ? "suppressed_store"
-                 : outcome == Compared::SuppressedUnordered ? "suppressed_unordered"
-                 : outcome == Compared::Announced           ? "announced"
-                 : outcome == Compared::Unjudged            ? "unjudged"
-                 : const_dispute == 2                       ? "kind_clear"
-                 : outcome == Compared::DisagreeKind        ? "kind"
-                 : outcome == Compared::DisagreeWriter      ? "writer"
-                 : outcome == Compared::DisagreeHolder      ? "holder"
-                                                            : "settled",
-                 device, piece, const_dispute != 0);
-        }
-    };
-    if (device == ~u64{0} || dir_ctx.pieces == nullptr) {
-        judge(device, device + size, nullptr);
-        return;
-    }
-    const auto compare = [&](u64 lo, u64 hi, const DepCensus::DirPiece* piece) {
-        const u64 live = payload->Compare(lo, hi, [&](u64 first, u64 last) {
-            judge(first, last, piece);
-        });
-        if (live < hi - lo) {
-            payload_stats.bytes += hi - lo - live;
-            ++payload_stats.pieces;
-            payload_stats.mixed += live != 0;
-            auto& count = live ? payload_stats.details : payload_stats.pure;
-            if (count++ < 12) {
-                const auto& d = dir_ctx.image->image;
-                LOG_INFO(Render_Vulkan, "EDEN_NX2_COH_CENSUS payload excluded [{:#x},{:#x}) "
-                         "width={} height={} bh={} live={} padding={} op={}", lo, hi, d.width,
-                         d.height, d.block_height, live, hi - lo - live, seq);
-            }
-        }
-    };
-    // Captured pieces are ordered within an access, gaps included. An uncovered
-    // payload interval must still be judged, even beside an all-padding piece.
-    u64 cursor = device;
-    for (const DepCensus::DirPiece& piece : *dir_ctx.pieces) {
-        if (!meets(piece)) continue;
-        const u64 lo = (std::max)(piece.begin, device), hi = (std::min)(piece.end, device + size);
-        if (cursor < lo) compare(cursor, lo, nullptr);
-        compare(lo, hi, &piece);
-        cursor = (std::max)(cursor, hi);
-    }
-    if (cursor < device + size) compare(cursor, device + size, nullptr);
-}
-
 bool ReadCell(u64 begin, Cell& cell, u32 v, u32 site, bool proven) {
     CellState& s = cell.s;
     s.buf_used |= v == V_BUF;
-    DirCompare(begin, cell, v, site, proven);
     bool reported = false;
     if (fabric_seen) {
         // The newest writer wrote after another view's last emit, and the fabric's last emit
@@ -2633,6 +2074,8 @@ u32 ImageIndex(const std::shared_ptr<Res>& res) {
     const u32 index = static_cast<u32>(images.size());
     res->index = index;
     image_by_rid.emplace(res->rid, index);
+    images_at[res->handle].push_back(index);
+    images_at[res->device_addr].push_back(index);
     Out(fmt::format(R"({{"t":"img","i":{},"id":{},"va":"{:x}","da":"{:x}","sz":{},"w":{},"h":{},)"
                     R"("d":{},"fmt":{},"lv":{},"ly":{},"ty":{},"fl":"{:x}","segs":{},"ph":"{:x}",)"
                     R"("p":{}}})",
@@ -2720,7 +2163,8 @@ void ImageGone(u32 index) {
     }
     img.alive = false;
     img.res->gone = true;
-    img.res->payload.reset();
+    std::erase(images_at[img.res->handle], index);
+    std::erase(images_at[img.res->device_addr], index);
     GopImageGone(img.res->handle);
     const u32 site = SiteId(MakeSite(KindNone, 0, 0), 0);
     for (const Seg& seg : img.res->segs) {
@@ -2953,10 +2397,6 @@ void ReadBuffer(const BufferView& view, u32 site, bool proven) {
         if (view.view == V_RAM) {
             PagesConsumed(run.phys, run.phys + run.size, site, proven);
         }
-        dir_ctx.run_phys = run.phys;
-        dir_ctx.run_size = run.size;
-        dir_ctx.run_device = run.off;
-        dir_ctx.mapped = view.view == V_BUF;
         ForCells(run.phys, run.phys + run.size, [&](u64 cell_begin, Cell& cell) {
             ReadCell(cell_begin, cell, view.view, site, proven);
         });
@@ -2986,10 +2426,6 @@ void UnprovenAccess(const BufferView& view, u32 site, bool write) {
     }
     const u64 base = view.runs.front().phys;
     for (const Seg& run : view.runs) {
-        dir_ctx.run_phys = run.phys;
-        dir_ctx.run_size = run.size;
-        dir_ctx.run_device = run.off;
-        dir_ctx.mapped = view.view == V_BUF;
         if (write) {
             GopWrote(view.view, 0, run.phys, run.phys + run.size, site, false);
         } else if (view.view == V_RAM) {
@@ -3008,25 +2444,10 @@ void UnprovenAccess(const BufferView& view, u32 site, bool write) {
                 access_unproven = false;
                 return;
             }
-            {
-                // EDEN_NX2_COH_WITNESS: the oracle cannot say whether the shader touched the
-                // cell; the operation's row can (the cell's state as it is now, before the
-                // operation, is what a hit is judged on)
-                const u64 lo = (std::max)(cell_begin, run.phys);
-                const u64 hi = (std::min)(cell.end, run.phys + run.size);
-                if (lo < hi && run.off + (lo - run.phys) >= view.device_addr) {
-                    const u64 device = run.off + (lo - run.phys);
-                    WitnessPark(cell_begin, cell, view.view, site, write,
-                                device - view.device_addr, device - view.device_addr + (hi - lo),
-                                device);
-                }
-            }
             if (!write) {
                 ReadCell(cell_begin, cell, view.view, site, false);
-                witness_last = {}; // (the link to the comparison's skip is this read's only)
                 return;
             }
-            witness_last = {};
             cell.s.buf_used |= view.view == V_BUF;
             StampWrite(cell.s, view.view); // a possible write
             for (u32 slot = V_IMG; slot < NV; ++slot) {
@@ -3065,11 +2486,9 @@ void ReadImage(u32 index, u32 site) {
         return;
     }
     bool reported = false;
-    dir_ctx.image = img.res.get();
     ForImageCells(index, [&](u64 begin, Cell& cell, u32 slot) {
         reported |= ReadCell(begin, cell, slot, site, true);
     });
-    dir_ctx.image = nullptr;
     img.read_epoch = reported ? 0 : state_epoch;
 }
 
@@ -3125,16 +2544,6 @@ void Accesses(const Access* accesses, size_t count, const CaptureRef& capture, s
             const Access& a = accesses[i];
             if ((phase == 1) != a.write) {
                 continue;
-            }
-            // EDEN_NX2_COH_DIR: the read's verdicts ride with the capture
-            dir_ctx = {&capture.dir, static_cast<u32>(i), 0, 0, 0, nullptr,
-                       CohDir::on && !a.write && i < captured, false, capture.dir_handovers};
-            if (i < captured && i < capture.ordinals.size() && capture.sites != nullptr &&
-                capture.ordinals[i] != 0 && capture.ordinals[i] <= capture.sites->sites.size()) {
-                // EDEN_NX2_COH_WITNESS: the access's row and its binding in it
-                dir_ctx.witness = &capture.witness;
-                dir_ctx.witness_id = capture.witness_id;
-                dir_ctx.code = capture.sites->sites[capture.ordinals[i] - 1];
             }
             const u16 fixed = i < captured                      ? u16{0}
                               : i < captured + indexed          ? MakeSite(KindIndex, stage, 0)
@@ -3241,7 +2650,6 @@ void Accesses(const Access* accesses, size_t count, const CaptureRef& capture, s
             }
         }
     }
-    dir_ctx.active = false; // (only captured reads are held against the directory)
 }
 
 void PassWrites(bool captured) {
@@ -3425,7 +2833,7 @@ void Landing(const Event& event) {
     u32 image = 0;
     if (view == V_IMG) {
         // The newest image over exactly this device range
-        for (u32 index = static_cast<u32>(images.size()); index != 0; --index) {
+        for (const u32 index : images_at[event.c] | std::views::reverse) {
             const Res& res = *images[index - 1].res;
             const bool source = event.aux ? res.handle == event.c
                                           : res.device_addr == event.c && res.size == event.b;
@@ -3554,10 +2962,14 @@ void Store(const Event& noted) {
         SectionEnded(noted.aux); // (no store either)
         return;
     }
+    if (noted.sub == StoreClosed) {
+        PageStillClosed(noted.a, noted.a + noted.b, noted.aux); // (none here either)
+        return;
+    }
     // (a host store: for the oracle's state a store like a trapped one)
     const bool host = noted.sub == StoreHost;
     Event event = noted;
-    event.sub = host ? u8{StoreTrap} : noted.sub;
+    event.sub = host || noted.sub == StoreBookOpen ? u8{StoreTrap} : noted.sub;
     ++counters.stores;
     const u64 begin = event.a;
     const u64 end = event.a + event.b;
@@ -3757,6 +3169,7 @@ void SetMemory(const u8* physical_base, u64 physical_size, const u8* (*pointer)(
     }
     try {
         interest_pages = (physical_size >> PAGE_BITS) + 1;
+        faulted = std::make_unique<std::atomic<bool>[]>(interest_pages);
         interest = std::make_unique<std::atomic<u8>[]>(interest_pages);
     } catch (...) {
         interest_pages = 0;
@@ -3830,16 +3243,6 @@ void ImageBorn(const ImageDesc& desc) noexcept {
     }
 }
 
-void ImageOrder(u64 handle, bool native_tiling) noexcept {
-    if (!on) {
-        return;
-    }
-    std::scoped_lock lock{registry_mutex};
-    if (const auto it = registry.find(handle); it != registry.end()) {
-        it->second->order.store(native_tiling ? 1 : 2, std::memory_order_release);
-    }
-}
-
 void ImageAlias(u64 handle, u64 other) noexcept {
     if (!on || handle == other) {
         return;
@@ -3878,6 +3281,18 @@ void ImageDead(u64 handle) noexcept {
     Push({EvImageDead, 0, 0, static_cast<u32>(rid), handle, 0, 0});
 }
 
+void ImageFreed(u64 handle) noexcept {
+    if (!on) {
+        return;
+    }
+    // (no command that names it can still wait for the worker: the host image goes with it)
+    std::scoped_lock lock{registry_mutex};
+    if (const auto it = registry.find(handle); it != registry.end() && it->second->type == 2) {
+        registry.erase(it);
+        registry_epoch.fetch_add(1, std::memory_order_release);
+    }
+}
+
 void NoteCpuStore(u64 device_addr, u64 size, u8 kind) noexcept {
     if (!on) {
         return;
@@ -3894,6 +3309,10 @@ void NoteCpuStore(u64 device_addr, u64 size, u8 kind) noexcept {
         section = t_section;
     } else if (kind == StoreVoid) {
         section = t_section;
+    } else if (kind == StoreTrap) {
+        section = t_trap = next_section.fetch_add(1, std::memory_order_relaxed) + 1;
+    } else if (kind == StoreBookOpen) {
+        t_trap = 0; // NoteStillClosed must not set aside a previous trap.
     }
     // (every store, not only under images: the publish check covers all of guest memory)
     PushRange(EvStore, kind, 0, section, device_addr, size, false);
@@ -3905,6 +3324,24 @@ void NoteHostMarked(u64 device_addr, u64 size) noexcept {
         return;
     }
     PushRange(EvStore, StoreMarked, 0, t_section, device_addr, size, false);
+}
+
+void NoteStillClosed(u64 device_page) noexcept {
+    if (on) {
+        PushRange(EvStore, StoreClosed, 0, std::exchange(t_trap, 0), device_page, PAGE_SIZE, false);
+    }
+}
+
+void NoteWritable(u64 phys) noexcept {
+    if (on && phys < phys_size && (!faulted || faulted[phys >> PAGE_BITS].load())) {
+        Push({EvWritable, 0, 0, 0, phys, PAGE_SIZE, 0});
+    }
+}
+
+void NoteEpoch(u64 first, u64 count, bool open) noexcept {
+    if (on) {
+        Push({EvEpoch, static_cast<u8>(open ? 1 : 0), 0, 0, first, count, 0});
+    }
 }
 
 void HostSectionPublish(bool begin) noexcept {
@@ -3961,8 +3398,6 @@ void NoteImageLanding(u64 device_addr, u64 size) noexcept {
     if (!on) {
         return;
     }
-    // (EDEN_NX2_COH_DIR hears an image's landing from TextureCache::WriteBackImage, with the
-    // image's handle)
     // One event for the image (found again by its device range), on its first backing run
     const std::vector<Seg> segs = Translate(device_addr, (std::min)(size, PAGE_SIZE));
     if (segs.empty()) {
@@ -3980,7 +3415,6 @@ void NoteMirror(u64 device_addr, u64 size, u64 source_addr) noexcept {
     if (source_addr != 0) {
         Push({EvMirrorSrc, 0, 0, 0, source_addr, size, device_addr});
     }
-    // (EDEN_NX2_COH_DIR: a mirror settles nothing: the copy's bytes may be stale)
     PushRange(EvLanding, LandMirror, 0, 0, device_addr, size, true);
     Order();
 }
@@ -4117,6 +3551,9 @@ void NoteInvalidate(u64 device_addr, u64 size, u32 which) noexcept {
     }
     if ((which & static_cast<u32>(CacheType::Retire)) != 0) {
         return; // an unmap: noted as a retire where it began (Coh::Retire)
+    }
+    if (which == static_cast<u32>(CacheType::QueryCache)) {
+        return; // a store is about to begin (MemoryManager::StoreScope): no byte changed yet
     }
     if (which == static_cast<u32>(CacheType::NoQueryCache)) {
         // A query result written into guest memory (the legacy query cache): new bytes there
@@ -4286,10 +3723,6 @@ void WorkerEnd() noexcept {
         GopSettle();
         gop_final = false;
         CoverageLine();
-        LOG_INFO(Render_Vulkan, "EDEN_NX2_COH_CENSUS payload layouts={} excluded_bytes={} "
-                 "pieces={} padding_only={} mixed={} alloc_fallback={}", payload_stats.layouts,
-                 payload_stats.bytes, payload_stats.pieces, payload_stats.pure,
-                 payload_stats.mixed, payload_stats.fallback);
         Out(fmt::format(R"({{"t":"end","p":{},"me_pending":{},"xe_pending":{}}})", present_now,
                         me_candidates.size(), xe_candidates.size()));
         OutFlush();
@@ -4309,13 +3742,12 @@ void WorkerStart() noexcept {
         if (!images.empty() || present_now != 0) {
             Out(R"({"t":"reset"})");
         }
-        payload_stats = {};
-        PayloadControl();
         cells.clear();
         ++cells_epoch;
         buf_mints.clear();
         images.clear();
         image_by_rid.clear();
+        images_at.clear();
         worker_cache.clear();
         worker_cache_epoch = 0;
         pairs.clear();
@@ -4346,6 +3778,7 @@ void WorkerStart() noexcept {
         publish_candidates.clear();
         pages_pending.clear();
         section_pages.clear();
+        epochs_open.clear();
         page_clock = 0;
         cov = {};
         gop_cur = 0;
@@ -4379,7 +3812,7 @@ void WorkerEvents(const std::vector<Event>& events) noexcept {
     try {
         ++event_batches;
         for (const Event& event : events) {
-            if (mirror_ctx.live &&
+            if (mirror_ctx.live && event.kind != EvWritable && event.kind != EvEpoch &&
                 !(event.kind == EvLanding && event.sub == LandMirror &&
                   event.c >= mirror_ctx.dst &&
                   event.c + event.b <= mirror_ctx.dst + mirror_ctx.size)) {
@@ -4444,6 +3877,17 @@ void WorkerEvents(const std::vector<Event>& events) noexcept {
                 }
                 break;
             }
+            case EvWritable:
+                PageWritable(event.a >> PAGE_BITS);
+                break;
+            case EvEpoch:
+                if (event.sub != 0) {
+                    epochs_open.insert(event.a);
+                } else {
+                    epochs_open.erase(epochs_open.lower_bound(event.a),
+                                      epochs_open.lower_bound(event.a + event.b));
+                }
+                break;
             case EvPresent:
                 PresentLine(present_now);
                 present_now = event.a;
@@ -4474,7 +3918,7 @@ void WorkerEvents(const std::vector<Event>& events) noexcept {
                         res && res->type == 2 && !res->gone) {
                         (void)ImageIndex(res);
                     }
-                    for (u32 index = static_cast<u32>(images.size()); index != 0; --index) {
+                    for (const u32 index : images_at[event.c] | std::views::reverse) {
                         Img& img = images[index - 1];
                         if (img.res->handle != event.c || img.res->gone) {
                             continue;
@@ -4606,47 +4050,6 @@ void WorkerPassMeta(const std::vector<PassMeta>& meta, u32 width, u32 height) no
     pass_area_height = height;
 }
 
-namespace {
-/// EDEN_NX2_COH_DIR: attachment `i` of the pass that begins was cleared by its load op (for
-/// the comparison of a constant entry: zero in the channels the image's format stores; the
-/// oracle's own constant stays the all-zero value). Out of line and noexcept, and given only
-/// the attachment's index: WorkerPass keeps the shape its profile has.
-[[gnu::noinline]] void NoteLoadClear(size_t i) noexcept {
-    // (the attachment the pass just added; whether the clear covers the image is worked out
-    // again here, as the pass does. The pass hands over nothing of its own but the index:
-    // the address of its attachment, or one more use of a value of its own, changes how it
-    // is compiled before it is profiled)
-    if (pass.empty()) {
-        return;
-    }
-    const PassAttachment& att = pass.back();
-    const bool full = (att.coh & COH_CLEAR_FULL) != 0 &&
-                      CoversImage(att.image, att.level, att.layer_begin, att.layer_end, 0, 0,
-                                  pass_area_width, pass_area_height);
-    const std::array<u32, 4> value =
-        i < pass_meta.size() && (att.coh & COH_DEPTH) == 0 ? pass_meta[i].value
-                                                           : std::array<u32, 4>{};
-    u32 own = 0;
-    for (u32 c = 0; c < ColorChannels(images[att.image - 1].res->image.format); ++c) {
-        own |= value[c];
-    }
-    image_clears[att.image] = ImgClear{seq,
-                                   0,
-                                   0,
-                                   pass_area_width,
-                                   pass_area_height,
-                                   pass_area_width,
-                                   pass_area_height,
-                                   att.level,
-                                   att.layer_begin,
-                                   att.layer_end,
-                                   false,
-                                   full,
-                                   (att.coh & COH_DEPTH) == 0 && own == 0,
-                                   value};
-}
-} // Anonymous namespace
-
 void WorkerPass(const Access* attachments, size_t count) noexcept {
     SessionCheck();
     if (!on) {
@@ -4695,9 +4098,6 @@ void WorkerPass(const Access* attachments, size_t count) noexcept {
                                           0, pass_area_width, pass_area_height);
             GopClearRealised(att.image, clear_gop, clear_site);
             gop_suppress = true;
-            // EDEN_NX2_COH_DIR (out of line, and before the mint: in this block the pass
-            // keeps the shape its profile has; the record does not depend on the mint)
-            NoteLoadClear(i);
             MintImage(att.image, clear_site, full, full && (att.coh & COH_CLEAR_ZERO) != 0, 0);
             gop_suppress = false;
         }
@@ -4844,6 +4244,12 @@ void WorkerCopy(const Access* pair, u8 kind) noexcept {
         if (src.type == Access::Buffer) {
             ResolveBuffer(src, src_view, src.end);
         }
+        gop_src_image = src_image;
+        gop_src_phys = src_view.runs.empty() ? ~u64{0} : src_view.runs.front().phys;
+        SCOPE_EXIT {
+            gop_src_image = 0;
+            gop_src_phys = ~u64{0};
+        };
         if (dst.type == Access::Buffer) {
             ResolveBuffer(dst, dst_view, dst.end);
         }
@@ -5158,137 +4564,9 @@ void WorkerClearImage(const Access* clear, bool zero) noexcept {
     }
 }
 
-void WorkerWitnessRow(u32 id, const u32* words, size_t count) noexcept {
-    SessionCheck();
-    if (!on) {
-        return;
-    }
-    try {
-        using CohDir::Witness;
-        namespace Row = Shader::CohWitness;
-        CohDir::NoteWitness(Witness::Rows);
-        // (a draw's row has the bindings of five stages, a dispatch's its own)
-        const u32 header = count >= Row::GWORDS ? Row::GBINDINGS : Row::BINDINGS;
-        // The routed accesses' envelopes of the binding whose block starts at `base` (loads,
-        // then stores and atomics): is there one, and does one meet [lo, hi)?
-        const auto enveloped = [&](u32 base) {
-            return words[base + Row::ROUTED_READ + 1] != 0 ||
-                   words[base + Row::ROUTED_WRITE + 1] != 0;
-        };
-        const auto meets = [&](u32 base, u64 lo, u64 hi) {
-            for (const u32 first : {Row::ROUTED_READ, Row::ROUTED_WRITE}) {
-                const u32 end = words[base + first + 1];
-                const u32 start = ~words[base + first];
-                if (end != 0 && start < hi && lo < end) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        if (count >= Row::WORDS) {
-            bool any = false;
-            for (u32 binding = 0; binding < header && !any; ++binding) {
-                any = enveloped(Row::RowBase(header, binding));
-            }
-            if (any) {
-                CohDir::NoteWitness(Witness::RoutedRows);
-            }
-        }
-        // The control interval of each binding that has one (the image its base lies in):
-        // did the operation's marks reach the row?
-        if (count >= Row::WORDS) {
-            for (u32 binding = 0; binding < header; ++binding) {
-                const u32 base = Row::RowBase(header, binding);
-                if (words[base + Row::SLOTS + Row::K] <= words[base + Row::K]) {
-                    continue; // (no control)
-                }
-                const u32 marks = words[base + 2 * Row::SLOTS] | words[base + 2 * Row::SLOTS + 1];
-                // (a routed access marks no interval: its envelope over the control counts)
-                const bool routed = meets(base, words[base + Row::K],
-                                          words[base + Row::SLOTS + Row::K]);
-                const u32 hits = (marks & (1U << Row::K)) | (routed ? 1U : 0U);
-                const bool used = (marks & Row::USED) != 0 || enveloped(base);
-                CohDir::NoteWitness(hits != 0 ? Witness::ControlHit
-                                    : used    ? Witness::ControlMissed
-                                              : Witness::ControlIdle);
-                if (hits == 0 && used && witness_lines < 200) {
-                    ++witness_lines;
-                    Out(fmt::format(
-                        R"({{"t":"witness","r":"control_missed","binding":{},"lo":{},"hi":{},)"
-                        R"("read":{},"written":{},"row":{}}})",
-                        binding, words[base + Row::K], words[base + Row::SLOTS + Row::K],
-                        words[base + 2 * Row::SLOTS], words[base + 2 * Row::SLOTS + 1], id));
-                }
-            }
-        }
-        const auto it = witness_parked.find(id);
-        if (it == witness_parked.end()) {
-            return; // (no cell of the operation was parked)
-        }
-        for (const Parked& cell : it->second) {
-            const u32 base = Row::RowBase(header, cell.binding);
-            Witness outcome = Witness::Unobserved;
-            u32 read = 0;
-            u32 written = 0;
-            if (base + Row::STRIDE <= count) {
-                read = words[base + 2 * Row::SLOTS] & cell.mask;
-                written = words[base + 2 * Row::SLOTS + 1] & cell.mask;
-                // (a hit in the hull's slot names none of its candidates)
-                const u32 exact = cell.hull ? ~(1U << (Row::K - 1)) : ~0U;
-                outcome = (written & exact) != 0 ? Witness::WriteUnder
-                          : (read & exact) != 0  ? (cell.stale ? Witness::ReadUnder
-                                                                : Witness::ReadOk)
-                          : (read | written) != 0 ? Witness::Overflow
-                                                  : Witness::Clear;
-                if (outcome == Witness::Clear) {
-                    // No marked interval. A routed access marks none: its binding's envelope
-                    // over one of the cell's candidates leaves the cell unresolved
-                    for (u32 i = 0; i < Row::K; ++i) {
-                        if (((cell.mask >> i) & 1) != 0 &&
-                            meets(base, words[base + i], words[base + Row::SLOTS + i])) {
-                            outcome = Witness::RoutedMaybe;
-                        }
-                    }
-                }
-                if (outcome == Witness::Clear &&
-                    ((words[base + 2 * Row::SLOTS] | words[base + 2 * Row::SLOTS + 1]) &
-                     Row::USED) == 0 &&
-                    !enveloped(base)) {
-                    CohDir::NoteWitness(Witness::ClearIdle); // (the binding was not accessed)
-                }
-            }
-            CohDir::NoteWitness(outcome);
-            if (cell.skipped) {
-                CohDir::NoteWitness(outcome == Witness::Clear ? Witness::SkippedClear
-                                    : outcome == Witness::ReadOk || outcome == Witness::ReadUnder ||
-                                              outcome == Witness::WriteUnder
-                                        ? Witness::SkippedHit
-                                        : Witness::SkippedNoVerdict);
-            }
-            if ((outcome == Witness::ReadUnder || outcome == Witness::WriteUnder ||
-                 outcome == Witness::Overflow || outcome == Witness::RoutedMaybe) &&
-                witness_lines < 200) {
-                ++witness_lines;
-                Out(fmt::format(
-                    R"({{"t":"witness","r":"{}","ph":"{:x}","da":"{:x}","binding":{},"mask":{},)"
-                    R"("read":{},"written":{},"stale":{},"wr":{},"site":{},"op":{},"row":{}}})",
-                    outcome == Witness::ReadUnder     ? "read_under"
-                    : outcome == Witness::WriteUnder  ? "write_under"
-                    : outcome == Witness::RoutedMaybe ? "routed_maybe"
-                                                      : "overflow",
-                    cell.begin, cell.device, cell.binding, cell.mask, read, written,
-                    cell.stale ? 1 : 0, cell.write ? 1 : 0, cell.site, cell.op, id));
-            }
-        }
-        witness_parked_cells -= (std::min)(witness_parked_cells, it->second.size());
-        witness_parked.erase(it);
-    } catch (...) {
-    }
-}
-
 void WorkerClearAttachment(u32 index, s32 x, s32 y, u32 width, u32 height, u32 base_layer,
-                           u32 layers, bool zero, const std::array<u32, 4>& value,
-                           bool certain) noexcept {
+                           u32 layers, bool zero, const std::array<u32, 4>& /*value*/,
+                           bool /*certain*/) noexcept {
     SessionCheck();
     if (!on) {
         return;
@@ -5307,26 +4585,6 @@ void WorkerClearAttachment(u32 index, s32 x, s32 y, u32 width, u32 height, u32 b
                                           height);
             MintImage(att.image, SiteId(MakeSite(KindClear, 0, att.code & 0xff), 0), full,
                       full && zero, 0);
-            // (for the comparison of a constant entry, as a load op's clear: zero in the
-            // channels the image's format stores; a predicated one is no known constant)
-            u32 own = 0;
-            for (u32 c = 0; c < ColorChannels(images[att.image - 1].res->image.format); ++c) {
-                own |= value[c];
-            }
-            image_clears[att.image] = ImgClear{seq,
-                                           x,
-                                           y,
-                                           width,
-                                           height,
-                                           pass_area_width,
-                                           pass_area_height,
-                                           att.level,
-                                           att.layer_begin + base_layer,
-                                           att.layer_begin + base_layer + layers,
-                                           true,
-                                           full,
-                                           !depth && certain && own == 0,
-                                           value};
         }
     } catch (...) {
     }

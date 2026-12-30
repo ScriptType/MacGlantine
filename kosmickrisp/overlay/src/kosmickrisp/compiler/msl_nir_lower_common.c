@@ -88,10 +88,9 @@ fs_force_output_type(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
          nir_intrinsic_set_src_type(intrin, type);
          return true;
       } else if (type & nir_type_float) {
-         b->cursor = nir_before_instr(&intrin->instr);
-         nir_def *value =
-            nir_f2uN(b, intrin->src[0].ssa, nir_src_bit_size(intrin->src[0]));
-         nir_src_rewrite(&intrin->src[0], value);
+         /* The bits stay as they are: the application declares every output
+          * as float and puts a whole number's bits into it (9 is a tiny
+          * float, converting it would write 0) */
          type ^= (nir_type_float | nir_type_int);
          nir_intrinsic_set_src_type(intrin, type);
          return true;
@@ -102,10 +101,7 @@ fs_force_output_type(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
          nir_intrinsic_set_src_type(intrin, type);
          return true;
       } else if (type & nir_type_float) {
-         b->cursor = nir_before_instr(&intrin->instr);
-         nir_def *value =
-            nir_f2uN(b, intrin->src[0].ssa, nir_src_bit_size(intrin->src[0]));
-         nir_src_rewrite(&intrin->src[0], value);
+         /* The bits, as above */
          type ^= (nir_type_float | nir_type_uint);
          nir_intrinsic_set_src_type(intrin, type);
          return true;

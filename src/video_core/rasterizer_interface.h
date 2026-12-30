@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,12 +16,18 @@
 #include <vector>
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
+#include "common/spin_recursive_mutex.h"
 #include "common/settings.h"
+#include "video_core/nx2_store_short.h"
 #include "video_core/cache_types.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/gpu.h"
 #include "video_core/query_cache/types.h"
 #include "video_core/rasterizer_download_area.h"
+
+namespace Core::Memory {
+class Memory;
+}
 
 namespace Tegra {
 class MemoryManager;
@@ -120,6 +127,21 @@ enum class EpochPay : u8 { None, Paid };
 /// RasterizerInterface::IdleDebtState's answer.
 enum class IdleDebt : u8 { None, Due, Wait };
 
+/// How a "done" (a sync point completion, a release or reduction into a semaphore region's first
+/// page) reaches the guest. Now: at once, as fast fences do. Held: results of the work before it
+/// are still on their way to guest memory, it goes behind them (SignalHeldFence). Delayed: every
+/// fence's callback waits for its fence (High accuracy or the fence setting).
+#ifdef NX2_COH_DIAG
+/// What a release or a report has before it: the number of window writes recorded so far, and the tick of the chip that covers them.
+struct ReleaseTicket {
+    u64 writes{}, tick{};
+};
+#endif
+enum class DoneMode : u8 { Now, Held, Delayed };
+
+/// Set once the downloads queued before it have landed or were refused (FenceManager::SignalLanded).
+using Landed = std::shared_ptr<std::atomic<bool>>;
+
 class RasterizerInterface {
 public:
     virtual ~RasterizerInterface() = default;
@@ -153,13 +175,6 @@ public:
     /// (false: unsure).
     virtual bool DirectWritesQuiet([[maybe_unused]] DAddr addr, [[maybe_unused]] u64 size) {
         return false;
-    }
-    /// Draw prep's front (another thread than the one using the caches): whether the buffer
-    /// cache holds GPU-modified data over the bytes, read under its lock if that is free within
-    /// a short spin (nullopt: it stayed taken).
-    virtual std::optional<bool> FrontBufferGpuModified([[maybe_unused]] DAddr addr,
-                                                       [[maybe_unused]] u64 size) {
-        return std::nullopt;
     }
     /// From any thread, lock-free: whether a recorded direct GPU write over the bytes is still
     /// pending (nullopt: unsure, a tick only the recording thread can place). `why` gets
@@ -240,6 +255,49 @@ public:
     /// number of the fence that runs it, as SignalFence.
     virtual std::optional<u32> SyncOperation(std::function<void()>&& func) = 0;
 
+    /// SyncOperation of a counter report: guest memory is owed it until it has run (NextDone).
+    /// `addr`, `size`: the bytes it brings.
+    virtual std::optional<u32> SyncReport(std::function<void()>&& func, [[maybe_unused]] DAddr addr, [[maybe_unused]] u32 size) {
+        return SyncOperation(std::move(func));
+    }
+
+    /// EDEN_NX2_HELD_DONE, the thread that makes fences: how is a "done" told now?
+    [[nodiscard]] virtual DoneMode NextDone() {
+        return DoneMode::Now;
+    }
+#ifdef NX2_COH_DIAG
+    /// A release or reduction of these bytes: held, or its value goes into memory now. Counts whether somebody promised what was recorded before it.
+    virtual ReleaseTicket NoteRelease([[maybe_unused]] GPUVAddr word, [[maybe_unused]] DAddr addr, [[maybe_unused]] u32 size, [[maybe_unused]] bool held) {
+        return {};
+    }
+    /// The value of a held release, or of a counter's report, goes into memory now: is what was recorded before it done or promised?
+    virtual void NoteLanded([[maybe_unused]] ReleaseTicket ticket, [[maybe_unused]] bool counter) {}
+    [[nodiscard]] virtual ReleaseTicket RecordedSoFar() {
+        return {};
+    }
+#endif
+    virtual std::optional<u32> SignalHeldFence(std::function<void()>&& func) {
+        return SignalFence(std::move(func));
+    }
+
+    /// A release or reduction whose write waits for its fence: GPU acquires see its value from now
+    /// on (PendingSemaphoreRelease), parked ones are woken. / Its write was made or refused.
+    virtual void EnterRelease([[maybe_unused]] DAddr addr, [[maybe_unused]] u32 value) {}
+    virtual void LeaveRelease([[maybe_unused]] DAddr addr, [[maybe_unused]] u32 value) {}
+
+    /// ReleaseFences(true) that also waits for the held fences before it.
+    virtual void ReleaseHeldFences() {
+        ReleaseFences(true);
+    }
+
+    /// Before a "done" that may be held: bytes of it the GPU wrote and guest memory lacks are brought there. An earlier
+    /// "done" promised them, and telling the views of this one cuts them. @pre recording thread, no cache lock held
+    virtual void BringOwed([[maybe_unused]] DAddr addr, [[maybe_unused]] u32 size) {}
+    /// Every cached view learns that [addr, addr + size) is new, with the report's number `seq` (Coh::EmitReport) and
+    /// without another. `held`: guest memory gets it at the next fence made (HeldWords has the bytes already).
+    virtual void TellWord([[maybe_unused]] DAddr addr, [[maybe_unused]] u32 size, [[maybe_unused]] u64 seq,
+                          [[maybe_unused]] bool held) {}
+
     /// Signal a GPU based syncpoint as a fence
     virtual void SignalSyncPoint(u32 value) = 0;
 
@@ -271,11 +329,6 @@ public:
                              VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
 
     /// Check if the the specified memory area requires flushing to CPU Memory.
-    /// EDEN_NX2_COH_R1: a page of the range owes a recorded constant (the buffer copy's bytes
-    /// there are not guest memory's yet).
-    [[nodiscard]] virtual bool R1Owes([[maybe_unused]] DAddr addr, [[maybe_unused]] u64 size) {
-        return false;
-    }
     virtual bool MustFlushRegion(DAddr addr, u64 size,
                                  VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
 
@@ -287,27 +340,55 @@ public:
         return 0;
     }
 
+    /// Whether somebody besides the book hears of every store, wherever it is (MemoryManager::WriteBlocks). By this thread's state and by switches. Who acts on
+    /// the stores of one page only is said by its flags (StoreShort::WhoActs).
+    [[nodiscard]] virtual VideoCommon::StoreShort::Way StoreNeeds() {
+        return VideoCommon::StoreShort::Way::Switch;
+    }
     /// Notify rasterizer that any caches of the specified region should be invalidated
     virtual void InvalidateRegion(DAddr addr, u64 size,
                                   VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
 
-    virtual void InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
-        if (!Settings::values.skip_cpu_inner_invalidation.GetValue()) {
-            for (const auto& [cpu_addr, size] : sequences) {
-                InvalidateRegion(cpu_addr, size);
-            }
-        }
-    }
-
-    /// EDEN_NX2_INVAL_SKIP (MemoryManager::FlushCaching, before InnerInvalidation): drops the
-    /// ranges whose invalidation provably changes nothing, keeping the others at the front in
-    /// order. Returns how many are kept.
-    virtual size_t DropNoOpInvalidations(std::span<std::pair<DAddr, std::size_t>> ranges) {
-        return ranges.size();
-    }
-
     /// Notify rasterizer that any caches of the specified region are desync with guest
     virtual void OnCacheInvalidation(PAddr addr, u64 size) = 0;
+
+    /// The forced opening of a guest page whose store can't be emulated, on the recording thread. While a download
+    /// can still bring bytes to the memory page (`page`, seen by the GPU at `devices`), nothing is changed and nobody
+    /// is told: false, the asking core waits for `landed` (WaitLanded) and its store asks again. Nothing is ever cut.
+    /// Otherwise the GPU bytes only the caches have are written back and the caches give the page up: true, and the
+    /// core opens it. `guest`: the address the store faulted at. `read`: a load did, so no store follows: nothing is told
+    /// as stored.
+    [[nodiscard]] virtual bool ForceOpen([[maybe_unused]] u64 page, [[maybe_unused]] std::span<const DAddr> devices,
+                                         [[maybe_unused]] u64 guest, [[maybe_unused]] bool read,
+                                         [[maybe_unused]] Landed& landed) {
+        return true;
+    }
+    /// Sleeps until what `landed` stands for has landed or was refused. Any guest core, holding nothing.
+    virtual void WaitLanded([[maybe_unused]] const Landed& landed) {}
+    /// A core comes to a memory page that is shut (Common::PageGate): waits until no save is owed to it, then opens it to reads.
+    /// False when emulation stops.
+    virtual bool OpenShutPage([[maybe_unused]] u64 page) {
+        return true;
+    }
+#ifdef NX2_COH_DIAG
+    /// The page gate's planted cases (EDEN_NX2_GATE_TEST=1) on 2 MiB of memory of the test's own at `address`, its
+    /// guest and GPU address, on the recording thread.
+    virtual void GateSelfTest([[maybe_unused]] Core::Memory::Memory& memory, [[maybe_unused]] u64 address,
+                              [[maybe_unused]] bool control) {}
+    /// ... a store that cuts a queued image download, which a later GPU write of the image makes void or not.
+    virtual void GateSelfTestCut([[maybe_unused]] Core::Memory::Memory& memory, [[maybe_unused]] u64 address,
+                                 [[maybe_unused]] bool later_write) {}
+    /// ... the order of events behind the black pipes in Orbitals: a mark, a partial write beside it, a store of the
+    /// game on the marked bytes, the landing.
+    virtual void GateSelfTestMarked([[maybe_unused]] Core::Memory::Memory& memory, [[maybe_unused]] u64 address,
+                                    [[maybe_unused]] bool control) {}
+    /// ... the forced opening of a page a DMA download and of one a queued image download owes bytes to.
+    virtual void GateSelfTestForced([[maybe_unused]] Core::Memory::Memory& memory, [[maybe_unused]] u64 address,
+                                    [[maybe_unused]] bool control) {}
+    /// ... rescued copies under a forced opening. `mode` 0: the rule, 1: no forced opening, 2: one without the rule.
+    virtual void GateSelfTestRescue([[maybe_unused]] Core::Memory::Memory& memory, [[maybe_unused]] u64 address,
+                                    [[maybe_unused]] u32 mode) {}
+#endif
 
     /// A guest CPU write to GPU-written memory, held back until now (InvalidateGPUCache, on the
     /// GPU thread): only those bytes changed.
@@ -372,10 +453,6 @@ public:
         return 0;
     }
 
-    /// Applies the cache invalidations of guest CPU writes left to the GPU thread
-    /// (Nx2DeferCpuWrites). Called before the caches are used; no cache lock may be held.
-    virtual void ApplyDeferredCpuWrites() {}
-
     /// Direct guest memory: makes the protections of the GPU work recorded so far take effect on
     /// every vCPU, before a fence the guest may see (it can run at record time) lets the guest
     /// write what that work still reads.
@@ -430,6 +507,10 @@ public:
     virtual EpochPay PayCommandEpoch() {
         return EpochPay::None;
     }
+
+    /// Ends and joins the thread that releases fences: the GPU object is about to go. The batch
+    /// in work is finished, later fences are dropped. No thread that waits for one is left.
+    virtual void StopFencing() {}
 
     /// Notify rasterizer that a frame is about to finish
     virtual void TickFrame() = 0;

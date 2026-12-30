@@ -14,6 +14,8 @@
 //   info <id>           open the row's "Learn more"
 //   dump <id>           log the row's state (shown value, source, pending, modified)
 //   counts              log pending / relaunch / environment counts
+//   pad a|b             a controller's press, wherever it steers now
+//   relaunch            as the "Relaunch" buttons; the script goes on in the new instance
 //   boot <path>         start a game; stop / restart take the normal paths (they may ask)
 //   play <title>        the Library's Play on the first game whose title contains <title>
 //   games               log the Library's games (title, state, path)
@@ -112,7 +114,8 @@ enum UIScript {
         // app and its timers come minutes late (seen in a test run, 2026-12-04).
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
                                                         reason: "UI script")
-        run(steps[...], shell: shell)
+        // Another game started a new instance of the app: the script goes on behind that step.
+        run(steps[min(SettingsBridge.uiScriptNext, steps.count)...], shell: shell)
     }
 
     private static var activity: NSObjectProtocol?
@@ -188,6 +191,7 @@ enum UIScript {
         }
         QuietWindows.sweep()
         let rest = steps.dropFirst()
+        SettingsBridge.uiScriptNext = rest.startIndex
         let words = step.split(separator: " ", maxSplits: 2).map(String.init)
         var delay = 0.4
         Log.write("ui-script: \(step)")
@@ -360,6 +364,8 @@ enum UIScript {
             }
         case "stop":
             SessionBridge.stop()
+        case "relaunch":
+            AppBridge.relaunch()
         case "restart":
             SessionBridge.restart()
         case "uncapped":
@@ -447,6 +453,10 @@ enum UIScript {
             } else {
                 Log.write("ui-script: notify sleep|screens|switch|resign|become")
             }
+        case "pad" where words.count == 2:
+            // A press of A or B as from a controller (AppPad), wherever it steers now.
+            let place = shell.padPlace.map { "\($0)" } ?? "none"
+            Log.write("ui-script: pad \(words[1]) place=\(place) taken=\(shell.pad.press(words[1]))")
         case "pausepad":
             Log.write("ui-script: pausepad \(shell.game.state.pausePad.map { "\($0)" } ?? "-") phase=\(SessionBridge.state().phase)")
         case "precache":

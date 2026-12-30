@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/awake_wait.h"
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
@@ -24,6 +25,7 @@
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/svc_results.h"
+#include "core/memory.h"
 #include "video_core/nx2_perf_counters.h"
 
 namespace Kernel {
@@ -259,8 +261,6 @@ void KMemoryManager::DeferClose(KPhysicalAddress address, size_t num_pages, u64 
         m_deferred.push_back({address, num_pages, tick});
     }
     m_held_total_pages.fetch_add(num_pages, std::memory_order_relaxed);
-    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RetireHeldKib,
-                              num_pages * (PageSize >> 10));
 }
 
 bool KMemoryManager::TryClose(KPhysicalAddress address, size_t num_pages) {
@@ -332,8 +332,6 @@ void KMemoryManager::DrainDeferred(bool try_locks) {
         }
         m_deferred_pages.fetch_sub(it->num_pages, std::memory_order_release);
         m_released_total_pages.fetch_add(it->num_pages, std::memory_order_relaxed);
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RetireReleasedKib,
-                                  it->num_pages * (PageSize >> 10));
     }
     entries.erase(kept, entries.end());
     std::scoped_lock lk{m_deferred_mutex};
@@ -354,11 +352,12 @@ void KMemoryManager::DrainDeferred(bool try_locks) {
 }
 
 bool KMemoryManager::WaitDraining(std::chrono::steady_clock::time_point deadline) {
+    Common::AwakeWait wait;
     while (m_draining.load(std::memory_order_acquire) != 0) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return false;
         }
-        std::this_thread::yield();
+        wait.Step();
     }
     return true;
 }
@@ -683,9 +682,9 @@ Result KMemoryManager::AllocateForProcessOnce(KPageGroup* out, size_t num_pages,
     } else {
         // Set all the allocated memory.
         for (const auto& block : *out) {
-            m_system.DeviceMemory().buffer.ClearBackingRegion(GetInteger(block.GetAddress()) -
-                                                                  Core::DramMemoryMap::Base,
-                                                              block.GetSize(), fill_pattern);
+            Core::Memory::ClearBacking(m_system,
+                                       GetInteger(block.GetAddress()) - Core::DramMemoryMap::Base,
+                                       block.GetSize(), fill_pattern);
         }
     }
 
@@ -723,7 +722,7 @@ void KMemoryManager::Impl::InitializeOptimizedMemory(KernelCore& kernel) {
     kernel.System().DeviceMemory().buffer.MarkUsed(
         GetInteger(optimize_pa) - Core::DramMemoryMap::Base,
         CalculateOptimizedProcessOverheadSize(m_heap.GetSize()));
-    auto* optimize_map = kernel.System().DeviceMemory().GetPointer<u64>(optimize_pa);
+    auto* optimize_map = Common::GuestBytes::KernelSetup(kernel.System().DeviceMemory().GetPointer<u64>(optimize_pa));
 
     std::memset(optimize_map, 0, CalculateOptimizedProcessOverheadSize(m_heap.GetSize()));
 }
@@ -731,7 +730,7 @@ void KMemoryManager::Impl::InitializeOptimizedMemory(KernelCore& kernel) {
 void KMemoryManager::Impl::TrackUnoptimizedAllocation(KernelCore& kernel, KPhysicalAddress block,
                                                       size_t num_pages) {
     auto optimize_pa = KPageTable::GetHeapPhysicalAddress(kernel, m_management_region);
-    auto* optimize_map = kernel.System().DeviceMemory().GetPointer<u64>(optimize_pa);
+    auto* optimize_map = Common::GuestBytes::KernelSetup(kernel.System().DeviceMemory().GetPointer<u64>(optimize_pa));
 
     // Get the range we're tracking.
     size_t offset = this->GetPageOffset(block);
@@ -750,7 +749,7 @@ void KMemoryManager::Impl::TrackUnoptimizedAllocation(KernelCore& kernel, KPhysi
 void KMemoryManager::Impl::TrackOptimizedAllocation(KernelCore& kernel, KPhysicalAddress block,
                                                     size_t num_pages) {
     auto optimize_pa = KPageTable::GetHeapPhysicalAddress(kernel, m_management_region);
-    auto* optimize_map = kernel.System().DeviceMemory().GetPointer<u64>(optimize_pa);
+    auto* optimize_map = Common::GuestBytes::KernelSetup(kernel.System().DeviceMemory().GetPointer<u64>(optimize_pa));
 
     // Get the range we're tracking.
     size_t offset = this->GetPageOffset(block);
@@ -770,7 +769,7 @@ bool KMemoryManager::Impl::ProcessOptimizedAllocation(KernelCore& kernel, KPhysi
                                                       size_t num_pages, u8 fill_pattern) {
     auto& device_memory = kernel.System().DeviceMemory();
     auto optimize_pa = KPageTable::GetHeapPhysicalAddress(kernel, m_management_region);
-    auto* optimize_map = device_memory.GetPointer<u64>(optimize_pa);
+    auto* optimize_map = Common::GuestBytes::KernelSetup(device_memory.GetPointer<u64>(optimize_pa));
 
     // We want to return whether any pages were newly allocated.
     bool any_new = false;
@@ -788,7 +787,8 @@ bool KMemoryManager::Impl::ProcessOptimizedAllocation(KernelCore& kernel, KPhysi
             any_new = true;
 
             // Fill the page (a zero fill skips pages that are still zero).
-            device_memory.buffer.ClearBackingRegion(
+            Core::Memory::ClearBacking(
+                kernel.System(),
                 GetInteger(m_heap.GetAddress()) + offset * PageSize - Core::DramMemoryMap::Base,
                 PageSize, fill_pattern);
         }

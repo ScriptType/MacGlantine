@@ -254,6 +254,12 @@ public:
      */
     void WaitFreeSpace(std::stop_token stop_token);
 
+    /**
+     * Ends the running WaitFreeSpace, else lets the next one pass: a renderer closes, and its
+     * command list must be done with before the game frees it.
+     */
+    void SkipWait();
+
 protected:
     /**
      * Unblocks the ADSP if the stream is paused.
@@ -276,6 +282,8 @@ protected:
     std::string name{};
 
 private:
+    void EndHold(std::span<s16> output_buffer, std::size_t num_frames);
+
     /// Ring buffer of the samples waiting to be played or consumed
     /// Samples the ring below holds, across all channels
     static constexpr std::size_t SampleRingCapacity = 0x10000;
@@ -289,6 +297,12 @@ private:
     SinkBuffer playing_buffer{};
     /// The last played (or received) frame of audio, used when the callback underruns
     std::array<s16, MaxChannels> last_frame{};
+    /// Frames of the fade at the start and the end of a hold (Common::SoundHold): 5 ms.
+    static constexpr u32 HoldFade = 240;
+    u32 hold_gain{HoldFade}; ///< 0: silent, HoldFade: full volume
+#ifdef NX2_COH_DIAG
+    u64 hold_frames{}; ///< of the running hold
+#endif
     /// EDEN_NX2_AUDIO_LEVEL meter state.
     s32 level_peak{};
     u64 level_frames{};
@@ -315,6 +329,7 @@ private:
     /// Set via IAudioDevice service calls
     std::atomic<f32> device_volume{1.0f};
     /// Signalled when ring buffer entries are consumed
+    bool skip_wait{}; ///< with release_mutex held
     std::condition_variable_any release_cv;
     std::mutex release_mutex;
 };

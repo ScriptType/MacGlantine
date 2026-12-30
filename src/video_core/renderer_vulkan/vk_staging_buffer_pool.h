@@ -59,9 +59,25 @@ public:
     /// over the budget (only staging of the tick being recorded is left, and it could not be
     /// submitted): a caller that can put the work off does.
     [[gnu::noinline]] bool Reserve(size_t size, bool may_flush);
+    /// Whether a request for `size` bytes would stay in the budget now. It waits for nothing.
+    [[nodiscard]] bool HasRoom(size_t size);
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return *stream_buffer;
+    }
+
+    /// The stream slice named by a buffer descriptor or its absolute device address.
+    /// A spill is a different buffer. Never read beyond the descriptor or into the tail.
+    [[nodiscard]] std::span<const u8> StreamUpload(VkBuffer buffer, VkDeviceAddress address,
+                                                    VkDeviceSize offset, VkDeviceSize size) const {
+        if (address) {
+            if (!stream_buffer_address || address < stream_buffer_address) return {};
+            offset = address - stream_buffer_address;
+        } else if (!buffer || buffer != *stream_buffer) {
+            return {};
+        }
+        if (offset >= stream_buffer_size || size > stream_buffer_size - offset) return {};
+        return stream_pointer.subspan(offset, size);
     }
 
     void TickFrame();

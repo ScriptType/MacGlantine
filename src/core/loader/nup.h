@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "core/file_sys/nup_container.h"
 #include "core/loader/loader.h"
@@ -71,6 +72,13 @@ public:
     const std::map<u64, FileSys::VirtualFile>& GetAddOnContent() const {
         return add_on_content;
     }
+    struct AddOnPackage {
+        u64 id;
+        u32 version;
+        FileSys::VirtualFile romfs;
+    };
+    /// Of the add-on content, the packages ReadRomFS has not merged into the program's RomFS.
+    std::vector<AddOnPackage> GetSeparateAddOns() const;
 
     /// The parsed container, for the game library (package names and versions as stored).
     const FileSys::NupContainer& GetContainer() const {

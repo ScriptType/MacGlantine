@@ -45,9 +45,6 @@ struct NativeIndirectBuffer;
 
 namespace Tegra::Engines {
 
-/// Draws left to trace after an upscale fallback (debug aid).
-extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
-
 /**
  * This Engine is known as GK104_Compute. Documentation can be found in:
  * https://github.com/envytools/envytools/blob/master/rnndb/graph/gk104_compute.xml
@@ -289,9 +286,6 @@ private:
     bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor,
                                std::optional<GPUVAddr> indirect_grid = std::nullopt);
     bool MaterializeNativeIndirectDimensions();
-    /// EDEN_NX2_INDIRECT_DIMS_TRACE=1: logs once per macro start and program why captured
-    /// indirect dimensions are materialized on the CPU there (no behaviour change).
-    void TraceIndirectDimsMaterialize(const char* why, std::optional<u32> start);
     bool MaterializeNativeInlineDimensions();
     u32 ReadNativeRegister(u32 address);
     void FlushUploadWords();
@@ -302,8 +296,8 @@ private:
     /// unchanged, all three, to the inline dimension registers or into an upload it began
     /// (proven by a dry run with dimension taint, without side effects). Then it runs with the
     /// GPU snapshot standing in for them, as for the known program's consumers; otherwise the
-    /// dimensions are read back first. `why` gets the refusal reason.
-    bool ForwardsNativeDimensions(u32 start, std::string& why);
+    /// dimensions are read back first.
+    bool ForwardsNativeDimensions(u32 start);
     void ProcessNativeReportSemaphore(u32 argument);
     void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
     /// A dispatch whose shader was rejected: logged; a tensor-core pass gets its stand-in.
@@ -328,9 +322,7 @@ private:
     NativeDimensionsAccessCache native_dimensions_access;
     /// ForwardsNativeDimensions' interpreter (its own decode cache and data RAM copy).
     std::unique_ptr<TuringMacroInterpreter> native_dims_probe;
-    bool native_mme_dumped{};
     bool native_readback_dumped{};
-    std::optional<u32> native_executing_macro_logged;
     bool native_mode{};
     NativeMacroContext* native_context{};
     bool native_compute_uploaded{};

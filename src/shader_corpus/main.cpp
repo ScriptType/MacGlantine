@@ -29,7 +29,9 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <random>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -45,6 +47,9 @@
 
 #include "common/cityhash.h"
 #include "common/common_types.h"
+#include "shader_recompiler/write_bound.h"
+#include "video_core/renderer_vulkan/nx2_never_loaded_check.h"
+#include "shader_recompiler/write_reach.h"
 #include "shader_recompiler/backend/bindings.h"
 #ifdef CORPUS_HAS_NVN_STORAGE_DESCRIPTOR
 #include "shader_recompiler/backend/nvn_storage_descriptor.h"
@@ -265,6 +270,11 @@ public:
 
     bool IsNative() const {
         return Shader::Ampere::HasNativeAddressMap(code);
+    }
+
+    std::optional<u32> RecordedWord(u32 index, u32 offset) const {
+        const auto it = cbuf_values.find((static_cast<u64>(index) << 32) | offset);
+        return it == cbuf_values.end() ? std::nullopt : std::optional{it->second};
     }
 
     // CityHash64 of the code after the program header: what a native program lowers to,
@@ -533,6 +543,7 @@ Shader::HostTranslateInfo KosmicKrispHostInfo() {
         .max_descriptor_set_sampled_images = descriptors,
         .max_descriptor_set_storage_images = descriptors,
         .max_descriptor_set_input_attachements = descriptors,
+        .support_narrow_storage = true,
         .support_float64 = false,
         .support_float16 = true,
         .support_int64 = true,
@@ -907,6 +918,7 @@ void AddStorageWarnings(Json& record, const Shader::IR::Program& program,
             if (descriptor.static_size) buffers += fmt::format(R"(,"static_size":{})", descriptor.static_size);
             if (descriptor.written_size) buffers += fmt::format(R"(,"written_size":{})", descriptor.written_size);
             if (descriptor.access_size) buffers += fmt::format(R"(,"access_size":{})", descriptor.access_size);
+            if (!descriptor.is_read) buffers += R"(,"unread":true)";
             if (!descriptor.written_bound.empty()) {
                 buffers += fmt::format(R"(,"written_bound":"{}")", BoundText(descriptor.written_bound));
             }
@@ -921,6 +933,8 @@ void AddStorageWarnings(Json& record, const Shader::IR::Program& program,
                 buffers += fmt::format(R"(,"bound_reject":"{}")", RejectText(reject));
             }
 #endif
+            // (StorageBufferDescriptor::never_loaded; false says "perhaps")
+            buffers += fmt::format(R"(,"never_loaded":{})", descriptor.never_loaded ? "true" : "false");
             buffers += '}';
         }
         record.Raw("storage",
@@ -1057,6 +1071,14 @@ struct Job {
     const NativeDump* dump{};
 };
 
+/// One line of --reach-cases: HASH GX GY GZ DROP CBUF:OFFSET=VALUE... (hexadecimal but the grid
+/// and DROP, the index of a store to leave out: a control, -1 for none).
+struct ReachCase {
+    std::array<u32, 3> grid{};
+    int drop{-1};
+    std::map<std::pair<u32, u32>, u32> words;
+};
+
 struct Options {
     bool spirv{};
     fs::path spirv_out;
@@ -1075,12 +1097,134 @@ struct Options {
     /// --tensor: lower native dumps with HMMA as calls of the shared software helper, as the
     /// emulator does; without it every HMMA site is expanded inline.
     bool tensor{};
+    /// --reach: also EvaluateWriteReach, with the constant words the cache recorded.
+    bool reach{};
+    /// --reach-cases: dispatches to evaluate, by shader hash.
+    std::unordered_map<u64, std::vector<ReachCase>> reach_cases;
 };
 
 u64 MicrosSince(std::chrono::steady_clock::time_point begin) {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - begin)
                                 .count());
+}
+
+std::unordered_map<u64, std::vector<ReachCase>> ReadReachCases(const std::string& path) {
+    std::unordered_map<u64, std::vector<ReachCase>> cases;
+    std::ifstream file(path);
+    for (std::string line; std::getline(file, line);) {
+        std::istringstream in(line);
+        std::string hash;
+        ReachCase entry;
+        if (!(in >> hash >> entry.grid[0] >> entry.grid[1] >> entry.grid[2] >> entry.drop)) continue;
+        for (std::string word; in >> word;) {
+            const size_t colon = word.find(':'), equals = word.find('=');
+            entry.words[{static_cast<u32>(std::stoul(word.substr(0, colon), nullptr, 16)),
+                         static_cast<u32>(std::stoul(word.substr(colon + 1, equals - colon - 1),
+                                                     nullptr, 16))}] =
+                static_cast<u32>(std::stoul(word.substr(equals + 1), nullptr, 16));
+        }
+        cases[std::stoull(hash, nullptr, 16)].push_back(std::move(entry));
+    }
+    return cases;
+}
+
+std::string ReachText(const std::vector<Shader::WriteReach>& reaches) {
+    static constexpr std::array FAILURES{"", "address", "range", "work", "stopped"};
+    std::string text{"["};
+    for (const Shader::WriteReach& reach : reaches) {
+        if (text.size() > 1) text += ',';
+        if (reach.failure != Shader::WriteReachFailure::None) {
+            text += fmt::format(R"({{"b":{},"fail":"{}"}})", reach.binding,
+                                FAILURES[static_cast<size_t>(reach.failure)]);
+            continue;
+        }
+        text += fmt::format(R"({{"b":{},"low":{},"high":{},"gaps":{},"pieces":[)", reach.binding,
+                            reach.lowest, reach.highest, reach.gaps);
+        for (size_t index = 0; index < reach.pieces.size(); ++index) {
+            text += fmt::format("{}[{},{}]", index == 0 ? "" : ",", reach.pieces[index].begin,
+                                reach.pieces[index].end);
+        }
+        text += "]}";
+    }
+    return text + ']';
+}
+
+void AddWriteReach(Json& record, const Shader::IR::Program& program,
+                   const CorpusEnvironment& env, const Options& options, u64 hash) {
+    if (!program.info.write_reach) return;
+    const Shader::WriteReachProgram& reach = *program.info.write_reach;
+    std::string words;
+    std::vector<u32> values;
+    for (const auto& word : reach.words) {
+        const std::optional<u32> recorded = env.RecordedWord(word.index, word.offset);
+        values.push_back(recorded.value_or(64));
+        words += fmt::format(R"({}"{:x}:{:x}{}")", words.empty() ? "" : ",", word.index,
+                             word.offset, recorded ? "" : "?");
+    }
+    const auto run = [&](const Shader::WriteReachProgram& graph, std::span<const u32> with,
+                         std::array<u32, 3> grid) {
+        Shader::WriteReachCost cost;
+        const auto begin = std::chrono::steady_clock::now();
+        const auto result = Shader::EvaluateWriteReach(graph, with, grid, {}, nullptr, &cost);
+        return fmt::format(R"("us":{},"invocations":{},"values":{},"bindings":{})",
+                           MicrosSince(begin), cost.invocations, cost.values, ReachText(result));
+    };
+    record.Raw("reach", fmt::format(R"({{"nodes":{},"stores":{},"group":[{},{},{}],"words":[{}],{}}})",
+                                    reach.nodes.size(), reach.stores.size(),
+                                    reach.workgroup_size[0], reach.workgroup_size[1],
+                                    reach.workgroup_size[2], words, run(reach, values, {2, 2, 2})));
+    // Two proofs of one write: with any words the reach must not pass the bound (written_bound).
+    std::mt19937 random{static_cast<u32>(hash)};
+    size_t compared = 0, past = 0;
+    std::string worst;
+    for (int round = 0; round < 64; ++round) {
+        std::map<std::pair<u32, u32>, u32> some;
+        const auto word = [&](u32 index, u32 offset) -> std::optional<u32> {
+            const auto [it, fresh] = some.try_emplace({index, offset}, 0U);
+            if (fresh) it->second = random() % 4 == 0 ? random() % 4 : 16 * (1 + random() % 16);
+            return it->second;
+        };
+        const std::array<u32, 3> grid{1 + random() % 4, 1 + random() % 4, 1};
+        for (size_t index = 0; index < reach.words.size(); ++index) {
+            values[index] = *word(reach.words[index].index, reach.words[index].offset);
+        }
+        for (const Shader::WriteReach& result : Shader::EvaluateWriteReach(reach, values, grid)) {
+            const auto& desc = program.info.storage_buffers_descriptors[result.binding];
+            if (result.failure != Shader::WriteReachFailure::None || desc.written_bound.empty()) continue;
+            const u32 pointer = *word(desc.cbuf_index, desc.cbuf_offset);
+            const auto bound = Shader::EvaluateWriteBound(desc.written_bound, pointer, pointer & ~15U, word, [&](u32 axis) { return std::optional<u32>{grid[axis]}; });
+            if (!bound) continue;
+            ++compared;
+            if (result.highest != 0 && result.highest + (pointer & 15U) > *bound) {
+                if (past++ == 0) worst = fmt::format("b{} reach {} bound {}", result.binding, result.highest + (pointer & 15U), *bound);
+            }
+        }
+    }
+    record.Raw("reach_bound", fmt::format(R"({{"compared":{},"past":{},"first":"{}"}})", compared, past, worst));
+    const auto cases = options.reach_cases.find(hash);
+    if (cases == options.reach_cases.end()) return;
+    std::string text;
+    for (const ReachCase& entry : cases->second) {
+        std::string missing;
+        for (size_t index = 0; index < reach.words.size(); ++index) {
+            const auto it = entry.words.find({reach.words[index].index, reach.words[index].offset});
+            if (it != entry.words.end()) {
+                values[index] = it->second;
+            } else {
+                missing += fmt::format(R"({}"{:x}:{:x}")", missing.empty() ? "" : ",",
+                                       reach.words[index].index, reach.words[index].offset);
+            }
+        }
+        Shader::WriteReachProgram graph = reach;
+        if (entry.drop >= 0 && static_cast<size_t>(entry.drop) < graph.stores.size()) {
+            graph.stores.erase(graph.stores.begin() + entry.drop);
+        }
+        text += fmt::format(R"({}{{"grid":[{},{},{}],"drop":{},"missing":[{}],{}}})",
+                            text.empty() ? "" : ",", entry.grid[0], entry.grid[1], entry.grid[2],
+                            entry.drop, missing, run(graph, values, entry.grid));
+    }
+    record.Raw("reach_cases", '[' + text + ']');
 }
 
 // The title id a path belongs to: its innermost 16-hex-digit component.
@@ -1450,6 +1594,7 @@ void Corpus::RunJob(const Job& job_in, int fd) {
         host_info.storage_host_bases = true;
         profile.storage_base_slots = Shader::Backend::SPIRV::MAX_STORAGE_BASES;
     }
+    host_info.keep_write_reach = options.reach;
     // Per subject: the result so far.
     std::vector<Json> results;
     for (const auto& subject : job.subjects) results.push_back(subject.base);
@@ -1564,6 +1709,17 @@ void Corpus::RunJob(const Job& job_in, int fd) {
                   static_cast<std::streamsize>(code.size() * sizeof(u32)));
         results[s].Str("spv", path);
     };
+    // What the finished module loads from, found without any knowledge of the proof
+    const auto note_loads = [&](size_t s, const Shader::Info& info, const std::vector<u32>& code) {
+        u64 never = 0, written = 0, loaded = 0;
+        const auto& storage = info.storage_buffers_descriptors;
+        for (size_t i = 0; i < storage.size() && i < 64; ++i) {
+            never |= u64{storage[i].never_loaded} << i;
+            written |= u64{storage[i].is_written} << i;
+        }
+        const bool judged = Vulkan::NeverLoadedCheck::Loaded(code, storage.size(), loaded);
+        results[s].Raw("loads", fmt::format(R"({{"buffers":{},"written":{},"never":{},"judged":{},"loaded":{}}})", storage.size(), written, never, judged ? "true" : "false", loaded));
+    };
     Pools pools;
 
     if (pipeline->compute) {
@@ -1576,6 +1732,9 @@ void Corpus::RunJob(const Job& job_in, int fd) {
             results[0].Str("translate", "ok");
             AddStorageWarnings(results[0], program, env);
             AddTextureHandleStats(results[0], program);
+            if (options.reach) {
+                AddWriteReach(results[0], program, env, options, pipeline->Hashes().front());
+            }
             if (options.spirv) {
                 Progress(fd, 0, "spirv");
                 if (program.shared_memory_size > MaxComputeSharedMemory) {
@@ -1589,9 +1748,9 @@ void Corpus::RunJob(const Job& job_in, int fd) {
                 try {
                     Shader::RuntimeInfo runtime_info{};
                     Shader::Backend::Bindings binding;
-                    write_spirv(0, Shader::Stage::Compute,
-                                Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program,
-                                                                  binding));
+                    const auto code = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, binding);
+                    write_spirv(0, Shader::Stage::Compute, code);
+                    note_loads(0, program.info, code);
                     if (program.info.atomic_subgroup_converted != 0 ||
                         program.info.atomic_subgroup_rejected != 0) {
                         results[0]
@@ -1726,6 +1885,7 @@ void Corpus::RunJob(const Job& job_in, int fd) {
                     const u64 spirv_us = MicrosSince(spirv_begin);
                     for (const size_t s : owners) {
                         write_spirv(s, program.stage, code);
+                        note_loads(s, program.info, code);
                         results[s].Num("spirv_us", spirv_us);
                     }
                 } catch (...) {
@@ -1918,6 +2078,8 @@ void Usage() {
                "                     bases), as without the hypervisor; --direct (default) is\n"
                "                     accepted\n"
                "  --only HASH        only the cached pipelines that have this shader hash\n"
+               "  --reach            also evaluate the reach of compute stores without a bound\n"
+               "  --reach-cases FILE lines 'HASH GX GY GZ DROP CBUF:OFFSET=VALUE...' (implies --reach)\n"
                "  --tensor           lower native dumps with HMMA as calls of the software helper,\n"
                "                     as the emulator does (default: every HMMA site inline)\n"
                "JSON fields cfg_us, translate_us, spirv_us: time per phase (wall clock).\n"
@@ -1963,6 +2125,11 @@ int main(int argc, char** argv) {
             options.direct = false;
         } else if (arg == "--tensor") {
             options.tensor = true;
+        } else if (arg == "--reach") {
+            options.reach = true;
+        } else if (arg == "--reach-cases") {
+            options.reach = true;
+            options.reach_cases = ReadReachCases(value());
         } else if (arg == "--only") {
             options.only = std::stoull(value(), nullptr, 16);
         } else if (arg == "--limit") {

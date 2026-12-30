@@ -167,8 +167,8 @@ final class MoveInModel {
     func taskEnded(_ event: TaskEvent) {
         busy = false
         outcome = event.detail
-        if event.state == "done", event.title == "Moved in" { copied = true }
-        if event.state == "done", event.title == "Move-in undone" { copied = false }
+        if event.state == "done", event.title == "Imported" { copied = true }
+        if event.state == "done", event.title == "Import undone" { copied = false }
         scan()
     }
 
@@ -259,9 +259,9 @@ struct MoveInCard: View {
             GlyphTile("square.and.arrow.down.on.square", side: 64, filled: model.copied)
                 .pops(on: model.copied)
             if let source = model.source {
-                Text("Bring your games over from \(source.name)").font(.display(26))
+                Text("Import from \(source.name)").font(.display(26))
                     .multilineTextAlignment(.center)
-                Text("Copies what \(source.name) has on this Mac. \(source.name) itself is only read, never changed.")
+                Text("Copies your data from \(source.name) into MacGlantine. Your \(source.name) files are not modified.")
                     .font(.system(size: 14)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -276,7 +276,7 @@ struct MoveInCard: View {
                 checklist(source, status: status)
                 if source.running {
                     HStack(spacing: 10) {
-                        Label("Quit \(source.name) first, so its saves are complete.", systemImage: "exclamationmark.triangle.fill")
+                        Label("Quit \(source.name) first so its saves are up to date.", systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 12.5)).foregroundStyle(Theme.amber)
                         Button("Check Again") { model.scan() }.controlSize(.small)
                     }
@@ -290,8 +290,8 @@ struct MoveInCard: View {
                 }
                 buttons(source)
             } else {
-                Text("Nothing to bring over").font(.display(26))
-                Text("No other Switch emulator (Ryujinx, yuzu, Citron, Sudachi, Suyu or Eden) has data on this Mac.")
+                Text("Nothing to import").font(.display(26))
+                Text("No data from Ryujinx, yuzu, Citron, Sudachi, Suyu, or Eden was found on this Mac.")
                     .font(.system(size: 14)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -318,14 +318,14 @@ struct MoveInCard: View {
         let seconds = source.playTime.reduce(Int64(0)) { $0 + $1.seconds }
         VStack(spacing: 0) {
             if source.keys {
-                MoveInRow(title: "Keys", detail: status.keys ? "Installed here already." : "prod.keys and title.keys.",
+                MoveInRow(title: "Keys", detail: status.keys ? "Already installed." : "prod.keys and title.keys.",
                           on: $model.keys, available: !status.keys)
                     .padRow(ring(.keys))
             }
             if source.firmware {
-                let version = source.firmwareVersion.isEmpty ? "" : "Version \(source.firmwareVersion). "
+                let version = source.firmwareVersion.isEmpty ? "" : "Version \(source.firmwareVersion) · "
                 MoveInRow(title: "Firmware",
-                          detail: status.firmware ? "Installed here already." : "\(version)\(source.firmwareFiles) files.",
+                          detail: status.firmware ? "Already installed." : "\(version)\(source.firmwareFiles) files.",
                           on: $model.firmware, available: !status.firmware)
                     .padRow(ring(.firmware))
             }
@@ -333,7 +333,7 @@ struct MoveInCard: View {
                 MoveInRow(title: "Saves", detail: savesDetail(saves), on: $model.saves, available: !saves.isEmpty) {
                     let owners = source.saveOwners
                     if owners.count > 1 || (!owners.isEmpty && model.user.isEmpty) {
-                        Picker("Whose saves", selection: $model.user) {
+                        Picker("Profile", selection: $model.user) {
                             if model.user.isEmpty { Text("Choose a Profile").tag("") }
                             ForEach(owners, id: \.id) { Text($0.name.isEmpty ? $0.id : $0.name).tag($0.id) }
                         }
@@ -344,7 +344,7 @@ struct MoveInCard: View {
                 .padRow(ring(.saves))
             }
             if seconds > 0 {
-                MoveInRow(title: "Play time", detail: "\(hours(seconds)), added to the time played here.",
+                MoveInRow(title: "Play time", detail: "\(hours(seconds)) (added to existing play time).",
                           on: $model.playTime, available: true)
                     .padRow(ring(.playTime))
             }
@@ -363,13 +363,13 @@ struct MoveInCard: View {
 
     private func savesDetail(_ saves: [MoveInSource.Save]) -> String {
         guard !saves.isEmpty else {
-            return model.user.isEmpty ? "Choose whose saves to copy." : "None for this profile."
+            return model.user.isEmpty ? "Pick a profile to copy saves from." : "No saves for this profile."
         }
         let owner = model.source?.saveOwners.first { $0.id == model.user }.map { $0.name.isEmpty ? "" : "\($0.name): " } ?? ""
         let names = saves.prefix(2).map { $0.title.isEmpty ? $0.programId : $0.title }
         let more = saves.count > 2 ? " and \(saves.count - 2) more" : ""
         let conflicts = saves.filter(\.conflict).count
-        let replace = conflicts == 0 ? "" : " \(conflicts == 1 ? "One replaces a save" : "\(conflicts) replace saves") here; the save here is kept for Undo."
+        let replace = conflicts == 0 ? "" : " Replaces \(conflicts == 1 ? "1 existing save" : "\(conflicts) existing saves") (backed up for Undo)."
         return "\(owner)\(names.joined(separator: ", "))\(more).\(replace)"
     }
 
@@ -379,7 +379,7 @@ struct MoveInCard: View {
     }
 
     private var undoButton: some View {
-        Button("Undo Last Move-In") {
+        Button("Undo Last Import") {
             model.undo()
             started()
         }

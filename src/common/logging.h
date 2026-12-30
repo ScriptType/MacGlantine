@@ -128,8 +128,11 @@ struct Filter {
     std::array<Level, std::size_t(Class::Count)> class_levels;
 };
 
-/// Initializes the logging system. This should be the first thing called in main.
-void Initialize();
+/// Initializes the logging system. This should be the first thing called in main. With
+/// `continue_file` the log goes on in the file of the instance before this one (every further
+/// game runs in a new one, and all games of a session belong into one log), up to 50 MiB; else, and
+/// behind that, the file there becomes the .old one.
+void Initialize(bool continue_file = false);
 
 void Start();
 

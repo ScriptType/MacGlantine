@@ -80,6 +80,14 @@ void AudioRenderer::Wait() {
     PostDSPClearCommandBuffer();
 }
 
+void AudioRenderer::SkipOutputWait() {
+    for (auto* const stream : streams) {
+        if (stream) {
+            stream->SkipWait();
+        }
+    }
+}
+
 void AudioRenderer::Send(Direction dir, u32 message) {
     mailbox.Send(dir, std::move(message));
 }

@@ -111,11 +111,11 @@ final class UsersModel {
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         panel.prompt = "Use Picture"
-        panel.message = "Choose a picture for \(user.name). It is cropped to a square."
+        panel.message = "Choose a profile picture for \(user.name) (cropped to a square)."
         let use: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let url = panel.url, let self else { return }
             guard let file = Self.squareJPEG(url) else {
-                self.error = "The picture could not be read."
+                self.error = "Could not read that image."
                 NSSound.beep()
                 return
             }
@@ -178,7 +178,7 @@ struct UsersSection: View {
             if let removed = model.removed {
                 HStack(spacing: 10) {
                     Image(systemName: "person.crop.circle.badge.minus").foregroundStyle(.secondary).frame(width: 22)
-                    Text("\u{201C}\(removed.name)\u{201D} was removed. The save data is kept.")
+                    Text("Removed \u{201C}\(removed.name)\u{201D}. Save data is kept.")
                         .font(.system(size: 12.5)).foregroundStyle(.secondary)
                     Spacer()
                     Button("Undo") { model.undoRemove() }.disabled(locked)
@@ -200,8 +200,8 @@ struct UsersSection: View {
                 } else if locked {
                     Text(state.locked).font(.system(size: 12)).foregroundStyle(.secondary)
                 } else {
-                    Text(state.users.count >= state.max ? "The console holds at most \(state.max) users."
-                                                        : "Each user has their own save data.")
+                    Text(state.users.count >= state.max ? "Up to \(state.max) user profiles are supported."
+                                                        : "Each user has separate save data.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
@@ -368,7 +368,7 @@ struct WhoPlaysSheet: View {
                 if model.padShown {
                     PadHint(title: "", keys: [(.rows, "User"), (.accept, "Play"), (.back, "Cancel")])
                 } else {
-                    Text("Settings > Users turns this question off.")
+                    Text("Turn this prompt off in Settings > Users.")
                         .font(.system(size: 11.5)).foregroundStyle(.tertiary)
                 }
                 Spacer()

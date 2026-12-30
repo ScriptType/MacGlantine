@@ -2172,7 +2172,8 @@ air_emitter::emit_image(nir_intrinsic_instr *in)
       break;
    }
    case nir_intrinsic_bindless_image_atomic: {
-      if (dim != GLSL_SAMPLER_DIM_2D || arr || ti.type == nir_type_float32)
+      const bool buf = dim == GLSL_SAMPLER_DIM_BUF;
+      if ((dim != GLSL_SAMPLER_DIM_2D && !buf) || arr || ti.type == nir_type_float32)
          fail("image atomic dim");
       const char *op;
       switch (nir_intrinsic_atomic_op(in)) {
@@ -2196,10 +2197,14 @@ air_emitter::emit_image(nir_intrinsic_instr *in)
                                      ? "air.atomic_exchange_explicit_texture_"
                                      : std::string("air.atomic_fetch_") + op + "_explicit_texture_") +
                       dimsfx + ".u.v4i32";
-      Value *r = call(n, FixedVectorType::get(i32, 4),
-                      {t, c, ConstantAggregateZero::get(FixedVectorType::get(i32, 2)), v4v,
-                       ConstantInt::get(i32, 0), ConstantInt::get(i32, ti.access)},
-                      D_ATOMIC);
+      /* Apple's frontend: a buffer takes a scalar coordinate and no
+       * <2 x i32> argument after it; memory_coherence_device changes
+       * neither name nor arguments */
+      SmallVector<Value *, 6> a = {t, c};
+      if (!buf)
+         a.push_back(ConstantAggregateZero::get(FixedVectorType::get(i32, 2)));
+      a.append({v4v, ConstantInt::get(i32, 0), ConstantInt::get(i32, ti.access)});
+      Value *r = call(n, FixedVectorType::get(i32, 4), a, D_ATOMIC);
       set_def(&in->def, {B.CreateExtractElement(r, (uint64_t)0)});
       break;
    }
@@ -4168,6 +4173,8 @@ air_emitter::emit_terminator(nir_block *block)
 void
 air_emitter::emit_block(nir_block *block)
 {
+   if (nir_stopped())
+      fail("stopped");
    B.SetInsertPoint(bb_start[block->index]);
    nir_foreach_instr(instr, block) {
       switch (instr->type) {
@@ -4725,6 +4732,8 @@ ol_inside_if(const ol_enc &e, nir_if *nif)
 static bool
 ol_encode(nir_cf_node *first, nir_cf_node *last, bool outputs, ol_enc &e)
 {
+   if (nir_stopped())
+      throw bail{"stopped", ""};
    nir_cf_node *before = nir_cf_node_prev(first);
    if (before && before->type == nir_cf_node_block)
       e.entry_pred = nir_cf_node_as_block(before);
@@ -5926,6 +5935,8 @@ nir_to_air_available(void)
 {
    return true;
 }
+
+extern "C" __thread const uint64_t *nir_stop_mark = nullptr;
 
 extern "C" bool
 nir_to_air(nir_shader *nir, const struct nir_to_air_options *options,

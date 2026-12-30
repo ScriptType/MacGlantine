@@ -276,6 +276,10 @@ kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    kk_census_cmd(bytes);
 }
 
+/* Metal wants the buffer offset of a copy to be a multiple of the texel or block
+ * size (MTL4ComputeCommandEncoder.h, copyFromTexture:toBuffer:), at most 16 */
+#define KK_COPY_BUFFER_ALIGN_B 16u
+
 /* Copies images by doing a texture->buffer->texture transfer. Returns the new
  * buffer offset for subsequent copies. */
 static size_t
@@ -342,6 +346,14 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       dst_size.x *= util_format_get_blockwidth(dst_format);
       dst_size.y *= util_format_get_blockheight(dst_format);
       dst_size.z *= util_format_get_blockdepth(dst_format);
+
+      /* Whole blocks can reach over the edge of a small or odd-sized level;
+       * Metal wants the size clamped to it (copyFromBuffer:sourceSize:) */
+      const uint32_t level = region->dstSubresource.mipLevel;
+      dst_size.x = MIN2(dst_size.x, u_minify(dst_plane->layout.width_px, level) -
+                                       region->dstOffset.x);
+      dst_size.y = MIN2(dst_size.y, u_minify(dst_plane->layout.height_px, level) -
+                                       region->dstOffset.y);
    }
 
    /* After adjusting for compression, sanitize destination extents for 1D/2D */
@@ -390,12 +402,12 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
       info.mtl_data.options = dst_options;
       mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
 
-      buffer_offset += info.buffer_slice_size_B;
+      buffer_offset += info.buffer_slice_size_B * region->extent.depth;
    }
 
    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_BLIT);
 
-   return buffer_offset;
+   return align64(buffer_offset, KK_COPY_BUFFER_ALIGN_B);
 }
 
 static bool
@@ -589,7 +601,9 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
             src_format, buffer_stride_B, region->extent.height);
          const uint32_t layer_count =
             vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
-         buffer_size += buffer_size_2d_B * layer_count;
+         buffer_size += align64((uint64_t)buffer_size_2d_B *
+                                   region->extent.depth * layer_count,
+                                KK_COPY_BUFFER_ALIGN_B);
          path = KK_COPY_PATH_BUFFER;
       }
       if (unlikely(kk_stats_enabled))
@@ -609,7 +623,8 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    /* Copy source image to buffer then to the destination image for those
     * regions that image to image was not possible. */
    if (buffer_size) {
-      struct kk_ptr buf = kk_pool_alloc(cmd, buffer_size, 8);
+      struct kk_ptr buf =
+         kk_pool_alloc(cmd, buffer_size, KK_COPY_BUFFER_ALIGN_B);
       if (unlikely(!buf.gpu))
          return;
 

@@ -99,6 +99,9 @@ private:
 #endif
 };
 
+/// Whether a wait for a worker pool raises its placed threads (a diagnosis switch clears it).
+inline std::atomic<bool> raise_waited_workers{true};
+
 template <class StateType = void>
 class StatefulThreadWorker {
     static constexpr bool with_state = !std::is_same_v<StateType, void>;
@@ -120,7 +123,8 @@ public:
     explicit StatefulThreadWorker(size_t num_workers, std::string name, StateMaker func = {},
                                   ThreadPlacement placement = ThreadPlacement::Default,
                                   bool (*demand_reserve)() = nullptr)
-        : reserve_on{num_workers > 1 ? demand_reserve : nullptr}, workers_queued{num_workers},
+        : placed{placement != ThreadPlacement::Default},
+          reserve_on{num_workers > 1 ? demand_reserve : nullptr}, workers_queued{num_workers},
           thread_name{std::move(name)} {
         const auto lambda = [this, func, placement](std::stop_token stop_token, size_t index) {
             Common::SetCurrentThreadName(thread_name.c_str());
@@ -232,6 +236,11 @@ public:
         }
     }
 
+    ~StatefulThreadWorker() {
+        std::scoped_lock lock{raise_mutex};
+        EndRaise();
+    }
+
     StatefulThreadWorker& operator=(const StatefulThreadWorker&) = delete;
     StatefulThreadWorker(const StatefulThreadWorker&) = delete;
 
@@ -289,17 +298,61 @@ public:
         return work_done.load(std::memory_order_acquire);
     }
 
+    /// From now on the placed (low priority) workers run at user-initiated QoS, also with what
+    /// they have begun: a thread is about to wait for them. On a full machine work at utility QoS
+    /// takes 10 to 20 times as long. Any thread.
+    void RaiseWorkers() {
+#ifdef __APPLE__
+        std::scoped_lock lock{raise_mutex};
+        if (!placed || !overrides.empty()) {
+            return;
+        }
+        overrides.reserve(threads.size());
+        for (auto& thread : threads) {
+            overrides.push_back(pthread_override_qos_class_start_np(thread.native_handle(),
+                                                                    QOS_CLASS_USER_INITIATED, 0));
+        }
+#endif
+    }
+
     void WaitForRequests(std::stop_token stop_token = {}) {
+        // A condition variable passes on no priority.
+        bool raised_here{};
+        if (placed && raise_waited_workers.load(std::memory_order_relaxed)) {
+            {
+                std::scoped_lock raise_lock{raise_mutex};
+                raised_here = overrides.empty();
+            }
+            RaiseWorkers();
+        }
         std::stop_callback callback(stop_token, [this] {
             for (auto& thread : threads) {
                 thread.request_stop();
             }
         });
-        std::unique_lock lock{queue_mutex};
-        wait_condition.wait(lock, [this] { return Idle(); });
+        {
+            std::unique_lock lock{queue_mutex};
+            wait_condition.wait(lock, [this] { return Idle(); });
+        }
+        if (raised_here) {
+            std::scoped_lock raise_lock{raise_mutex};
+            EndRaise();
+        }
     }
 
 private:
+    /// raise_mutex held, before the threads are joined
+    void EndRaise() {
+#ifdef __APPLE__
+        for (const pthread_override_t raise : overrides) {
+            if (raise) {
+                pthread_override_qos_class_end_np(raise);
+            }
+        }
+        overrides.clear();
+#endif
+    }
+
     /// Every queued task ran, or every worker stopped (under queue_mutex for the waits).
     bool Idle() const {
         return workers_stopped >= workers_queued || work_done >= work_scheduled;
@@ -321,6 +374,11 @@ private:
     size_t background_limit{std::numeric_limits<size_t>::max()};
     bool limited{}; ///< queue_mutex; set once, before any work.
     size_t idle{}; ///< queue_mutex: workers waiting for work.
+    const bool placed; ///< Not ThreadPlacement::Default
+    std::mutex raise_mutex;
+#ifdef __APPLE__
+    std::vector<pthread_override_t> overrides; ///< raise_mutex: RaiseWorkers, one per thread
+#endif
     bool (*const reserve_on)();
     std::mutex queue_mutex;
     std::condition_variable_any condition;

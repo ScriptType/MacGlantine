@@ -4,6 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/core.h"
+#include "core/hle/kernel/k_event.h"
+#include "core/hle/kernel/kernel.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sockets/bsd.h"
 #include "core/hle/service/sockets/nsd.h"
@@ -61,14 +64,33 @@ public:
     }
 };
 
+namespace {
+
+std::shared_ptr<PollNotifier> CreatePollNotifier(Core::System& system,
+                                                 ServerManager& server_manager) {
+    auto& kernel = system.Kernel();
+    Kernel::KEvent* deferral_event{};
+    server_manager.ManageDeferral(&deferral_event);
+    // The server manager only closes the event's readable side.
+    const std::shared_ptr<Kernel::KEvent> event{
+        deferral_event, [&kernel](Kernel::KEvent* e) { e->Close(kernel); }};
+    auto notifier = std::make_shared<PollNotifier>([&kernel, event] { event->Signal(kernel); });
+    notifier->SetThread(kernel.RunOnHostCoreThread(
+        "bsdsocket:poll", [raw = notifier.get()] { raw->Run(); }));
+    return notifier;
+}
+
+} // Anonymous namespace
+
 void LoopProcess(Core::System& system) {
     auto server_manager = std::make_unique<ServerManager>(system);
+    const auto notifier = CreatePollNotifier(system, *server_manager);
 
     server_manager->RegisterNamedService("ethc:c", std::make_shared<ETHC_C>(system), 5);
     server_manager->RegisterNamedService("ethc:i", std::make_shared<ETHC_I>(system), 5);
-    server_manager->RegisterNamedService("bsd:s", std::make_shared<BSD_USA>(system, "bsd:s", false), 0x7E);
-    server_manager->RegisterNamedService("bsd:u", std::make_shared<BSD_USA>(system, "bsd:u", true), 0x0f);
-    server_manager->RegisterNamedService("bsd:a", std::make_shared<BSD_USA>(system, "bsd:a", true), 0x17);
+    server_manager->RegisterNamedService("bsd:s", std::make_shared<BSD_USA>(system, "bsd:s", false, notifier), 0x7E);
+    server_manager->RegisterNamedService("bsd:u", std::make_shared<BSD_USA>(system, "bsd:u", true, notifier), 0x0f);
+    server_manager->RegisterNamedService("bsd:a", std::make_shared<BSD_USA>(system, "bsd:a", true, notifier), 0x17);
     server_manager->RegisterNamedService("bsd:nu", std::make_shared<BSD_NU>(system), 4);
     server_manager->RegisterNamedService("bsdcfg", std::make_shared<BSDCFG>(system, "bsdcfg"));
     server_manager->RegisterNamedService("ifcfg", std::make_shared<BSDCFG>(system, "ifcfg"));

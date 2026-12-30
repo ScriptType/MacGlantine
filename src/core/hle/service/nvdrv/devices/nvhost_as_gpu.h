@@ -273,6 +273,9 @@ private:
     std::mutex nx2_legacy_mutex;       ///< Guards nx2_legacy_changes
     std::mutex nx2_legacy_queue_mutex; ///< Keeps the changes' queue order
     std::vector<Nx2LegacyChange> nx2_legacy_changes;
+    /// Device ranges mapped under `mutex`, the caches not told yet (Nx2QueueLegacyChanges does); as the changes.
+    std::vector<std::pair<DAddr, size_t>> nx2_untold;
+    DAddr Nx2PinHandle(u32 handle);
 };
 
 } // namespace Service::Nvidia::Devices

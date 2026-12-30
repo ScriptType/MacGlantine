@@ -6,7 +6,11 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 #include <variant>
@@ -14,6 +18,8 @@
 #include "common/common_types.h"
 #include "common/socket_types.h"
 #include "core/hle/service/service.h"
+#include "core/hle/service/sockets/event_fd.h"
+#include "core/hle/service/sockets/poll_notifier.h"
 #include "core/hle/service/sockets/sockets.h"
 #include "network/network.h"
 
@@ -30,7 +36,9 @@ namespace Service::Sockets {
 
 class BSD_USA final : public ServiceFramework<BSD_USA> {
 public:
-    explicit BSD_USA(Core::System& system_, const char* name, bool is_user);
+    /// The services of one server share the notifier, which signals the server's deferral event.
+    explicit BSD_USA(Core::System& system_, const char* name, bool is_user,
+                     std::shared_ptr<PollNotifier> notifier);
     ~BSD_USA() override;
 
     // These methods are called from SSL; the first two are also called from
@@ -44,22 +52,34 @@ private:
     /// Maximum number of file descriptors
     static constexpr size_t MAX_FD = 128;
 
+    /// Shared by the descriptors of one socket: closing one closes the socket for all.
+    struct DescriptorState {
+        /// Raised after every change that may end a wait (see PollNotifier).
+        std::atomic<u64> changes{};
+        std::atomic<bool> closed{};
+    };
+
     struct FileDescriptor {
+        /// One of the two is set, except for a room connection, which is accepted without a socket.
         std::shared_ptr<Network::SocketBase> socket;
+        std::shared_ptr<EventFd> event_fd;
+        std::shared_ptr<DescriptorState> state = std::make_shared<DescriptorState>();
         s32 flags = 0;
         bool is_connection_based = false;
     };
 
-    struct PollWork {
-        void Execute(BSD_USA* bsd);
-        void Response(HLERequestContext& ctx);
+    /// A Select's descriptors, over the whole table.
+    using FdSet = std::array<u64, MAX_FD / 64>;
+    using FdSets = std::array<FdSet, 3>; ///< Read, write, except
 
-        s32 nfds;
-        s32 timeout;
-        std::span<const u8> read_buffer;
-        std::vector<u8> write_buffer;
-        s32 ret{};
-        Errno bsd_errno{};
+    /// What a call that waits goes on with when it is tried again.
+    struct DeferredCall {
+        PollNotifier::Clock::time_point deadline = PollNotifier::Clock::time_point::max();
+        std::vector<PollFD> pollfds;                  ///< Poll
+        size_t nfds{};                                ///< Select
+        FdSets fd_sets{};                             ///< Select
+        std::shared_ptr<const DescriptorState> state; ///< Read, Write: the descriptor waited on
+        std::shared_ptr<PollNotifier::Wait> wait;
     };
 
     struct AcceptWork {
@@ -78,29 +98,6 @@ private:
 
         s32 fd;
         std::span<const u8> addr;
-        Errno bsd_errno{};
-    };
-
-    struct RecvWork {
-        void Execute(BSD_USA* bsd);
-        void Response(HLERequestContext& ctx);
-
-        s32 fd;
-        u32 flags;
-        std::vector<u8> message;
-        s32 ret{};
-        Errno bsd_errno{};
-    };
-
-    struct RecvFromWork {
-        void Execute(BSD_USA* bsd);
-        void Response(HLERequestContext& ctx);
-
-        s32 fd;
-        u32 flags;
-        std::vector<u8> message;
-        std::vector<u8> addr;
-        s32 ret{};
         Errno bsd_errno{};
     };
 
@@ -152,13 +149,31 @@ private:
     void Read(HLERequestContext& ctx);
     void Close(HLERequestContext& ctx);
     void DuplicateSocket(HLERequestContext& ctx);
-    void EventFd(HLERequestContext& ctx);
+    void CreateEventFd(HLERequestContext& ctx);
 
     template <typename Work>
     void ExecuteWork(HLERequestContext& ctx, Work work);
 
     std::pair<s32, Errno> SocketImpl(Domain domain, Type type, Protocol protocol);
-    std::pair<s32, Errno> PollImpl(std::vector<u8>& write_buffer, std::span<const u8> read_buffer, s32 nfds, s32 timeout);
+    /// Look at the descriptors once, without waiting: the number of those ready, or an error. Fill
+    /// in what is ready, and what to wait on.
+    std::pair<s32, Errno> PollImpl(std::vector<PollFD>& fds,
+                                   std::vector<PollNotifier::Watch>& watches);
+    std::pair<s32, Errno> SelectImpl(size_t nfds, FdSets& fd_sets,
+                                     std::vector<PollNotifier::Watch>& watches);
+
+    /// Defers ctx until one of the watches changes or call's deadline passes. False if calls can no
+    /// longer wait, as emulation stops.
+    bool Defer(HLERequestContext& ctx, std::shared_ptr<DeferredCall> call,
+               std::vector<PollNotifier::Watch>&& watches);
+    /// The call that ctx deferred before, if it is being tried again.
+    static std::shared_ptr<DeferredCall> TakeDeferredCall(HLERequestContext& ctx);
+    /// Answers a Recv, a RecvFrom (with_address) or a Read of a socket, or defers it.
+    void ReceiveWork(HLERequestContext& ctx, s32 fd, u32 flags, bool with_address);
+    /// Answers a Read or Write of an eventfd, or defers it. operation tries it once.
+    template <typename Operation>
+    void EventFdWork(HLERequestContext& ctx, std::shared_ptr<DeferredCall> call,
+                     const FileDescriptor& descriptor, Operation operation);
     std::pair<s32, Errno> AcceptImpl(s32 fd, std::vector<u8>& write_buffer);
     Errno BindImpl(s32 fd, std::span<const u8> addr);
     Errno ConnectImpl(s32 fd, std::span<const u8> addr);
@@ -169,19 +184,29 @@ private:
     Errno GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8>& optval);
     Errno SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<const u8> optval);
     Errno ShutdownImpl(s32 fd, s32 how);
-    std::pair<s32, Errno> RecvImpl(s32 fd, u32 flags, std::vector<u8>& message);
-    std::pair<s32, Errno> RecvFromImpl(s32 fd, u32 flags, std::vector<u8>& message,
-                                       std::vector<u8>& addr);
+    std::pair<s32, Errno> RecvFromImpl(const FileDescriptor& descriptor, u32 flags,
+                                       std::vector<u8>& message, std::vector<u8>& addr);
     std::pair<s32, Errno> SendImpl(s32 fd, u32 flags, std::span<const u8> message);
     std::pair<s32, Errno> SendToImpl(s32 fd, u32 flags, std::span<const u8> message,
                                      std::span<const u8> addr);
 
-    s32 FindFreeFileDescriptorHandle() noexcept;
-    bool IsFileDescriptorValid(s32 fd) const noexcept;
+    /// Puts a descriptor in the first free slot; -1 if there is none.
+    static s32 AddDescriptor(FileDescriptor&& descriptor);
+    /// The open descriptor at fd, or null. The caller holds file_descriptors_mutex.
+    static FileDescriptor* FindDescriptor(s32 fd) noexcept;
+    /// A copy of the open descriptor at fd: its socket outlives a close by another thread. Logs one
+    /// that is not open.
+    static std::optional<FileDescriptor> CopyDescriptor(s32 fd);
+    /// The same, for calls that need a socket.
+    static std::optional<FileDescriptor> CopySocketDescriptor(s32 fd);
 
     void BuildErrnoResponse(HLERequestContext& ctx, Errno bsd_errno) const noexcept;
 
     static inline std::array<std::optional<FileDescriptor>, MAX_FD> file_descriptors{};
+    /// Guards file_descriptors. Not held across a call that can block.
+    static inline std::mutex file_descriptors_mutex;
+
+    std::shared_ptr<PollNotifier> notifier;
 
     /// Callback to parse and handle a received wifi packet.
     void OnProxyPacketReceived(const Network::ProxyPacket& packet);

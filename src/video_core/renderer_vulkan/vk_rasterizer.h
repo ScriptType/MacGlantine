@@ -10,6 +10,9 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#ifdef NX2_COH_DIAG
+#include <map>
+#endif
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -30,9 +33,9 @@
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
-#include "video_core/renderer_vulkan/nx2_coh_witness_gfx.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
+#include "video_core/renderer_vulkan/vk_cover_check.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
@@ -44,6 +47,7 @@
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+#include "video_core/write_reach_table.h"
 
 namespace Core {
 class System;
@@ -95,11 +99,6 @@ private:
     bool DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                             const Tegra::DMA::BufferOperand& src,
                             const Tegra::DMA::ImageOperand& dst);
-    /// D3.2: an image-to-buffer DMA into guest memory on the GPU timeline (window slice).
-    bool DmaImageToGuest(const Tegra::DMA::ImageCopy& copy_info,
-                         const Tegra::DMA::BufferOperand& buffer_operand,
-                         const Tegra::DMA::ImageOperand& image_operand,
-                         VideoCommon::ImageId image_id, u32 buffer_size);
 
     BufferCache& buffer_cache;
     TextureCache& texture_cache;
@@ -115,6 +114,11 @@ public:
                               StateTracker& state_tracker_, Scheduler& scheduler_);
     ~RasterizerVulkan() override;
 
+    /// RendererBase::StopBuilds
+    void StopBuilds() {
+        pipeline_cache.StopBuilds();
+    }
+
     void Draw(bool is_indexed, u32 instance_count) override;
     void DrawIndirect() override;
     void DrawTexture() override;
@@ -126,7 +130,6 @@ public:
     bool GetNativeIndirectHostView(const std::shared_ptr<VideoCore::NativeIndirectBuffer>& snapshot,
                                    VideoCore::NativeIndirectHostView& view) override;
     bool DirectWritesQuiet(DAddr addr, u64 size) override;
-    std::optional<bool> FrontBufferGpuModified(DAddr addr, u64 size) override;
     std::optional<bool> FrontDirectWritePending(DAddr addr, u64 size, u32& why) override;
     std::shared_ptr<VideoCore::NativeIndirectBuffer> CaptureNativeIndirectParameters(GPUVAddr source,
                                                                                    u32 byte_size) override;
@@ -153,17 +156,31 @@ public:
     void Nx2HostDump(GPUVAddr va, u64 size, const std::string& path) override;
     void FlushRegion(DAddr addr, u64 size,
                      VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
-    /// EDEN_NX2_COH_R1 (draw prep's lock-timeout back query): BufferCache::R1Owes.
-    [[nodiscard]] bool R1Owes(DAddr addr, u64 size) override;
     bool MustFlushRegion(DAddr addr, u64 size,
                          VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override;
     u32 GuestProfCacheOwner(DAddr addr, u64 size) override;
+    VideoCommon::StoreShort::Way StoreNeeds() override;
     void InvalidateRegion(DAddr addr, u64 size,
                           VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
-    void InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) override;
-    size_t DropNoOpInvalidations(std::span<std::pair<DAddr, std::size_t>> ranges) override;
     void OnCacheInvalidation(DAddr addr, u64 size) override;
+    [[nodiscard]] bool ForceOpen(u64 page, std::span<const DAddr> devices, u64 guest, bool read,
+                                 VideoCore::Landed& landed) override;
+    void WaitLanded(const VideoCore::Landed& landed) override;
+    bool OpenShutPage(u64 page) override;
+    /// WaitPage, with the recorder asked to go on with whatever the page is owed.
+    bool WaitSaved(u64 page, bool core);
+    /// Common::EarlyDone::g_mark_saves
+    bool MarkSaves(u64 first, u64 last, bool may_wait);
+    /// ForceOpen under both cache locks. False: wait for a download, or ask again without waiting (`retry`).
+    [[nodiscard]] bool TryForceOpen(u64 page, std::span<const DAddr> devices, u64 guest, bool read, bool& retry);
+#ifdef NX2_COH_DIAG
+    void GateSelfTest(Core::Memory::Memory& memory, u64 address, bool control) override;
+    void GateSelfTestCut(Core::Memory::Memory& memory, u64 address, bool later_write) override;
+    void GateSelfTestMarked(Core::Memory::Memory& memory, u64 address, bool control) override;
+    void GateSelfTestForced(Core::Memory::Memory& memory, u64 address, bool control) override;
+    void GateSelfTestRescue(Core::Memory::Memory& memory, u64 address, u32 mode) override;
+#endif
     void OnCachedWrite(DAddr addr, u64 size) override;
     bool TryCacheInvalidation(DAddr addr, u64 size) override;
     bool TryReadInvalidation(DAddr addr, u64 size, const std::function<bool()>& fresh) override;
@@ -173,9 +190,6 @@ public:
     VideoCore::QueryReadEarly EarlyQueryRead(DAddr addr, u64 size) override;
     bool WaitReadTick(u64 tick) override;
     u64 PendingReadbackTick(DAddr addr, u64 size) override;
-    void ApplyDeferredCpuWrites() override {
-        ApplyDeferredCpuWrites(true);
-    }
     void InvalidateGPUCache() override;
     void AcknowledgeDirectLeases() override;
     void PreserveImages(const VideoCommon::Preserve::Change& change) override;
@@ -183,6 +197,21 @@ public:
     void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) override;
     std::optional<u32> SignalFence(std::function<void()>&& func) override;
     std::optional<u32> SyncOperation(std::function<void()>&& func) override;
+    std::optional<u32> SyncReport(std::function<void()>&& func, DAddr addr, u32 size) override;
+    [[nodiscard]] VideoCore::DoneMode NextDone() override;
+#ifdef NX2_COH_DIAG
+    VideoCore::ReleaseTicket NoteRelease(GPUVAddr word, DAddr addr, u32 size, bool held) override;
+    void NoteLanded(VideoCore::ReleaseTicket ticket, bool counter) override;
+    [[nodiscard]] VideoCore::ReleaseTicket RecordedSoFar() override;
+#endif
+    std::optional<u32> SignalHeldFence(std::function<void()>&& func) override;
+    void EnterRelease(DAddr addr, u32 value) override;
+    void LeaveRelease(DAddr addr, u32 value) override;
+    void ReleaseHeldFences() override;
+    void BringOwed(DAddr addr, u32 size) override;
+    void TellWord(DAddr addr, u32 size, u64 seq, bool held) override;
+    /// A draw is recorded and its locks are free.
+    void EndDraw();
     void SignalSyncPoint(u32 value) override;
     void SignalReference() override;
     void ReleaseFences(bool force = true) override;
@@ -197,6 +226,7 @@ public:
     bool EndCommandEpoch() override;
     EpochPay PayCommandEpoch() override;
     IdleDebt IdleDebtState() override;
+    void StopFencing() override;
     void TickFrame() override;
     bool AccelerateConditionalRendering() override;
     bool HasDrawTransformFeedback() override;
@@ -206,6 +236,11 @@ public:
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;
     void ServiceSubmitRequest() override {
         buffer_cache_runtime.Direct().ServiceSubmitRequest();
+        // The back services each packet. A busy stream cannot renew the age.
+        if (scheduler.FenceOwed() && std::chrono::steady_clock::now() - scheduler.SubmitOwedSince() >=
+                                         std::chrono::milliseconds{1}) {
+            scheduler.HandOverFence();
+        }
     }
 
     void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
@@ -223,6 +258,10 @@ public:
                                                             u32 pixel_stride);
 
 private:
+    /// Whether a page of the range holds GPU-modified buffer bytes. Under the buffer cache lock.
+    [[nodiscard]] bool HasMarkedPages(DAddr addr, u64 size);
+    /// EDEN_NX2_BOOK=decide (Feed::OpenPage). `striped`: the caller holds the pages' stripe; `hands`: an idle buffer copy may hand its bytes over.
+    bool OpenForBook(DAddr addr, u64 size, bool force, bool striped, const std::function<bool()>& hands);
     /// Early query read: what a read of a page with query results still to land may do
     /// (ClassifyQueryPage): the ordered read, or pass the query results, after waiting for
     /// `wait_seq` (the newest page fence due soon) if set. `reason`: the counter it adds.
@@ -278,18 +317,13 @@ private:
     /// Compares the checks whose copies are done, in capture order, without waiting.
     void PollArrayGroupChecks();
 
-    void UpdateDynamicStates();
+    /// `pipeline`: the draw's (null: none).
+    void UpdateDynamicStates(const GraphicsPipeline* pipeline);
 
     void HandleTransformFeedback();
 
-    /// Write evidence for the texture cache (TextureCache::NoteRecordedWrites) once a draw,
-    /// clear or dispatch is recorded that runs for certain. Out of line and called without a
-    /// condition: the control flow of their hot callers (and with it their PGO profile) stays
-    /// as it is.
-    /// The draw PrepareDraw configured: only when it was recorded with a count known not to be
-    /// zero (draw_emitted), cannot be dropped any more (GraphicsPipeline::CertainWriteSlots) and
-    /// no GPU predicate is set; and only until the bound targets are all stamped for this frame
-    /// (TextureCache::DrawWritesNoted).
+    /// A draw, clear or dispatch is accepted (EDEN_NX2_COH), and over. Out of line and called without a condition: the control flow
+    /// of their hot callers (and with it their PGO profile) stays as it is.
     [[gnu::noinline]] void CommitDrawWrites() noexcept;
     /// A guest clear of colour slot `slot` (`color`: all channels) and of depth/stencil (each
     /// in full); `covers`: the render area and all layers.
@@ -362,43 +396,31 @@ private:
                             bool split);
     void ProvPollArgs();
 
-    struct R1Plan {
-        u64 address{}, size{}, begin{}, end{};
-        u32 pattern{};
-    };
-    [[gnu::noinline]] R1Plan R1Qualify(u32 slot, bool color, bool covers) noexcept;
-    [[gnu::noinline]] void R1ClearReserve(const R1Plan& plan) noexcept;
-    [[gnu::noinline]] void ConstantClear(const R1Plan& plan) noexcept;
-    /// EDEN_NX2_COH_R1: why an accepted full-channel colour clear was not recorded
-    /// (coh_r1_unsupported by reason; R1RefusalNames in the same order).
-    enum class R1Refusal : u8 {
-        Predicated, Partial, Shape, NotTarget, Sparse, Converted, Msaa,
-        Layout, Gaps, Format, Value, Rect, Mapping, Exception, Count,
-    };
-    /// Counts one (and, with the counters on, whether a buffer copy lies over the image); the
-    /// first of each reason is logged with the image. Under Clear's texture cache lock.
-    [[gnu::noinline]] void R1Refuse(R1Refusal reason, u64 device_addr, u64 guest_size, u32 width,
-                                    u32 height, u32 format, u32 flags) noexcept;
-    /// The totals by reason, one log line (when the rasterizer goes).
-    void R1LogRefusals() noexcept;
-    std::array<std::array<u64, 2>, static_cast<size_t>(R1Refusal::Count)> r1_refusals{};
-    /// EDEN_NX2_COH_R1 boot self-test: each candidate format cleared on the GPU and read back
-    /// against the encoder (r1_formats: those that match).
-    void R1SelfTest() noexcept;
     /// Plan Stage 2C step 1 (EDEN_NX2_COH_XFER; once, at the first channel): the private
     /// guest-layout legs (VideoCommon::SwizzleImageToSpan / UnswizzleImageFromSpan) round-trip a
     /// host layout.
     void XferSelfTest() noexcept;
-    /// ... step 1b: the buffer-to-buffer block-linear pass against those legs, on staging buffers.
-    void XferPassSelfTest(bool native) noexcept;
-    /// ... step 1c: the image transfers (TextureCacheRuntime::XferImageToGuest /
-    /// XferGuestToImage) against the CPU paths, per format; fills the runtime's xfer_formats.
-    /// And the upload path's 3D BCn unswizzle pass with this tiling.
-    void XferImageSelfTest(bool native) noexcept;
+    /// ... and the upload path's 3D BCn unswizzle pass with this tiling.
+    void XferBcnSelfTest(bool native) noexcept;
     bool xfer_selftest_done = false;
+    // Geometry only; active state and real attachment size are checked on every draw.
+    std::map<std::array<u32, 27>, bool> paper_geometry;
+    bool move_selftest_done = false; ///< EDEN_NX2_MOVE=test
+    /// What the operation's registers and program prove about its targets. `emitted`: the draw is recorded, or will be.
+    [[gnu::noinline]] VideoCommon::CohBook::Feed::Coverage PaperDraw(const GraphicsPipeline* pipeline, bool emitted) noexcept;
+    [[nodiscard]] VideoCommon::CohBook::Feed::Coverage PaperDispatch(const ComputePipeline& pipeline, const std::array<u32, 3>& dim) noexcept;
+    /// ... asked once for each operation, at its door, when all is bound and nothing is recorded: whoever needs it later gets the same answer.
+    const VideoCommon::CohBook::Feed::Coverage& ProofOf(const void* pipeline, bool draw) noexcept;
+    struct {
+        u64 stamp{}; ///< Of the operation (Scheduler::UseStamp)
+        const void* pipeline{};
+        VideoCommon::CohBook::Feed::Coverage coverage;
+    } proof;
+    [[nodiscard]] std::vector<CoverCheck::Output> CoverOutputs(bool draw);
+    /// EDEN_NX2_BOOK=paper+cover=: the draw PrepareDraw configured, right before it is recorded.
+    void CoverBeforeDraw(GraphicsPipeline& pipeline);
     /// Failed cases of the self-tests above, for the boot's one summary line.
     u32 xfer_selftest_failures = 0;
-    std::array<bool, VideoCore::Surface::MaxPixelFormat> r1_formats{};
 
     /// A clr record per 3D clear (render target, zeta, mask, values, scissor). Out of line and
     /// called unconditionally: Clear keeps its PGO profile.
@@ -424,7 +446,7 @@ private:
                                           bool depth, bool stencil, bool covers) noexcept;
     [[gnu::noinline]] void CohCommitDispatch(const ComputePipeline* pipeline,
                                              const u32* dim) noexcept;
-    [[gnu::noinline]] void CohResolveReservations(bool mint, bool defer = false) noexcept;
+    [[gnu::noinline]] void CohResolveReservations(bool mint, bool defer = false, const ComputePipeline* dispatch = nullptr) noexcept;
     /// Coh::image_end_query: TextureCache::CohImageEndAt, answered only while this thread holds
     /// the texture cache's lock (else 0, counted).
     [[gnu::noinline]] u64 CohImageEnd(DAddr device_addr) noexcept;
@@ -438,15 +460,6 @@ private:
     bool coh_draw_possible{};
     u8 coh_clear_accepted{};
     [[gnu::noinline]] void CohBeforeClear() noexcept;
-    /// An inline write of `size` bytes to `cpu_addr` (none: unmapped), noted before what it
-    /// records.
-    [[gnu::noinline]] bool CohInlineWrite(GPUVAddr address, DAddr device, size_t copy_size,
-                                         std::span<const u8> memory) noexcept;
-    [[gnu::noinline]] void CohInline(const std::optional<DAddr>& cpu_addr, size_t size) noexcept;
-    /// EDEN_NX2_COH (nx2_coh.h): the fabric's emit of that write, on the paths that do not
-    /// hand it to the next FlushCaching batch (`direct`: into a direct window).
-    [[gnu::noinline]] void CohInlineEmit(const std::optional<DAddr>& cpu_addr, size_t size,
-                                         bool direct) noexcept;
     /// The content probe: waits for the GPU, reads the image at the request's address, the
     /// buffer cache copy and guest memory of its range, and writes their comparison.
     void CohProbe(const VideoCommon::CohCensus::ProbeRequest& request) noexcept;
@@ -466,7 +479,6 @@ private:
     std::string_view prov_draw_type; ///< what reached the host, when the draw lambda says
     std::string_view prov_draw_why;  ///< why it was skipped/emulated
     bool prov_draw_recorded{};       ///< the draw lambda ran
-    u32 prov_draw_depth_override{~0U}; ///< depth compare a diagnostic drew with (~0: none)
     std::string prov_draw_host;      ///< host draw parameters (JSON object)
     struct ProvPendingArgs {
         u64 draw_seq;
@@ -559,27 +571,20 @@ private:
     RenderPassCache render_pass_cache;
 
     TextureCacheRuntime texture_cache_runtime;
+    CoverCheck cover_check{texture_cache_runtime};
     TextureCache texture_cache;
     BufferCacheRuntime buffer_cache_runtime;
-    // Reverse member destruction: after pipeline_cache workers, before the runtime and device.
-    WitnessGfx::Owner graphics_witness;
+    VideoCommon::WriteReachTable write_reach_table;
     BufferCache buffer_cache;
     QueryCacheRuntime query_cache_runtime;
     QueryCache query_cache;
     /// Guest occlusion counter epoch (Nx2Perf occl_* counters): enabled since the last guest
-    /// reset, and reported since.
+    /// reset.
     bool occlusion_epoch_open{};
-    bool occlusion_epoch_reported{};
     /// A guest Z-pass report since its last reset (async shader building: counted draws wait).
     bool zpass_reported_since_reset{};
     PipelineCache pipeline_cache;
 
-    /// Without `wait`, gives up when another thread holds a cache lock (the writes stay queued).
-    void ApplyDeferredCpuWrites(bool wait);
-    /// Guest CPU writes whose cache invalidation the GPU thread applies (Nx2DeferCpuWrites).
-    std::mutex deferred_cpu_write_mutex;
-    std::vector<std::pair<DAddr, u64>> deferred_cpu_writes;
-    std::atomic<bool> has_deferred_cpu_writes{false};
     AccelerateDMA accelerate_dma;
     FenceManager fence_manager;
     /// WaitQueryWrites timed out waiting for this fence: reads go unwaited until it is released

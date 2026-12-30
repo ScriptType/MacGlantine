@@ -128,6 +128,7 @@ enum class Key : u8 {
     McrWalkAnswerStale, ///< mcr_walk_answer_stale: ... the same query's answer remapped under it
     McrWalkRunStale,  ///< mcr_walk_run_stale: ... a run over the address dropped (remapped)
     McrRunExtends,    ///< mcr_run_extends: run hits (mcr_run_hits) that walked on past the run's end
+    McrRunsForgotten, ///< mcr_runs_forgotten: how often all kept runs of a thread were forgotten for want of room
     RtclipCases,         ///< rtclip_cases: render target lookups over a narrower image (NoteRtClip)
     RtclipClipEqExisting, ///< rtclip_clip_eq_existing: ... whose surface clip width is its width
     RtclipRegIsPadOfClip, ///< rtclip_reg_is_pad_of_clip: ... whose register width is the clip's

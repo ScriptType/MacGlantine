@@ -10,6 +10,7 @@
 #include "kk_buffer.h"
 #include "kk_buffer_view.h"
 #include "kk_cmd_buffer.h"
+#include "kk_diag.h"
 #include "kk_entrypoints.h"
 #include "kk_image.h"
 #include "kk_image_view.h"
@@ -45,6 +46,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -271,6 +273,10 @@ kk_init_null_textures(struct kk_device *dev)
    /* Then the zero bytes null buffer descriptors point at (kk_buffer.h) */
    const uint64_t null_buffer_B = align64(total_B, 256);
    total_B = null_buffer_B + KK_NULL_BUFFER_SIZE;
+#ifdef KK_DIAG
+   const uint64_t diag_B = align64(total_B, 16);
+   total_B = diag_B + KK_DIAG_FLAT_COUNTERS * sizeof(uint32_t);
+#endif
 
    VkResult result = kk_alloc_bo(dev, &dev->vk.base, total_B, max_align_B,
                                  &dev->null_tex_bo);
@@ -313,6 +319,10 @@ kk_init_null_textures(struct kk_device *dev)
    ids[KK_NULL_TEX_SAMPLER] = dev->null_sampler->index;
    dev->null_tex_ids = dev->null_tex_bo->gpu;
    dev->null_buffer_addr = dev->null_tex_bo->gpu + null_buffer_B;
+#ifdef KK_DIAG
+   dev->diag_flat_counters = dev->null_tex_bo->gpu + diag_B;
+   kk_diag_flat_counters((uint32_t *)((char *)dev->null_tex_bo->cpu + diag_B));
+#endif
 
    fprintf(stderr,
            "kk: null texture select: %u zero null textures and "
@@ -335,6 +345,9 @@ kk_destroy_null_textures(struct kk_device *dev)
    if (dev->null_sampler)
       kk_sampler_heap_remove(dev, dev->null_sampler);
    dev->null_sampler = NULL;
+#ifdef KK_DIAG
+   kk_diag_flat_counters(NULL);
+#endif
    if (dev->null_tex_bo)
       kk_destroy_bo(dev, dev->null_tex_bo);
    dev->null_tex_bo = NULL;
@@ -1706,6 +1719,12 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       mtl_pso_cache_set_binary_check(kk_library_binary_on_disk, dev);
    kk_compact_pso_cache(dev, false);
 
+   kk_fold_probe_init(dev);
+#ifdef KK_DIAG
+   if (kk_diag_fold_now())
+      dev->fold_mode = KK_FOLD_MODE_NOW;
+#endif
+
    *pDevice = kk_device_to_handle(dev);
 
    return VK_SUCCESS;
@@ -1749,6 +1768,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (!dev)
       return;
+
+   /* A thread cancelled in here (the application gives a stop up) would leave
+    * a lock behind that exit() needs. Its waits end after some seconds. */
+   int cancel_state;
+   pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
 
    /* While the compiler and library cache it uses still exist */
    kk_compact_pso_cache(dev, true);
@@ -1795,6 +1819,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_device_finish(&dev->vk);
 
    vk_free(&dev->vk.alloc, dev);
+   pthread_setcancelstate(cancel_state, NULL);
 }
 
 /* We need to implement this ourselves so we give the fake ones for vk_common_*

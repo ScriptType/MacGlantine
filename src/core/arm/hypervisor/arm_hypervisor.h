@@ -120,6 +120,9 @@ private:
     enum class Resolution { Continue, Return };
     Resolution HandleLowerSync(Vcpu& vcpu, u64 esr, u64 far, u64 elr, u64 spsr, HaltReason& out);
     Resolution HandleDataAbort(Vcpu& vcpu, u64 esr, u64 far, u64 elr);
+    /// A forced opening of `page` for the store at `pc` did nothing, because a rescued copy still counts the page.
+    /// Warns once per page and session when the same one has waited over 2 s.
+    void NoteLandingWait(u64 page, u64 pc);
     /// A fault on a page the provenance read census armed (Hv::Vm::ArmReadTrace).
     void RecordTracedAccess(Vcpu& vcpu, u64 esr, u64 far, u64 elr, u64 paddr, bool is_write);
     /// Precise-store fault on a cache-protected page: gives the page to the CPU when the GPU
@@ -130,7 +133,7 @@ private:
     /// while after the protection, unseen by the caches. Waiting for the kicks could deadlock
     /// (a kicked vCPU may wait for a cache lock its protector holds), so it is left as is.
     /// The api path (macOS 27) closes it: MarkCached completes an hv_vcpu_invalidate_tlb before it
-    /// returns (EDEN_NX2_HV_TLBI_BATCH=1: at its KickDeferScope's end, a short window again).
+    /// returns.
     bool TransferOwnership(u64 page, u64 page_paddr);
     /// Why the last TransferOwnership returned false.
     enum class TransferRefusal : u8 { None, Busy, Alias, Cache };
@@ -189,8 +192,12 @@ private:
     /// The area this core's last read fault flushed (Memory::ReadInvalidateNCE).
     Core::Memory::Memory::ReadFaultArea m_read_area;
 
-    u64 m_last_fault_page{~u64{0}};
-    u32 m_fault_repeats{};
+    /// The store that waits for a rescued copy: its page and instruction, and the first and last request of the wait.
+    u64 m_rescue_page{~u64{0}};
+    u64 m_rescue_pc{};
+    s64 m_rescue_since{};
+    s64 m_rescue_last{};
+    u32 m_rescue_row{}; ///< Requests of the wait so far (GateDiag::Key::ForcedLongRow)
     /// The instruction and page whose stale-TLB fault was retried last, the VM's TLB generation
     /// then, when (NowNs), and how often in a row. Any other exit ends the run (ResetStaleRetry).
     u64 m_last_stale_pc{~u64{0}};

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -24,6 +25,8 @@
 #include <boost/container/small_vector.hpp>
 #include <fmt/format.h>
 
+#include "common/nx2_mem_census.h"
+#include "core/core.h"
 #include "common/nx2_frame_timeline.h"
 #include "common/nx2_host_fault.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
@@ -34,8 +37,6 @@
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/nx2_coh_census.h"
-#include "video_core/nx2_coh_dir.h"
-#include "video_core/readback_diagnostics.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -101,9 +102,7 @@ constexpr VkMemoryBarrier RENDERPASS_MEMORY_BARRIER{
 /// tick, CLREX, then the clock and the stop request (as the back's hot wait, gpu_split.cpp
 /// BackHotWait); ISB steps instead of WFE when the WFE probe found no usable event stream (a
 /// bare WFE could then sleep past the deadline). The sleep after it is unchanged (its predicate
-/// under queue_mutex: no wake is lost). Counters:
-/// vkworker_hot_hits / _timeouts (poll outcomes) and _ns; the wakes avoided are the drop in
-/// vkworker_notifies.
+/// under queue_mutex: no wake is lost).
 const auto worker_hot_wait_window = std::chrono::microseconds{[] {
     const char* const text = std::getenv("EDEN_NX2_WORKER_HOTWAIT_US");
     return text != nullptr ? std::clamp(std::strtoll(text, nullptr, 10), 0LL, 1000LL) : 100LL;
@@ -121,8 +120,6 @@ void WorkerHotWait(const std::atomic<u32>& word, u32 idle, const std::stop_token
 #if defined(__aarch64__)
     const bool wfe = VideoCommon::Nx2Perf::WfeEventStreamUsable();
 #endif
-    bool hit = false;
-    bool stopped = false;
     while (true) {
 #if defined(__aarch64__)
         // LDAXR reads the atomic's bytes: it must be exactly that wide, lock-free.
@@ -135,7 +132,6 @@ void WorkerHotWait(const std::atomic<u32>& word, u32 idle, const std::stop_token
                          : "memory");
         if (value != idle) {
             __asm__ volatile("clrex" ::: "memory");
-            hit = true;
             break;
         }
         if (wfe) {
@@ -146,42 +142,21 @@ void WorkerHotWait(const std::atomic<u32>& word, u32 idle, const std::stop_token
         __asm__ volatile("clrex" ::: "memory");
 #else
         if (word.load(std::memory_order_acquire) != idle) {
-            hit = true;
             break;
         }
         std::this_thread::yield();
 #endif
         if (stop_token.stop_requested()) {
-            stopped = true;
             break;
         }
         if (Clock::now() >= deadline) {
-            // A push during the last step: a hit, not a timeout.
-            hit = word.load(std::memory_order_acquire) != idle;
             break;
         }
     }
-    if (VideoCommon::Nx2Perf::enabled && !stopped) {
-        using VideoCommon::Nx2Perf::Counter;
-        VideoCommon::Nx2Perf::Add(hit ? Counter::VkWorkerHotHits : Counter::VkWorkerHotTimeouts);
-        VideoCommon::Nx2Perf::Add(
-            Counter::VkWorkerHotNs,
-            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                 Clock::now() - start)
-                                 .count()));
-    }
 }
 
-/// EDEN_NX2_BATCH_STATS=1 classifies the copies of a batch (nx2perf copy_conflicts_*,
-/// copy_dead_overwrite). It costs GPU thread time, so it is off by default.
-const bool copy_batch_stats = [] {
-    const char* const value = std::getenv("EDEN_NX2_BATCH_STATS");
-    return value != nullptr && std::string_view{value} == "1";
-}();
-
-/// EDEN_NX2_HAZARD_STATS=1 (with the perf trigger, implied by EDEN_NX2_GPU_CENSUS=1): every hz_*
-/// counter. Without it only events count (hz_bar_relaxed, hz_hoisted, hz_capture_mismatch); the
-/// rest cost GPU-thread time per dispatch.
+/// EDEN_NX2_HAZARD_STATS=1 (with the perf trigger, implied by EDEN_NX2_GPU_CENSUS=1):
+/// hz_dispatches.
 const bool hazard_stats = [] {
     const char* const value = std::getenv("EDEN_NX2_HAZARD_STATS");
     return (VideoCommon::Nx2Perf::enabled && value != nullptr && std::string_view{value} == "1") ||
@@ -277,12 +252,7 @@ bool Scheduler::CopyBatchRanges::Mark(VkBuffer buffer, VkDeviceSize offset, VkDe
             cell.coarse = 0;
             ++used;
         }
-        u8 flags = access;
-        if (copy_batch_stats) {
-            flags |= (index != span.first_cell ? CONTINUES_DOWN : 0) |
-                     (index != span.last_cell ? CONTINUES_UP : 0);
-        }
-        MarkCell(cell, span.First(index), span.Last(index), flags);
+        MarkCell(cell, span.First(index), span.Last(index), access);
     }
     return true;
 }
@@ -372,76 +342,6 @@ bool Scheduler::CopyBatchRanges::ConflictsOrAdd(VkBuffer src, VkBuffer dst,
     return false;
 }
 
-void Scheduler::CopyBatchRanges::ClassifyRange(VkBuffer buffer, VkDeviceSize offset,
-                                               VkDeviceSize size, u8 access, Overlap& overlap) {
-    const u8 mask = access == WRITE ? READ | WRITE : WRITE;
-    const CellSpan span(offset, size);
-    for (u32 index = span.first_cell; index <= span.last_cell; ++index) {
-        const Cell& cell = Find(buffer, index);
-        if (cell.generation != generation) {
-            continue;
-        }
-        const u32 first = span.First(index);
-        const u32 last = span.Last(index);
-        u8 cell_access = cell.coarse;
-        if ((cell.coarse & mask) != 0) {
-            overlap.coarse = true;
-            overlap.partial |= access == WRITE && (cell.coarse & WRITE) != 0;
-        }
-        for (size_t i = 0; i < cell.num_intervals; ++i) {
-            const Interval& interval = cell.intervals[i];
-            const u8 interval_access = interval.flags & (READ | WRITE);
-            cell_access |= interval_access;
-            if ((interval_access & mask) == 0 || interval.first > last || first > interval.last) {
-                continue;
-            }
-            if (access == READ) {
-                overlap.raw = true;
-            } else if (interval_access == READ) {
-                overlap.war = true;
-            } else {
-                overlap.waw = true;
-                // Dead only if every written byte it overlaps is one it writes again
-                const bool down_ok =
-                    (interval.flags & CONTINUES_DOWN) == 0 || index != span.first_cell;
-                const bool up_ok = (interval.flags & CONTINUES_UP) == 0 || index != span.last_cell;
-                if (interval.first < first || interval.last > last || !down_ok || !up_ok) {
-                    overlap.partial = true;
-                }
-            }
-        }
-        overlap.same_cell |= (cell_access & mask) != 0;
-    }
-}
-
-Scheduler::CopyBatchRanges::Overlap Scheduler::CopyBatchRanges::Classify(
-    VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies) {
-    Overlap overlap;
-    if (saturated) {
-        overlap.coarse = true;
-        return overlap;
-    }
-    for (const VkBufferCopy& copy : copies) {
-        if (copy.size == 0) {
-            continue;
-        }
-        if (dst == untracked_src) {
-            overlap.coarse = true;
-            continue;
-        }
-        const bool track_src = src != untracked_src;
-        if (IsLargeRegion(copy.dstOffset, copy.size) ||
-            (track_src && IsLargeRegion(copy.srcOffset, copy.size))) {
-            overlap.coarse |= used != 0;
-            continue;
-        }
-        ClassifyRange(dst, copy.dstOffset, copy.size, WRITE, overlap);
-        if (track_src) {
-            ClassifyRange(src, copy.srcOffset, copy.size, READ, overlap);
-        }
-    }
-    return overlap;
-}
 
 void Scheduler::CopyBatchRanges::Add(VkBuffer src, VkBuffer dst,
                                      std::span<const VkBufferCopy> copies) {
@@ -484,7 +384,6 @@ void Scheduler::RecordBatchedBufferCopy(VkBuffer src, VkBuffer dst,
                                    0, COPY_TRANSFER_BARRIER);
         });
         copy_batch_ranges.Reset();
-        VideoCommon::Nx2Perf::Add(Counter::CopyBarriersEmitted);
     };
     if (!copy_batch_open) {
         RecordWithUploadBuffer([](vk::CommandBuffer cmdbuf) {
@@ -493,28 +392,10 @@ void Scheduler::RecordBatchedBufferCopy(VkBuffer src, VkBuffer dst,
         });
         copy_batch_ranges.Reset();
         copy_batch_open = true;
-        VideoCommon::Nx2Perf::Add(Counter::CopyBarriersEmitted);
-        copy_batch_ranges.Add(src, dst, copies);
-    } else if (copy_batch_stats) {
-        const auto overlap = copy_batch_ranges.Classify(src, dst, copies);
-        if (overlap.Conflict()) {
-            record_transfer_barrier();
-            VideoCommon::Nx2Perf::Add(Counter::CopyConflictsWaw, overlap.waw ? 1 : 0);
-            VideoCommon::Nx2Perf::Add(Counter::CopyConflictsWar, overlap.war ? 1 : 0);
-            VideoCommon::Nx2Perf::Add(Counter::CopyConflictsRaw, overlap.raw ? 1 : 0);
-            VideoCommon::Nx2Perf::Add(Counter::CopyConflictsCoarse, overlap.coarse ? 1 : 0);
-            VideoCommon::Nx2Perf::Add(Counter::CopyDeadOverwrite,
-                                      overlap.waw && !overlap.partial ? 1 : 0);
-        } else {
-            VideoCommon::Nx2Perf::Add(Counter::CopyBarriersElided);
-            VideoCommon::Nx2Perf::Add(Counter::CopyConflictsFalse, overlap.same_cell ? 1 : 0);
-        }
         copy_batch_ranges.Add(src, dst, copies);
     } else if (copy_batch_ranges.ConflictsOrAdd(src, dst, copies)) {
         record_transfer_barrier();
         copy_batch_ranges.Add(src, dst, copies);
-    } else {
-        VideoCommon::Nx2Perf::Add(Counter::CopyBarriersElided);
     }
     ++copy_batch_copies;
     for (const VkBufferCopy& copy : copies) {
@@ -560,6 +441,12 @@ void Scheduler::ReturnCopyVector(std::vector<BatchedCopy>* copies) {
 void Scheduler::RecordBatchedCopies(vk::CommandBuffer cmdbuf,
                                     std::vector<BatchedCopy>& batched_copies) {
     using VideoCommon::Nx2Perf::Counter;
+#ifdef NX2_COH_DIAG
+    for (const BatchedCopy& copy : batched_copies) {
+        VideoCommon::EntryCheck::CarriesOut(reinterpret_cast<u64>(copy.src), reinterpret_cast<u64>(copy.dst), copy.region.srcOffset,
+                                            copy.region.size, copy.asked);
+    }
+#endif
     // No copy since the last barrier conflicts with another, so they may run in any order and
     // share one vkCmdCopyBuffer per src/dst pair (whose regions then must not overlap: they don't,
     // as overlapping writes, or reads of written bytes, conflict).
@@ -587,7 +474,6 @@ void Scheduler::RecordBatchedCopies(vk::CommandBuffer cmdbuf,
     boost::container::small_vector<VkBufferCopy, 8> regions;
     regions.reserve(batched_copies.size());
     boost::container::small_vector<Group, 2> groups;
-    u64 merged = 0;
     for (const BatchedCopy& copy : batched_copies) {
         if (groups.empty() || groups.back().src != copy.src || groups.back().dst != copy.dst) {
             groups.push_back({copy.src, copy.dst, static_cast<u32>(regions.size()), 0});
@@ -599,7 +485,6 @@ void Scheduler::RecordBatchedCopies(vk::CommandBuffer cmdbuf,
                 last.dstOffset + last.size == copy.region.dstOffset &&
                 last.size + copy.region.size <= MAX_MERGED_SIZE) {
                 last.size += copy.region.size;
-                ++merged;
                 continue;
             }
         }
@@ -607,8 +492,6 @@ void Scheduler::RecordBatchedCopies(vk::CommandBuffer cmdbuf,
         ++groups.back().count;
     }
     VideoCommon::Nx2Perf::Add(Counter::CopyCmds, groups.size());
-    VideoCommon::Nx2Perf::Add(Counter::CopyRegions, regions.size());
-    VideoCommon::Nx2Perf::Add(Counter::CopyRegionsMerged, merged);
     for (const Group& group : groups) {
         cmdbuf.CopyBuffer(group.src, group.dst,
                           vk::Span<VkBufferCopy>(regions.data() + group.first, group.count));
@@ -628,17 +511,12 @@ void Scheduler::CloseCopyBatch() {
                                vk::PIPELINE_STAGE_GRAPHICS_COMPUTE | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                0, COPY_POST_BARRIER);
     });
-    VideoCommon::Nx2Perf::Add(Counter::CopyBarriersEmitted);
-    VideoCommon::Nx2Perf::Add(Counter::CopyBarriersElided, copy_batch_copies - 1);
     copy_batch_copies = 0;
     // Only the post barrier since: no DispatchWork moved the copies' chunk to the worker
     slot_seq = last_segment != nullptr && record_seq == flushed_seq + 1 ? record_seq : 0;
     slot_copies = last_segment;
     slot_dispatches = 0;
     slot_window.clear();
-    if (hazard_stats && dispatch_capture.active) {
-        VideoCommon::Nx2Perf::Add(Counter::HzBatchCloseDispatch);
-    }
     CensusMark(); // a site named while the batch was open
 }
 
@@ -670,21 +548,11 @@ bool Scheduler::TryPassSlotCopy(VkBuffer src, VkBuffer dst, std::span<const VkBu
                                 bool writes_guest) {
     using VideoCommon::Nx2Perf::Counter;
     if (!PassSlotOpen()) {
-        if (pass_slot != nullptr) {
-            // By the pass's age against the dispatch hold (EDEN_NX2_RP_KEEP_HOLD).
-            VideoCommon::Nx2Perf::Add(use_stamp - pass_slot_stamp <= VideoCommon::Nx2Perf::rp_keep_hold
-                                          ? Counter::RpkSlotGoneLe64
-                                          : Counter::RpkSlotGoneGt64);
-        }
         return false;
     }
     // Unordered against the slot's other copies: neither may write what the other accesses.
     if (pass_slot_ranges.ConflictsOrAdd(src, dst, copies)) {
-        VideoCommon::Nx2Perf::Add(Counter::RpkSlotConflict);
         return false;
-    }
-    if (pass_slot->empty()) {
-        VideoCommon::Nx2Perf::Add(Counter::RpkSlotPasses);
     }
     for (const VkBufferCopy& copy : copies) {
         pass_slot->push_back({src, dst, copy});
@@ -693,7 +561,7 @@ bool Scheduler::TryPassSlotCopy(VkBuffer src, VkBuffer dst, std::span<const VkBu
         // It runs before work recorded since the begin: as one outside a pass for the pass window.
         // The window stays open for the slot's later copies if only the slot moved it.
         const bool window = pass_window_serial == pass_slot_window;
-        BumpPassWindowSerial(static_cast<u32>(VideoCommon::Nx2Perf::BreakReason::Upload));
+        BumpPassWindowSerial();
         if (window) {
             pass_slot_window = pass_window_serial;
         }
@@ -710,45 +578,27 @@ bool Scheduler::TryHoistBufferCopy(VkBuffer src, VkBuffer dst,
     // Only binds, barriers and guest dispatches since the slot's batch closed; its command is
     // still in the current chunk (DispatchWork bumps record_seq).
     if (slot_seq != record_seq || IsRenderPassActive() || deferred_clear.framebuffer != nullptr) {
-        if (hazard_stats) {
-            VideoCommon::Nx2Perf::Add(Counter::HzHoistNoSlot);
-        }
         return false;
     }
     // Moved before those dispatches: it must neither read what one writes nor write what one
     // reads or writes.
     if (CopyConflicts(src, dst, copies, slot_window)) {
-        if (hazard_stats) {
-            VideoCommon::Nx2Perf::Add(Counter::HzHoistConflictDispatch);
-        }
         return false;
     }
     // Recorded with the slot's copies, unordered against them (a conflicting copy is partly
     // added: the slot closes, the new batch resets the ranges).
     if (copy_batch_ranges.ConflictsOrAdd(src, dst, copies)) {
         slot_seq = 0;
-        if (hazard_stats) {
-            VideoCommon::Nx2Perf::Add(Counter::HzHoistConflictBatch);
-        }
         return false;
     }
     for (const VkBufferCopy& copy : copies) {
         slot_copies->push_back({src, dst, copy});
     }
     // It runs before work recorded since: as one outside a pass for the pass window.
-    BumpPassWindowSerial(static_cast<u32>(VideoCommon::Nx2Perf::BreakReason::Upload));
+    BumpPassWindowSerial();
     // What RequestOutsideRenderPassOperationContext would note: memory written outside a pass
     indirect_read_barrier_needed = true;
-    VideoCommon::Nx2Perf::Add(Counter::HzHoisted);
     // The pre- and post-copy barrier a batch of its own would have needed
-    VideoCommon::Nx2Perf::Add(Counter::CopyBarriersElided, 2);
-    if (hazard_stats) {
-        VideoCommon::Nx2Perf::Add(Counter::HzHoistOk);
-        if (slot_dispatches != 0) {
-            VideoCommon::Nx2Perf::Add(Counter::HzHoistOkPastDispatch);
-            VideoCommon::Nx2Perf::Add(Counter::HzHoistedPastDispatch);
-        }
-    }
     return true;
 }
 
@@ -764,38 +614,19 @@ bool OverlapsAny(const Access& access, const List& list) {
 }
 } // Anonymous namespace
 
-bool Scheduler::Conflicts(const HazardSet& later, const HazardSet& earlier) {
+bool Scheduler::BarrierWindow::Conflicts(const HazardSet& later) const {
     for (const HazardAccess& write : later.writes) {
-        if (OverlapsAny(write, earlier.writes) ||
-            OverlapsAny(write, earlier.reads)) {
+        const HazardSet& set = sets[Of(write)];
+        if (OverlapsAny(write, set.writes) || OverlapsAny(write, set.reads)) {
             return true;
         }
     }
     for (const HazardAccess& read : later.reads) {
-        if (OverlapsAny(read, earlier.writes)) {
+        if (OverlapsAny(read, sets[Of(read)].writes)) {
             return true;
         }
     }
     return false;
-}
-
-Scheduler::HazardConflict Scheduler::ClassifyConflict(const HazardSet& later,
-                                                      const HazardSet& earlier) {
-    HazardConflict conflict;
-    const auto note = [&](const HazardAccess& access, std::span<const HazardAccess> list,
-                          bool& buffer_kind) {
-        if (OverlapsAny(access, list)) {
-            (access.image ? conflict.image : buffer_kind) = true;
-        }
-    };
-    for (const HazardAccess& write : later.writes) {
-        note(write, earlier.writes, conflict.waw);
-        note(write, earlier.reads, conflict.war);
-    }
-    for (const HazardAccess& read : later.reads) {
-        note(read, earlier.writes, conflict.raw);
-    }
-    return conflict;
 }
 
 VideoCommon::GpuCensus::Barrier Scheduler::ReachConflict(const HazardSet& later,
@@ -849,21 +680,21 @@ bool Scheduler::CopyConflicts(VkBuffer src, VkBuffer dst, std::span<const VkBuff
 
 bool Scheduler::PrepareGuestDispatch(bool indirect) {
     using VideoCommon::Nx2Perf::Counter;
-    BumpPassWindowSerial(static_cast<u32>(VideoCommon::Nx2Perf::BreakReason::GuestCompute));
+    BumpPassWindowSerial();
     // A batch still open here would get a fresh slot after this dispatch's accesses are read.
     if (copy_batch_open) {
         CloseCopyBatch();
     }
-    // Unbarriered dispatches (and the copy slot's) are checked pairwise: keep the windows short.
-    static constexpr size_t MAX_WINDOW_ACCESSES = 64;
+    // Unbarriered dispatches (and the copy slot's) are checked pairwise: keep the windows short. A full
+    // one costs a barrier no dispatch asked for: Mario Kart records ~200 small ones in a row, few of
+    // which touch another's bytes, and a window of 64 accesses held about five.
+    static constexpr size_t MAX_SLOT_ACCESSES = 64;
+    static constexpr size_t MAX_BARRIER_ACCESSES = 192;
     if (hazard_stats) {
         VideoCommon::Nx2Perf::Add(Counter::HzDispatches);
     }
     if (indirect) {
         // Indirect parameters keep their ordering: a barrier, and nothing moves past it.
-        if (hazard_stats) {
-            VideoCommon::Nx2Perf::Add(Counter::HzIndirect);
-        }
         if (VideoCommon::GpuCensus::On()) [[unlikely]] {
             VideoCommon::GpuCensus::NotePreBarrier(VideoCommon::GpuCensus::Barrier::Indirect);
             CensusSite(VideoCommon::Nx2Perf::BreakReason::GuestCompute,
@@ -876,9 +707,8 @@ bool Scheduler::PrepareGuestDispatch(bool indirect) {
     const bool known = dispatch_capture.complete;
     const HazardSet& accesses = dispatch_capture.accesses;
     // Only the copy batch closed since the last other work, if its slot is still open
-    const bool after_copy = slot_seq == record_seq;
-    if (after_copy) {
-        if (known && slot_window.size() + accesses.size() <= MAX_WINDOW_ACCESSES) {
+    if (slot_seq == record_seq) {
+        if (known && slot_window.size() + accesses.size() <= MAX_SLOT_ACCESSES) {
             slot_window.Append(accesses);
             ++slot_dispatches;
         } else {
@@ -888,40 +718,20 @@ bool Scheduler::PrepareGuestDispatch(bool indirect) {
     // The barrier is needed anyway after other work, for unknown accesses or a full window;
     // otherwise only a conflict with the unbarriered dispatches since the last one needs it.
     const bool window_open = barrier_window_seq == record_seq && known &&
-                             barrier_window.size() + accesses.size() <= MAX_WINDOW_ACCESSES;
-    const bool free = window_open && !Conflicts(accesses, barrier_window);
-    if (hazard_stats) {
-        VideoCommon::Nx2Perf::Add(Counter::HzAccesses, accesses.size());
-        if (!known) {
-            VideoCommon::Nx2Perf::Add(Counter::HzUnknown);
-        }
-        if (barrier_window_seq != record_seq) {
-            VideoCommon::Nx2Perf::Add(Counter::HzBarOtherWork);
-            if (after_copy) {
-                VideoCommon::Nx2Perf::Add(Counter::HzBarAfterCopy);
-            }
-        } else if (!known) {
-            VideoCommon::Nx2Perf::Add(Counter::HzBarUnknown);
-        } else if (!window_open) {
-            VideoCommon::Nx2Perf::Add(Counter::HzBarFull);
-        } else if (free) {
-            VideoCommon::Nx2Perf::Add(Counter::HzBarFree);
-        } else {
-            const HazardConflict conflict = ClassifyConflict(accesses, barrier_window);
-            VideoCommon::Nx2Perf::Add(Counter::HzBarRaw, conflict.raw ? 1 : 0);
-            VideoCommon::Nx2Perf::Add(Counter::HzBarWar, conflict.war ? 1 : 0);
-            VideoCommon::Nx2Perf::Add(Counter::HzBarWaw, conflict.waw ? 1 : 0);
-            VideoCommon::Nx2Perf::Add(Counter::HzBarImage, conflict.image ? 1 : 0);
-        }
-    }
+                             barrier_window.size() + accesses.size() <= MAX_BARRIER_ACCESSES;
+    bool free = window_open && !barrier_window.Conflicts(accesses);
+#ifdef NX2_COH_DIAG
+    free = DiagPair(free);
+#endif
     if (VideoCommon::GpuCensus::On()) [[unlikely]] {
         using VideoCommon::GpuCensus::Barrier;
-        // The order of the hz_bar_* classes above
+        HazardSet earlier = barrier_window.sets[0];
+        earlier.Append(barrier_window.sets[1]);
         const Barrier barrier = barrier_window_seq != record_seq ? Barrier::OtherWork
                                 : !known                         ? Barrier::Unknown
                                 : !window_open                   ? Barrier::Full
                                 : free                           ? Barrier::None
-                                       : ReachConflict(accesses, barrier_window);
+                                       : ReachConflict(accesses, earlier);
         VideoCommon::GpuCensus::NotePreBarrier(barrier);
         // The pre-barrier and the dispatch belong to this site
         CensusSite(VideoCommon::Nx2Perf::BreakReason::GuestCompute, barrier);
@@ -929,7 +739,6 @@ bool Scheduler::PrepareGuestDispatch(bool indirect) {
     if (free) {
         // Only dispatches since the last pre-barrier, none accessing what this one writes or
         // writing what it accesses: it may run alongside them.
-        VideoCommon::Nx2Perf::Add(Counter::HzBarRelaxed);
         barrier_window.Append(accesses);
         return false;
     }
@@ -942,6 +751,70 @@ bool Scheduler::PrepareGuestDispatch(bool indirect) {
     }
     return true;
 }
+
+#ifdef NX2_COH_DIAG
+/// The pair decision once more, over one flat list of all accesses since the last pre-barrier. Before it the window of 64
+/// accesses is replayed exactly: a longer one moves the barriers, so it can also ADD one the old one did not have. EDEN_NX2_PAIR_PLANT=N: every Nth conflict is answered "none" (hz_missed must rise).
+bool Scheduler::DiagPair(bool free) {
+    using VideoCommon::Nx2Perf::Counter;
+    static const u32 plant = [] {
+        const char* const value = std::getenv("EDEN_NX2_PAIR_PLANT");
+        return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0U;
+    }();
+    const HazardSet& now = dispatch_capture.accesses;
+    const bool open = barrier_window_seq == record_seq && dispatch_capture.complete;
+    const auto meets = [&](const HazardAccess& access, bool write) {
+        return std::ranges::any_of(diag_pairs, [&](const auto& earlier) {
+            const HazardAccess& other = earlier.first;
+            return (write || earlier.second) && access.handle == other.handle && access.image == other.image &&
+                   (std::max)(access.begin, other.begin) < (std::min)(access.end, other.end);
+        });
+    };
+    const bool conflict = open && (std::ranges::any_of(now.reads, [&](const auto& read) { return meets(read, false); }) ||
+                                   std::ranges::any_of(now.writes, [&](const auto& write) { return meets(write, true); }));
+    if (open) {
+        const auto met = [&](const HazardAccess& access, bool write) {
+            return OverlapsAny(access, barrier_window_64.writes) || (write && OverlapsAny(access, barrier_window_64.reads));
+        };
+        const bool full = barrier_window_64.size() + now.size() > 64;
+        const bool was_free = !full && std::ranges::none_of(now.reads, [&](const auto& read) { return met(read, false); }) &&
+                              std::ranges::none_of(now.writes, [&](const auto& write) { return met(write, true); });
+        if (full) {
+            VideoCommon::Nx2Perf::Add(Counter::HzWindowFull64);
+        }
+        if (was_free != free) { // (the product's answer, before a planted one)
+            VideoCommon::Nx2Perf::Add(free ? Counter::HzWindowNewlyFree : Counter::HzWindowNewlyOrdered);
+        }
+        if (was_free) {
+            barrier_window_64.Append(now);
+        } else {
+            barrier_window_64.Assign(now);
+        }
+    } else {
+        barrier_window_64.Assign(now); // (a barrier in both)
+    }
+    if (conflict && !free && plant != 0 && ++diag_plants % plant == 0) {
+        free = true;
+    }
+    VideoCommon::Nx2Perf::Add(Counter::HzChecked);
+    if (free && (conflict || !open)) {
+        VideoCommon::Nx2Perf::Add(Counter::HzMissed);
+        if (diag_missed++ < 8) {
+            LOG_ERROR(Render_Vulkan, "dispatch pair MISSED: {} accesses since the last barrier", diag_pairs.size());
+        }
+    }
+    if (!free) {
+        diag_pairs.clear();
+    }
+    for (const HazardAccess& read : now.reads) {
+        diag_pairs.emplace_back(read, false);
+    }
+    for (const HazardAccess& write : now.writes) {
+        diag_pairs.emplace_back(write, true);
+    }
+    return free;
+}
+#endif
 
 void Scheduler::BeginDepFast() {
     dep_fast.active = true;
@@ -990,7 +863,6 @@ void Scheduler::BeginDepCapture() {
     dep_capture.unknown = false;
     dep_capture.active = true;
     dispatch_reach_set = false;
-    dispatch_device = 0;
 }
 
 void Scheduler::EndDepCapture(size_t descriptor_entries) {
@@ -1017,8 +889,6 @@ void Scheduler::DepAttach(bool compute, bool sticky) {
         return;
     }
     dep_capture.active = false;
-    // EDEN_NX2_COH_DIR: the operation's reads, at the time it is set up
-    VideoCommon::CohDir::FeedAccesses(*dep_capture.capture);
     auto command = [capture = std::move(dep_capture.capture), compute,
                     sticky](vk::CommandBuffer) {
         VideoCommon::DepCensus::WorkerAttach(capture, compute, sticky);
@@ -1065,8 +935,6 @@ void Scheduler::DepAttachBuffers(std::initializer_list<DepBuffer> buffers) {
 
 void Scheduler::DepNoteBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                               bool write) {
-    // (the device address given for this note; not kept for a later one)
-    const u64 device = std::exchange(dispatch_device, u64{0});
     ++dep_capture.notes;
     if (buffer == VK_NULL_HANDLE || size == 0) {
         return;
@@ -1084,12 +952,6 @@ void Scheduler::DepNoteBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize
                                           0, 0, VideoCommon::DepCensus::Access::Buffer, write,
                                           unproven};
     VideoCommon::DepCensus::KeyBuffer(access);
-    if (auto& capture = *dep_capture.capture;
-        device != 0 && capture.device_count < capture.MaxDevices) {
-        capture.device_access[capture.device_count] = static_cast<u32>(capture.accesses.size());
-        capture.device_addr[capture.device_count] = device;
-        ++capture.device_count;
-    }
     dep_capture.capture->accesses.push_back(access);
     // EDEN_NX2_COH_CENSUS: which descriptor this was
     dep_capture.capture->ordinals.push_back(static_cast<u16>(dep_capture.notes));
@@ -1276,6 +1138,7 @@ void Scheduler::DepPassAttach(const Framebuffer& framebuffer) {
 void Scheduler::CommandChunk::DiscardAll() {
     for (Command* command = first; command != nullptr;) {
         Command* const next = command->GetNext();
+        VideoCommon::EntryCheck::Executes();
         command->~Command();
         command = next;
     }
@@ -1300,6 +1163,7 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
     while (command != nullptr) {
         auto next = command->GetNext();
         first = command; // (for the destructor, should Execute throw; stores only: profiled)
+        VideoCommon::EntryCheck::Executes();
         command->Execute(cmdbuf);
         command->~Command();
         command = next;
@@ -1335,6 +1199,40 @@ struct Scheduler::BreakSiteStats {
     u64 pending_draws = 0;
     std::string between;
     u32 between_count = 0;
+#ifdef NX2_COH_DIAG
+    /// The active pass: OR of the draws' DiagDsBit bits, its target images (all attachments).
+    u32 pass_ds_bits = 0;
+    std::vector<VkImage> pass_images;
+    /// Feedback ends, by the pass's draws: one may write depth/stencil (WritesDepthStencil);
+    /// only the coarse mark (depth_write_enabled || stencil_enable) is set, with its reasons;
+    /// no draw set either (a clear load op or a helper pass marked it). Sampled aspect.
+    u64 fb_ends = 0, fb_precise = 0, fb_coarse_only = 0, fb_depth_write_no_test = 0,
+        fb_stencil_no_write = 0, fb_no_ds_draw = 0;
+    std::array<u64, 4> fb_aspect{};
+    /// Fragment barrier windows: from the barrier through the next pass (its restart). A draw
+    /// reads a target of it, none does, or the next pass has other targets.
+    /// A draw's reads (CheckFeedbackLoop) count once the draw is recorded into a pass
+    /// (DiagNoteDraw): a draw whose own feedback barrier ends the pass lands in the next one.
+    bool fragbar_open = false;
+    bool fragbar_began = false;
+    std::vector<VkImage> fragbar_images;
+    u32 fragbar_draws = 0, fragbar_first = 0, fragbar_reads = 0;
+    u32 pending_reads = 0;
+    u64 fragbar_ends = 0, fragbar_reader = 0, fragbar_no_reader = 0, fragbar_target_change = 0,
+        fragbar_reader_color = 0, fragbar_reader_ds = 0, fragbar_first_sum = 0;
+
+    void CloseFragbar() {
+        if (fragbar_reads != 0) {
+            ++fragbar_reader;
+            fragbar_reader_color += (fragbar_reads & 1) != 0;
+            fragbar_reader_ds += (fragbar_reads & 2) != 0;
+            fragbar_first_sum += fragbar_first;
+        } else {
+            ++fragbar_no_reader;
+        }
+        fragbar_open = false;
+    }
+#endif
 };
 
 namespace {
@@ -1366,10 +1264,55 @@ u64 DrawsSoFar() {
 }
 } // Anonymous namespace
 
+// One optional run, not part of nx2perf. The recorder owns the sites, the
+// fencing thread the release lag. Both have stopped before the final report.
+struct Scheduler::RideCounts {
+    std::unordered_map<std::string, u64> sites;
+    std::chrono::steady_clock::time_point first{};
+    u64 saves{}, windows{}, handed{}, max_submit_ns{}, released{}, max_ns{};
+    u64 first_picture{};
+};
+
+bool Scheduler::CanRide(bool save) {
+    if (!ride_enabled || !VideoCommon::GpuSplit::IsBackThread() || RecordWindowDepth() != 0) {
+        return false;
+    }
+    if (ride_counts) ++(save ? ride_counts->saves : ride_counts->windows);
+    return true;
+}
+
+void Scheduler::EndFenceEpoch() {
+    // Keep the command boundary (render pass, Z-pass carry, indirect reads,
+    // copy batch). The first debt's age survives every subsequent epoch.
+    if (!EndEpoch()) {
+        submit_owed = Debt::Fence;
+        VideoCommon::GpuSplit::Get().NoteSubmitOwed();
+    }
+}
+
+void Scheduler::FenceQueued(std::chrono::steady_clock::time_point queued) {
+    // The first real fence on the tick has the longest delay to submission.
+    if (ride_counts->first == std::chrono::steady_clock::time_point{}) {
+        ride_counts->first = queued;
+        ride_counts->first_picture = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+    }
+}
+
+void Scheduler::FenceReleased(std::chrono::steady_clock::time_point queued) {
+    const auto lag = std::chrono::steady_clock::now() - queued;
+    ++ride_counts->released;
+    ride_counts->max_ns = (std::max<u64>)(ride_counts->max_ns,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(lag).count());
+}
+
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     : device{device_}, state_tracker{state_tracker_},
       master_semaphore{std::make_unique<MasterSemaphore>(device)},
       command_pool{std::make_unique<CommandPool>(*master_semaphore, device)} {
+    if (const char* env = std::getenv("EDEN_NX2_BOOK_RIDE")) {
+        ride_enabled = env[0] == '1' || env[0] == '2';
+        if (env[0] == '2' || env[0] == '3') ride_counts = std::make_unique<RideCounts>();
+    }
     if (const char* env = std::getenv("EDEN_NX2_BREAK_SITES"); env != nullptr && env[0] == '1') {
         break_site_stats = std::make_unique<BreakSiteStats>();
         Dl_info info{};
@@ -1403,6 +1346,17 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
 }
 
 Scheduler::~Scheduler() {
+    if (ride_counts) {
+        u64 submits{};
+        for (const auto& [site, count] : ride_counts->sites) {
+            LOG_INFO(Render_Vulkan, "coh_book ride site={} submits={}", site, count);
+            submits += count;
+        }
+        LOG_INFO(Render_Vulkan, "coh_book ride submits={} save_fences={} window_fences={} "
+                 "handed_ticks={} max_queue_to_submit_ns={} released={} max_queue_to_signal_ns={}",
+                 submits, ride_counts->saves, ride_counts->windows, ride_counts->handed,
+                 ride_counts->max_submit_ns, ride_counts->released, ride_counts->max_ns);
+    }
     Common::HostFault::SetRelease({});
 }
 
@@ -1434,13 +1388,18 @@ void Scheduler::DiscardThread(std::stop_token stop_token) {
     }
 }
 
-u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
+                     std::source_location site) {
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
     }
     VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::Flushes);
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     const u64 signal_value = SubmitExecution(signal_semaphore, wait_semaphore);
+    if (ride_counts) {
+        std::string_view file{site.file_name()};
+        ++ride_counts->sites[fmt::format("{}:{}", file.substr(file.rfind('/') + 1), site.line())];
+    }
     AllocateNewContext();
     return signal_value;
 }
@@ -1460,16 +1419,14 @@ bool Scheduler::EndEpoch() {
         return true;
     }
     EndPendingOperations();
-    if (!submit_owed) {
+    if (!SubmitOwed()) {
         submit_owed_since = std::chrono::steady_clock::now();
+        submit_owed = Debt::Park;
     }
-    submit_owed = true;
     return false;
 }
 
 bool Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
-    VideoCommon::ReadbackDiagnostics::Scope diagnostic{
-        VideoCommon::ReadbackDiagnostics::Event::DeviceFinish};
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Finish");
     }
@@ -1478,6 +1435,7 @@ bool Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore)
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitExecution(signal_semaphore, wait_semaphore);
+    if (ride_counts) ++ride_counts->sites["Finish"];
     const bool reached = Wait(presubmit_tick);
     AllocateNewContext();
     return reached;
@@ -1516,7 +1474,6 @@ void Scheduler::DispatchWork() {
         }
         ++dispatched_chunks;
         if (wake) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::VkWorkerNotifies);
             if (VideoCommon::Nx2Perf::wake_stamps) [[unlikely]] {
                 VideoCommon::Nx2Perf::HostWaitNotify(VideoCommon::Nx2Perf::HostWait::VkWorker);
             }
@@ -1535,6 +1492,7 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     }
     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
     const VkExtent2D render_area = area.width != 0 ? area : framebuffer->RenderArea();
+    ++renderpass_serial;
     VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RpBegin);
     if (framebuffer->NumImages() == 0) {
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::NoattPasses);
@@ -1583,14 +1541,38 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
                                       reinterpret_cast<std::uintptr_t>(framebuffer->Images()[0]));
         stats.pass_draws_begin = DrawsSoFar();
         stats.pending = false;
+#ifdef NX2_COH_DIAG
+        stats.pass_ds_bits = 0;
+        stats.pass_images.assign(framebuffer->Images().begin(),
+                                 framebuffer->Images().begin() + framebuffer->NumImages());
+        if (stats.fragbar_open) {
+            if (stats.fragbar_began) {
+                stats.CloseFragbar();
+            } else if (stats.pass_images != stats.fragbar_images) {
+                ++stats.fragbar_target_change;
+                stats.fragbar_open = false;
+            } else {
+                stats.fragbar_began = true;
+            }
+        }
+#endif
     }
     state.renderpass = renderpass;
     state.framebuffer_renderpass = framebuffer->RenderPass();
     state.framebuffer = framebuffer_handle;
     state.render_area = render_area;
     renderpass_written = clear_value_count != 0;
+    renderpass_color_written = clear_value_count != 0;
     // A discarded MSAA depth/stencil reaches memory only through the resolve at the end.
-    renderpass_ds_written = clear_value_count != 0 || framebuffer->DiscardsMsaaDepthStencil();
+    // (RealizeDeferredClear marks a cleared one.)
+    renderpass_ds_written =
+        framebuffer->DiscardsMsaaDepthStencil() ? DS_PART_DEPTH | DS_PART_STENCIL | DS_COARSE : 0u;
+    if (clear_value_count != 0) {
+        renderpass_ds_written |= DS_COARSE;
+    }
+#ifdef NX2_COH_DIAG
+    diag_ds_read = 0;
+#endif
 
     if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
         const std::string render_pass_info =
@@ -1684,6 +1666,7 @@ void Scheduler::RealizeDeferredClear(VideoCommon::Nx2Perf::BreakReason reason,
         dc.color_clear_mask, dc.depth_stencil, color_discard_mask, depth_stencil_discard);
     EndRenderPass(reason, site);
     BeginRenderPassImpl(dc.framebuffer, renderpass, clear_values.data(), count, site);
+    MarkRenderPassWritten(dc.depth_stencil, dc.depth_stencil);
 }
 
 bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
@@ -1693,6 +1676,9 @@ bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
     if (IsRenderPassActive()) {
         return false;
     }
+#ifdef NX2_COH_DIAG
+    diag_tiled_barrier = false;
+#endif
     if (deferred_clear.framebuffer != nullptr && deferred_clear.framebuffer != framebuffer) {
         VideoCommon::Nx2Perf::BreakRequest(VideoCommon::Nx2Perf::BreakReason::Clear);
         RealizeDeferredClear(VideoCommon::Nx2Perf::BreakReason::Clear);
@@ -1764,7 +1750,7 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer,
     }
     if (reason == VideoCommon::Nx2Perf::BreakReason::HelperBlit) {
         // Helper passes draw into the active pass.
-        MarkRenderPassWritten(true);
+        MarkRenderPassWritten(true, true);
     }
 }
 
@@ -1786,11 +1772,6 @@ void Scheduler::RequestDrawRenderpass(const Framebuffer* framebuffer, VkExtent2D
     const bool same_pass = IsRenderPassActive() &&
                            framebuffer->RenderPass() == state.framebuffer_renderpass &&
                            framebuffer->Handle() == state.framebuffer;
-    const bool grows = same_pass && (need.width > state.render_area.width ||
-                                     need.height > state.render_area.height);
-    if (grows) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::NoattRestarts);
-    }
     if (same_pass && need.width <= state.render_area.width &&
         need.height <= state.render_area.height) {
         return;
@@ -1811,7 +1792,6 @@ void Scheduler::CheckNoattDraw() {
         [[likely]] {
         return;
     }
-    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::NoattOutside);
     static u32 logged = 0; // GPU thread only
     if (logged < 8) {
         ++logged;
@@ -1826,7 +1806,7 @@ void Scheduler::CheckNoattDraw() {
 
 void Scheduler::RequestOutsideRenderPassOperationContext(
     VideoCommon::Nx2Perf::BreakReason reason, std::source_location site) {
-    BumpPassWindowSerial(static_cast<u32>(reason));
+    BumpPassWindowSerial();
     VideoCommon::Nx2Perf::BreakRequest(reason);
     CensusSite(reason, VideoCommon::GpuCensus::Barrier::None, site);
     if (break_site_stats && !IsRenderPassActive()) [[unlikely]] {
@@ -1834,49 +1814,13 @@ void Scheduler::RequestOutsideRenderPassOperationContext(
                              site);
     }
     // A deferred clear is pending only while no pass is active: then the end only realizes it.
-    if (deferred_clear.framebuffer == nullptr || !KeepsDeferredClear(reason)) {
-        EndRenderPass(reason, site);
-    }
+    EndRenderPass(reason, site);
     if (std::exchange(skip_next_compute_flush, false)) {
         compute_writes_pending = false;
     } else {
         FlushComputeWrites();
     }
     indirect_read_barrier_needed = true;
-}
-
-bool Scheduler::KeepsDeferredClear(VideoCommon::Nx2Perf::BreakReason reason) {
-    using VideoCommon::Nx2Perf::Counter;
-    using VideoCommon::Nx2Perf::BreakReason;
-    if ((reason != BreakReason::GuestCompute && reason != BreakReason::Query) ||
-        !VideoCommon::Nx2Perf::AbOn(VideoCommon::Nx2Perf::rp_keep_clear)) {
-        return false;
-    }
-    // Query work (pool copies, fills, its own compute passes, barriers) accesses buffers only.
-    if (reason == BreakReason::Query) {
-        VideoCommon::Nx2Perf::Add(Counter::RpkClearKept);
-        return true;
-    }
-    // The dispatch's descriptors (RasterizerVulkan::DispatchCompute configured it): unknown, or an
-    // image the clear writes, and the clear must run first.
-    const Framebuffer& framebuffer = *deferred_clear.framebuffer;
-    const auto& images = framebuffer.Images();
-    const auto touches = [&](const std::vector<HazardAccess>& accesses) {
-        return std::ranges::any_of(accesses, [&](const HazardAccess& access) {
-            return access.image &&
-                   std::ranges::any_of(images.begin(), images.begin() + framebuffer.NumImages(),
-                                       [&](VkImage image) {
-                                           return access.handle == reinterpret_cast<u64>(image);
-                                       });
-        });
-    };
-    if (!dispatch_capture.complete || touches(dispatch_capture.accesses.reads) ||
-        touches(dispatch_capture.accesses.writes)) {
-        VideoCommon::Nx2Perf::Add(Counter::RpkClearImage);
-        return false;
-    }
-    VideoCommon::Nx2Perf::Add(Counter::RpkClearKept);
-    return true;
 }
 
 void Scheduler::RecordIndirectReadBarrier() {
@@ -1990,7 +1934,6 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
                 worker_waiting = !TryPopQueue(work);
                 if (worker_waiting && !slept) {
                     slept = true;
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::VkWorkerSleeps);
                 }
                 if (VideoCommon::Nx2Perf::wake_stamps && worker_waiting && wait_begin == 0)
                     [[unlikely]] {
@@ -2085,7 +2028,6 @@ vk::CommandBuffer Scheduler::EnsureUploadCmdbuf() {
 void Scheduler::SubmitIfRequested() {
     if (OcclCheckStress() && record_window_depth == 0 && ZPassEpochOpen() &&
         OcclCheckStressSubmit()) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckStress);
         Flush(); // takes any request too
         return;
     }
@@ -2099,8 +2041,52 @@ void Scheduler::SubmitIfRequested() {
 void Scheduler::OpenRecordWindow() {
     if (record_window_depth++ == 0) {
         record_window_submitted = false;
+        ++record_window_serial;
         record_window_begin.store(CurrentTick(), std::memory_order_release);
     }
+}
+
+void Scheduler::NoteIndexWindowRead(u64 begin, u64 end) {
+    index_reads.push_back({begin, end, RecordWindowSerial()});
+    index_reads_begin = (std::min)(index_reads_begin, begin);
+    index_reads_end = (std::max)(index_reads_end, end);
+}
+
+bool Scheduler::PassReadsIndices(u64 begin, u64 end, u64 draw) const {
+    if (begin >= index_reads_end || index_reads_begin >= end) [[likely]] {
+        return false;
+    }
+    const bool meets = std::ranges::any_of(index_reads, [&](const IndexRead& read) {
+        return read.draw != draw && read.begin < end && begin < read.end;
+    });
+#ifdef NX2_COH_DIAG
+    VideoCommon::Nx2Perf::Add(meets ? VideoCommon::Nx2Perf::Counter::IndexWindowEndsPass : VideoCommon::Nx2Perf::Counter::IndexWindowGap);
+#endif
+    return meets;
+}
+
+void Scheduler::NoteWindowRead(u64 begin, u64 end) {
+    const u64 draw = RecordWindowSerial();
+    for (WindowRead& read : window_reads) {
+        if (read.begin == begin && read.end == end) {
+            read.last = draw;
+            return;
+        }
+    }
+    window_reads.push_back({begin, end, draw, draw});
+}
+
+bool Scheduler::PassReadsWindow(u64 begin, u64 end) const {
+    if ((window_reads.empty() && index_reads.empty()) || !IsRenderPassActive()) [[likely]] {
+        return false;
+    }
+    const u64 draw = RecordWindowSerial();
+    if (PassReadsIndices(begin, end, draw)) {
+        return true;
+    }
+    return std::ranges::any_of(window_reads, [&](const WindowRead& read) {
+        return read.first != draw && read.begin < end && begin < read.end;
+    });
 }
 
 void Scheduler::CloseRecordWindow() {
@@ -2112,6 +2098,9 @@ void Scheduler::CloseRecordWindow() {
 void Scheduler::CloseRecordWindowsTo(u32 depth) {
     if (record_window_depth <= depth) {
         return;
+    }
+    if (depth == 0 && record_window_submitted && on_window_lifted) {
+        on_window_lifted(); // the window still open: another thread's checks lift its ticks
     }
     record_window_depth = depth;
     if (depth != 0) {
@@ -2183,10 +2172,23 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     }
     EndPendingOperations();
     InvalidateState();
-    submit_owed = false;
-    BumpPassWindowSerial(static_cast<u32>(VideoCommon::Nx2Perf::BreakReason::Submit));
+    submit_owed = Debt::None;
+    told_open = false;
+    BumpPassWindowSerial();
 
     const u64 signal_value = master_semaphore->NextTick();
+    if (ride_counts && ride_counts->first != std::chrono::steady_clock::time_point{}) {
+        const auto lag = std::chrono::steady_clock::now() - ride_counts->first;
+        ++ride_counts->handed;
+        const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(lag).count();
+        if (ns > ride_counts->max_submit_ns && ns > 4'000'000) {
+            LOG_INFO(Render_Vulkan, "coh_book ride slow tick={} first_picture={} now_picture={} lag_ns={} via={}",
+                     signal_value, ride_counts->first_picture, Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                     ns, Common::MemCensus::Backtrace(1, 10));
+        }
+        ride_counts->max_submit_ns = (std::max)(ride_counts->max_submit_ns, ns);
+        ride_counts->first = {};
+    }
     Common::FrameTimeline::Record(Common::FrameTimeline::Ev::VkFlush, signal_value);
     RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value,
                             this](vk::CommandBuffer cmdbuf) {
@@ -2207,22 +2209,8 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
         };
-        // EDEN_NX2_NO_HOST_BARRIER=1: MEASUREMENT ONLY, spec-incorrect. Leaves this barrier out
-        // to measure what it costs; host reads of the submission's writes are then not
-        // guaranteed to see them. Never for normal play.
-        static const bool no_host_barrier = [] {
-            const char* value = std::getenv("EDEN_NX2_NO_HOST_BARRIER");
-            const bool on = value != nullptr && std::strcmp(value, "1") == 0;
-            if (on) {
-                LOG_WARNING(Render_Vulkan, "EDEN_NX2_NO_HOST_BARRIER=1: end-of-submit host barrier "
-                                           "left out (measurement only, spec-incorrect)");
-            }
-            return on;
-        }();
-        if (!no_host_barrier) {
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                                   0, HOST_READ_BARRIER);
-        }
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               HOST_READ_BARRIER);
         cmdbuf.End();
 
         if (before_submit) {
@@ -2233,8 +2221,6 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
 
         std::scoped_lock lock{submit_mutex};
-        VideoCommon::ReadbackDiagnostics::Scope diagnostic{
-            VideoCommon::ReadbackDiagnostics::Event::Submit};
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::Submits);
         VideoCommon::Nx2Perf::ScopedUs nx2_submit{VideoCommon::Nx2Perf::Counter::SubmitUs};
         const auto timeline_start = Common::FrameTimeline::enabled
@@ -2290,10 +2276,6 @@ void Scheduler::InvalidateState() {
 }
 
 void Scheduler::EndPendingOperations() {
-    if (ZPassEpochOpen()) {
-        // Samples since the guest's reset: the pause (carry) keeps them.
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclSubmitOpenEpoch);
-    }
     // A submit pauses the Z-pass sample counter instead of resetting it, so a guest's reset ->
     // draws -> report window keeps every sample whatever submits land inside it (the running
     // query's bound: SamplesStreamer::CloseCounter). A reset here dropped the samples before the
@@ -2354,8 +2336,111 @@ void Scheduler::ReportBreakSites() {
     };
     print("same_prev", stats.same_prev);
     print("other", stats.other);
+#ifdef NX2_COH_DIAG
+    const auto ull = [](u64 v) { return static_cast<unsigned long long>(v); };
+    std::fprintf(stderr,
+                 "nx2perf fb_attr frames=%u ends=%llu precise=%llu coarse_only=%llu "
+                 "depth_write_no_test=%llu stencil_no_write=%llu no_ds_draw=%llu "
+                 "aspect_unknown=%llu aspect_depth=%llu aspect_stencil=%llu aspect_both=%llu\n",
+                 FRAMES, ull(stats.fb_ends), ull(stats.fb_precise), ull(stats.fb_coarse_only),
+                 ull(stats.fb_depth_write_no_test), ull(stats.fb_stencil_no_write),
+                 ull(stats.fb_no_ds_draw), ull(stats.fb_aspect[0]), ull(stats.fb_aspect[1]),
+                 ull(stats.fb_aspect[2]), ull(stats.fb_aspect[3]));
+    std::fprintf(stderr,
+                 "nx2perf fragbar frames=%u ends=%llu reader=%llu no_reader=%llu "
+                 "target_change=%llu reader_color=%llu reader_ds=%llu first_reader_draw_avg=%.2f\n",
+                 FRAMES, ull(stats.fragbar_ends), ull(stats.fragbar_reader),
+                 ull(stats.fragbar_no_reader), ull(stats.fragbar_target_change),
+                 ull(stats.fragbar_reader_color), ull(stats.fragbar_reader_ds),
+                 stats.fragbar_reader != 0
+                     ? static_cast<double>(stats.fragbar_first_sum) / stats.fragbar_reader
+                     : 0.0);
+    stats.fb_ends = stats.fb_precise = stats.fb_coarse_only = stats.fb_depth_write_no_test =
+        stats.fb_stencil_no_write = stats.fb_no_ds_draw = 0;
+    stats.fb_aspect = {};
+    stats.fragbar_ends = stats.fragbar_reader = stats.fragbar_no_reader =
+        stats.fragbar_target_change = stats.fragbar_reader_color = stats.fragbar_reader_ds =
+            stats.fragbar_first_sum = 0;
+#endif
     stats.frames = 0;
 }
+
+#ifdef NX2_COH_DIAG
+void Scheduler::DiagFeedbackRead(u32 parts) {
+    if (!IsRenderPassActive()) {
+        return; // a write-back flush of the draw ended its pass
+    }
+    diag_ds_read |= parts;
+    if (std::has_single_bit(++diag_feedback_reads)) {
+        LOG_INFO(Render_Vulkan, "nx2feedback reads={} read_then_written={}", diag_feedback_reads,
+                 diag_read_then_written);
+    }
+}
+
+void Scheduler::DiagReadThenWritten(u32 parts) {
+    if (std::has_single_bit(++diag_read_then_written)) {
+        LOG_INFO(Render_Vulkan, "nx2feedback read_then_written={} parts={} reads={} area={}x{}",
+                 diag_read_then_written, parts, diag_feedback_reads, state.render_area.width,
+                 state.render_area.height);
+    }
+}
+
+void Scheduler::DiagNoteDraw(u32 ds_bits) {
+    BreakSiteStats& stats = *break_site_stats;
+    std::scoped_lock lock{stats.mutex};
+    stats.pass_ds_bits |= ds_bits;
+}
+
+void Scheduler::DiagDrawRecorded() {
+    BreakSiteStats& stats = *break_site_stats;
+    std::scoped_lock lock{stats.mutex};
+    const u32 reads = std::exchange(stats.pending_reads, 0u);
+    if (!stats.fragbar_open || !stats.fragbar_began) {
+        return;
+    }
+    ++stats.fragbar_draws;
+    if (reads != 0 && stats.fragbar_reads == 0) {
+        stats.fragbar_first = stats.fragbar_draws;
+    }
+    stats.fragbar_reads |= reads;
+}
+
+void Scheduler::DiagFeedbackEnd(u32 aspect) {
+    BreakSiteStats& stats = *break_site_stats;
+    std::scoped_lock lock{stats.mutex};
+    const u32 bits = stats.pass_ds_bits;
+    ++stats.fb_ends;
+    ++stats.fb_aspect[aspect & 3];
+    if ((bits & DiagDsPrecise) != 0) {
+        ++stats.fb_precise;
+    } else if ((bits & DiagDsCoarse) != 0) {
+        ++stats.fb_coarse_only;
+        stats.fb_depth_write_no_test += (bits & DiagDsDepthWriteNoTest) != 0;
+        stats.fb_stencil_no_write += (bits & DiagDsStencilNoWrite) != 0;
+    } else {
+        ++stats.fb_no_ds_draw;
+    }
+}
+
+void Scheduler::DiagFragmentBarrierEnd() {
+    BreakSiteStats& stats = *break_site_stats;
+    std::scoped_lock lock{stats.mutex};
+    if (stats.fragbar_open) {
+        stats.CloseFragbar();
+    }
+    ++stats.fragbar_ends;
+    stats.fragbar_open = true;
+    stats.fragbar_began = false;
+    stats.fragbar_images = stats.pass_images;
+    stats.fragbar_draws = stats.fragbar_first = stats.fragbar_reads = 0;
+}
+
+void Scheduler::DiagDrawReads(u32 reads) {
+    BreakSiteStats& stats = *break_site_stats;
+    std::scoped_lock lock{stats.mutex};
+    stats.pending_reads = reads;
+}
+#endif
 
 void Scheduler::EndRenderPass(VideoCommon::Nx2Perf::BreakReason reason, std::source_location site)
     {
@@ -2363,7 +2448,28 @@ void Scheduler::EndRenderPass(VideoCommon::Nx2Perf::BreakReason reason, std::sou
         if (!state.renderpass) {
             return;
         }
-        BumpPassWindowSerial(static_cast<u32>(reason));
+        BumpPassWindowSerial();
+        if (!index_reads.empty()) [[unlikely]] {
+            const u64 draw = RecordWindowSerial();
+            // (those of the draw being set up stand last)
+            const auto kept = std::ranges::find_if(index_reads, [draw](const IndexRead& read) { return draw != 0 && read.draw == draw; });
+            index_reads.erase(index_reads.begin(), kept);
+            index_reads_begin = ~u64{0};
+            index_reads_end = 0;
+            for (const IndexRead& read : index_reads) {
+                index_reads_begin = (std::min)(index_reads_begin, read.begin);
+                index_reads_end = (std::max)(index_reads_end, read.end);
+            }
+        }
+        if (!window_reads.empty()) [[unlikely]] {
+            const u64 draw = RecordWindowSerial();
+            std::erase_if(window_reads, [draw](const WindowRead& read) {
+                return draw == 0 || read.last != draw;
+            });
+            for (WindowRead& read : window_reads) {
+                read.first = draw;
+            }
+        }
         if (break_site_stats) [[unlikely]] {
             BreakSiteStats& stats = *break_site_stats;
             std::scoped_lock lock{stats.mutex};
@@ -2382,6 +2488,11 @@ void Scheduler::EndRenderPass(VideoCommon::Nx2Perf::BreakReason reason, std::sou
             stats.pending_draws = draws;
             stats.between.clear();
             stats.between_count = 0;
+#ifdef NX2_COH_DIAG
+            if (stats.fragbar_open && stats.fragbar_began) {
+                stats.CloseFragbar();
+            }
+#endif
         }
         VideoCommon::Nx2Perf::BreakEnd(reason);
         state.last_end_reason = reason;

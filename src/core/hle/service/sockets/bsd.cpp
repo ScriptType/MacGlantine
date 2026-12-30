@@ -4,13 +4,18 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include <fmt/ranges.h>
 
+#include "common/alignment.h"
 #include "common/logging.h"
 #include "common/socket_types.h"
 #include "core/core.h"
@@ -22,7 +27,6 @@
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
 #include "network/network.h"
-#include "video_core/nx2_bind_diag.h"
 #include <common/settings.h>
 
 namespace Service::Sockets {
@@ -63,22 +67,14 @@ void PutValue(std::span<u8> buffer, const T& t) {
     std::memcpy(buffer.data(), &t, (std::min)(sizeof(T), buffer.size()));
 }
 
-} // Anonymous namespace
-
-void BSD_USA::PollWork::Execute(BSD_USA* bsd) {
-    std::tie(ret, bsd_errno) = bsd->PollImpl(write_buffer, read_buffer, nfds, timeout);
-}
-
-void BSD_USA::PollWork::Response(HLERequestContext& ctx) {
-    if (write_buffer.size() > 0) {
-        ctx.WriteBuffer(write_buffer);
-    }
-
+void PushResult(HLERequestContext& ctx, std::pair<s32, Errno> result) {
     IPC::ResponseBuilder rb{ctx, 4};
     rb.Push(ResultSuccess);
-    rb.Push<s32>(ret);
-    rb.PushEnum(bsd_errno);
+    rb.Push<s32>(result.first);
+    rb.PushEnum(result.second);
 }
+
+} // Anonymous namespace
 
 void BSD_USA::AcceptWork::Execute(BSD_USA* bsd) {
     std::tie(ret, bsd_errno) = bsd->AcceptImpl(fd, write_buffer);
@@ -105,36 +101,6 @@ void BSD_USA::ConnectWork::Response(HLERequestContext& ctx) {
     rb.Push(ResultSuccess);
     rb.Push<s32>(bsd_errno == Errno::SUCCESS ? 0 : -1);
     rb.PushEnum(bsd_errno);
-}
-
-void BSD_USA::RecvWork::Execute(BSD_USA* bsd) {
-    std::tie(ret, bsd_errno) = bsd->RecvImpl(fd, flags, message);
-}
-
-void BSD_USA::RecvWork::Response(HLERequestContext& ctx) {
-    ctx.WriteBuffer(message);
-
-    IPC::ResponseBuilder rb{ctx, 4};
-    rb.Push(ResultSuccess);
-    rb.Push<s32>(ret);
-    rb.PushEnum(bsd_errno);
-}
-
-void BSD_USA::RecvFromWork::Execute(BSD_USA* bsd) {
-    std::tie(ret, bsd_errno) = bsd->RecvFromImpl(fd, flags, message, addr);
-}
-
-void BSD_USA::RecvFromWork::Response(HLERequestContext& ctx) {
-    ctx.WriteBuffer(message, 0);
-    if (!addr.empty()) {
-        ctx.WriteBuffer(addr, 1);
-    }
-
-    IPC::ResponseBuilder rb{ctx, 5};
-    rb.Push(ResultSuccess);
-    rb.Push<s32>(ret);
-    rb.PushEnum(bsd_errno);
-    rb.Push<u32>(static_cast<u32>(addr.size()));
 }
 
 void BSD_USA::SendWork::Execute(BSD_USA* bsd) {
@@ -221,28 +187,105 @@ void BSD_USA::SocketExempt(HLERequestContext& ctx) {
 }
 
 void BSD_USA::Select(HLERequestContext& ctx) {
-    LOG_DEBUG(Service, "(STUBBED) called");
+    struct InputParameters {
+        s32 nfds;
+        s64 timeout_seconds;
+        s64 timeout_microseconds;
+        u8 timeout_is_null;
+    };
+    static_assert(sizeof(InputParameters) == 0x20);
 
-    IPC::ResponseBuilder rb{ctx, 4};
+    auto call = TakeDeferredCall(ctx);
+    if (!call) {
+        IPC::RequestParser rp{ctx};
+        const auto input = rp.PopRaw<InputParameters>();
 
-    rb.Push(ResultSuccess);
-    rb.Push<u32>(0); // ret
-    rb.Push<u32>(0); // bsd errno
+        LOG_DEBUG(Service, "called. nfds={} timeout={}s+{}us null={}", input.nfds,
+                  input.timeout_seconds, input.timeout_microseconds, input.timeout_is_null);
+
+        const bool has_timeout = input.timeout_is_null == 0;
+        if (input.nfds < 0 ||
+            (has_timeout && (input.timeout_seconds < 0 || input.timeout_microseconds < 0 ||
+                             input.timeout_microseconds >= 1'000'000))) {
+            return PushResult(ctx, {-1, Errno::INVAL});
+        }
+        call = std::make_shared<DeferredCall>();
+        call->nfds = (std::min)(static_cast<size_t>(input.nfds), MAX_FD);
+        for (size_t set = 0; set < call->fd_sets.size(); ++set) {
+            if (ctx.CanReadBuffer(set) && ctx.GetReadBufferSize(set) != 0) {
+                call->fd_sets[set] = GetValue<FdSet>(ctx.ReadBuffer(set));
+            }
+        }
+        // As on FreeBSD, a timeout past INT32_MAX seconds waits without limit.
+        if (has_timeout && input.timeout_seconds <= (std::numeric_limits<s32>::max)()) {
+            call->deadline = PollNotifier::Clock::now() +
+                             std::chrono::seconds{input.timeout_seconds} +
+                             std::chrono::microseconds{input.timeout_microseconds};
+        }
+    }
+
+    FdSets fd_sets = call->fd_sets;
+    std::vector<PollNotifier::Watch> watches;
+    auto result = SelectImpl(call->nfds, fd_sets, watches);
+    if (result.first == 0 && PollNotifier::Clock::now() < call->deadline) {
+        if (Defer(ctx, call, std::move(watches))) {
+            return;
+        }
+        result = {-1, Errno::INTR};
+    }
+    // The sets only go back when the select succeeds, by whole 64-bit words.
+    if (result.first >= 0) {
+        const size_t set_size = Common::AlignUp(call->nfds, 64) / 8;
+        for (size_t set = 0; set < fd_sets.size(); ++set) {
+            const size_t size =
+                ctx.CanWriteBuffer(set) ? (std::min)(set_size, ctx.GetWriteBufferSize(set)) : 0;
+            if (size != 0) {
+                ctx.WriteBuffer(fd_sets[set].data(), size, set);
+            }
+        }
+    }
+    PushResult(ctx, result);
 }
 
 void BSD_USA::Poll(HLERequestContext& ctx) {
-    IPC::RequestParser rp{ctx};
-    const s32 nfds = rp.Pop<s32>();
-    const s32 timeout = rp.Pop<s32>();
+    auto call = TakeDeferredCall(ctx);
+    if (!call) {
+        IPC::RequestParser rp{ctx};
+        const s32 nfds = rp.Pop<s32>();
+        const s32 timeout = rp.Pop<s32>();
 
-    LOG_DEBUG(Service, "called. nfds={} timeout={}", nfds, timeout);
+        LOG_DEBUG(Service, "called. nfds={} timeout={}", nfds, timeout);
 
-    ExecuteWork(ctx, PollWork{
-                         .nfds = nfds,
-                         .timeout = timeout,
-                         .read_buffer = ctx.ReadBuffer(),
-                         .write_buffer = std::vector<u8>(ctx.GetWriteBufferSize()),
-                     });
+        if (nfds <= 0) {
+            // When no entries are provided, -1 is returned with errno zero
+            return PushResult(ctx, {-1, Errno::SUCCESS});
+        }
+        const size_t size = static_cast<size_t>(nfds) * sizeof(PollFD);
+        const auto read_buffer = ctx.ReadBuffer();
+        if (read_buffer.size() < size || ctx.GetWriteBufferSize() < size || timeout < -1) {
+            return PushResult(ctx, {-1, Errno::INVAL});
+        }
+        call = std::make_shared<DeferredCall>();
+        call->pollfds.resize(static_cast<size_t>(nfds));
+        std::memcpy(call->pollfds.data(), read_buffer.data(), size);
+        if (timeout >= 0) {
+            call->deadline = PollNotifier::Clock::now() + std::chrono::milliseconds{timeout};
+        }
+    }
+
+    std::vector<PollFD> fds = call->pollfds;
+    std::vector<PollNotifier::Watch> watches;
+    auto result = PollImpl(fds, watches);
+    if (result.first == 0 && PollNotifier::Clock::now() < call->deadline) {
+        if (Defer(ctx, call, std::move(watches))) {
+            return;
+        }
+        result = {-1, Errno::INTR};
+    }
+    if (result.first >= 0) {
+        ctx.WriteBuffer(fds);
+    }
+    PushResult(ctx, result);
 }
 
 void BSD_USA::Accept(HLERequestContext& ctx) {
@@ -394,11 +437,7 @@ void BSD_USA::Recv(HLERequestContext& ctx) {
 
     LOG_DEBUG(Service, "called. fd={} flags={:#x} len={}", fd, flags, ctx.GetWriteBufferSize());
 
-    ExecuteWork(ctx, RecvWork{
-                         .fd = fd,
-                         .flags = flags,
-                         .message = std::vector<u8>(ctx.GetWriteBufferSize()),
-                     });
+    ReceiveWork(ctx, fd, flags, false);
 }
 
 void BSD_USA::RecvFrom(HLERequestContext& ctx) {
@@ -410,12 +449,57 @@ void BSD_USA::RecvFrom(HLERequestContext& ctx) {
     LOG_DEBUG(Service, "called. fd={} flags={:#x} len={} addrlen={}", fd, flags,
               ctx.GetWriteBufferSize(0), ctx.GetWriteBufferSize(1));
 
-    ExecuteWork(ctx, RecvFromWork{
-                         .fd = fd,
-                         .flags = flags,
-                         .message = std::vector<u8>(ctx.GetWriteBufferSize(0)),
-                         .addr = std::vector<u8>(ctx.GetWriteBufferSize(1)),
-                     });
+    ReceiveWork(ctx, fd, flags, true);
+}
+
+void BSD_USA::ReceiveWork(HLERequestContext& ctx, s32 fd, u32 flags, bool with_address) {
+    std::vector<u8> message(ctx.GetWriteBufferSize(0));
+    std::vector<u8> addr(with_address ? ctx.GetWriteBufferSize(1) : 0);
+    std::pair<s32, Errno> result{-1, Errno::BADF};
+
+    // One tried again whose descriptor closed meanwhile does not go on with a later one at fd.
+    auto call = TakeDeferredCall(ctx);
+    const auto descriptor = CopySocketDescriptor(fd);
+    // Loaded before the look at closed: a close from here on is a change the wait sees.
+    const u64 seen =
+        descriptor ? descriptor->state->changes.load(std::memory_order_acquire) : u64{0};
+    if (descriptor && !descriptor->state->closed &&
+        (!call || call->state == descriptor->state)) {
+        const bool may_wait = (flags & Network::FLAG_MSG_DONTWAIT) == 0 &&
+                              (descriptor->flags & Network::FLAG_O_NONBLOCK) == 0;
+        // Never waits on a host socket: that would hold a thread of the server, also when the
+        // emulation stops. A room socket has none to poll and waits by itself, for 5 s at most.
+        if (descriptor->socket->IsOpened()) {
+            flags |= Network::FLAG_MSG_DONTWAIT;
+        }
+        result = with_address ? RecvFromImpl(*descriptor, flags, message, addr)
+                              : Translate(descriptor->socket->Recv(flags, message));
+        if (result.second == Errno::AGAIN && may_wait) {
+            if (!call) {
+                call = std::make_shared<DeferredCall>();
+                call->state = descriptor->state;
+            }
+            if (Defer(ctx, call, {{.changes = {descriptor->state, &descriptor->state->changes},
+                                   .seen = seen,
+                                   .socket = descriptor->socket,
+                                   .events = Network::PollEvents::In}})) {
+                return;
+            }
+            result = {-1, Errno::INTR};
+        }
+    }
+
+    ctx.WriteBuffer(message, 0);
+    if (!addr.empty()) {
+        ctx.WriteBuffer(addr, 1);
+    }
+    IPC::ResponseBuilder rb{ctx, with_address ? 5u : 4u};
+    rb.Push(ResultSuccess);
+    rb.Push<s32>(result.first);
+    rb.PushEnum(result.second);
+    if (with_address) {
+        rb.Push<u32>(static_cast<u32>(addr.size()));
+    }
 }
 
 void BSD_USA::Send(HLERequestContext& ctx) {
@@ -455,23 +539,47 @@ void BSD_USA::Write(HLERequestContext& ctx) {
 
     LOG_DEBUG(Service, "called. fd={} len={}", fd, ctx.GetReadBufferSize());
 
-    ExecuteWork(ctx, SendWork{
-                         .fd = fd,
-                         .flags = 0,
-                         .message = ctx.ReadBuffer(),
-                     });
+    // One tried again whose descriptor closed meanwhile does not go on with a later one at fd.
+    auto call = TakeDeferredCall(ctx);
+    const auto descriptor = CopyDescriptor(fd);
+    if (!descriptor || (call && call->state != descriptor->state)) {
+        PushResult(ctx, {-1, Errno::BADF});
+    } else if (descriptor->event_fd) {
+        EventFdWork(ctx, std::move(call), *descriptor,
+                    [&] { return descriptor->event_fd->Write(ctx.ReadBuffer()); });
+    } else {
+        ExecuteWork(ctx, SendWork{
+                             .fd = fd,
+                             .flags = 0,
+                             .message = ctx.ReadBuffer(),
+                         });
+    }
 }
 
 void BSD_USA::Read(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     const s32 fd = rp.Pop<s32>();
 
-    LOG_WARNING(Service, "(STUBBED) called. fd={} len={}", fd, ctx.GetWriteBufferSize());
+    LOG_DEBUG(Service, "called. fd={} len={}", fd, ctx.GetWriteBufferSize());
 
-    IPC::ResponseBuilder rb{ctx, 4};
-    rb.Push(ResultSuccess);
-    rb.Push<u32>(0); // ret
-    rb.Push<u32>(0); // bsd errno
+    const auto descriptor = CopyDescriptor(fd);
+    if (!descriptor || !descriptor->event_fd) {
+        ReceiveWork(ctx, fd, 0, false);
+        return;
+    }
+    auto call = TakeDeferredCall(ctx);
+    if (call && call->state != descriptor->state) {
+        PushResult(ctx, {-1, Errno::BADF});
+        return;
+    }
+    EventFdWork(ctx, std::move(call), *descriptor, [&] {
+        std::vector<u8> message(ctx.GetWriteBufferSize());
+        const auto result = descriptor->event_fd->Read(message);
+        if (result.first > 0) {
+            ctx.WriteBuffer(message.data(), static_cast<size_t>(result.first));
+        }
+        return result;
+    });
 }
 
 void BSD_USA::Close(HLERequestContext& ctx) {
@@ -525,18 +633,71 @@ void BSD_USA::DuplicateSocket(HLERequestContext& ctx) {
     }
 }
 
-void BSD_USA::EventFd(HLERequestContext& ctx) {
+void BSD_USA::CreateEventFd(HLERequestContext& ctx) {
+    struct InputParameters {
+        u32 flags;
+        u64 initval;
+    };
+    static_assert(sizeof(InputParameters) == 0x10);
+
     IPC::RequestParser rp{ctx};
-    const u64 initval = rp.Pop<u64>();
-    const u32 flags = rp.Pop<u32>();
+    const auto input = rp.PopRaw<InputParameters>();
 
-    LOG_WARNING(Service, "(STUBBED) called. initval={}, flags={}", initval, flags);
-    VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::EventfdFakeSuccess, [&] {
-        return fmt::format("bsd EventFd(initval {}, flags {:#x}): success, no descriptor", initval,
-                           flags);
+    if (input.initval > EventFd::MaxCount) {
+        return PushResult(ctx, {-1, Errno::INVAL});
+    }
+    const bool semaphore = (input.flags & EventFd::FlagSemaphore) != 0;
+    const bool non_block = (input.flags & EventFd::FlagNonBlock) != 0;
+    const s32 fd = AddDescriptor(FileDescriptor{
+        .event_fd = std::make_shared<EventFd>(input.initval, semaphore),
+        .flags = non_block ? static_cast<s32>(Network::FLAG_O_NONBLOCK) : 0,
     });
+    LOG_INFO(Service, "New eventfd fd={} initval={} flags={:#x}", fd, input.initval, input.flags);
+    PushResult(ctx, {fd, fd < 0 ? Errno::MFILE : Errno::SUCCESS});
+}
 
-    BuildErrnoResponse(ctx, Errno::SUCCESS);
+bool BSD_USA::Defer(HLERequestContext& ctx, std::shared_ptr<DeferredCall> call,
+                    std::vector<PollNotifier::Watch>&& watches) {
+    call->wait = std::make_shared<PollNotifier::Wait>(std::move(watches), call->deadline);
+    if (!notifier->Defer(call->wait)) {
+        return false;
+    }
+    // No reply is built, so the command buffer keeps the request for when it is tried again.
+    ctx.deferred_state = std::move(call);
+    ctx.SetIsDeferred();
+    return true;
+}
+
+std::shared_ptr<BSD_USA::DeferredCall> BSD_USA::TakeDeferredCall(HLERequestContext& ctx) {
+    return std::static_pointer_cast<DeferredCall>(std::exchange(ctx.deferred_state, nullptr));
+}
+
+template <typename Operation>
+void BSD_USA::EventFdWork(HLERequestContext& ctx, std::shared_ptr<DeferredCall> call,
+                          const FileDescriptor& descriptor, Operation operation) {
+    // Loaded before the look at closed: a close from here on is a change the wait sees.
+    const u64 seen = descriptor.state->changes.load(std::memory_order_acquire);
+    if (descriptor.state->closed) {
+        PushResult(ctx, {-1, Errno::BADF});
+        return;
+    }
+    auto result = operation();
+    if (result.second == Errno::SUCCESS) {
+        descriptor.state->changes.fetch_add(1, std::memory_order_release);
+        notifier->NotifyChange();
+    } else if (result.second == Errno::AGAIN &&
+               (descriptor.flags & Network::FLAG_O_NONBLOCK) == 0) {
+        if (!call) {
+            call = std::make_shared<DeferredCall>();
+            call->state = descriptor.state;
+        }
+        if (Defer(ctx, call, {{.changes = {descriptor.state, &descriptor.state->changes},
+                               .seen = seen}})) {
+            return;
+        }
+        result = {-1, Errno::INTR};
+    }
+    PushResult(ctx, result);
 }
 
 template <typename Work>
@@ -565,17 +726,8 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
     UNIMPLEMENTED_IF_MSG(unk_flag, "Unknown flag in type");
     type = static_cast<Type>(static_cast<u32>(type) & ~0x20000000);
 
-    const s32 fd = FindFreeFileDescriptorHandle();
-    if (fd < 0) {
-        LOG_ERROR(Service, "No more file descriptors available");
-        return {-1, Errno::MFILE};
-    }
-
-    file_descriptors[fd] = FileDescriptor{};
-    FileDescriptor& descriptor = *file_descriptors[fd];
+    FileDescriptor descriptor;
     // ENONMEM might be thrown here
-
-    LOG_INFO(Service, "New socket fd={}", fd);
 
     descriptor.is_connection_based = IsConnectionBased(type);
 
@@ -590,97 +742,125 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
 
     descriptor.socket->Initialize(Translate(domain), Translate(type), Translate(protocol));
 
+    const s32 fd = AddDescriptor(std::move(descriptor));
+    if (fd < 0) {
+        return {-1, Errno::MFILE};
+    }
+    LOG_INFO(Service, "New socket fd={}", fd);
+
     return {fd, Errno::SUCCESS};
 }
 
-std::pair<s32, Errno> BSD_USA::PollImpl(std::vector<u8>& write_buffer, std::span<const u8> read_buffer,
-                                    s32 nfds, s32 timeout) {
-    if (nfds <= 0) {
-        // When no entries are provided, -1 is returned with errno zero
-        return {-1, Errno::SUCCESS};
-    }
-    if (read_buffer.size() < nfds * sizeof(PollFD)) {
-        return {-1, Errno::INVAL};
-    }
-    if (write_buffer.size() < nfds * sizeof(PollFD)) {
-        return {-1, Errno::INVAL};
-    }
+std::pair<s32, Errno> BSD_USA::PollImpl(std::vector<PollFD>& fds,
+                                        std::vector<PollNotifier::Watch>& watches) {
+    // The host sockets, and the index of the pollfd of each.
+    std::vector<Network::PollFD> host_pollfds;
+    std::vector<size_t> host_indices;
 
-    std::vector<PollFD> fds(nfds);
-    std::memcpy(fds.data(), read_buffer.data(), nfds * sizeof(PollFD));
-
-    if (timeout >= 0) {
-        const s64 seconds = timeout / 1000;
-        const u64 nanoseconds = 1'000'000 * (static_cast<u64>(timeout) % 1000);
-
-        if (seconds < 0) {
-            return {-1, Errno::INVAL};
+    // Held over the host poll, which does not wait, so that no socket closes under it.
+    std::scoped_lock lock{file_descriptors_mutex};
+    for (size_t i = 0; i < fds.size(); ++i) {
+        PollFD& pollfd = fds[i];
+        pollfd.revents = PollEvents{};
+        // As on FreeBSD, a negative descriptor is left out and one that is not open is reported.
+        if (pollfd.fd < 0) {
+            continue;
         }
-        if (nanoseconds > 999'999'999) {
-            return {-1, Errno::INVAL};
-        }
-    } else if (timeout != -1) {
-        return {-1, Errno::INVAL};
-    }
-
-    for (PollFD& pollfd : fds) {
-        ASSERT(False(pollfd.revents));
-
-        if (pollfd.fd > static_cast<s32>(MAX_FD) || pollfd.fd < 0) {
-            LOG_ERROR(Service, "File descriptor handle={} is invalid", pollfd.fd);
-            pollfd.revents = PollEvents{};
-            return {0, Errno::SUCCESS};
-        }
-
-        const std::optional<FileDescriptor>& descriptor = file_descriptors[pollfd.fd];
-        if (!descriptor) {
-            LOG_TRACE(Service, "File descriptor handle={} is not allocated", pollfd.fd);
+        const FileDescriptor* const descriptor = FindDescriptor(pollfd.fd);
+        if (descriptor == nullptr) {
+            LOG_TRACE(Service, "File descriptor handle={} is not open", pollfd.fd);
             pollfd.revents = PollEvents::Nval;
-            return {0, Errno::SUCCESS};
+            continue;
+        }
+        watches.push_back({
+            .changes = {descriptor->state, &descriptor->state->changes},
+            .seen = descriptor->state->changes.load(std::memory_order_acquire),
+            .socket = descriptor->socket,
+            .events = Translate(pollfd.events),
+        });
+        if (descriptor->event_fd) {
+            pollfd.revents = descriptor->event_fd->Poll(pollfd.events);
+        } else if (descriptor->socket) {
+            host_indices.push_back(i);
+            host_pollfds.push_back({
+                .socket = descriptor->socket.get(),
+                .events = watches.back().events,
+                .revents = Network::PollEvents{},
+            });
         }
     }
-
-    std::vector<Network::PollFD> host_pollfds(fds.size());
-    std::transform(fds.begin(), fds.end(), host_pollfds.begin(), [](PollFD pollfd) {
-        Network::PollFD result;
-        result.socket = file_descriptors[pollfd.fd]->socket.get();
-        result.events = Translate(pollfd.events);
-        result.revents = Network::PollEvents{};
-        return result;
-    });
-
-    const auto result = Network::Poll(host_pollfds, timeout);
-
-    const size_t num = host_pollfds.size();
-    for (size_t i = 0; i < num; ++i) {
-        fds[i].revents = Translate(host_pollfds[i].revents);
+    if (!host_pollfds.empty()) {
+        if (const auto result = Network::Poll(host_pollfds, 0); result.first < 0) {
+            return Translate(result);
+        }
+        for (size_t i = 0; i < host_pollfds.size(); ++i) {
+            fds[host_indices[i]].revents = Translate(host_pollfds[i].revents);
+        }
     }
-    std::memcpy(write_buffer.data(), fds.data(), nfds * sizeof(PollFD));
+    return {static_cast<s32>(std::count_if(fds.begin(), fds.end(),
+                                           [](const PollFD& fd) { return True(fd.revents); })),
+            Errno::SUCCESS};
+}
 
-    return Translate(result);
+std::pair<s32, Errno> BSD_USA::SelectImpl(size_t nfds, FdSets& fd_sets,
+                                          std::vector<PollNotifier::Watch>& watches) {
+    // What each set asks for, and what makes a descriptor ready in it: a hangup or an error does in
+    // all of them, or the host poll that waits for the descriptor would end over and over.
+    constexpr PollEvents failure = PollEvents::Err | PollEvents::Hup;
+    constexpr std::array asked{PollEvents::In, PollEvents::Out, PollEvents::Pri};
+
+    std::vector<PollFD> fds;
+    for (size_t fd = 0; fd < nfds; ++fd) {
+        PollEvents events{};
+        for (size_t set = 0; set < fd_sets.size(); ++set) {
+            if ((fd_sets[set][fd / 64] >> (fd % 64) & 1) != 0) {
+                events |= asked[set];
+            }
+        }
+        if (True(events)) {
+            fds.push_back({.fd = static_cast<s32>(fd), .events = events, .revents = {}});
+        }
+    }
+    if (const auto result = PollImpl(fds, watches); result.first < 0) {
+        return result;
+    }
+
+    FdSets ready{};
+    s32 count = 0;
+    for (const PollFD& pollfd : fds) {
+        // As on FreeBSD, one descriptor that is not open fails the select.
+        if (True(pollfd.revents & PollEvents::Nval)) {
+            return {-1, Errno::BADF};
+        }
+        for (size_t set = 0; set < ready.size(); ++set) {
+            if (True(pollfd.events & asked[set]) && True(pollfd.revents & (asked[set] | failure))) {
+                ready[set][pollfd.fd / 64] |= u64{1} << (pollfd.fd % 64);
+                ++count;
+            }
+        }
+    }
+    fd_sets = ready;
+    return {count, Errno::SUCCESS};
 }
 
 std::pair<s32, Errno> BSD_USA::AcceptImpl(s32 fd, std::vector<u8>& write_buffer) {
-    if (!IsFileDescriptorValid(fd)) {
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return {-1, Errno::BADF};
     }
 
-    const s32 new_fd = FindFreeFileDescriptorHandle();
-    if (new_fd < 0) {
-        LOG_ERROR(Service, "No more file descriptors available");
-        return {-1, Errno::MFILE};
-    }
-
-    FileDescriptor& descriptor = *file_descriptors[fd];
-    auto [result, bsd_errno] = descriptor.socket->Accept();
+    auto [result, bsd_errno] = descriptor->socket->Accept();
     if (bsd_errno != Network::Errno::SUCCESS) {
         return {-1, Translate(bsd_errno)};
     }
 
-    file_descriptors[new_fd] = FileDescriptor{};
-    FileDescriptor& new_descriptor = *file_descriptors[new_fd];
-    new_descriptor.socket = std::move(result.socket);
-    new_descriptor.is_connection_based = descriptor.is_connection_based;
+    const s32 new_fd = AddDescriptor(FileDescriptor{
+        .socket = std::move(result.socket),
+        .is_connection_based = descriptor->is_connection_based,
+    });
+    if (new_fd < 0) {
+        return {-1, Errno::MFILE};
+    }
 
     const SockAddrIn guest_addr_in = Translate(result.sockaddr_in);
     PutValue(write_buffer, guest_addr_in);
@@ -689,18 +869,15 @@ std::pair<s32, Errno> BSD_USA::AcceptImpl(s32 fd, std::vector<u8>& write_buffer)
 }
 
 Errno BSD_USA::BindImpl(s32 fd, std::span<const u8> addr) {
-    if (!IsFileDescriptorValid(fd)) {
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
     ASSERT(addr.size() >= 16);
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return Errno::BADF;
-    }
 
     auto addr_in = GetValue<SockAddrIn>(addr);
     auto host_addr = Translate(addr_in);
-    if (LoopbackOnly(file_descriptors[fd]->is_connection_based) && !IsLoopback(host_addr)) {
+    if (LoopbackOnly(descriptor->is_connection_based) && !IsLoopback(host_addr)) {
         // The wildcard names every interface the console has, which is loopback alone.
         if (host_addr.ip != Network::IPv4Address{}) {
             return Errno::ADDRNOTAVAIL;
@@ -708,27 +885,23 @@ Errno BSD_USA::BindImpl(s32 fd, std::span<const u8> addr) {
         host_addr.ip = {127, 0, 0, 1};
     }
 
-    return Translate(file_descriptors[fd]->socket->Bind(host_addr));
+    return Translate(descriptor->socket->Bind(host_addr));
 }
 
 Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {
-    if (!IsFileDescriptorValid(fd)) {
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
-
     ASSERT(addr.size() >= 16);
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return Errno::BADF;
-    }
 
     auto addr_in = GetValue<SockAddrIn>(addr);
     const auto host_addr = Translate(addr_in);
-    if (LoopbackOnly(file_descriptors[fd]->is_connection_based) && !IsLoopback(host_addr)) {
+    if (LoopbackOnly(descriptor->is_connection_based) && !IsLoopback(host_addr)) {
         return Errno::NETUNREACH;
     }
 
-    const Errno result = Translate(file_descriptors[fd]->socket->Connect(host_addr));
+    const Errno result = Translate(descriptor->socket->Connect(host_addr));
 
     if (result == Errno::ISCONN) {
         LOG_DEBUG(Service, "returned ISCONN - socket already connected");
@@ -739,16 +912,12 @@ Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {
 }
 
 Errno BSD_USA::GetPeerNameImpl(s32 fd, std::vector<u8>& write_buffer) {
-    if (!IsFileDescriptorValid(fd)) {
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
 
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return Errno::BADF;
-    }
-
-    const auto [addr_in, bsd_errno] = file_descriptors[fd]->socket->GetPeerName();
+    const auto [addr_in, bsd_errno] = descriptor->socket->GetPeerName();
     if (bsd_errno != Network::Errno::SUCCESS) {
         return Translate(bsd_errno);
     }
@@ -761,16 +930,12 @@ Errno BSD_USA::GetPeerNameImpl(s32 fd, std::vector<u8>& write_buffer) {
 }
 
 Errno BSD_USA::GetSockNameImpl(s32 fd, std::vector<u8>& write_buffer) {
-    if (!IsFileDescriptorValid(fd)) {
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
 
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return Errno::BADF;
-    }
-
-    const auto [addr_in, bsd_errno] = file_descriptors[fd]->socket->GetSockName();
+    const auto [addr_in, bsd_errno] = descriptor->socket->GetSockName();
     if (bsd_errno != Network::Errno::SUCCESS) {
         return Translate(bsd_errno);
     }
@@ -783,50 +948,49 @@ Errno BSD_USA::GetSockNameImpl(s32 fd, std::vector<u8>& write_buffer) {
 }
 
 Errno BSD_USA::ListenImpl(s32 fd, s32 backlog) {
-    if (!IsFileDescriptorValid(fd)) {
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return Errno::BADF;
-    }
-    if (LoopbackOnly(file_descriptors[fd]->is_connection_based)) {
+    if (LoopbackOnly(descriptor->is_connection_based)) {
         // The host would bind an unbound listener to the wildcard address.
-        const auto [name, name_errno] = file_descriptors[fd]->socket->GetSockName();
+        const auto [name, name_errno] = descriptor->socket->GetSockName();
         if (name_errno != Network::Errno::SUCCESS || name.portno == 0) {
             const Network::SockAddrIn loopback{
                 .family = Network::Domain::INET, .ip = {127, 0, 0, 1}, .portno = 0};
-            if (const auto bind_errno = file_descriptors[fd]->socket->Bind(loopback);
+            if (const auto bind_errno = descriptor->socket->Bind(loopback);
                 bind_errno != Network::Errno::SUCCESS) {
                 return Translate(bind_errno);
             }
         }
     }
-    return Translate(file_descriptors[fd]->socket->Listen(backlog));
+    return Translate(descriptor->socket->Listen(backlog));
 }
 
 std::pair<s32, Errno> BSD_USA::FcntlImpl(s32 fd, FcntlCmd cmd, s32 arg) {
-    if (!IsFileDescriptorValid(fd)) {
+    // An eventfd has the same flags as a socket.
+    const auto descriptor = CopyDescriptor(fd);
+    if (!descriptor) {
         return {-1, Errno::BADF};
     }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return {-1, Errno::BADF};
-    }
-
-    FileDescriptor& descriptor = *file_descriptors[fd];
 
     switch (cmd) {
     case FcntlCmd::GETFL:
         ASSERT(arg == 0);
-        return {descriptor.flags, Errno::SUCCESS};
+        return {descriptor->flags, Errno::SUCCESS};
     case FcntlCmd::SETFL: {
         const bool enable = (arg & Network::FLAG_O_NONBLOCK) != 0;
-        const Errno bsd_errno = Translate(descriptor.socket->SetNonBlock(enable));
-        if (bsd_errno != Errno::SUCCESS) {
-            return {-1, bsd_errno};
+        if (descriptor->socket) {
+            const Errno bsd_errno = Translate(descriptor->socket->SetNonBlock(enable));
+            if (bsd_errno != Errno::SUCCESS) {
+                return {-1, bsd_errno};
+            }
         }
-        descriptor.flags = arg;
+        std::scoped_lock lock{file_descriptors_mutex};
+        if (FileDescriptor* const current = FindDescriptor(fd);
+            current != nullptr && current->state == descriptor->state) {
+            current->flags = arg;
+        }
         return {0, Errno::SUCCESS};
     }
     default:
@@ -836,11 +1000,8 @@ std::pair<s32, Errno> BSD_USA::FcntlImpl(s32 fd, FcntlCmd cmd, s32 arg) {
 }
 
 Errno BSD_USA::GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8>& optval) {
-    if (!IsFileDescriptorValid(fd)) {
-        return Errno::BADF;
-    }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
 
@@ -849,7 +1010,7 @@ Errno BSD_USA::GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8
         return Errno::SUCCESS;
     }
 
-    Network::SocketBase* const socket = file_descriptors[fd]->socket.get();
+    Network::SocketBase* const socket = descriptor->socket.get();
 
     switch (optname) {
     case OptName::ERROR_: {
@@ -871,11 +1032,8 @@ Errno BSD_USA::GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8
 }
 
 Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<const u8> optval) {
-    if (!IsFileDescriptorValid(fd)) {
-        return Errno::BADF;
-    }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
 
@@ -884,7 +1042,7 @@ Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<cons
         return Errno::SUCCESS;
     }
 
-    Network::SocketBase* const socket = file_descriptors[fd]->socket.get();
+    Network::SocketBase* const socket = descriptor->socket.get();
 
     if (optname == OptName::LINGER) {
         ASSERT(optval.size() == sizeof(Linger));
@@ -925,52 +1083,16 @@ Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<cons
 }
 
 Errno BSD_USA::ShutdownImpl(s32 fd, s32 how) {
-    if (!IsFileDescriptorValid(fd)) {
-        return Errno::BADF;
-    }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
     const Network::ShutdownHow host_how = Translate(static_cast<ShutdownHow>(how));
-    return Translate(file_descriptors[fd]->socket->Shutdown(host_how));
+    return Translate(descriptor->socket->Shutdown(host_how));
 }
 
-std::pair<s32, Errno> BSD_USA::RecvImpl(s32 fd, u32 flags, std::vector<u8>& message) {
-    if (!IsFileDescriptorValid(fd)) {
-        return {-1, Errno::BADF};
-    }
-
-    FileDescriptor& descriptor = *file_descriptors[fd];
-
-    // Apply flags
-    using Network::FLAG_MSG_DONTWAIT;
-    using Network::FLAG_O_NONBLOCK;
-    if ((flags & FLAG_MSG_DONTWAIT) != 0) {
-        flags &= ~FLAG_MSG_DONTWAIT;
-        if ((descriptor.flags & FLAG_O_NONBLOCK) == 0) {
-            descriptor.socket->SetNonBlock(true);
-        }
-    }
-
-    const auto [ret, bsd_errno] = Translate(descriptor.socket->Recv(flags, message));
-
-    // Restore original state
-    if ((descriptor.flags & FLAG_O_NONBLOCK) == 0) {
-        descriptor.socket->SetNonBlock(false);
-    }
-
-    return {ret, bsd_errno};
-}
-
-std::pair<s32, Errno> BSD_USA::RecvFromImpl(s32 fd, u32 flags, std::vector<u8>& message,
-                                        std::vector<u8>& addr) {
-    if (!IsFileDescriptorValid(fd)) {
-        return {-1, Errno::BADF};
-    }
-
-    FileDescriptor& descriptor = *file_descriptors[fd];
-
+std::pair<s32, Errno> BSD_USA::RecvFromImpl(const FileDescriptor& descriptor, u32 flags,
+                                            std::vector<u8>& message, std::vector<u8>& addr) {
     Network::SockAddrIn addr_in{};
     Network::SockAddrIn* p_addr_in = nullptr;
     if (descriptor.is_connection_based) {
@@ -980,22 +1102,8 @@ std::pair<s32, Errno> BSD_USA::RecvFromImpl(s32 fd, u32 flags, std::vector<u8>& 
         p_addr_in = &addr_in;
     }
 
-    // Apply flags
-    using Network::FLAG_MSG_DONTWAIT;
-    using Network::FLAG_O_NONBLOCK;
-    if ((flags & FLAG_MSG_DONTWAIT) != 0) {
-        flags &= ~FLAG_MSG_DONTWAIT;
-        if ((descriptor.flags & FLAG_O_NONBLOCK) == 0) {
-            descriptor.socket->SetNonBlock(true);
-        }
-    }
-
-    const auto [ret, bsd_errno] = Translate(descriptor.socket->RecvFrom(flags, message, p_addr_in));
-
-    // Restore original state
-    if ((descriptor.flags & FLAG_O_NONBLOCK) == 0) {
-        descriptor.socket->SetNonBlock(false);
-    }
+    const auto [ret, bsd_errno] =
+        Translate(descriptor.socket->RecvFrom(flags, message, p_addr_in));
 
     if (p_addr_in) {
         if (ret < 0) {
@@ -1011,23 +1119,17 @@ std::pair<s32, Errno> BSD_USA::RecvFromImpl(s32 fd, u32 flags, std::vector<u8>& 
 }
 
 std::pair<s32, Errno> BSD_USA::SendImpl(s32 fd, u32 flags, std::span<const u8> message) {
-    if (!IsFileDescriptorValid(fd)) {
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return {-1, Errno::BADF};
     }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return {-1, Errno::BADF};
-    }
-    return Translate(file_descriptors[fd]->socket->Send(message, flags));
+    return Translate(descriptor->socket->Send(message, flags));
 }
 
 std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8> message,
                                       std::span<const u8> addr) {
-    if (!IsFileDescriptorValid(fd)) {
-        return {-1, Errno::BADF};
-    }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
+    const auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return {-1, Errno::BADF};
     }
 
@@ -1040,78 +1142,93 @@ std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8>
         p_addr_in = &addr_in;
     }
 
-    return Translate(file_descriptors[fd]->socket->SendTo(flags, message, p_addr_in));
+    return Translate(descriptor->socket->SendTo(flags, message, p_addr_in));
 }
 
 Errno BSD_USA::CloseImpl(s32 fd) {
-    if (!IsFileDescriptorValid(fd)) {
-        return Errno::BADF;
-    }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return Errno::BADF;
+    FileDescriptor descriptor;
+    bool was_closed;
+    {
+        // The slot is freed first, so nothing new starts on the socket, and of two threads that
+        // close it only one closes the host socket.
+        std::scoped_lock lock{file_descriptors_mutex};
+        if (fd < 0 || fd >= static_cast<s32>(MAX_FD) || !file_descriptors[fd]) {
+            LOG_ERROR(Service, "File descriptor handle={} is not allocated", fd);
+            return Errno::BADF;
+        }
+        descriptor = std::move(*file_descriptors[fd]);
+        file_descriptors[fd].reset();
+        was_closed = descriptor.state->closed.exchange(true);
+        descriptor.state->changes.fetch_add(1, std::memory_order_release);
     }
 
-    const Errno bsd_errno = Translate(file_descriptors[fd]->socket->Close());
-    if (bsd_errno != Errno::SUCCESS) {
-        return bsd_errno;
+    LOG_INFO(Service, "Close {} fd={}", descriptor.event_fd ? "eventfd" : "socket", fd);
+
+    // The calls that wait on it are tried again, and the notifier's host poll lets go of it.
+    notifier->NotifyChange(descriptor.socket.get());
+    if (!descriptor.socket || was_closed) {
+        return Errno::SUCCESS;
     }
-
-    LOG_INFO(Service, "Close socket fd={}", fd);
-
-    file_descriptors[fd].reset();
-    return bsd_errno;
+    return Translate(descriptor.socket->Close());
 }
 
 std::variant<s32, Errno> BSD_USA::DuplicateSocketImpl(s32 fd) {
-    if (!IsFileDescriptorValid(fd)) {
+    auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return Errno::BADF;
     }
-
-    const s32 new_fd = FindFreeFileDescriptorHandle();
+    const s32 new_fd = AddDescriptor(std::move(*descriptor));
     if (new_fd < 0) {
-        LOG_ERROR(Service, "No more file descriptors available");
         return Errno::MFILE;
     }
-
-    file_descriptors[new_fd] = FileDescriptor{
-        .socket = file_descriptors[fd]->socket,
-        .flags = file_descriptors[fd]->flags,
-        .is_connection_based = file_descriptors[fd]->is_connection_based,
-    };
     return new_fd;
 }
 
 std::optional<std::shared_ptr<Network::SocketBase>> BSD_USA::GetSocket(s32 fd) {
-    if (!IsFileDescriptorValid(fd)) {
+    auto descriptor = CopySocketDescriptor(fd);
+    if (!descriptor) {
         return std::nullopt;
     }
-    if (!file_descriptors[fd]->socket) {
-        LOG_WARNING(Service, "Uninitialized socket");
-        return std::nullopt;
-    }
-    return file_descriptors[fd]->socket;
+    return std::move(descriptor->socket);
 }
 
-s32 BSD_USA::FindFreeFileDescriptorHandle() noexcept {
+s32 BSD_USA::AddDescriptor(FileDescriptor&& descriptor) {
+    std::scoped_lock lock{file_descriptors_mutex};
     for (s32 fd = 0; fd < static_cast<s32>(file_descriptors.size()); ++fd) {
         if (!file_descriptors[fd]) {
+            file_descriptors[fd] = std::move(descriptor);
             return fd;
         }
     }
+    LOG_ERROR(Service, "No more file descriptors available");
     return -1;
 }
 
-bool BSD_USA::IsFileDescriptorValid(s32 fd) const noexcept {
-    if (fd > static_cast<s32>(MAX_FD) || fd < 0) {
-        LOG_ERROR(Service, "Invalid file descriptor handle={}", fd);
-        return false;
+BSD_USA::FileDescriptor* BSD_USA::FindDescriptor(s32 fd) noexcept {
+    if (fd < 0 || fd >= static_cast<s32>(MAX_FD) || !file_descriptors[fd] ||
+        file_descriptors[fd]->state->closed) {
+        return nullptr;
     }
-    if (!file_descriptors[fd]) {
-        LOG_ERROR(Service, "File descriptor handle={} is not allocated", fd);
-        return false;
+    return &*file_descriptors[fd];
+}
+
+std::optional<BSD_USA::FileDescriptor> BSD_USA::CopyDescriptor(s32 fd) {
+    std::scoped_lock lock{file_descriptors_mutex};
+    const FileDescriptor* const descriptor = FindDescriptor(fd);
+    if (descriptor == nullptr) {
+        LOG_ERROR(Service, "File descriptor handle={} is not open", fd);
+        return std::nullopt;
     }
-    return true;
+    return *descriptor;
+}
+
+std::optional<BSD_USA::FileDescriptor> BSD_USA::CopySocketDescriptor(s32 fd) {
+    auto descriptor = CopyDescriptor(fd);
+    if (descriptor && !descriptor->socket) {
+        LOG_WARNING(Service, "File descriptor handle={} has no socket", fd);
+        return std::nullopt;
+    }
+    return descriptor;
 }
 
 void BSD_USA::BuildErrnoResponse(HLERequestContext& ctx, Errno bsd_errno) const noexcept {
@@ -1123,17 +1240,18 @@ void BSD_USA::BuildErrnoResponse(HLERequestContext& ctx, Errno bsd_errno) const 
 }
 
 void BSD_USA::OnProxyPacketReceived(const Network::ProxyPacket& packet) {
-    for (auto& optional_descriptor : file_descriptors) {
-        if (!optional_descriptor.has_value()) {
-            continue;
+    std::scoped_lock lock{file_descriptors_mutex};
+    for (auto& descriptor : file_descriptors) {
+        if (descriptor && descriptor->socket) {
+            descriptor->socket->HandleProxyPacket(packet);
         }
-        FileDescriptor& descriptor = *optional_descriptor;
-        descriptor.socket.get()->HandleProxyPacket(packet);
     }
 }
 
-BSD_USA::BSD_USA(Core::System& system_, const char* name, bool is_user_)
+BSD_USA::BSD_USA(Core::System& system_, const char* name, bool is_user_,
+                 std::shared_ptr<PollNotifier> notifier_)
     : ServiceFramework{system_, name}
+    , notifier{std::move(notifier_)}
     , is_user{is_user_} {
     // clang-format off
     static const FunctionInfo functions[] = {
@@ -1168,7 +1286,7 @@ BSD_USA::BSD_USA(Core::System& system_, const char* name, bool is_user_)
         {28, nullptr, "GetResourceStatistics"},
         {29, nullptr, "RecvMMsg"}, //3.0.0+
         {30, nullptr, "SendMMsg"}, //3.0.0+
-        {31, &BSD_USA::EventFd, "EventFd"}, //7.0.0+
+        {31, &BSD_USA::CreateEventFd, "EventFd"}, //7.0.0+
         {32, nullptr, "RegisterResourceStatisticsName"}, //7.0.0+
         {33, nullptr, "RegisterClientShared"}, //10.0.0+
         {34, nullptr, "GetSocketStatistics"}, //15.0.0+
@@ -1200,6 +1318,9 @@ BSD_USA::~BSD_USA() {
     if (auto room_member = Network::GetRoomMember().lock()) {
         room_member->Unbind(proxy_packet_received);
     }
+    // What the game left open does not stay for the next one.
+    std::scoped_lock lock{file_descriptors_mutex};
+    file_descriptors.fill(std::nullopt);
 }
 
 std::unique_lock<std::mutex> BSD_USA::LockService() noexcept {

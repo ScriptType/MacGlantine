@@ -450,7 +450,7 @@ private:
         const fs::path root = ToPath(pending.game_dir.path);
         std::error_code ec;
         if (!fs::is_directory(root, ec)) {
-            pending.offline_reason = "The folder is not reachable (drive disconnected?).";
+            pending.offline_reason = "Folder unavailable (is the drive disconnected?).";
             return;
         }
         const auto result = GameLibrary::ScanDirectory(
@@ -585,8 +585,7 @@ private:
             }
             for (auto& entry : file_entries) {
                 entry.status = GameLibrary::Status::Missing;
-                entry.status_reason = "The file is not reachable (moved, deleted or on a "
-                                      "disconnected drive).";
+                entry.status_reason = "File not found (moved, deleted, or on a disconnected drive).";
             }
             entries.insert(entries.end(), file_entries.begin(), file_entries.end());
         }

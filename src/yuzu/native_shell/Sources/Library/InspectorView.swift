@@ -134,7 +134,7 @@ private struct GameInspector: View {
                         FileLine(path: path, primary: false)
                     }
                     if !game.otherPaths.isEmpty {
-                        Text("MacGlantine starts the first file.")
+                        Text("Launches the first file listed.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -152,7 +152,7 @@ private struct GameInspector: View {
 
             InspectorSection("Settings") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("This game follows the settings for all games unless it has values of its own.")
+                    Text("Uses global settings unless overridden for this game.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Settings for This Game…") { shell.showGameSettings(game) }
@@ -165,13 +165,13 @@ private struct GameInspector: View {
                 InspectorSection("Save Data") {
                     VStack(alignment: .leading, spacing: 6) {
                         if game.lastSession > 0 {
-                            Text("Last kept: \(HistoryFormat.when(game.lastSession))")
+                            Text("Last backup: \(HistoryFormat.when(game.lastSession))")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         HStack {
                             Button("Save History…") { shell.showHistory(game) }
                                 .disabled(!game.canPlay || shell.session.state.active)
-                                .help(shell.session.state.active ? "Stop the game to restore a save" : "")
+                                .help(shell.session.state.active ? "Stop the game first to restore a save" : "")
                             Button("Show in Finder") { LibraryBridge.openSaveData(game) }
                                 .disabled(!game.canPlay || shell.state.busy)
                         }
@@ -341,10 +341,10 @@ private struct StateNotice: View {
 
     private var headline: String {
         switch game.state {
-        case .needsKeys: "Keys are needed to read this game"
-        case .unreadable: "This file cannot be read"
-        case let .offline(volume): "The drive \u{201C}\(volume)\u{201D} is not connected"
-        default: "The game file is missing"
+        case .needsKeys: "Keys required"
+        case .unreadable: "File cannot be read"
+        case let .offline(volume): "Drive \u{201C}\(volume)\u{201D} is disconnected"
+        default: "Game file missing"
         }
     }
 }

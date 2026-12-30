@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
+
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -27,7 +30,10 @@ public:
     explicit EventObserver(Core::System& system, WindowSystem& window_system);
     ~EventObserver();
 
-    void TrackAppletProcess(Applet& applet);
+    /// Ends the thread and waits for it. Every other call stays valid until the destructor.
+    void Stop();
+
+    void TrackAppletProcess(std::shared_ptr<Applet> applet);
     void RequestUpdate();
 
 private:
@@ -63,6 +69,14 @@ private:
 
     // Processing thread.
     std::jthread m_thread{};
+
+#ifdef NX2_COH_DIAG
+public:
+    [[nodiscard]] static bool TestLateStop();
+
+private:
+    std::atomic_bool m_test_busy{}; ///< The next wakeup event is handled late
+#endif
 };
 
 } // namespace Service::AM

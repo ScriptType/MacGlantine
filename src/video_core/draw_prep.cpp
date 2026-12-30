@@ -27,6 +27,7 @@
 #include <fmt/ranges.h>
 
 #include "common/alignment.h"
+#include "common/cpu_features.h"
 #include "common/nx2_host_fault.h"
 #include "common/literals.h"
 #include "common/logging.h"
@@ -39,8 +40,10 @@
 #include "shader_recompiler/shader_info.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/draw_prep.h"
+#include "video_core/nx2_coh_book_feed.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/engines/fermi_2d.h"
+#include "video_core/nx2_held_done.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
@@ -51,9 +54,9 @@
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_gpu_census.h"
+#include "video_core/nx2_held_done.h"
 #include "video_core/nx2_inline_stats.h"
 #include "video_core/nx2_perf_counters.h"
-#include "video_core/nx2_profile.h"
 #include "video_core/nx2_prov.h"
 
 namespace VideoCommon {
@@ -94,7 +97,7 @@ namespace {
 
 /// The host's own counter (mach_absolute_time on Apple), cheaper than steady_clock.
 u64 NowNs() {
-    return Nx2Profile::Now();
+    return static_cast<u64>(Common::g_wall_clock.GetTimeNS().count());
 }
 
 u64 Mix(u64 hash, u64 value) {
@@ -164,22 +167,13 @@ static_assert(WaitCounter(Site(Counter::PrepUrgentMustFlush)) == Counter::PrepUr
 static_assert(WaitCounter(Site(Counter::PrepBackcallOther)) == Counter::PrepBackcallOtherNs);
 static_assert(WaitCounter(Site(Counter::PrepBackcallOwner)) == Counter::PrepBackcallOwnerNs);
 
-/// MustFlush query counters and log names by caller (PrepCaller).
-constexpr std::array<Counter, static_cast<size_t>(PrepCaller::Count)> caller_counters{
-    Counter::PrepMfByOther,   Counter::PrepMfByNativeParams, Counter::PrepMfByMacroParams,
-    Counter::PrepMfByStreamParams, Counter::PrepMfByEntry, Counter::PrepMfByMme,
-    Counter::PrepMfByQmd,     Counter::PrepMfBySem,          Counter::PrepMfByCond,
-};
+/// MustFlush query log names by caller (PrepCaller).
 constexpr std::array<const char*, static_cast<size_t>(PrepCaller::Count)> caller_names{
     "other", "native_params", "macro_params", "stream_params", "entry", "mme", "qmd", "sem", "cond",
 };
 
 /// FrontDirty's trace bits (the query log); the direct reasons (DirectQuiet*) from bit 8 on.
-constexpr u32 TraceSummary = 1;
-constexpr u32 TraceOutside = 2;
-constexpr u32 TraceLockMiss = 4;
 constexpr u32 TraceBufferDirty = 8;
-constexpr u32 TraceCoarse = 16;
 constexpr u32 TraceDirect = 32;
 constexpr u32 TraceDirectPending = 64;
 constexpr u32 TraceDirectUnsure = 128;
@@ -201,7 +195,7 @@ u32 DrainReason(PrepRead kind) {
     }
 }
 
-/// prep_capture_ns / prep_apply_ns (perf on): EDEN_NX2_PREP_TIMING=1 times every packet, else one
+/// prep_apply_ns (perf on): EDEN_NX2_PREP_TIMING=1 times every packet, else one
 /// of 64, counted 64 times (a clock read per packet cost more than the packets). ~0: not timed.
 u32 TimingMask() {
     static const u32 mask = [] {
@@ -217,8 +211,7 @@ u32 TimingMask() {
 /// EDEN_NX2_BURN_BACK_NS / EDEN_NX2_BURN_FRONT_NS (stage-slack diagnostic): busy-spins a fixed
 /// time per draw packet (Draw, DrawIndirect, DrawTexture), on the back when it runs one (after its
 /// call, inside the packet's timed span), on the front when Emit sends one (before it is built).
-/// `N`: N ns always; `ab:N`: N ns in A/B phase 1 only; unset or 0: off. Counted in
-/// prep_burn_back_n / prep_burn_front_n.
+/// `N`: N ns always; `ab:N`: N ns in A/B phase 1 only; unset or 0: off.
 struct Burn {
     u64 ns;
     bool ab;
@@ -236,7 +229,7 @@ Burn ParseBurn(const char* name) {
 const Burn burn_back = ParseBurn("EDEN_NX2_BURN_BACK_NS");
 const Burn burn_front = ParseBurn("EDEN_NX2_BURN_FRONT_NS");
 
-void BurnDraw(const Burn& burn, bool draw, Counter counter) {
+void BurnDraw(const Burn& burn, bool draw) {
     if (burn.ns == 0 || !draw ||
         (burn.ab && Nx2Perf::ab_phase.load(std::memory_order_relaxed) == 0)) [[likely]] {
         return;
@@ -244,7 +237,6 @@ void BurnDraw(const Burn& burn, bool draw, Counter counter) {
     const u64 end = NowNs() + burn.ns;
     while (NowNs() < end) {
     }
-    Nx2Perf::Add(counter);
 }
 
 /// The front's per-packet and per-read counts, added to the (atomic) perf counters in batches.
@@ -255,19 +247,17 @@ struct FrontCounts {
     u64 wildcard_packets;
     u64 front_reads;
     u64 forwarded_reads;
-    u64 release_forwards;
 } front_counts{};
 
 void FlushFrontCounts() {
     auto& c = front_counts;
-    const std::array<std::pair<Counter, u64>, 7> counts{{
+    const std::array<std::pair<Counter, u64>, 6> counts{{
         {Counter::PrepPackets, c.packets},
         {Counter::PrepBytes, c.bytes},
         {Counter::PrepStoreRecords, c.store_records},
         {Counter::PrepWildcardPackets, c.wildcard_packets},
         {Counter::PrepFrontReads, c.front_reads},
         {Counter::PrepForwardedReads, c.forwarded_reads},
-        {Counter::PrepReleaseForwards, c.release_forwards},
     }};
     for (const auto& [counter, amount] : counts) {
         if (amount != 0) {
@@ -283,10 +273,6 @@ enum class Mismatch : u32 { Regs, Draw, Cbuf, Launch, Forward, MissedWrite, Coun
 constexpr std::array<const char*, static_cast<size_t>(Mismatch::Count)> mismatch_names{
     "register", "draw state", "constant buffer binding", "compute launch", "store forwarding",
     "missed write",
-};
-constexpr std::array<Counter, static_cast<size_t>(Mismatch::Count)> mismatch_counters{
-    Counter::PrepMismatchRegs,   Counter::PrepMismatchDraw,    Counter::PrepMismatchCbuf,
-    Counter::PrepMismatchLaunch, Counter::PrepMismatchForward, Counter::PrepMissedHazard,
 };
 std::array<u64, static_cast<size_t>(Mismatch::Count)> mismatch_totals{};
 u64 verify_checks{};
@@ -328,7 +314,6 @@ void LatchPrepFailure(std::string_view what) {
 template <typename Describe>
 void NoteMismatch(Mismatch kind, Describe&& describe) {
     const size_t index = static_cast<size_t>(kind);
-    Nx2Perf::Add(mismatch_counters[index]);
     if (mismatch_totals[index]++ < 32) {
         std::string text = describe();
         LOG_ERROR(HW_GPU, "Draw prep verify: {} mismatch #{}: {}", mismatch_names[index],
@@ -546,9 +531,6 @@ struct KeptPublish {
     bool wildcard; ///< The call's wildcard, or transform feedback on
     u8 configured;
     u8 replaced;
-    /// EDEN_NX2_CS_PUBLISH_SKIP: the key's back_published record (a node: stable until
-    /// PrepSessionReset, which clears both), whose tokens a skip checks for removal.
-    const SignatureEntry* record{};
 };
 std::unordered_map<u64, KeptPublish> back_kept;
 
@@ -800,7 +782,7 @@ void AddSlots(Signature& signature, const Shader::Info& info, u8 stage) {
 /// are not compared with guest memory (the back may write them only once its fence signals).
 enum class FootType : u8 { None, Store, Writer, Wildcard, Release };
 
-/// What queued a ledger record (semaphore read hazards are counted by it, PrepSemHz*; inline
+/// What queued a ledger record (inline
 /// stores are known to leave their bytes without GPU writes in the buffer cache).
 /// ReductionFenced: a reduction the back makes in a fence callback (its word not direct).
 enum class Origin : u8 {
@@ -809,10 +791,6 @@ enum class Origin : u8 {
 constexpr std::array origin_names{"other", "gpu",    "query",  "payload", "fence",
                                   "reduction", "dma", "native", "inline", "cbuf",
                                   "reduction_fenced"};
-static_assert(static_cast<u32>(Counter::PrepSemHzReductionFenced) -
-                  static_cast<u32>(Counter::PrepSemHzOther) ==
-              static_cast<u32>(Origin::ReductionFenced));
-
 using AddrRange = std::pair<GPUVAddr, GPUVAddr>;
 
 /// Device bytes under a GPU range: [begin, end), at `offset` in the GPU range.
@@ -905,18 +883,11 @@ bool ToDevice(const Tegra::MemoryManager& memory, GPUVAddr addr, u64 size, Segme
         memory.MappingUnchangedSince(answer.generation, generation, addr, size)) {
         answer.generation = generation;
         out.assign(answer.segments.begin(), answer.segments.begin() + answer.count);
-        Nx2Perf::Add(Counter::PrepDeviceKept);
-        if (!answer.exact) {
-            Nx2Perf::Add(Counter::PrepDeviceBounded);
-        }
         return answer.exact;
     }
     bool exact = true;
-    if (ContinuousPieces(memory, addr, size, out)) {
-        Nx2Perf::Add(Counter::PrepDevicePieces);
-    } else {
+    if (!ContinuousPieces(memory, addr, size, out)) {
         out.clear();
-        Nx2Perf::Add(Counter::PrepDeviceWalks);
         for (const auto& [part, bytes] : memory.GetSubmappedRange(addr, size)) {
             const auto device = memory.GpuToCpuAddress(part);
             if (!device || bytes == 0) {
@@ -931,7 +902,6 @@ bool ToDevice(const Tegra::MemoryManager& memory, GPUVAddr addr, u64 size, Segme
             out.push_back({*device, *device + bytes, offset});
         }
         if (out.size() > MaxSegments) {
-            Nx2Perf::Add(Counter::PrepDeviceBounded);
             DAddr low = ~DAddr{};
             DAddr high = 0;
             for (const Segment& segment : out) {
@@ -1047,7 +1017,7 @@ namespace {
 /// (default 1: every copy): every n-th worker native dimensions copy (its back packet) is made to
 /// fail its GPU copy, so its inline fallback writes the words (`inline`), or the GPU copy and the
 /// fallback both (`fail`). Forces the dispatch's Inline and Failed branches (front trim
-/// bit 4). Counted: fault_dims_copy_injected.
+/// bit 4).
 enum class DimsCopyFault : u8 { None, Inline, Fail };
 
 DimsCopyFault InjectDimsCopyFault() {
@@ -1084,7 +1054,6 @@ DimsCopyFault InjectDimsCopyFault() {
     if (copies.fetch_add(1, std::memory_order_relaxed) % config.every != config.every - 1) {
         return DimsCopyFault::None;
     }
-    Nx2Perf::Add(Counter::FaultDimsCopyInjected);
     return config.fault;
 }
 
@@ -1095,7 +1064,7 @@ DimsCopyFault InjectDimsCopyFault() {
 /// the scan, instead of at every live record (the native indirect preflight's descriptor reads,
 /// FrontStorageSafe, scanned ~240 a check). Their answers are the scan's: the records it leaves
 /// out are the ones the scan steps over. A read over more lists than the index looks at takes
-/// the scan (front_desc_index_fallbacks). As measured: front_desc_ledger_records per frame
+/// the scan. As measured: ledger records looked at per frame
 /// -81 %, ns per check -35 %, the front thread about -0.4 ms a frame, MKW about -0.15 ms a frame
 /// net. EDEN_NX2_FRONT_DESC_INDEX=verify (diagnostic): the scan answers, the index's answer is
 /// worked out as well and a difference latches a prep failure.
@@ -1335,20 +1304,6 @@ public:
         return scratch.data();
     }
 
-    /// Records Check's scans looked at, summed (front_desc_ledger_records takes differences).
-    u64 checked_records{};
-    /// Checks whose records came from the index / from the scan though it was used
-    /// (front descriptor index; front_desc_index_hits / _fallbacks take differences).
-    u64 index_hits{};
-    u64 index_fallbacks{};
-    /// Records NewestWriterEnd and OverlayLive looked at; of those and Check's, the ones a scan
-    /// took though the index was used (it did not fit), and the ones the index took from its
-    /// wide list (front_desc_newest/_overlay/_fallback/_wide_records take differences).
-    u64 newest_records{};
-    mutable u64 overlay_records{};
-    mutable u64 fallback_records{};
-    mutable u64 wide_records{};
-
     /// A front read: a queued writer over it is a hazard (drained to with a back thread),
     /// queued stores and releases are forwarded (the newest one that covers it ends the search).
     /// With a back thread, `overlay`: live stores or releases over it remain, which the caller
@@ -1458,9 +1413,6 @@ public:
                     return linear > record_tail ? linear-- : 0;
                 };
                 for (u64 index = next(); index != 0; index = next()) {
-                    if (effects) {
-                        ++checked_records;
-                    }
                     const Record& record = records[(index - 1) % RecordCap];
                     const bool wildcard = record.type == FootType::Wildcard;
                     if (!wildcard && !Overlaps(record, read)) {
@@ -1489,9 +1441,6 @@ public:
                         // puller's ReadAcquireWord). Older writers and stores over the read are
                         // still found.
                         if (s.passed_end == 0) {
-                            if (effects) {
-                                Nx2Perf::Add(Counter::PrepSemSkipFenced);
-                            }
                             s.passed_end = record.end_position;
                         }
                         continue;
@@ -1522,9 +1471,6 @@ public:
                         break;
                     }
                     if (effects) {
-                        Nx2Perf::Add(Counter::PrepPredictedHazards);
-                        Nx2Perf::Add(static_cast<Counter>(
-                            static_cast<u32>(Counter::PrepHazardGpfifo) + static_cast<u32>(kind)));
                         if (wildcard) {
                             Nx2Perf::Add(Counter::PrepWildcardHazards);
                         }
@@ -1546,16 +1492,11 @@ public:
                     s.overlay_drained = true;
                     break;
                 }
-                if (effects && indexed) {
-                    wide_records += cursor.WideTaken();
-                }
             }
         };
         Scan s;
         IndexCursor found;
         const bool indexed = IndexFind(read, found);
-        ++(indexed ? index_hits : index_fallbacks);
-        const u64 records_before = checked_records;
         if (indexed && front_desc_index_verify) [[unlikely]] {
             // The scan answers; the index's answer must be the same.
             scan_records(s, false, found, true);
@@ -1575,9 +1516,6 @@ public:
             }
         } else {
             scan_records(s, indexed, found, true);
-        }
-        if (!indexed) [[unlikely]] {
-            fallback_records += checked_records - records_before;
         }
         const bool store_hit = s.store_hit;
         const bool release_hit = s.release_hit;
@@ -1600,9 +1538,7 @@ public:
         result.store_hit = store_hit;
         if (store_hit) {
             ++front_counts.forwarded_reads;
-            if (release_hit) {
-                ++front_counts.release_forwards;
-            } else if (!worker && VerifyOn()) {
+            if (!release_hit && !worker && VerifyOn()) {
                 VerifyForward(memory, addr, size, read, exact);
             }
             if (worker && !forward && newest_store_end != Pending) {
@@ -1671,8 +1607,10 @@ public:
             return 0;
         }
         // `indexed`: the records `found` holds (IndexFind), else every live one, newest first.
-        // `effects`: counted (not a verify's second walk).
-        const auto newest = [&](bool indexed, const IndexCursor& found, bool effects) -> u64 {
+        const auto newest = [&](bool indexed, const IndexCursor& found) -> u64 {
+            if (indexed && found.writers == 0) {
+                return 0; // stores and releases only, which the walk steps over
+            }
             IndexCursor cursor;
             if (indexed) {
                 cursor = found;
@@ -1685,9 +1623,7 @@ public:
                 return linear > record_tail ? linear-- : 0;
             };
             u64 end = 0;
-            u64 looked = 0;
             for (u64 index = next(); index != 0; index = next()) {
-                ++looked;
                 const Record& record = records[(index - 1) % RecordCap];
                 if (record.type == FootType::Store || record.type == FootType::Release) {
                     continue;
@@ -1697,31 +1633,29 @@ public:
                     break;
                 }
             }
-            if (effects) {
-                newest_records += looked;
-                if (indexed) {
-                    wide_records += cursor.WideTaken();
-                }
-            }
             return end;
         };
         IndexCursor found;
         if (!IndexFind(read, found)) [[unlikely]] {
-            const u64 before = newest_records;
-            const u64 end = newest(false, found, true);
-            fallback_records += newest_records - before;
-            return end;
+            return newest(false, found);
         }
         if (!front_desc_index_verify) {
-            return newest(true, found, true);
+            return newest(true, found);
         }
-        const u64 scanned = newest(false, found, true);
-        if (const u64 from_index = newest(true, found, false); from_index != scanned) {
+        const u64 scanned = newest(false, found);
+        if (const u64 from_index = newest(true, found); from_index != scanned) {
             LatchPrepFailure(fmt::format("front descriptor index: newest writer over {:#x}-{:#x} "
                                          "ends at {:#x}, the scan's at {:#x}",
                                          begin, end, from_index, scanned));
         }
         return scanned;
+    }
+
+    /// What Check gives as CheckResult::await_ticket for a read of [begin, end) whose queued
+    /// writers were drained to.
+    u64 AwaitTicket(u64 seq, DAddr begin, DAddr end) {
+        Retire(seq);
+        return AwaitingOver(OneSegment(begin, end));
     }
 
     /// Whether a live record (a wildcard, or one over [begin, end)) or a write still waiting for
@@ -1820,7 +1754,6 @@ public:
         const OverlayHint& hint = overlay_hint;
         if (hint.valid && hint.memory == &memory && hint.addr == addr && hint.size == size &&
             hint.head == record_head && hint.mapping == memory.MappingGeneration()) {
-            Nx2Perf::Add(Counter::FrontTrimOverlayRanged);
             const u64 low = (std::max)(hint.low, record_tail);
             if (VerifyOn()) [[unlikely]] {
                 // The ranged and the full walk over the same bytes, compared; the full one's
@@ -1829,7 +1762,6 @@ public:
                 OverlayRecords(read, ranged.data(), size, false, low);
                 OverlayRecords(read, out, size, false, record_tail);
                 if (std::memcmp(ranged.data(), out, size) != 0) {
-                    Nx2Perf::Add(Counter::FrontTrimOverlayMismatch);
                     static std::atomic<u32> logged{};
                     if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                         const auto diff = std::mismatch(ranged.begin(), ranged.end(), out);
@@ -1920,42 +1852,6 @@ public:
             return std::nullopt;
         }
         return value;
-    }
-
-    /// EDEN_NX2_DRAWPREP_STATS: whether a live record over all of the u32 at `addr` holding
-    /// its bytes (a store or a release; any of them, not only the newest) has a value `meets`
-    /// accepts. Read only (retires nothing).
-    template <typename Meets>
-    bool AnyKeptWordMeets(const Tegra::MemoryManager& memory, GPUVAddr addr, u64 seq,
-                          Meets&& meets) const {
-        Segments read;
-        if (!ToDevice(memory, addr, sizeof(u32), read) || read.size() != 1 ||
-            read[0].end - read[0].begin != sizeof(u32)) {
-            return false;
-        }
-        const DAddr begin = read[0].begin;
-        for (u64 index = record_tail; index < record_head; ++index) {
-            const Record& record = records[index % RecordCap];
-            if ((record.type != FootType::Store && record.type != FootType::Release) ||
-                record.range_count != 1 || !Live(record, seq)) {
-                continue;
-            }
-            const Range& range = RangeAt(record.range_first);
-            if (begin < range.begin ||
-                begin + sizeof(u32) > (std::min)(range.end, range.begin + record.data_size)) {
-                continue;
-            }
-            u32 word;
-            auto* const out = reinterpret_cast<u8*>(&word);
-            const size_t first = (record.data_first + (begin - range.begin)) % DataCap;
-            const size_t part = (std::min)(sizeof(word), DataCap - first);
-            std::memcpy(out, data.data() + first, part);
-            std::memcpy(out + part, data.data(), sizeof(word) - part);
-            if (meets(word)) {
-                return true;
-            }
-        }
-        return false;
     }
 
 private:
@@ -2145,25 +2041,14 @@ private:
     void OverlayLive(GPUVAddr addr, const Segments& read, u8* out, u64 size, u64 first) const {
         IndexCursor cursor;
         if (!IndexFind(read, cursor)) [[unlikely]] {
-            overlay_records += record_head - first;
-            fallback_records += record_head - first;
             OverlayRecords(read, out, size, false, first);
             return;
         }
         // Newest first from the index: applied oldest first, as the scan does.
         boost::container::small_vector<u64, 32> found;
-        u64 wide = 0;
         for (u64 position = cursor.Next(); position != ~0ULL && position >= first;
              position = cursor.Next()) {
             found.push_back(position);
-            wide = cursor.WideTaken();
-        }
-        // Counted: the walk that answers (verify: the scan).
-        if (front_desc_index_verify) {
-            overlay_records += record_head - first;
-        } else {
-            overlay_records += found.size();
-            wide_records += wide;
         }
         const auto apply = [&](u8* bytes) {
             for (auto it = found.rbegin(); it != found.rend(); ++it) {
@@ -2188,8 +2073,6 @@ private:
 
     /// A semaphore read drains to `record`: counted by what queued it, the first ones logged.
     void NoteSemHazard(const Record& record, GPUVAddr addr, u64 size) const {
-        Nx2Perf::Add(static_cast<Counter>(static_cast<u32>(Counter::PrepSemHzOther) +
-                                          static_cast<u32>(record.origin)));
         static u64 hazards{};
         const u64 index = hazards++;
         if (index >= 48 && ((index & 4095) != 0 || index >= 48 + 4096 * 64)) {
@@ -2328,7 +2211,8 @@ private:
     // as later records there retire (the readers skip retired positions).
     struct IndexList {
         std::vector<u64> ids;
-        size_t first{};
+        u32 first{};
+        u32 writers{}; ///< Its live records that are neither stores nor releases
     };
     static constexpr size_t IndexLevels = 3; ///< Level IndexLevels: index_wide
     static constexpr std::array<u32, IndexLevels> IndexShift{4, 8, 12};
@@ -2340,13 +2224,8 @@ private:
     /// The live records the index found over a read: positions newest first, without repeats.
     struct IndexCursor {
         boost::container::small_vector<std::pair<const u64*, const u64*>, IndexMaxLists> lists;
-        /// lists[0]'s end as IndexFind put index_wide there (null: not there).
-        const u64* wide_end{};
-
-        /// The positions Next took from index_wide so far (front_desc_wide_records).
-        u64 WideTaken() const {
-            return wide_end != nullptr ? static_cast<u64>(wide_end - lists[0].second) : 0;
-        }
+        /// Records in `lists` that are neither stores nor releases (one in two lists: twice).
+        u64 writers{};
 
         /// The next position (~0: none left).
         u64 Next() {
@@ -2394,15 +2273,18 @@ private:
         }
     }
 
-    static void IndexAppend(IndexList& list, u64 position) {
+    static void IndexAppend(IndexList& list, u64 position, bool writer) {
         if (list.ids.empty() || list.ids.back() != position) {
             list.ids.push_back(position);
+            list.writers += writer ? 1 : 0;
         }
     }
 
-    /// Takes the positions up to `position` (retired) off the front of `list`.
-    static void IndexPop(IndexList& list, u64 position) {
+    /// Takes the positions up to `position` (retired) off the front of `list`. The older ones
+    /// left there are merged stores (IndexExtend).
+    static void IndexPop(IndexList& list, u64 position, bool writer) {
         while (list.first < list.ids.size() && list.ids[list.first] <= position) {
+            list.writers -= writer && list.ids[list.first] == position ? 1 : 0;
             ++list.first;
         }
         if (list.first == list.ids.size()) {
@@ -2432,14 +2314,22 @@ private:
         }
     }
 
+    static bool IsWriter(const Record& record) {
+        return record.type != FootType::Store && record.type != FootType::Release;
+    }
+
     /// Record `position` was made (Push).
     void IndexAdd(u64 position, const Record& record) {
-        ForRecordLists(record, [position](IndexList& list) { IndexAppend(list, position); });
+        ForRecordLists(record, [position, writer = IsWriter(record)](IndexList& list) {
+            IndexAppend(list, position, writer);
+        });
     }
 
     /// Record `position` (the oldest) retires (Drop).
     void IndexDrop(u64 position, const Record& record) {
-        ForRecordLists(record, [position](IndexList& list) { IndexPop(list, position); });
+        ForRecordLists(record, [position, writer = IsWriter(record)](IndexList& list) {
+            IndexPop(list, position, writer);
+        });
     }
 
     /// Record `position` (the newest) has its range [begin, old_end) grown to new_end (a merge).
@@ -2447,17 +2337,18 @@ private:
         const size_t was = LevelOf(begin, old_end);
         const size_t level = LevelOf(begin, new_end);
         if (level == IndexLevels) {
-            IndexAppend(index_wide, position);
+            IndexAppend(index_wide, position, false);
             return;
         }
         ForIndexKeys(index_levels[level], level, level == was ? old_end : begin, new_end,
-                     [position](IndexList& list) { IndexAppend(list, position); });
+                     [position](IndexList& list) { IndexAppend(list, position, false); });
     }
 
     /// The lists holding every live record that is a wildcard or over the read; false when that
     /// takes more than IndexMaxLists (the caller scans).
     bool IndexFind(const Segments& read, IndexCursor& cursor) const {
         cursor.lists.clear();
+        cursor.writers = 0;
         bool fits = true;
         const auto add = [&](const IndexList& list) {
             const u64* const end = list.ids.data() + list.ids.size();
@@ -2471,9 +2362,9 @@ private:
                 return;
             }
             cursor.lists.emplace_back(begin, end);
+            cursor.writers += list.writers;
         };
         add(index_wide);
-        cursor.wide_end = cursor.lists.empty() ? nullptr : cursor.lists[0].second;
         for (const Segment& segment : read) {
             for (size_t level = 0; level < IndexLevels && fits; ++level) {
                 const auto [first, last] = IndexKeys(level, segment.begin, segment.end);
@@ -2498,14 +2389,16 @@ private:
         u64 ticket;
     };
 
-    std::vector<Record> records;
-    u64 record_head{};
-    u64 record_tail{};
+    // The rings never change size: the back reads where they are (DataAt, per store it applies).
+    // On a cache line (128 bytes on Apple silicon) the front does not write.
+    alignas(128) std::vector<Record> records;
     std::vector<Range> ranges;
-    u64 range_head{};
     std::vector<u8> data;
-    u64 data_head{};
     std::vector<u32> pages;
+    alignas(128) u64 record_head{};
+    u64 record_tail{};
+    u64 range_head{};
+    u64 data_head{};
     u32 live_wildcards{};
     /// ... of them a draw's or a dispatch's (shader writes), and a copy's without a bound.
     u32 live_shader_wildcards{};
@@ -2556,9 +2449,6 @@ bool DepsQueued(SignatureEntry& entry) {
         }
     }
     entry.ledger_from = ledger.Head() != 0 ? ledger.Head() - 1 : 0;
-    if (wild) {
-        Nx2Perf::Add(Counter::PrepSigDepWildPending);
-    }
     return false;
 }
 
@@ -2580,7 +2470,7 @@ struct WriteCheck {
 
 /// The draw manager's state but the inline indices, as words.
 struct DrawPod {
-    std::array<u32, 17> words{};
+    std::array<u32, 16> words{};
     bool operator==(const DrawPod&) const = default;
 };
 static_assert(sizeof(Maxwell3D::Regs::IndexBuffer) == 7 * sizeof(u32));
@@ -2598,8 +2488,7 @@ DrawPod MakeDrawPod(const Maxwell3D& maxwell3d) {
     std::memcpy(&pod.words[6], &state.index_buffer, sizeof(state.index_buffer));
     pod.words[13] = state.base_instance;
     pod.words[14] = state.instance_count;
-    pod.words[15] = state.drawn_instances;
-    pod.words[16] = manager.instance_index;
+    pod.words[15] = manager.instance_index;
     return pod;
 }
 
@@ -2615,8 +2504,7 @@ void ApplyDrawPod(Maxwell3D& maxwell3d, const u32* words) {
     std::memcpy(&state.index_buffer, &words[6], sizeof(state.index_buffer));
     state.base_instance = words[13];
     state.instance_count = words[14];
-    state.drawn_instances = words[15];
-    manager.instance_index = words[16];
+    manager.instance_index = words[15];
 }
 
 struct IndirectPod {
@@ -2909,7 +2797,6 @@ struct UboFront {
             }
             device_mapping = device_generation;
             TagAll();
-            Nx2Perf::Add(Counter::UbsFrontRemap);
         }
         if (generation != mapping) [[unlikely]] {
             // Slots whose GPU addresses the changes touched: the back's binding may be of the
@@ -2928,7 +2815,6 @@ struct UboFront {
             }
             mapping = generation;
             TagAll();
-            Nx2Perf::Add(Counter::UbsFrontRemap);
         }
         if (ubo_query_pages_added != query_pages) [[unlikely]] {
             query_pages = ubo_query_pages_added;
@@ -2949,9 +2835,6 @@ struct UboFront {
                 // Done: its bytes landed before this packet is run, which looks at them.
                 return TicketDone(write.ticket);
             });
-            if (hits != 0) {
-                Nx2Perf::Add(Counter::UbsFrontAsync, hits);
-            }
         }
         if (!Nx2Perf::ubo_cpu_once || ubo_all_until != 0) [[unlikely]] {
             TagAll();
@@ -2970,14 +2853,12 @@ struct UboFront {
 
 /// The ledger records from `first` on (a packet's footprint, just added) against the slots.
 void UboNoteRecords(UboFront& ubo, const Ledger& ledger, u64 first) {
-    u32 writes = 0;
     for (u64 index = first; index < ledger.Head(); ++index) {
         const Ledger::Record* const record = ledger.Find(index);
         // No ranges: a wildcard without a bound, or a writer whose GPU range had no device
         // address when the front resolved it (the back resolves it later).
         if (record == nullptr || record->range_count == 0) {
             ubo.TagAll();
-            Nx2Perf::Add(Counter::UbsFrontWild);
             if (record != nullptr && record->ticket != 0) {
                 // Lands anywhere, at its fence: no slot's tag stands until then.
                 ubo_all_until = (std::max)(ubo_all_until, record->ticket);
@@ -2986,7 +2867,7 @@ void UboNoteRecords(UboFront& ubo, const Ledger& ledger, u64 first) {
         }
         for (u32 i = 0; i < record->range_count; ++i) {
             const Ledger::Range& range = ledger.RangeAt(record->range_first + i);
-            writes += ubo.NoteWrite(range.begin, range.end) ? 1 : 0;
+            static_cast<void>(ubo.NoteWrite(range.begin, range.end));
             if (record->ticket != 0) {
                 ubo_open_writes.push_back({range.begin, range.end, record->ticket});
             }
@@ -3001,9 +2882,6 @@ void UboNoteRecords(UboFront& ubo, const Ledger& ledger, u64 first) {
                 ubo_open_writes.clear();
             }
         }
-    }
-    if (writes != 0) {
-        Nx2Perf::Add(Counter::UbsFrontWrites, writes);
     }
 }
 
@@ -3062,6 +2940,8 @@ struct PrepChannel::Sent {
     /// Back: scratch for block-linear uploads and stores across the ledger's end.
     Common::ScratchBuffer<u8> upload_scratch;
     Common::ScratchBuffer<u8> store_scratch;
+    /// Back: where the pages of the constant buffer stores lie, copies of the page tables (MemoryManager::StorePage).
+    Tegra::MemoryManager::StorePages store_pages{};
 };
 
 struct PrepChannel::Head {
@@ -3177,7 +3057,7 @@ void PrepChannel::StartQueue() {
 }
 
 namespace {
-/// Acquire forwarding (and the EDEN_NX2_HANDOFF_STATS hs_* counters): a front-side value chain
+/// Acquire forwarding: a front-side value chain
 /// for fenced reductions (words not direct at the front, whose old value only the back reads, at
 /// the reduction's fence). The front folds each reduction into the word's chain value in program
 /// order; the back checks the base it reads and the value it makes against it, and its latest
@@ -3280,7 +3160,6 @@ void ChainRefresh(ValueChain& chain) {
         chain.mismatch_seen = mismatch;
         if (chain.valid) {
             chain.valid = false;
-            Nx2Perf::Add(Counter::HsChainMismatchDrops);
         }
     }
     if (chain.valid) {
@@ -3291,7 +3170,6 @@ void ChainRefresh(ValueChain& chain) {
     if (number != 0 && number == chain.sent && number >= chain.reseed_after) {
         chain.value = static_cast<u32>(done);
         chain.valid = true;
-        Nx2Perf::Add(Counter::HsChainSeeds);
     }
 }
 
@@ -3300,7 +3178,6 @@ void ChainRefresh(ValueChain& chain) {
 /// harness fails the run).
 void ChainKill(u32 generation, const std::string& what) {
     if (forward_killed_generation.exchange(generation, std::memory_order_relaxed) != generation) {
-        Nx2Perf::Add(Counter::AcqFwdKilled);
         LOG_ERROR(HW_GPU, "Acquire forwarding off until the session ends: {}", what);
     }
     LatchPrepFailure(fmt::format("acquire forwarding: {}", what));
@@ -3322,16 +3199,6 @@ struct ChainEntry {
 void ChainBackCheck(const ChainEntry& entry, u32 base, u32 value, GPUVAddr address, u32 op,
                     u32 payload, bool flipped) {
     if (entry.predicted) {
-        Nx2Perf::Add(Counter::HsRedChecked);
-        Nx2Perf::Add(Counter::AcqFwdRedChecked);
-        if (base != entry.base) {
-            Nx2Perf::Add(Counter::HsRedBaseDiff);
-            Nx2Perf::Add(Counter::AcqFwdBaseDiff);
-        }
-        if (value != entry.value) {
-            Nx2Perf::Add(Counter::HsRedMismatch);
-            Nx2Perf::Add(Counter::AcqFwdMispredict);
-        }
         if (base != entry.base || value != entry.value) [[unlikely]] {
             entry.slot->mismatch.fetch_add(1, std::memory_order_release);
             // A writer queued after it over the word dropped the chain: the ring ran it before
@@ -3349,9 +3216,7 @@ void ChainBackCheck(const ChainEntry& entry, u32 base, u32 value, GPUVAddr addre
             if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
                 LOG_WARNING(HW_GPU, "Value chain: {}", what);
             }
-            if (reordered) {
-                Nx2Perf::Add(Counter::AcqFwdReordered);
-            } else {
+            if (!reordered) {
                 ChainKill(ChainSlotGeneration(*entry.slot), what);
             }
         }
@@ -3360,34 +3225,7 @@ void ChainBackCheck(const ChainEntry& entry, u32 base, u32 value, GPUVAddr addre
         // Its payload write lands later: the front drops the chain value (not counted as a
         // failed check) and the seeds wait for a fenced result.
         entry.slot->mismatch.fetch_add(1, std::memory_order_release);
-        Nx2Perf::Add(Counter::HsChainWrDirect);
-        Nx2Perf::Add(Counter::AcqFwdFlip);
-        Nx2Perf::Add(Counter::AcqFwdDropsDirect);
         return;
-    }
-    // EDEN_NX2_HANDOFF_STATS: totals since boot now and then (soaks run past the perf window's
-    // frame lines).
-    static std::atomic<u32> checks{};
-    if (Nx2Perf::HandoffStats() &&
-        (checks.fetch_add(1, std::memory_order_relaxed) & 4095) == 4095) {
-        const auto total = [](Counter counter) {
-            return Nx2Perf::counters.values[static_cast<size_t>(counter)].load(
-                std::memory_order_relaxed);
-        };
-        LOG_INFO(HW_GPU,
-                 "hs_total fenced={} predicted={} unseeded={} checked={} mismatch={} "
-                 "base_diff={} parks={} gated={} chain={} pass={} pass_gated={} park_ns={} "
-                 "park_ns_gated={} park_ns_pass={} park_ns_pass_gated={} wr_release={} "
-                 "wr_other={} wr_direct={}",
-                 total(Counter::HsRedFenced), total(Counter::HsRedPredicted),
-                 total(Counter::HsRedUnseeded), total(Counter::HsRedChecked),
-                 total(Counter::HsRedMismatch), total(Counter::HsRedBaseDiff),
-                 total(Counter::HsParks), total(Counter::HsParksGated),
-                 total(Counter::HsParksChain), total(Counter::HsParksPass),
-                 total(Counter::HsParksPassGated), total(Counter::HsParkNs),
-                 total(Counter::HsParkNsGated), total(Counter::HsParkNsPass),
-                 total(Counter::HsParkNsPassGated), total(Counter::HsChainWrRelease),
-                 total(Counter::HsChainWrOther), total(Counter::HsChainWrDirect));
     }
     u64 seen = entry.slot->done.load(std::memory_order_relaxed);
     const u64 done = (u64{entry.number} << 32) | value;
@@ -3450,7 +3288,6 @@ void ChainWriteHazard(const ValueChain& chain, DAddr device) {
     if (chain.forwarded_ticket == 0 || TicketDone(chain.forwarded_ticket)) [[likely]] {
         return;
     }
-    Nx2Perf::Add(Counter::AcqFwdWriteHazards);
     ChainKill(ChainGeneration(), fmt::format("a write over {:#x} was queued before the forwarded "
                                              "reduction (ticket {}) wrote",
                                              device, chain.forwarded_ticket));
@@ -3465,8 +3302,6 @@ void ChainNoteWrite(FootType type, std::span<const AddrRange> device) {
         for (auto& entry : value_chains) {
             ChainDrop(entry.second, false);
         }
-        Nx2Perf::Add(Counter::HsChainWrWild);
-        Nx2Perf::Add(Counter::AcqFwdDropsWild);
         return;
     }
     for (const auto& [begin, end] : device) {
@@ -3476,10 +3311,6 @@ void ChainNoteWrite(FootType type, std::span<const AddrRange> device) {
         for (; it != value_chains.end() && it->first < end; ++it) {
             ValueChain& chain = it->second;
             ChainDrop(chain, !wildcard);
-            Nx2Perf::Add(wildcard                       ? Counter::HsChainWrWild
-                         : type == FootType::Release ? Counter::HsChainWrRelease
-                                                     : Counter::HsChainWrOther);
-            Nx2Perf::Add(wildcard ? Counter::AcqFwdDropsWild : Counter::AcqFwdDropsWriter);
             if (!wildcard) {
                 ChainWriteHazard(chain, it->first);
             }
@@ -3512,11 +3343,7 @@ template <typename Func>
 u64 PrepChannel::Emit(Kind kind, const Func& func, std::span<const u8> data,
                       const Footprint* footprint) {
     static_assert(std::is_trivially_copyable_v<Func> && alignof(Func) <= alignof(u64));
-    BurnDraw(burn_front, kind <= Kind::DrawTexture, Counter::PrepBurnFrontN);
-    static u32 timing_tick{};
-    const u32 timing = TimingMask();
-    const bool timed = timing != ~0U && (++timing_tick & timing) == 0;
-    const u64 start = timed ? NowNs() : 0;
+    BurnDraw(burn_front, kind <= Kind::DrawTexture);
     const bool gpu_kind = kind == Kind::Draw || kind == Kind::DrawIndirect ||
                           kind == Kind::DrawTexture || kind == Kind::Clear ||
                           kind == Kind::Dispatch;
@@ -3596,9 +3423,6 @@ u64 PrepChannel::Emit(Kind kind, const Func& func, std::span<const u8> data,
         if ((front_counts.packets & 255) == 0) {
             FlushFrontCounts();
         }
-        if (timed) {
-            Nx2Perf::Add(Counter::PrepCaptureNs, (NowNs() - start) * (u64{timing} + 1));
-        }
     }
     return split.EndPacket(words);
 }
@@ -3654,47 +3478,24 @@ void PrepChannel::UrgentCall(const Func& func, bool native, u32 site) {
 }
 
 bool PrepChannel::FrontClean(DAddr addr, u64 size) {
-    // The back's own answer (RasterizerVulkan::MustFlushRegion): GPU-modified buffer cache
-    // ranges (their pages, Tegra::g_nx2_gpu_modified_pages), and on direct pages recorded
-    // direct GPU writes still pending. The reader drained to the queued writers over the range
-    // first (FrontRead), so what ran before set every bit that matters there, and the drain (or
-    // the consumed position that retired those writers) made it visible here. Unsure: dirty.
-    return !Tegra::Nx2IsRangeGpuModified(addr, size) &&
-           (!Nx2Direct::Pages::AnyIn(addr, size) || real.DirectWritesQuiet(addr, size));
+    // The back's own question (RasterizerVulkan::MustFlushRegion): does a buffer copy have bytes that memory lacks, and are recorded direct
+    // writes still pending? The order counts (f10-book-front): the reader drained to the queued writers over the range first (FrontRead), so the
+    // book has been told of them; then the book; then the direct writes; then the read. Unsure: dirty.
+    const bool clean = !CohBook::Feed::BuffersOwe(addr, size);
+    return clean && real.DirectWritesQuiet(addr, size);
 }
 
 std::optional<bool> PrepChannel::FrontDirty(DAddr addr, u64 size, u32* trace) {
-    // The back's answer is its buffer cache's GPU-modified ranges, or (recording thread) a
-    // pending direct write over the bytes. Both are read here as the back would at a point
-    // after the drain to the queued writers over the range (FrontRead): the ranges under the
-    // buffer cache lock, the pend tree lock-free. Only what the back alone can place (a busy
-    // lock, a late span's tick) is left to it.
+    // As FrontClean, but it says which: only what the back alone can place (a late span's tick) is left to it.
     u32 bits = 0;
     SCOPE_EXIT {
         if (trace != nullptr) {
             *trace = bits;
         }
     };
-    const bool direct = Nx2Direct::Pages::AnyIn(addr, size);
-    if (Tegra::Nx2IsRangeGpuModified(addr, size)) {
-        bits |= TraceSummary;
-        if (((addr + size - 1) >> Tegra::Nx2WrittenPageBits) >=
-            Tegra::g_nx2_gpu_modified_pages.size() * 64) {
-            bits |= TraceOutside;
-        }
-        const std::optional<bool> modified = real.FrontBufferGpuModified(addr, size);
-        if (!modified) {
-            bits |= TraceLockMiss;
-            return std::nullopt;
-        }
-        if (*modified) {
-            bits |= TraceBufferDirty;
-            return true;
-        }
-        bits |= TraceCoarse;
-    }
-    if (!direct) {
-        return false;
+    if (CohBook::Feed::BuffersOwe(addr, size)) {
+        bits |= TraceBufferDirty;
+        return true;
     }
     bits |= TraceDirect;
     u32 why = 0;
@@ -3717,13 +3518,11 @@ bool PrepChannel::OracleMustFlush(DAddr addr, u64 size) {
         return false;
     }
     // Nothing queued may change the range: the back's answer now is the one the front gave.
-    Nx2Perf::Add(Counter::PrepWorkerOracle);
     bool result{};
     UrgentCall(
         [&] { result = real.MustFlushRegion(addr, size, VideoCommon::CacheType::BufferCache); },
         false, SiteUrgentMustFlush);
     if (result) {
-        Nx2Perf::Add(Counter::PrepWorkerUnder);
         LatchPrepFailure(fmt::format("worker flush query {:#x}+{:#x} answered clean on the "
                                      "front, the back must flush (caller {})",
                                      addr, size, caller_names[static_cast<size_t>(t_prep_caller)]));
@@ -3736,20 +3535,15 @@ bool PrepChannel::BufferQueryNeeded(DAddr addr, u64 size, VideoCommon::CacheType
         return true;
     }
     if (ForwardedStoresCover(addr, size)) {
-        Nx2Perf::Add(Counter::PrepFlushForwardedSkips);
         return false;
     }
     if (!FrontClean(addr, size)) {
         if (FrontDirty(addr, size, nullptr) == false) {
-            Nx2Perf::Add(Counter::PrepFlushPreciseSkips);
             return OracleMustFlush(addr, size);
         }
         return true;
     }
     Nx2Perf::Add(Counter::PrepFrontFlushSkips);
-    if (Tegra::Nx2IsRangeGpuWritten(addr, size)) {
-        Nx2Perf::Add(Counter::PrepFrontDirtySkips); // the never-written pages did not say it
-    }
     return OracleMustFlush(addr, size);
 }
 
@@ -3757,88 +3551,26 @@ bool PrepChannel::WorkerMustFlush(DAddr addr, u64 size) {
     if (ForwardedStoresCover(addr, size)) {
         // The queued stores the reader overlays: what the back's GPU-modified ranges say there
         // now is stale (the stores take the range out of them when they run).
-        Nx2Perf::Add(Counter::PrepFlushForwardedSkips);
         return false;
     }
     if (FrontClean(addr, size)) {
         Nx2Perf::Add(Counter::PrepFrontFlushSkips);
-        if (Tegra::Nx2IsRangeGpuWritten(addr, size)) {
-            Nx2Perf::Add(Counter::PrepFrontDirtySkips);
-        }
         return OracleMustFlush(addr, size);
     }
     const PrepCaller caller = t_prep_caller;
-    Nx2Perf::Add(Counter::PrepMfQueries);
-    Nx2Perf::Add(caller_counters[static_cast<size_t>(caller)]);
-    if (caller == PrepCaller::NativeParams && Tegra::Nx2IsRangeGpuModified(addr, size)) {
-        // Front trim bit 1: the page summary marks the range, which the precise
-        // answer finds dirty nearly always. Dirty only takes the native parameter path
-        // (DmaPusher::TryNativeGpuCommandParameters), which reads the words as they are either
-        // way (the capture's direct window, or the cache's buffer with CPU writes synced), and
-        // falls back to the CPU read it would take when clean. Sampled (one of 16, every one in
-        // verify): how often the precise answer is dirty too.
-        Nx2Perf::Add(Counter::FrontTrimMfSummaryDirty);
-        thread_local u32 sampled{};
-        if (Nx2Perf::enabled && (VerifyOn() || (++sampled & 15) == 0)) {
-            if (const std::optional<bool> precise = FrontDirty(addr, size, nullptr)) {
-                Nx2Perf::Add(Counter::FrontTrimMfSummaryChecked);
-                if (*precise) {
-                    Nx2Perf::Add(Counter::FrontTrimMfSummaryPrecise);
-                }
-            }
-        }
-        return true;
-    }
     u32 trace = 0;
     const std::optional<bool> front = FrontDirty(addr, size, &trace);
-    if (Nx2Perf::enabled) {
-        const std::array<std::pair<u32, Counter>, 13> reasons{{
-            {TraceSummary, Counter::PrepMfSummaryHit},
-            {TraceOutside, Counter::PrepMfOutside},
-            {TraceLockMiss, Counter::PrepMfLockMiss},
-            {TraceBufferDirty, Counter::PrepMfBufferDirty},
-            {TraceCoarse, Counter::PrepMfSummaryCoarse},
-            {TraceDirectPending, Counter::PrepMfDirectPending},
-            {TraceDirectUnsure, Counter::PrepMfDirectUnsure},
-            {VideoCore::RasterizerInterface::DirectQuietSpan << TraceDirectShift,
-             Counter::PrepMfDirectSpan},
-            {VideoCore::RasterizerInterface::DirectQuietStamp << TraceDirectShift,
-             Counter::PrepMfDirectStamp},
-            {VideoCore::RasterizerInterface::DirectQuietGpu << TraceDirectShift,
-             Counter::PrepMfDirectGpu},
-            {VideoCore::RasterizerInterface::DirectQuietWindow << TraceDirectShift,
-             Counter::PrepMfDirectWindow},
-            {VideoCore::RasterizerInterface::DirectQuietLate << TraceDirectShift,
-             Counter::PrepMfDirectLate},
-            {~u32{0} << TraceDirectShift, Counter::PrepMfDirectNotQuiet},
-        }};
-        for (const auto& [bit, counter] : reasons) {
-            if ((trace & bit) != 0) {
-                Nx2Perf::Add(counter);
-            }
-        }
-        if ((trace & TraceBufferDirty) != 0 && Nx2Direct::Pages::AnyIn(addr, size)) {
-            Nx2Perf::Add(Counter::PrepMfBufferDirtyDirect);
-        }
-        if ((trace & (TraceDirect | TraceDirectPending | TraceDirectUnsure)) == TraceDirect) {
-            Nx2Perf::Add(Counter::PrepMfDirectClean);
-        }
-    }
     bool result{};
     const char* answer = nullptr;
     if (front) {
         result = *front || OracleMustFlush(addr, size);
-        Nx2Perf::Add(*front ? Counter::PrepMfFrontDirty : Counter::PrepMfFrontClean);
         answer = *front ? "front dirty" : "front clean";
     } else {
         UrgentCall(
             [&] {
-                // (EDEN_NX2_COH_R1: a recorded constant owed there too; a bitwise or)
-                result = real.MustFlushRegion(addr, size, VideoCommon::CacheType::BufferCache) |
-                         real.R1Owes(addr, size);
+                result = real.MustFlushRegion(addr, size, VideoCommon::CacheType::BufferCache);
             },
             false, SiteUrgentMustFlush);
-        Nx2Perf::Add(result ? Counter::PrepMfBackDirty : Counter::PrepMfBackClean);
         answer = result ? "back dirty" : "back clean";
     }
     // The first queries, then one of 4096 (64 more).
@@ -3848,12 +3580,10 @@ bool PrepChannel::WorkerMustFlush(DAddr addr, u64 size) {
         const auto& state = channel.payload->dma_pusher.dma_state;
         LOG_INFO(HW_GPU,
                  "Draw prep flush query #{}: {:#x}+{:#x} caller {} method {:#x} sc {} -> {} "
-                 "(summary {} outside {} lock_miss {} buffer_dirty {} coarse {} direct {} "
+                 "(buffer_dirty {} direct {} "
                  "pending {} unsure {} why {:#x})",
                  index, addr, size, caller_names[static_cast<size_t>(caller)], state.method,
-                 state.subchannel, answer, (trace & TraceSummary) != 0,
-                 (trace & TraceOutside) != 0, (trace & TraceLockMiss) != 0,
-                 (trace & TraceBufferDirty) != 0, (trace & TraceCoarse) != 0,
+                 state.subchannel, answer, (trace & TraceBufferDirty) != 0,
                  (trace & TraceDirect) != 0, (trace & TraceDirectPending) != 0,
                  (trace & TraceDirectUnsure) != 0, trace >> TraceDirectShift);
     }
@@ -4180,9 +3910,6 @@ void PrepChannel::Thunk(const u64* payload) {
     const u32 timing = TimingMask();
     const bool timed = timing != ~0U && (++timing_tick & timing) == 0;
     const u64 start = timed ? NowNs() : 0;
-    if (Nx2Perf::HandoffStats()) [[unlikely]] {
-        GpuSplit::hs_entry_kind = head.kind; // the back's entry time by kind
-    }
     std::span<const u8> data;
     const u64* const closure = self.ApplyPacket(head, payload, data);
     try {
@@ -4195,7 +3922,6 @@ void PrepChannel::Thunk(const u64* payload) {
             throw; // inline: the front's caller handles it, as without draw prep
         }
         // Worker: the front went on; the call is dropped (dispatches handle theirs).
-        Nx2Perf::Add(Counter::PrepBackRejects);
         static std::atomic<u32> logged{};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             LOG_ERROR(HW_GPU, "Draw prep back: packet {} (kind {}) dropped: {}", head.seq,
@@ -4207,7 +3933,6 @@ void PrepChannel::Thunk(const u64* payload) {
         }
         // Worker: no caller to take it (the back thread would end); the packet is dropped and
         // the run marked failed.
-        Nx2Perf::Add(Counter::PrepBackExceptions);
         LatchPrepFailure(fmt::format("back exception in packet {} (kind {}): {}", head.seq,
                                      head.kind, error.what()));
         static std::atomic<u32> logged{};
@@ -4216,8 +3941,7 @@ void PrepChannel::Thunk(const u64* payload) {
                       head.seq, head.kind, error.what());
         }
     }
-    BurnDraw(burn_back, static_cast<Kind>(head.kind) <= Kind::DrawTexture,
-             Counter::PrepBurnBackN);
+    BurnDraw(burn_back, static_cast<Kind>(head.kind) <= Kind::DrawTexture);
     self.FinishPacket(head, timed ? start : 0);
 }
 
@@ -4241,17 +3965,34 @@ const u64* PrepChannel::ApplyPacket(const Head& head, const u64* payload,
     }
     // The constant buffer stores sent with the packet, in order, before its call.
     const auto& ledger = GetLedger();
+    if (HeldWords::count.load(std::memory_order_relaxed) != 0) [[unlikely]] { // (no wait inside the scope below)
+        constexpr u64 PageBytes = Tegra::MemoryManager::MemoPageSize;
+        GPUVAddr without = ~GPUVAddr{}; // the page last found without a held word. Only this thread enters any, and here it does not
+        for (u32 i = 0; i < head.op_words; i += StoreOpWords) {
+            if (const GPUVAddr page = ops[i] & ~(PageBytes - 1); ops[i] - page + ops[i + 2] <= PageBytes) {
+                if (page == without) continue;
+                const DAddr device = memory_manager.StoreDevicePage(page, sent->store_pages);
+                if (device != 0 && !HeldWords::In(device, PageBytes)) {
+                    without = page;
+                    continue;
+                }
+            }
+            LandHeldIn(real, memory_manager, ops[i], ops[i + 2], GateDiag::Key::HeldWaitTarget);
+        }
+    }
     // One BackingWriteScope per up to 64 stores, not two per store. A guest ownership transfer
     // can't copy GPU bytes back meanwhile (it fails and tries again later), hence the bound.
-    constexpr u32 ScopeWords = 64 * StoreOpWords;
+    constexpr u32 ScopeStores = 64;
+    std::array<StoreShort::Block, ScopeStores> stores;
     for (u32 i = 0; i < head.op_words;) {
         const Core::Memory::BackingWriteScope backing_write;
-        const u32 end = (std::min)(head.op_words, i + ScopeWords);
-        for (; i < end; i += StoreOpWords) {
+        u32 count = 0;
+        // The bytes of a packet's stores lie in the ledger one behind the other, less than one round of it: at most one of them goes over its end, into the scratch.
+        for (; i < head.op_words && count < ScopeStores; i += StoreOpWords) {
             const size_t size = static_cast<size_t>(ops[i + 2]);
-            memory_manager.WriteBlockCached(
-                ops[i], ledger.DataAt(ops[i + 1], size, sent->store_scratch), size, true);
+            stores[count++] = {ops[i], ledger.DataAt(ops[i + 1], size, sent->store_scratch), size};
         }
+        memory_manager.WriteBlocks({stores.data(), count}, sent->store_pages);
     }
     return closure;
 }
@@ -4316,7 +4057,6 @@ void PrepBackWriteSlow(PrepWrite kind, GPUVAddr addr, u64 size) {
 }
 
 void PrepChannel::Verify(Kind kind, u64 seq) {
-    Nx2Perf::Add(Counter::PrepVerifyChecks);
     ReportVerify();
     const auto& f3 = front3d;
     const auto& b3 = *back3d;
@@ -4488,7 +4228,6 @@ void PrepChannel::PredictGraphics(Footprint& footprint) {
             keys.erase(std::remove_if(keys.begin(), keys.end(), resolved), keys.end());
             if (keys.empty()) {
                 sent->stale_unknown &= static_cast<u8>(~bit);
-                Nx2Perf::Add(Counter::PrepStaleResolved);
             }
         }
     }
@@ -4499,10 +4238,6 @@ void PrepChannel::PredictGraphics(Footprint& footprint) {
         // Unknown programs: a wildcard, and the stages they have may now hold written bindings
         // the front does not know (left to later draws that don't set those stages).
         Nx2Perf::Add(Counter::PrepWildUnknownGfx);
-        Nx2Perf::Add(miss == PrepSigMiss::Dropped      ? Counter::PrepSigMissDropped
-                     : miss == PrepSigMiss::NoPipeline ? Counter::PrepSigMissNoPipeline
-                     : miss == PrepSigMiss::Stale      ? Counter::PrepSigMissStale
-                                                       : Counter::PrepSigMissOther);
         footprint.Wildcard();
         // Registrations and mapping changes before the draw's programs are looked up by the back.
         const UnknownKey unknown{key, program_seq.load(std::memory_order_acquire),
@@ -4583,7 +4318,6 @@ void PrepChannel::PredictGraphics(Footprint& footprint) {
         if (((signature->replaced >> slot.stage) & 1) == 0 && stale.size() >= MaxStaleRanges) {
             // More than kept: the stage's bindings are unknown (a wildcard for the draws that
             // don't set it) until a draw sets them; no live one is dropped from the prediction.
-            Nx2Perf::Add(Counter::PrepStaleOverflow);
             sent->stale_unknown |= bit;
             sent->stale_lost |= bit;
             stale.clear();
@@ -4595,7 +4329,6 @@ void PrepChannel::PredictGraphics(Footprint& footprint) {
     // buffer cache still updates them as written (they are no shader's, the census hooks count
     // them): their ranges are this draw's too.
     if (sent->stale_unknown != 0) {
-        Nx2Perf::Add(Counter::PrepStaleWildcards);
         footprint.Wildcard();
         return;
     }
@@ -4676,12 +4409,10 @@ void PrepPublishGraphics(const Maxwell3D& maxwell3d, std::span<const Shader::Inf
                 kept.generation == generation && kept.removals == removals &&
                 kept.mapping_now == mapping_now && kept.mapping_gen == mapping_gen &&
                 kept.deps == deps) {
-                Nx2Perf::Add(Counter::BackTrimPublishEarlySkips);
                 // Verify: one skip of 16 builds the signature too, which must be the kept one.
                 thread_local u32 sampled{};
                 if (VerifyOn() && (++sampled & 15) == 0) [[unlikely]] {
                     if (!(build() == kept.signature)) {
-                        Nx2Perf::Add(Counter::BackTrimEarlyMismatch);
                         static std::atomic<u32> logged{};
                         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                             LOG_ERROR(HW_GPU,
@@ -4706,7 +4437,6 @@ void PrepPublishGraphics(const Maxwell3D& maxwell3d, std::span<const Shader::Inf
             kept.removals == removals && kept.mapping_now == mapping_now &&
             kept.mapping_gen == mapping_gen && kept.signature == signature &&
             kept.deps == deps) {
-            Nx2Perf::Add(Counter::BackTrimPublishSkips);
             return;
         }
     }
@@ -4730,12 +4460,6 @@ void PrepPublishGraphics(const Maxwell3D& maxwell3d, std::span<const Shader::Inf
     }
 }
 
-void PrepForgetCompute(const Shader::Info& info) {
-    // One layout-independent pipeline can have kept signatures under several dispatch keys.
-    // Remove every alias before the allocator can give its address to another pipeline.
-    std::erase_if(back_kept, [&](const auto& entry) { return entry.second.infos == &info; });
-}
-
 void PrepPublishCompute(const KeplerCompute& kepler_compute, const Tegra::MemoryManager& memory,
                         const Shader::Info& info, const PrepProgramDeps& deps, u64 mapping_gen) {
     if (!g_prep_publish.load(std::memory_order_relaxed)) {
@@ -4743,102 +4467,14 @@ void PrepPublishCompute(const KeplerCompute& kepler_compute, const Tegra::Memory
     }
     const u64 key = ComputeKey(kepler_compute, kepler_compute.IsNativeMode(), memory.GetID());
     const auto* shared_compute = info.shared_native_compute ? &kepler_compute : nullptr;
-    const auto build = [&] {
-        Signature built;
-        built.shared_native_compute = info.shared_native_compute;
-        built.watched = info.may_gain_storage_writes;
-        built.wildcard = WritesOutsideStorage(info);
-        built.configured = 1;
-        built.replaced = 1;
-        AddSlots(built, info, 0);
-        return built;
-    };
-    if (!Nx2Perf::CsPublishSkipOn()) {
-        Publish(key, memory, build(), deps, mapping_gen, shared_compute);
-        return;
-    }
-    // EDEN_NX2_CS_PUBLISH_SKIP: the graphics skips (back trim bits 2 and 4) for
-    // compute. Read before Publish: a change while it runs makes the next call take the full path.
-    const u64 generation = shader_generation.load(std::memory_order_acquire);
-    const u64 removals = removal_seq.load(std::memory_order_acquire);
-    const u64 mapping_now = memory.MappingGeneration();
-    // The record's programs not marked for removal either: a removal marks the tokens before
-    // it moves removal_seq, and Publish would not keep a record with a marked one.
-    const auto same_state = [&](const KeptPublish& kept) {
-        return kept.memory == &memory && kept.generation == generation &&
-               kept.removals == removals && kept.mapping_now == mapping_now &&
-               kept.mapping_gen == mapping_gen && kept.deps == deps &&
-               kept.record != nullptr &&
-               std::ranges::none_of(kept.record->deps, [](const PrepProgramDep& dep) {
-                   return dep.token == nullptr ||
-                          dep.token->removed.load(std::memory_order_acquire);
-               });
-    };
-    // Verify: a skip also builds the signature and publishes it, which must keep the record.
-    const auto skip = [&](const KeptPublish& found) {
-        Nx2Perf::Add(Counter::CsPublishSkips);
-        if (Nx2Perf::cs_publish_skip != Nx2Perf::CsPublishSkip::Verify) [[likely]] {
-            return;
-        }
-        KeptPublish kept = found;
-        Signature built = build();
-        const bool same_signature = built == kept.signature;
-        // Publish drops the kept entry. A mapping change or a removal since the inputs were read
-        // may make it publish again rightly: its outcome is compared only when neither came.
-        const bool kept_record =
-            Publish(key, memory, std::move(built), deps, mapping_gen, shared_compute);
-        const bool settled = memory.MappingGeneration() == mapping_now &&
-                             removal_seq.load(std::memory_order_acquire) == removals;
-        if (!same_signature || (!kept_record && settled)) {
-            Nx2Perf::Add(Counter::CsPublishSkipMismatch);
-            static std::atomic<u32> logged{};
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-                LOG_ERROR(HW_GPU, "Draw prep verify: compute publish skip of key {:#x}: {}", key,
-                          !same_signature ? "the info no longer builds the kept signature"
-                                          : "Publish changed the record");
-                LatchPrepFailure(fmt::format("compute publish skip mismatch, key {:#x}", key));
-            }
-        }
-        if (kept_record) {
-            back_kept.insert_or_assign(key, std::move(kept));
-        }
-    };
-    // This exact key, program and immutable info already passed build(). A family promotion
-    // drops all such skips, and PrepForgetCompute drops the info's skips before address reuse.
-    if (const auto it = back_kept.find(key); it != back_kept.end() && it->second.stable &&
-                                             it->second.infos == &info && same_state(it->second)) {
-        skip(it->second);
-        return;
-    }
-    Signature signature = build();
-    if (const auto it = back_kept.find(key);
-        it != back_kept.end() && same_state(it->second) && it->second.signature == signature) {
-        // This info builds the kept signature too: the next call with it takes the path above
-        // (pipelines of one program with other workgroup sizes share the key).
-        it->second.infos = &info;
-        it->second.stable = true;
-        skip(it->second);
-        return;
-    }
-    Signature published = signature;
-    if (Publish(key, memory, std::move(published), deps, mapping_gen, shared_compute)) {
-        back_kept.insert_or_assign(key, KeptPublish{
-                                            .memory = &memory,
-                                            .generation = generation,
-                                            .removals = removals,
-                                            .mapping_now = mapping_now,
-                                            .mapping_gen = mapping_gen,
-                                            .signature = std::move(signature),
-                                            .deps = deps,
-                                            .infos = &info,
-                                            .num_infos = 1,
-                                            .stable = true,
-                                            .wildcard = false,
-                                            .configured = 1,
-                                            .replaced = 1,
-                                            .record = &back_published[key],
-                                        });
-    }
+    Signature built;
+    built.shared_native_compute = info.shared_native_compute;
+    built.watched = info.may_gain_storage_writes;
+    built.wildcard = WritesOutsideStorage(info);
+    built.configured = 1;
+    built.replaced = 1;
+    AddSlots(built, info, 0);
+    Publish(key, memory, std::move(built), deps, mapping_gen, shared_compute);
 }
 
 bool PrepGraphicsPublished(const Maxwell3D& maxwell3d) {
@@ -4950,7 +4586,6 @@ bool PrepChannel::FrontRead(PrepRead kind, GPUVAddr addr, u64 size, bool forward
     // The queued stores not sent yet are sent first when the read may see them (the readers read
     // guest memory), and at each command list entry, which bounds how long they wait.
     if (!sent->ops.empty() && (kind == PrepRead::Gpfifo || PendingOverlaps(addr, size))) {
-        Nx2Perf::Add(Counter::PrepPendingFlushes);
         FlushPending();
     }
     ++front_counts.front_reads;
@@ -4972,7 +4607,6 @@ bool PrepChannel::FrontRead(PrepRead kind, GPUVAddr addr, u64 size, bool forward
         GetLedger().Check(memory_manager, kind, addr, size, packet_seq, forward, parks, dims);
     if (result.pending_hit && !sent->ops.empty()) {
         // Unsent stores over the bytes the GPU address check above missed (an alias).
-        Nx2Perf::Add(Counter::PrepPendingFlushes);
         FlushPending();
         const bool drained = result.drained;
         result =
@@ -4995,18 +4629,6 @@ bool PrepChannel::FrontRead(PrepRead kind, GPUVAddr addr, u64 size, bool forward
         *native_dims = result.native_dims && qmd_dims != nullptr;
     }
     passed_end = result.passed_end;
-    if (in_window) [[unlikely]] {
-        static_assert(static_cast<u32>(Counter::AcqFwdWindowDrainsGpfifo) -
-                          static_cast<u32>(Counter::AcqFwdWindowReadsGpfifo) ==
-                      static_cast<u32>(PrepRead::Count));
-        const u32 index = static_cast<u32>(kind);
-        Nx2Perf::Add(
-            static_cast<Counter>(static_cast<u32>(Counter::AcqFwdWindowReadsGpfifo) + index));
-        if (result.drained || result.await_ticket != 0) {
-            Nx2Perf::Add(
-                static_cast<Counter>(static_cast<u32>(Counter::AcqFwdWindowDrainsGpfifo) + index));
-        }
-    }
     if (result.await_ticket != 0) {
         WaitCompletion(result.await_ticket);
     }
@@ -5037,7 +4659,15 @@ void PrepChannel::WaitCompletion(u64 ticket) {
     }
     Nx2Perf::Add(Counter::PrepCompletionWaits);
     for (u32 attempt = 0; attempt < 4 && !TicketDone(ticket); ++attempt) {
-        UrgentCall([&] { real.ReleaseFences(true); }, false, SiteReleaseFences);
+        UrgentCall(
+            [&] {
+                if (Tegra::Nx2HeldDoneOn()) {
+                    real.ReleaseHeldFences();
+                } else {
+                    real.ReleaseFences(true);
+                }
+            },
+            false, SiteReleaseFences);
     }
     if (!TicketDone(ticket)) {
         static std::atomic<u32> logged{};
@@ -5051,7 +4681,7 @@ void PrepChannel::WaitCompletion(u64 ticket) {
 bool PrepChannel::ForwardedStoresCover(DAddr addr, u64 size) {
     // Direct pages are left out: a direct GPU write recorded before the store may land after it.
     if (!forwarded_read || forwarded_read->seq != packet_seq ||
-        Nx2Direct::Pages::AnyIn(addr, size)) {
+        !real.DirectWritesQuiet(addr, size)) {
         return false;
     }
     // The query is for a piece of the read (the memory manager asks page by page).
@@ -5066,7 +4696,6 @@ void PrepChannel::Overlay(GPUVAddr addr, void* out, u64 size) {
 }
 
 void PrepChannel::CheckNativeDims(GPUVAddr addr, std::span<const u32, 64> descriptor) {
-    Nx2Perf::Add(Counter::FrontTrimQmdCheck);
     // The read as without bit 4 (KeplerCompute's native QMD read): drained to the copies, so
     // their outcome is known. It is a launch descriptor read: the kept outcome is put back.
     const std::shared_ptr<DimsCopy> copy = qmd_dims;
@@ -5094,7 +4723,6 @@ void PrepChannel::CheckNativeDims(GPUVAddr addr, std::span<const u32, 64> descri
     }
     if (what.empty() && outcome == DimsCopy::Failed) {
         // Handled (the dispatch is dropped, logged): counted apart from mismatches.
-        Nx2Perf::Add(Counter::FrontTrimQmdCheckFailed);
         return;
     }
     if (what.empty()) {
@@ -5126,7 +4754,6 @@ void PrepChannel::CheckNativeDims(GPUVAddr addr, std::span<const u32, 64> descri
     if (what.empty()) {
         return;
     }
-    Nx2Perf::Add(Counter::FrontTrimQmdMismatch);
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
         LOG_ERROR(HW_GPU, "Front trim check: native grid read of the QMD at {:#x}: {}", addr,
@@ -5191,7 +4818,6 @@ void PrepChannel::BeginCommandList() {
             ubo.high = (std::max)(ubo.high, range.end);
         }
     }
-    Nx2Perf::Add(Counter::UbsFrontLists);
 }
 
 void PrepChannel::SendPending() {
@@ -5217,7 +4843,6 @@ bool PredictReductions() {
 /// The back made another value than the front predicted (and forwarded): a failure. Later
 /// reductions are not predicted (they drain as without prediction).
 void NoteReduceMispredict(GPUVAddr address, u32 op, u32 predicted, u32 value) {
-    Nx2Perf::Add(Counter::PrepReduceMispredict);
     if (!reduce_predictions_killed.exchange(true, std::memory_order_relaxed)) {
         Nx2Perf::counters.values[static_cast<size_t>(Counter::PrepReduceKilled)].store(
             1, std::memory_order_relaxed);
@@ -5248,55 +4873,35 @@ u64 PrepCensusQueuedMaxRelease(DAddr device, u32 value) {
     return producer;
 }
 
-bool PrepChannel::StatsKnownMeets(GPUVAddr addr, u32 value, u32 operation) {
-    const auto meets = [value, operation](u32 word) {
-        switch (operation) {
-        case Tegra::Nx2SemaphoreWaiters::AcquireEqual:
-            return word == value;
-        case Tegra::Nx2SemaphoreWaiters::AcquireGequal:
-            return word >= value;
-        case Tegra::Nx2SemaphoreWaiters::AcquireMask:
-            return (word & value) != 0;
-        default:
-            return false;
-        }
-    };
-    if (GetLedger().AnyKeptWordMeets(memory_manager, addr, packet_seq, meets)) {
-        return true;
-    }
-    const auto device = memory_manager.GpuToCpuAddress(addr);
-    return operation == Tegra::Nx2SemaphoreWaiters::AcquireGequal && device &&
-           PrepCensusQueuedMaxRelease(*device, value) != 0;
-}
-
 namespace {
 /// A fenced reduction's write at its fence (PrepChannel::Reduction); `chain`: its value chain
 /// entry to check (null: none).
-void FencedReduction(Tegra::MemoryManager* memory, GPUVAddr address, u32 payload, u32 op,
-                     u64 ticket, bool predicted, u32 expected, const ChainEntry* chain) {
+void FencedReduction(const std::weak_ptr<Tegra::MemoryManager>& owner, GPUVAddr address,
+                     u32 payload, u32 op, u64 ticket, bool predicted, u32 expected,
+                     const ChainEntry* chain) {
     bool completed = false;
     SCOPE_EXIT {
         if (!completed) {
             CompleteTicket(ticket);
             if (chain != nullptr && chain->predicted) {
-                Nx2Perf::Add(Counter::AcqFwdUnchecked);
                 ChainKill(ChainSlotGeneration(*chain->slot),
                           fmt::format("fenced reduction at {:#x} dropped unchecked", address));
             }
         }
     };
-    u32 base;
-    u32 value;
-    {
-        Common::Nx2Direct::DeviceWriteScope guard{memory->GpuToCpuAddress(address).value_or(0),
-                                                  sizeof(u32)};
-        if (!guard) [[unlikely]] {
-            return;
-        }
-        base = memory->Read<u32>(address);
-        value = Reduce(op, base, payload);
-        memory->Write<u32>(address, value);
+    // Closing the game frees the address space while the fencing thread still runs.
+    const std::shared_ptr<Tegra::MemoryManager> memory = owner.lock();
+    if (!memory) [[unlikely]] {
+        CompleteTicket(ticket);
+        completed = true; // no failure: the value chains end with the session
+        return;
     }
+    const auto word =
+        memory->ReduceWord(address, [op, payload](u32 old) { return Reduce(op, old, payload); });
+    if (!word) [[unlikely]] {
+        return;
+    }
+    const auto [base, value] = *word;
     if (predicted && value != expected) [[unlikely]] {
         NoteReduceMispredict(address, op, expected, value);
     }
@@ -5306,16 +4911,8 @@ void FencedReduction(Tegra::MemoryManager* memory, GPUVAddr address, u32 payload
     CompleteTicket(ticket);
     completed = true;
     // Always: a parked acquire that passed this reduction waits for this wake.
-    if (const auto written = memory->GpuToCpuAddress(address)) {
-        // EDEN_NX2_SEM_MIRROR: over a mirrored value GPU acquires see the reduction of that.
-        const u32 seen = Tegra::Nx2SemMirrorOn()
-                             ? Tegra::Nx2MirrorShadow::Get().NoteCombinedRelease(
-                                   *written, address, base, value,
-                                   [op, payload](u32 current) {
-                                       return Reduce(op, current, payload);
-                                   })
-                             : value;
-        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*written, seen, Nx2Perf::SemRelease::Reduction);
+    if (const auto written = ReducedAt(*memory, address)) {
+        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*written, value);
     }
 }
 } // Anonymous namespace
@@ -5341,9 +4938,6 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
         not_direct = Counter::PrepReduceUnpredNdDemoted;
     }
     const bool fenced = not_direct != Counter::Count;
-    if (fenced) {
-        Nx2Perf::Add(Counter::PrepReduceFenced);
-    }
     // The value chain's prediction for a fenced reduction, which the back checks.
     ChainEntry chain_entry{};
     ValueChain* chain = nullptr;
@@ -5351,13 +4945,9 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
         const auto device = memory_manager.GpuToCpuAddress(address);
         chain = device ? ChainFind(*device) : nullptr;
         if (fenced && device) {
-            Nx2Perf::Add(Counter::HsRedFenced);
             if (chain == nullptr) {
                 if (ChainSlot* const slot = ChainSlotFor(*device)) {
                     chain = ChainInsert(*device, slot);
-                    Nx2Perf::Add(Counter::HsChainWords);
-                } else {
-                    Nx2Perf::Add(Counter::AcqFwdSlotFull);
                 }
             }
             if (chain != nullptr) {
@@ -5371,18 +4961,11 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
                 chain_entry.base = chain->value;
                 chain_entry.value = Reduce(op, chain_entry.base, payload);
                 chain->value = chain_entry.value;
-                Nx2Perf::Add(Counter::HsRedPredicted);
-                Nx2Perf::Add(Counter::AcqFwdRedPredicted);
-            } else {
-                Nx2Perf::Add(Counter::HsRedUnseeded);
-                Nx2Perf::Add(Counter::AcqFwdRedUnseeded);
             }
         } else if (chain != nullptr) {
             // A direct-path reduction over a chain word: its value is not followed.
             ChainWriteHazard(*chain, *device);
             ChainDrop(*chain, true);
-            Nx2Perf::Add(Counter::HsChainWrDirect);
-            Nx2Perf::Add(Counter::AcqFwdDropsDirect);
         }
     }
     bool predicted = false;
@@ -5400,7 +4983,6 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
             predicted = true;
             expected = Reduce(op, *base, payload);
             footprint.release.emplace(address, expected);
-            Nx2Perf::Add(Counter::PrepReducePredicted);
         } else {
             Nx2Perf::Add(static_cast<Counter>(Site(Counter::PrepReduceUnpredWildcard) +
                                               static_cast<u32>(why)));
@@ -5418,7 +5000,7 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
     }
     NoteQueryPages(memory_manager, address, sizeof(u32));
     const u64 end = Emit(Kind::Other,
-         [this, address, payload, op, ticket, predicted, fenced, chained,
+         [this, address, payload, op, ticket, predicted, chained,
           expected](std::span<const u8>) {
              // A dropped packet (an exception) completes its ticket: reads stop waiting for it.
              bool handed = false;
@@ -5428,7 +5010,6 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
                      CompleteTicket(ticket);
                  }
                  if (chained && !handed && !checked) [[unlikely]] {
-                     Nx2Perf::Add(Counter::AcqFwdUnchecked);
                      ChainKill(ChainGeneration(),
                                fmt::format("reduction at {:#x} dropped unchecked", address));
                  }
@@ -5438,7 +5019,6 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
              if (chained && !chain.predicted) [[unlikely]] {
                  // Its entry was overwritten: the prediction can't be checked.
                  checked = true; // counted here
-                 Nx2Perf::Add(Counter::AcqFwdUnchecked);
                  ChainKill(ChainGeneration(), fmt::format("reduction at {:#x} (ticket {}) "
                                                           "unchecked",
                                                           address, ticket));
@@ -5446,19 +5026,13 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
              const auto device = memory->GpuToCpuAddress(address);
              const bool direct = device && Nx2Direct::Pages::AnyIn(*device, sizeof(u32)) &&
                                  !Nx2Direct::Pages::DemotedIn(*device, sizeof(u32));
-             if (fenced && direct) {
-                 // Promoted since the front looked: the direct path, as for any direct word (a
-                 // CPU read-modify-write could race the GPU's direct writes). Its payload
-                 // release wakes the parked readers that passed it.
-                 Nx2Perf::Add(Counter::PrepReduceFencedFlip);
-             }
              if (direct || (predicted && device)) {
                  // Direct memory: the read waits for the GPU writes recorded before it, and the
                  // value is released on the GPU timeline like a payload (front reads of direct
                  // pages wait for pending GPU writes themselves). A predicted reduction stays
                  // here also if its pages were demoted since: its base is the inline store the
                  // front took, which this read finds (no fence write over it was queued).
-                 const u32 base = memory->Read<u32>(address);
+                 const u32 base = ReadReleaseWord(real, *memory, address);
                  const u32 value = Reduce(op, base, payload);
                  if (predicted && value != expected) [[unlikely]] {
                      NoteReduceMispredict(address, op, expected, value);
@@ -5468,36 +5042,30 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
                      ChainBackCheck(chain, base, value, address, op, payload, true);
                      checked = true;
                  }
-                 if (Tegra::Nx2SemMirrorOn()) {
-                     // Over a mirrored value GPU acquires see the reduction of that, from when
-                     // the release below writes guest memory.
-                     auto& shadow = Tegra::Nx2MirrorShadow::Get();
-                     if (const auto mirrored = shadow.Read(*device, base)) {
-                         shadow.SetAfter(*device, Reduce(op, *mirrored, payload), value,
-                                         *mirrored, base);
-                     }
-                 }
                  real.Query(address, VideoCommon::QueryType::Payload,
                             VideoCommon::QueryPropertiesFlags::IsAFence, value, 0);
                  return;
              }
+             const auto reduce = [op, payload](u32 old) { return Reduce(op, old, payload); };
+             const std::weak_ptr<Tegra::MemoryManager> owner = memory->weak_from_this();
              if (chain.slot != nullptr) [[unlikely]] {
-                 real.SignalFence(
-                     [memory, address, payload, op, ticket, predicted, expected, chain] {
-                         FencedReduction(memory, address, payload, op, ticket, predicted,
-                                         expected, &chain);
-                     });
+                 SignalReduction(real, *memory, address, reduce,
+                                 [owner, address, payload, op, ticket, predicted, expected,
+                                  chain] {
+                                     FencedReduction(owner, address, payload, op, ticket,
+                                                     predicted, expected, &chain);
+                                 });
              } else {
-                 real.SignalFence([memory, address, payload, op, ticket, predicted, expected] {
-                     FencedReduction(memory, address, payload, op, ticket, predicted, expected,
-                                     nullptr);
-                 });
+                 SignalReduction(real, *memory, address, reduce,
+                                 [owner, address, payload, op, ticket, predicted, expected] {
+                                     FencedReduction(owner, address, payload, op, ticket,
+                                                     predicted, expected, nullptr);
+                                 });
              }
              handed = true;
          },
          {}, &footprint);
-    // Also for sem_park_already_known (EDEN_NX2_DRAWPREP_STATS).
-    static const bool census = GpuCensus::On() || Nx2Perf::DrawPrepStats();
+    static const bool census = GpuCensus::On();
     if (census && op == 2) [[unlikely]] {
         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
             census_reductions[census_reduction_next++ % census_reductions.size()] = {
@@ -5523,9 +5091,7 @@ void PrepChannel::CbData(GPUVAddr address, const u32* words, size_t bytes) {
         }
         if (UboTagsOn()) {
             const DAddr end = ledger.NewestRange().end;
-            if (sent->ubo.NoteWrite(end - bytes, end)) {
-                Nx2Perf::Add(Counter::UbsFrontWrites);
-            }
+            static_cast<void>(sent->ubo.NoteWrite(end - bytes, end));
         }
         sent->pending_begin = (std::min)(sent->pending_begin, address);
         sent->pending_end = (std::max)(sent->pending_end, address + bytes);
@@ -5541,7 +5107,8 @@ void PrepChannel::CbData(GPUVAddr address, const u32* words, size_t bytes) {
     next_origin = static_cast<u8>(Origin::Cbuf);
     Emit(Kind::Other,
          [this, address](std::span<const u8> stored) {
-             memory_manager.WriteBlockCached(address, stored.data(), stored.size());
+             LandHeldIn(real, memory_manager, address, stored.size(), GateDiag::Key::HeldWaitTarget);
+             memory_manager.WriteBlock(address, stored.data(), stored.size());
          },
          data, &footprint);
 }
@@ -5635,7 +5202,6 @@ void PrepChannel::DmaLaunch(const MaxwellDMA& dma) {
         // The engine picks its copy by more than the launch layout (swizzling by the page
         // kind, clears, remaps): the bytes it writes are not taken from the footprint.
         sent->ubo.TagAll();
-        Nx2Perf::Add(Counter::UbsFrontDma);
     }
     Emit(Kind::Other,
          [this](std::span<const u8> stored) {
@@ -5671,6 +5237,8 @@ void PrepChannel::UploadBlockLinear(const Tegra::Engines::Upload::Registers& reg
     next_origin = static_cast<u8>(Origin::Dma);
     Emit(Kind::Other,
          [this, regs](std::span<const u8> stored) {
+             LandHeldIn(real, memory_manager, regs.dest.Address(), Tegra::Engines::Upload::State::BlockLinearSize(regs),
+                        GateDiag::Key::HeldWaitTarget);
              Tegra::Engines::Upload::State::WriteBlockLinear(
                  memory_manager, regs, stored, sent->upload_scratch,
                  Tegra::Engines::Upload::State::MaxwellOrderAt(real, regs));
@@ -5783,7 +5351,6 @@ void PrepChannel::DispatchCompute() {
                  case DimsCopy::Inline: {
                      // What the drained read had: the words in guest memory, a direct grid
                      // (an empty one dispatches nothing).
-                     Nx2Perf::Add(Counter::FrontTrimQmdInline);
                      const auto& grid = made.dimensions;
                      if (grid[0] == 0 || (grid[1] & 0xffff) == 0 || (grid[2] & 0xffff) == 0) {
                          return;
@@ -5799,7 +5366,6 @@ void PrepChannel::DispatchCompute() {
                      // Not dispatched (the QMD still completes; the copy's packet zeroed the
                      // words). A failure EDEN_NX2_FAULT_DIMS_COPY=fail injected is expected
                      // (logged); any other latches.
-                     Nx2Perf::Add(Counter::FrontTrimQmdFailed);
                      if (!made.injected) {
                          LatchPrepFailure(fmt::format(
                              "native dimensions copy for an indirect dispatch at {:#x} failed: "
@@ -5834,7 +5400,6 @@ void PrepChannel::DispatchCompute() {
              } catch (const Shader::Exception& error) {
                  // The front went on: the back stands in (its mirror holds the dispatch's
                  // state) and latches a failure for the front's next native dispatch.
-                 Nx2Perf::Add(Counter::PrepBackRejects);
                  if (!back_compute->RejectedDispatch(error, nullptr)) {
                      compute_rejected.store(true, std::memory_order_relaxed);
                  }
@@ -5885,13 +5450,15 @@ u64 NativeKey(const Maxwell3D& maxwell3d, bool native) {
 }
 
 /// A storage binding made from a descriptor's two words (and the mapping: sizes clamp to it), as
-/// a table entry or not (EDEN_NX2_TABLE_PTR_REACH_MIB).
+/// a table entry or not (EDEN_NX2_TABLE_PTR_REACH_MIB). A native one's is made from its first word
+/// alone (BufferCache::StorageBufferBinding without StorageBindingSite::sized, as
+/// StorageBufferAliases asks for it).
 u64 BindingKey(const Tegra::MemoryManager& memory, bool native, bool table, u64 word0,
                u64 word1) {
     return Mix(Mix(Mix(u64{memory.GetID()} << 2 | (table ? 2 : 0) | (native ? 1 : 0),
                        memory.MappingGeneration()),
                    word0),
-               word1);
+               native ? 0 : word1);
 }
 } // Anonymous namespace
 
@@ -5953,45 +5520,33 @@ bool PrepChannel::FrontStorageSafe(GPUVAddr descriptor, bool native,
     }
     // The words first: their reads drain to the queued writers over them (queued stores are
     // overlaid). Then the back's GPU-modified state there is what its check will see, once the
-    // writers a newer store covers ran too (FrontClean reads it as of the drains).
-    Nx2Perf::Add(Counter::FrontDescChecks);
-    const u64 start = Nx2Perf::enabled ? NowNs() : 0;
+    // writers a newer store covers ran too (FrontClean reads it as of the drains). A native
+    // binding does not depend on the second word (BindingKey), which is not read then: no store
+    // covers it (MKW writes a descriptor's three words, not the fourth), so its check looked at
+    // every queued rewrite of the slot.
     Ledger& ledger = GetLedger();
-    const u64 records = ledger.checked_records;
-    const u64 index_hits = ledger.index_hits;
-    const u64 index_fallbacks = ledger.index_fallbacks;
-    const u64 newest_records = ledger.newest_records;
-    const u64 overlay_records = ledger.overlay_records;
-    const u64 fallback_records = ledger.fallback_records;
-    const u64 wide_records = ledger.wide_records;
-    u32 overlays = 0;
     std::array<u64, 2> words{};
-    for (size_t i = 0; i < words.size(); ++i) {
-        // ReadFront64, its overlay counted.
+    for (size_t i = 0; i < (native ? 1 : words.size()); ++i) {
         const GPUVAddr address = descriptor + i * sizeof(u64);
         const bool overlay = FrontRead(PrepRead::Cbuf, address, sizeof(u64), true);
         words[i] = memory_manager.Read<u64>(address);
         if (overlay) {
             Overlay(address, &words[i], sizeof(u64));
-            ++overlays;
         }
     }
     const u64 word0 = words[0];
     const u64 word1 = words[1];
-    Nx2Perf::Add(Counter::FrontDescLedgerRecords, ledger.checked_records - records);
-    Nx2Perf::Add(Counter::FrontDescIndexHits, ledger.index_hits - index_hits);
-    Nx2Perf::Add(Counter::FrontDescIndexFallbacks, ledger.index_fallbacks - index_fallbacks);
-    Nx2Perf::Add(Counter::FrontDescOverlays, overlays);
-    if (Nx2Perf::enabled) {
-        Nx2Perf::Add(Counter::FrontDescCheckNs, NowNs() - start);
-    }
     const u64 writer = ledger.NewestWriterEnd(*device, *device + bytes);
-    Nx2Perf::Add(Counter::FrontDescNewestRecords, ledger.newest_records - newest_records);
-    Nx2Perf::Add(Counter::FrontDescOverlayRecords, ledger.overlay_records - overlay_records);
-    Nx2Perf::Add(Counter::FrontDescFallbackRecords, ledger.fallback_records - fallback_records);
-    Nx2Perf::Add(Counter::FrontDescWideRecords, ledger.wide_records - wide_records);
     if (writer != 0) {
         GpuSplit::Get().DrainTo(writer, static_cast<u32>(Counter::PrepDrainOther));
+    }
+    if (native) {
+        // The word not read: its writes from fence callbacks are waited for as by its read.
+        if (const u64 ticket =
+                ledger.AwaitTicket(packet_seq, *device + sizeof(u64), *device + bytes);
+            ticket != 0) {
+            WaitCompletion(ticket);
+        }
     }
     if (!FrontClean(*device, bytes)) {
         return false;
@@ -5999,7 +5554,6 @@ bool PrepChannel::FrontStorageSafe(GPUVAddr descriptor, bool native,
     const auto it =
         sent->native_bindings.find(BindingKey(memory_manager, native, table, word0, word1));
     if (it == sent->native_bindings.end()) {
-        Nx2Perf::Add(Counter::PrepNativeBindingMisses);
         return false;
     }
     const auto [gpu_addr, size] = it->second;
@@ -6045,32 +5599,10 @@ bool PrepChannel::FrontNativeAccepts(const VideoCore::NativeIndirectProof& footp
             return false;
         }
         if (storage.indirect_offset != ~0U) {
-            const u64 start = Nx2Perf::enabled ? NowNs() : 0;
-            Ledger& ledger = GetLedger();
-            const u64 records = ledger.checked_records;
-            const u64 index_hits = ledger.index_hits;
-            const u64 index_fallbacks = ledger.index_fallbacks;
-            const u64 overlay_records = ledger.overlay_records;
-            const u64 fallback_records = ledger.fallback_records;
-            const u64 wide_records = ledger.wide_records;
-            // ReadFront64, its overlay counted.
             const bool overlay = FrontRead(PrepRead::Cbuf, descriptor, sizeof(u64), true);
             GPUVAddr table = memory_manager.Read<u64>(descriptor);
             if (overlay) {
                 Overlay(descriptor, &table, sizeof(table));
-                Nx2Perf::Add(Counter::FrontDescOverlays);
-            }
-            Nx2Perf::Add(Counter::FrontDescLedgerRecords, ledger.checked_records - records);
-            Nx2Perf::Add(Counter::FrontDescIndexHits, ledger.index_hits - index_hits);
-            Nx2Perf::Add(Counter::FrontDescIndexFallbacks,
-                         ledger.index_fallbacks - index_fallbacks);
-            Nx2Perf::Add(Counter::FrontDescOverlayRecords,
-                         ledger.overlay_records - overlay_records);
-            Nx2Perf::Add(Counter::FrontDescFallbackRecords,
-                         ledger.fallback_records - fallback_records);
-            Nx2Perf::Add(Counter::FrontDescWideRecords, ledger.wide_records - wide_records);
-            if (Nx2Perf::enabled) {
-                Nx2Perf::Add(Counter::FrontDescCheckNs, NowNs() - start);
             }
             if (table != 0 &&
                 !FrontStorageSafe(table + storage.indirect_offset, native, target, true)) {
@@ -6087,16 +5619,13 @@ bool PrepChannel::CanUseNativeDrawIndirect(u32 draw_count) {
     auto& footprints = sent->native_footprints;
     if (const auto it = footprints.find(key);
         it != footprints.end() && FrontNativeAccepts(it->second, draw_count, native)) {
-        Nx2Perf::Add(Counter::PrepNativeCanHits);
         static u32 oracle_tick{};
         if (GpuSplit::Get().Active() && (++oracle_tick & 4095) == 0) {
             // Worker, one of 4096: the back's own answer at the draw's place in the order.
-            Nx2Perf::Add(Counter::PrepWorkerOracle);
             bool back_result{};
             BackCall([&] { back_result = real.CanUseNativeDrawIndirect(draw_count); }, true,
                      SiteNativeCan);
             if (!back_result) {
-                Nx2Perf::Add(Counter::PrepWorkerUnder);
                 LatchPrepFailure(fmt::format("native indirect preflight accepted on the front, "
                                              "the back rejects (draw count {}, programs {:#x})",
                                              draw_count, key));
@@ -6109,7 +5638,6 @@ bool PrepChannel::CanUseNativeDrawIndirect(u32 draw_count) {
             BackCall([&] { back_result = real.CanUseNativeDrawIndirect(draw_count); }, true,
                      SiteNativeCan);
             if (!back_result) {
-                Nx2Perf::Add(Counter::PrepNativeCanMismatch);
                 LatchPrepFailure(fmt::format("verify native indirect preflight mismatch (draw "
                                              "count {}, programs {:#x})",
                                              draw_count, key));
@@ -6157,9 +5685,6 @@ std::shared_ptr<VideoCore::NativeIndirectBuffer> PrepChannel::CaptureNative(
         return {};
     }
     if (!memory_manager.IsContinuousRange(source, byte_size)) {
-        if (memory_manager.IsFullyMappedRange(source, byte_size)) {
-            Nx2Perf::Add(Counter::NativeCaptureDiscontig);
-        }
         return {};
     }
     Nx2Perf::Add(Counter::PrepNativeTokens);
@@ -6178,9 +5703,6 @@ std::shared_ptr<VideoCore::NativeIndirectBuffer> PrepChannel::CaptureNative(
             if (!filled.inner || !real.GetNativeIndirectHostView(filled.inner, filled.view)) {
                 filled.view = {};
             }
-            if (!filled.inner) {
-                Nx2Perf::Add(Counter::PrepNativeTokenNull);
-            }
             filled.filled.store(true, std::memory_order_release);
         },
         {}, nullptr);
@@ -6197,7 +5719,6 @@ bool PrepChannel::ReadNative(const std::shared_ptr<VideoCore::NativeIndirectBuff
         if (!wait) {
             return false; // polling never waits (as the back's)
         }
-        Nx2Perf::Add(Counter::PrepNativeTokenDrains);
         GpuSplit::Get().DrainTo(token->end_position, static_cast<u32>(Counter::PrepDrainBackcall));
     }
     if (!token->inner) {
@@ -6208,7 +5729,6 @@ bool PrepChannel::ReadNative(const std::shared_ptr<VideoCore::NativeIndirectBuff
     const auto& view = token->view;
     if (view.data != nullptr && output.size_bytes() <= view.bytes &&
         view.is_free(view.context, view.tick)) {
-        Nx2Perf::Add(Counter::PrepNativeFrontReads);
         std::memcpy(output.data(), view.data, output.size_bytes());
         return true;
     }
@@ -6301,7 +5821,6 @@ bool PrepChannel::CopyNativeIndirectDimensions(
         !memory_manager.IsContinuousRange(destination, bytes)) {
         return false;
     }
-    Nx2Perf::Add(Counter::PrepNativeCopies);
     Footprint footprint;
     footprint.Add(destination, destination + bytes);
     footprint.native_dims = true;
@@ -6371,7 +5890,6 @@ bool PrepChannel::CopyNativeIndirectDimensions(
                  (*outcome)->injected = true;
              }
              set(DimsCopy::Failed);
-             Nx2Perf::Add(Counter::PrepNativeCopyFailed);
              static std::atomic<u32> logged{};
              if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                  LOG_ERROR(HW_GPU, "Draw prep back: native dimensions copy to {:#x} failed",
@@ -6513,7 +6031,6 @@ bool PrepChannel::QueryPagesSent(Tegra::MemoryManager& memory, GPUVAddr addr, u6
 void PrepChannel::ReleaseFencesAsync() {
     // An acquire that checks its word again later (it parks, or goes on): the fences are
     // released on the back in order, with one more after the queued work, not waited for.
-    Nx2Perf::Add(Counter::PrepFencesAsync);
     Emit(Kind::Other,
          [this](std::span<const u8>) {
              real.ReleaseFences(false);
@@ -6545,7 +6062,6 @@ VideoCore::QueryReadWait PrepChannel::WaitQueryWritesFenced(Tegra::MemoryManager
         [&] {
             result = real.WaitQueryWrites(memory, addr, size);
             if (result.unfenced) {
-                Nx2Perf::Add(Counter::PrepQueryFenceMade);
                 real.SignalFence([] {});
                 result = real.WaitQueryWrites(memory, addr, size);
                 result.unfenced = true;
@@ -6636,12 +6152,12 @@ void PrepChannel::UrgentFlush(DAddr addr, u64 size) {
     const auto& state = channel.payload->dma_pusher.dma_state;
     LOG_INFO(HW_GPU,
              "Draw prep urgent flush #{}: {:#x}+{:#x} caller {} method {:#x} sc {} front {} "
-             "(buffer_dirty {} lock_miss {} direct {} pending {} unsure {}) reach_us {} "
+             "(buffer_dirty {} direct {} pending {} unsure {}) reach_us {} "
              "flush_us {} return_us {} rb free {} wait {} flush {} wait_us {} flush_us {} "
              "stack {}",
              index, addr, size, caller_names[static_cast<size_t>(t_prep_caller)], state.method,
              state.subchannel, front ? (*front ? "dirty" : "clean") : "unsure",
-             (trace & TraceBufferDirty) != 0, (trace & TraceLockMiss) != 0,
+             (trace & TraceBufferDirty) != 0,
              (trace & TraceDirect) != 0, (trace & TraceDirectPending) != 0,
              (trace & TraceDirectUnsure) != 0, (reached - posted) / 1000,
              (finished - reached) / 1000, (returned - finished) / 1000,
@@ -6658,9 +6174,6 @@ bool PrepChannel::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType w
         return false;
     }
     if (GpuSplit::Get().Active() && !texture) {
-        if (which != VideoCommon::CacheType::BufferCache) {
-            Nx2Perf::Add(Counter::PrepMfAllAsBuffer);
-        }
         return WorkerMustFlush(addr, size);
     }
     if (texture) {
@@ -6676,7 +6189,6 @@ bool PrepChannel::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType w
         const std::optional<bool> precise =
             clean ? std::optional<bool>{false} : FrontDirty(addr, size, nullptr);
         if (precise == false && result) {
-            Nx2Perf::Add(Counter::PrepFrontDirtyUnder);
             LatchPrepFailure(fmt::format("verify front flush answer clean, the back must flush "
                                          "{:#x}+{:#x}",
                                          addr, size));
@@ -6687,12 +6199,6 @@ bool PrepChannel::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType w
                           "{:#x}+{:#x}",
                           clean ? "cheap" : "precise", addr, size);
             }
-        }
-        if (!clean && !result) {
-            Nx2Perf::Add(Counter::PrepFrontDirtyOver);
-        }
-        if (precise == true && !result) {
-            Nx2Perf::Add(Counter::PrepFrontPreciseOver);
         }
     }
     return result;
@@ -6712,18 +6218,11 @@ u32 PrepChannel::GuestProfCacheOwner(DAddr addr, u64 size) {
 }
 
 void PrepChannel::InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {
-    const bool block = Coh::QueueBlockPacket(addr, size, static_cast<u32>(which));
     Emit(Kind::Other,
-         [this, addr, size, which, block](std::span<const u8>) {
-             Coh::ApplyingBlockPacket(block);
-             SCOPE_EXIT { Coh::AppliedBlockPacket(block); };
+         [this, addr, size, which](std::span<const u8>) {
              real.InvalidateRegion(addr, size, which);
          },
          {}, nullptr);
-}
-
-void PrepChannel::InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
-    BackCall([&] { real.InnerInvalidation(sequences); }, false, SiteInvalidate);
 }
 
 void PrepChannel::OnCacheInvalidation(PAddr addr, u64 size) {
@@ -6784,10 +6283,6 @@ std::string PrepChannel::DescribeGpuOwnership(DAddr addr, u64 size) {
     std::string result;
     BackCall([&] { result = real.DescribeGpuOwnership(addr, size); }, false, SiteOwner);
     return result;
-}
-
-void PrepChannel::ApplyDeferredCpuWrites() {
-    Emit(Kind::Other, [this](std::span<const u8>) { real.ApplyDeferredCpuWrites(); }, {}, nullptr);
 }
 
 void PrepChannel::AcknowledgeDirectLeases() {
@@ -6853,7 +6348,6 @@ bool PrepChannel::AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& 
 
 Tegra::Engines::AccelerateDMAInterface& PrepChannel::AccessAccelerateDMA() {
     // The front's DMA engine sends its copies (DmaLaunch): nothing should get here.
-    Nx2Perf::Add(Counter::PrepUnorderedDma);
     static bool logged = false;
     if (!std::exchange(logged, true)) {
         LOG_ERROR(HW_GPU, "Draw prep: the front asked for the DMA accelerator (unordered)");

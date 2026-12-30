@@ -343,10 +343,12 @@ void Shutdown() {
     g_host.reset();
 }
 
-void Start(HostApp& app) {
+void Start(HostApp& app, bool own_saves) {
     g_host = std::make_unique<Host>(app);
     RecordLaunch();
-    Bridge::MoveInRecover();
+    if (own_saves) {
+        Bridge::MoveInRecover();
+    }
     SeatControllers();
     eg_shell_start();
 }
@@ -455,6 +457,10 @@ void RelaunchNeeded(const std::string& text) {
     eg_shell_relaunch_needed(text.c_str());
 }
 
+void NextQuestion(NextWait what) {
+    eg_shell_next_question(what);
+}
+
 void ToggleFullScreen() {
     eg_shell_toggle_full_screen();
 }
@@ -556,7 +562,9 @@ void Queue(std::function<void()> work) {
         RaiseDialogOpenedByWork(was_active);
         work();
         if (--g_queue_depth == 0) {
-            ModalChanged(false);
+            if (!GetHost().Opening()) { // Else the start goes on: its picture stays
+                ModalChanged(false);
+            }
             SessionChanged();
         }
     });
@@ -596,8 +604,14 @@ void eg_app_relaunch(void) {
     });
 }
 
+void eg_app_next_answer(bool stop) {
+    if (NativeShell::Started()) {
+        GetHost().AnswerNext(stop);
+    }
+}
+
 void eg_app_update_relaunch(void) {
-    LOG_INFO(Frontend, "native shell: the updater relaunches the app");
+    LOG_INFO(Frontend, "native shell: an update is being installed; no other instance is opened");
     Common::Nx2Switches::SuppressRelaunch();
 }
 

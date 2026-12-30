@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "common/display_hdr.h"
@@ -51,6 +52,12 @@ struct GameWindow::Impl {
     NSSize TargetSize(bool docked) const;
     void PushScreenHdr();
 
+    /// Where macOS is with the window, from its own events (the delegate's); the style mask is
+    /// ahead of them on the way out.
+    enum class Screen { Windowed, Entering, Full, Leaving };
+    void ScreenChanged(Screen to, const char* event);
+    void Away();
+
     GameWindow& owner;
     Core::System& system;
     std::shared_ptr<InputCommon::InputSubsystem> input;
@@ -68,6 +75,11 @@ struct GameWindow::Impl {
     std::atomic<u64> target{0};
     std::atomic_bool minimized{false};
     bool captured = false; ///< The pointer is the game's (mouse as stick)
+    Screen screen = Screen::Windowed;
+    bool away = false;          ///< PutAway: the window is to be gone, also should it come back
+    bool asked = false;         ///< To leave full screen, since the last event
+    u64 away_number = 0;        ///< Which PutAway the 3 s belong to
+    std::function<void()> gone; ///< Not called yet
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 };
 
@@ -478,6 +490,48 @@ InputCommon::MouseButton ButtonOf(NSEvent* event) {
     return NO;
 }
 
+- (void)windowWillEnterFullScreen:(NSNotification*)notification {
+    if (_owner != nullptr) {
+        _owner->ScreenChanged(GameWindow::Impl::Screen::Entering, "enters full screen");
+    }
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)notification {
+    if (_owner != nullptr) {
+        _owner->ScreenChanged(GameWindow::Impl::Screen::Full, "is in full screen");
+    }
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)window {
+    if (_owner != nullptr) {
+        _owner->ScreenChanged(GameWindow::Impl::Screen::Windowed, "did not get into full screen");
+    }
+}
+
+- (void)windowWillExitFullScreen:(NSNotification*)notification {
+    if (_owner != nullptr) {
+        _owner->ScreenChanged(GameWindow::Impl::Screen::Leaving, "leaves full screen");
+    }
+}
+
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+    if (_owner != nullptr) {
+        _owner->ScreenChanged(GameWindow::Impl::Screen::Windowed, "has left full screen");
+    }
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow*)window {
+    if (_owner != nullptr) {
+        _owner->ScreenChanged(GameWindow::Impl::Screen::Full, "did not get out of full screen");
+    }
+}
+
+- (void)windowDidChangeOcclusionState:(NSNotification*)notification {
+    if (_owner != nullptr) {
+        _owner->Away(); // macOS may order it in again after its last event
+    }
+}
+
 - (void)windowDidMiniaturize:(NSNotification*)notification {
     if (_owner != nullptr) {
         _owner->minimized = true;
@@ -575,13 +629,16 @@ GameWindow::Impl::Impl(GameWindow& owner_, Core::System& system_,
 void GameWindow::Impl::PushScreenHdr() {
     constexpr float PaperWhite = 203.0f;
     constexpr float MaxHeadroom = 16.0f;
+    // For Auto only. Screens without real HDR report a potential headroom of 2.0 (reported for
+    // MacBook Air; it exists only while the brightness is turned down). XDR screens report 16 by default.
+    constexpr float HdrScreenHeadroom = 2.1f;
     NSScreen* const screen = window.screen != nil ? window.screen : NSScreen.mainScreen;
     std::optional<Common::DisplayHdrInfo> info;
     if (screen != nil) {
         const float headroom =
             static_cast<float>(screen.maximumPotentialExtendedDynamicRangeColorComponentValue);
         info = Common::DisplayHdrInfo{
-            .hdr_enabled = headroom > 1.0f,
+            .hdr_enabled = headroom >= HdrScreenHeadroom,
             .max_luminance = PaperWhite * std::clamp(headroom, 1.0f, MaxHeadroom),
             .sdr_white_level = PaperWhite,
         };
@@ -612,6 +669,52 @@ void GameWindow::Impl::FramebufferSizeChanged() {
     const NSSize size = view.bounds.size;
     owner.UpdateCurrentFramebufferLayout(static_cast<u32>(size.width * scale),
                                          static_cast<u32>(size.height * scale));
+}
+
+void GameWindow::Impl::ScreenChanged(Screen to, const char* event) {
+    LOG_INFO(Frontend, "Game window: {}", event);
+    screen = to;
+    asked = false;
+    Away();
+}
+
+/// The one place that puts the window away after PutAway. Ordered out while macOS takes it in or
+/// out of full screen, its Space would be stranded, or macOS would order it in again.
+void GameWindow::Impl::Away() {
+    if (!away) {
+        return;
+    }
+    switch (screen) {
+    case Screen::Windowed:
+        if (gone || window.isVisible) {
+            LOG_INFO(Frontend, "Game window: put away{}", gone ? "" : " again");
+            [window orderOut:nil];
+            owner.UpdatePointer();
+        }
+        if (const auto report = std::exchange(gone, nullptr)) {
+            report();
+        }
+        break;
+    case Screen::Full: {
+        // On the next turn: the shell may have asked already, and this can be inside an event.
+        // Once per event, and not after the 3 s.
+        if (asked || !gone) {
+            break;
+        }
+        asked = true;
+        const std::weak_ptr<bool> token{alive};
+        dispatch_async(dispatch_get_main_queue(), ^{
+          const auto here = token.lock();
+          if (here && *here && away && screen == Screen::Full) {
+              [window toggleFullScreen:nil];
+          }
+        });
+        break;
+    }
+    case Screen::Entering:
+    case Screen::Leaving:
+        break; // The next event
+    }
 }
 
 void GameWindow::Impl::ReleaseInputs() {
@@ -766,7 +869,7 @@ bool GameWindow::IsLoadingComplete() const {
 }
 
 void GameWindow::ResetSize(bool docked) {
-    if (IsFullScreen()) {
+    if (IsFullScreen() || impl->screen != Impl::Screen::Windowed) {
         return;
     }
     const NSSize target = impl->TargetSize(docked);
@@ -778,6 +881,8 @@ void GameWindow::ResetSize(bool docked) {
 }
 
 void GameWindow::Show(bool activate) {
+    impl->away = false;
+    impl->gone = nullptr;
     if (NativeShell::Host::Quiet()) {
         // Parked before it is shown: the shell's own parking runs on the main queue, which a
         // boot can hold up.
@@ -803,8 +908,33 @@ void GameWindow::Hide() {
     impl->UpdatePointer();
 }
 
+void GameWindow::PutAway(std::function<void()> gone) {
+    impl->SetCaptured(false);
+    impl->ReleaseInputs();
+    impl->away = true;
+    impl->gone = std::move(gone);
+    const u64 number = ++impl->away_number;
+    impl->Away();
+    if (!impl->gone) {
+        return;
+    }
+    // Should macOS's event never come: the Library is reached all the same. The window is not
+    // ordered out for that, and still goes when the event comes late.
+    Impl* const window = impl.get();
+    const std::weak_ptr<bool> token{impl->alive};
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      const auto here = token.lock();
+      if (!here || !*here || number != window->away_number || !window->gone) {
+          return;
+      }
+      LOG_WARNING(Frontend, "Game window: not out of full screen after 3 s; the Library comes "
+                            "without that");
+      std::exchange(window->gone, nullptr)();
+    });
+}
+
 bool GameWindow::IsVisible() const {
-    return impl->window.isVisible;
+    return impl->window.isVisible && !impl->away;
 }
 
 bool GameWindow::IsFullScreen() const {

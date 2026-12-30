@@ -28,12 +28,12 @@ struct PicturePreset: Identifiable {
 
     static let picture = [
         PicturePreset(id: "balanced", name: "Balanced", symbol: "circle.lefthalf.filled",
-                      summary: "The picture as the console draws it. The right start on every Mac.",
-                      points: ["1X resolution", "No extra smoothing", "Recommended"],
+                      summary: "Native console quality. The best starting point on any Mac.",
+                      points: ["1X resolution", "No extra anti-aliasing", "Recommended"],
                       options: [:]),
         PicturePreset(id: "sharp", name: "Sharp", symbol: "sparkles",
-                      summary: "Twice the resolution with smooth edges. For fast Macs and large displays.",
-                      points: ["2X resolution", "SMAA smoothing", "16x texture filtering"],
+                      summary: "Double resolution with cleaner edges. Best for faster Macs and large displays.",
+                      points: ["2X resolution", "SMAA anti-aliasing", "16x texture filtering"],
                       // ResolutionSetup::Res2X, AntiAliasing::Smaa, AnisotropyMode::X16
                       options: ["resolution_setup": "6", "anti_aliasing": "2", "max_anisotropy": "5"]),
         // No "Fast" preset for now (decided 2026-12-04): 0.75X changes the work the renderer does

@@ -1068,6 +1068,16 @@ FN_MAX_LIMIT_LIST
     /// budget. 0 without the extension.
     u64 GetDeviceMemoryBudget() const;
 
+    /// KosmicKrisp: how much the driver should have allocated in all (its heap usage), 95 % of
+    /// Metal's recommended maximum. Nothing enforces it: Metal hands out more, and past the
+    /// maximum the kernel can refuse the work at submit, which loses the device. The texture
+    /// collector only starts early enough to stay under it. The kernel counts other programs too,
+    /// this process does not see them. 0 with other drivers: they refuse at their budget.
+    u64 GetDeviceAllocationLimit() const;
+
+    /// The same in GetDeviceMemoryUsage() terms, for the texture collector's thresholds.
+    u64 GetDeviceMemoryCeiling() const;
+
     u32 GetSetsPerPool() const {
         return sets_per_pool;
     }
@@ -1365,7 +1375,7 @@ private:
     std::set<std::string, std::less<>> loaded_extensions;    ///< Loaded Vulkan extensions.
     std::vector<size_t> valid_heap_memory;                   ///< Heaps used.
     size_t main_heap{};       ///< Largest device-local heap, where images live.
-    u64 heap_size_limit{};    ///< EDEN_NX2_VRAM_LIMIT_MIB for device-local heaps, 0 if unset.
+    u64 heap_size_limit{};    ///< EDEN_NX2_VRAM_LIMIT_MIB, a target for the caches, 0 if unset.
 
     /// Format properties dictionary.
     ::Common::unordered_map<VkFormat, VkFormatProperties> format_properties;

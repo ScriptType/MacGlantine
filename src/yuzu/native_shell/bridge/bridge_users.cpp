@@ -60,10 +60,13 @@ const char* Refusal() {
         return "MacGlantine is still starting.";
     }
     if (GetHost().Orphaned()) {
-        return "Relaunch MacGlantine first: the last game had to be terminated.";
+        return "Relaunch MacGlantine first (the previous game had to be force-stopped).";
     }
     if (!GetHost().Idle()) {
-        return "Users can be changed while no game runs.";
+        return "Stop the running game to edit user profiles.";
+    }
+    if (!GetHost().OwnSaves()) {
+        return GetHost().SavesInUse();
     }
     return nullptr;
 }
@@ -164,26 +167,26 @@ char* eg_users_add(const char* name_text, const char* image_path, const char* uu
     auto& profiles = Profiles();
     const std::string name = CleanName(Str(name_text));
     if (name.empty()) {
-        return Dup("Give the user a name.");
+        return Dup("Enter a username.");
     }
     if (profiles.GetUserCount() >= Service::Account::MAX_USERS) {
-        return Dup("The console holds at most eight users.");
+        return Dup("Up to 8 user profiles are supported.");
     }
     // An id is given when a removed user is put back.
     Common::UUID uuid = Common::UUID::MakeRandom();
     if (const std::string wanted = Str(uuid_text); !wanted.empty()) {
         const auto parsed = ParseUuid(wanted);
         if (!parsed || profiles.UserExists(*parsed)) {
-            return Dup("This user cannot be put back.");
+            return Dup("Could not restore this user.");
         }
         uuid = *parsed;
     }
     if (profiles.CreateNewUser(uuid, name).IsError()) {
-        return Dup("The user could not be added.");
+        return Dup("Could not add user.");
     }
     const bool image = StoreImage(uuid, Str(image_path));
     Saved();
-    return Dup(image ? "" : "The user was added, but the picture could not be saved.");
+    return Dup(image ? "" : "User added, but the profile picture couldn't be saved.");
 }
 
 char* eg_users_rename(const char* uuid_text, const char* name_text) {
@@ -198,7 +201,7 @@ char* eg_users_rename(const char* uuid_text, const char* name_text) {
         return Dup("This user no longer exists.");
     }
     if (name.empty()) {
-        return Dup("Give the user a name.");
+        return Dup("Enter a username.");
     }
     profile.username.fill(0);
     std::copy(name.begin(), name.end(), profile.username.begin());
@@ -235,7 +238,7 @@ char* eg_users_remove(const char* uuid_text) {
         return Dup("This user no longer exists.");
     }
     if (profiles.GetUserCount() <= 1) {
-        return Dup("The console needs at least one user.");
+        return Dup("At least one user profile is required.");
     }
     const int current = Settings::values.current_user.GetValue();
     if (!profiles.RemoveProfileAtIndex(*index)) {

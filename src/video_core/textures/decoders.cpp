@@ -4,7 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <span>
@@ -17,6 +19,17 @@
 #include "video_core/textures/decoders.h"
 
 namespace Tegra::Texture {
+void CopyInside(std::span<u8> output, std::size_t to, std::span<const u8> input, std::size_t from, std::size_t bytes) {
+    const auto room = [bytes](std::size_t size, std::size_t at) { return at < size ? (std::min)(bytes, size - at) : 0; };
+    const std::size_t writes = room(output.size(), to), reads = (std::min)(writes, room(input.size(), from));
+    if (reads != 0) {
+        std::memcpy(output.data() + to, input.data() + from, reads);
+    }
+    if (reads != writes) {
+        std::memset(output.data() + to + reads, 0, writes - reads);
+    }
+}
+
 namespace {
 constexpr u32 NativeGobOffset(u32 offset, bool native_tiling) {
     if (!native_tiling) return offset;
@@ -119,7 +132,12 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
     const u32 x_shift = GOB_SIZE_SHIFT + block_height + block_depth;
 
     u32 unprocessed_lines = num_lines;
-    u32 extent_y = (std::min)(num_lines, height - origin_y);
+    const u32 extent_y = origin_y < height ? (std::min)(num_lines, height - origin_y) : 0;
+    // Such a copy stays in both spans. Else, and for a pixel that reaches over the end of its 16 bytes: nothing is written outside, and nothing read there.
+    const std::size_t tiled = (TO_LINEAR ? output : std::span<const u8>{input}).size(), linear = (TO_LINEAR ? input : std::span<const u8>{output}).size();
+    const bool inside = std::has_single_bit(BYTES_PER_PIXEL) && u64{origin_x} + extent_x <= width &&
+                        u64{slice_size} * Common::DivCeilLog2(depth, block_depth) <= tiled &&
+                        (num_lines == 0 || u64{pitch} * (num_lines - 1) + u64{extent_x} * BYTES_PER_PIXEL <= linear);
 
     for (u32 slice = 0; slice < depth; ++slice) {
         const u32 z = slice + origin_z;
@@ -144,12 +162,15 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
                 const u32 swizzled_offset = NativeGobOffset(base_swizzled_offset + (swizzled_x | swizzled_y), native_tiling);
 
                 const u32 unswizzled_offset =
-                    slice * pitch * height + line * pitch + column * BYTES_PER_PIXEL;
+                    (num_lines - unprocessed_lines + line) * pitch + column * BYTES_PER_PIXEL; // (line after line, also on into the next slice)
 
-                u8* const dst = &output[TO_LINEAR ? swizzled_offset : unswizzled_offset];
-                const u8* const src = &input[TO_LINEAR ? unswizzled_offset : swizzled_offset];
-
-                std::memcpy(dst, src, BYTES_PER_PIXEL);
+                const u32 to = TO_LINEAR ? swizzled_offset : unswizzled_offset;
+                const u32 from = TO_LINEAR ? unswizzled_offset : swizzled_offset;
+                if (inside) [[likely]] {
+                    std::memcpy(output.data() + to, input.data() + from, BYTES_PER_PIXEL);
+                } else {
+                    CopyInside(output, to, input, from, BYTES_PER_PIXEL);
+                }
             }
         }
         unprocessed_lines -= lines_in_y;
@@ -227,6 +248,70 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
     default:
         ASSERT_MSG(false, "Invalid bytes_per_pixel={}", bytes_per_pixel);
         break;
+    }
+}
+
+void SwizzledRuns(std::vector<std::pair<u32, u32>>& runs, u32 bytes_per_pixel, u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y,
+                  u32 extent_x, u32 extent_y, u32 block_height, u32 block_depth, bool native_tiling) {
+    // As in SwizzleSubrectImpl, by GOB. A GOB is 32 pieces of 16 bytes of one row each; which ones, by their place in it.
+    struct Piece {
+        u32 x, y;
+    };
+    static constexpr auto pieces = [] {
+        std::array<std::array<Piece, 32>, 2> all{};
+        for (u32 native = 0; native < 2; ++native) {
+            for (u32 y = 0; y < GOB_SIZE_Y; ++y) {
+                for (u32 x = 0; x < GOB_SIZE_X; x += 16) {
+                    all[native][NativeGobOffset(pdep<SWIZZLE_X_BITS>(x) | pdep<SWIZZLE_Y_BITS>(y), native != 0) / 16] = {x, y};
+                }
+            }
+        }
+        return all;
+    }();
+    const auto add = [&runs](u32 offset, u32 size) {
+        if (!runs.empty() && runs.back().first + runs.back().second == offset) {
+            runs.back().second += size;
+        } else {
+            runs.emplace_back(offset, size);
+        }
+    };
+    const u32 gobs_in_x = Common::DivCeilLog2(Common::AlignUpLog2(width * bytes_per_pixel, GOB_SIZE_X_SHIFT), GOB_SIZE_X_SHIFT);
+    const u32 block_size = gobs_in_x << (GOB_SIZE_SHIFT + block_height + block_depth);
+    const u32 slice_size = Common::DivCeilLog2(height, block_height + GOB_SIZE_Y_SHIFT) * block_size;
+    const u32 x_shift = GOB_SIZE_SHIFT + block_height + block_depth;
+    const auto gob_at = [&](u32 z, u32 gob_x, u32 gob_y) {
+        return (z >> block_depth) * slice_size + ((z & ((1U << block_depth) - 1)) << (GOB_SIZE_SHIFT + block_height)) +
+               (gob_y >> block_height) * block_size + ((gob_y & ((1U << block_height) - 1)) << GOB_SIZE_SHIFT) + (gob_x << x_shift);
+    };
+    const u32 x0 = origin_x * bytes_per_pixel, x1 = x0 + extent_x * bytes_per_pixel;
+    u32 unprocessed_lines = extent_y;
+    const u32 lines_a_slice = origin_y < height ? (std::min)(extent_y, height - origin_y) : 0;
+    for (u32 z = 0; z < depth && unprocessed_lines != 0 && x0 != x1; ++z) {
+        const u32 y0 = origin_y, y1 = origin_y + (std::min)(unprocessed_lines, lines_a_slice);
+        unprocessed_lines -= y1 - y0;
+        if (y0 == y1) {
+            continue;
+        }
+        const u32 first_gob = y0 >> GOB_SIZE_Y_SHIFT, last_gob = (y1 - 1) >> GOB_SIZE_Y_SHIFT;
+        for (u32 block = first_gob >> block_height; block <= last_gob >> block_height; ++block) {
+            for (u32 gob_x = x0 >> GOB_SIZE_X_SHIFT; gob_x <= (x1 - 1) >> GOB_SIZE_X_SHIFT; ++gob_x) {
+                for (u32 gob_y = (std::max)(first_gob, block << block_height); gob_y <= (std::min)(last_gob, ((block + 1) << block_height) - 1); ++gob_y) {
+                    const u32 at = gob_at(z, gob_x, gob_y), left = gob_x * GOB_SIZE_X, top = gob_y * GOB_SIZE_Y;
+                    if (x0 <= left && x1 >= left + GOB_SIZE_X && y0 <= top && y1 >= top + GOB_SIZE_Y) {
+                        add(at, GOB_SIZE);
+                        continue;
+                    }
+                    for (u32 i = 0; i < 32; ++i) {
+                        const auto [piece_x, piece_y] = pieces[native_tiling][i];
+                        const u32 x = left + piece_x, y = top + piece_y;
+                        const u32 begin = (std::max)(x, x0), end = (std::min)(x + 16, x1);
+                        if (y >= y0 && y < y1 && begin < end) {
+                            add(at + i * 16 + (begin - x), end - begin);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

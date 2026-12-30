@@ -16,13 +16,14 @@
 #include "core/hle/kernel/slab_helpers.h"
 #include "core/hle/kernel/svc_types.h"
 #include "core/hle/result.h"
+#include "core/memory.h"
 
 namespace Kernel {
 
 KCodeMemory::KCodeMemory(KernelCore& kernel)
     : KAutoObjectWithSlabHeapAndContainer{kernel}, m_lock(kernel) {}
 
-Result KCodeMemory::Initialize(KernelCore& kernel, Core::DeviceMemory& device_memory, KProcessAddress addr, size_t size) {
+Result KCodeMemory::Initialize(KernelCore& kernel, KProcessAddress addr, size_t size) {
     // Set members.
     m_owner = GetCurrentProcessPointer(kernel);
 
@@ -32,12 +33,17 @@ Result KCodeMemory::Initialize(KernelCore& kernel, Core::DeviceMemory& device_me
     // Construct the page group.
     m_page_group.emplace(kernel, page_table.GetBlockInfoManager());
 
+    // The pages are cleared below through a raw pointer, while the guest still has them (EDEN_NX2_EARLY_DONE).
+    m_owner->GetMemory().AskBeforeLock(addr, size, true);
+
     // Lock the memory.
     R_TRY(page_table.LockForCodeMemory(std::addressof(*m_page_group), addr, size))
 
     // Clear the memory.
     for (const auto& block : *m_page_group) {
-        std::memset(device_memory.GetPointer<void>(block.GetAddress()), 0xFF, block.GetSize());
+        Core::Memory::ClearBacking(kernel.System(),
+                                   GetInteger(block.GetAddress()) - Core::DramMemoryMap::Base,
+                                   block.GetSize(), 0xFFFFFFFF, Core::Memory::KernelStores::Case::ClearCode);
     }
 
     // Set remaining tracking members.

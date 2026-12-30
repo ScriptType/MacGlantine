@@ -17,13 +17,48 @@
 
 namespace Shader {
 
+/// Whether a bound (WriteBoundOp) takes a value from guest memory: a constant buffer word, or the vertex numbers of an indexed draw. The pointer
+/// itself (Base) does not count: it is the one the binding was made from. An op this does not know counts.
+[[nodiscard]] constexpr bool BoundReadsMemory(std::span<const u32> program) noexcept {
+    using Op = WriteBoundOp;
+    for (size_t at = 0; at < program.size(); ++at) {
+        switch (static_cast<Op>(program[at])) {
+        case Op::Const: case Op::Grid: case Op::Range: case Op::Shl: case Op::Shr: case Op::Clamp:
+            at += 1;
+            break;
+        case Op::Base: case Op::Bfe: case Op::Bfi: case Op::End:
+            at += 2;
+            break;
+        case Op::Unknown: case Op::Add: case Op::Sub: case Op::Mul: case Op::And: case Op::Or: case Op::Xor: case Op::UMin: case Op::UMax: case Op::Hull:
+        case Op::Instance: case Op::Primitive:
+            break;
+        default:
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline StoresOnly FindStoresOnly(const Info& info) noexcept {
+    StoresOnly found;
+    for (size_t index = 0; index < info.storage_buffers_descriptors.size() && index < 64; ++index) {
+        const StorageBufferDescriptor& desc = info.storage_buffers_descriptors[index];
+        if (!desc.never_loaded || desc.paired_range) continue; // (paired: global accesses try its range too)
+        if (!desc.is_written || (desc.written_size == 0 && desc.written_bound.empty())) continue;
+        const bool by_memory = desc.written_size != 0 || BoundReadsMemory(desc.written_bound);
+        (by_memory ? found.by_memory : found.known) |= u64{1} << index;
+    }
+    return found;
+}
+
 /// Evaluates a StorageBufferDescriptor::written_bound program (WriteBoundOp) for one dispatch.
 ///  - pointer: low word of the pointer the binding was made from (WriteBoundOp::Base)
 ///  - aligned: low word of the binding's aligned base, which the shader's offsets start from
 ///  - cbuf(index, offset) -> std::optional<u32>: the word the dispatch's uniform buffer holds
 ///  - grid(axis) -> std::optional<u32>: workgroups on that axis, nothing for an indirect dispatch
 ///  - draw(kind) -> std::optional<std::pair<u32, u32>>: the [lo, hi] of the draw's vertex index
-///    (kind 0, WriteBoundOp::Vertex) or instance id (kind 1), nothing when unknown
+///    (kind 0, WriteBoundOp::Vertex), instance id (kind 1) or input primitive id (kind 2),
+///    nothing when unknown
 /// Returns the bytes from the aligned base past every write, 0 when the dispatch launches no
 /// workgroup, and nothing when a write can land anywhere. Read bounds
 /// (StorageBufferDescriptor::read_bound) evaluate the same way.
@@ -108,9 +143,11 @@ template <typename CbufFn, typename GridFn, typename DrawFn>
             break;
         case Op::Vertex:
         case Op::Instance:
-            if (const std::optional<std::pair<u32, u32>> range = draw(op == Op::Vertex ? 0 : 1)) {
+        case Op::Primitive:
+            if (const std::optional<std::pair<u32, u32>> range =
+                    draw(static_cast<u32>(op) - static_cast<u32>(Op::Vertex))) {
                 if (range->first > range->second) {
-                    return u64{0}; // no vertex or instance runs
+                    return u64{0}; // no vertex, instance or primitive runs
                 }
                 result = {range->first, range->second};
             }
@@ -268,7 +305,7 @@ template <typename CbufFn, typename GridFn, typename DrawFn>
     return stack.back().hi;
 }
 
-/// EvaluateBound for a dispatch (written_bound programs have no Vertex or Instance).
+/// EvaluateBound for a dispatch (a compute program has no Vertex, Instance or Primitive).
 template <typename CbufFn, typename GridFn>
 [[nodiscard]] std::optional<u64> EvaluateWriteBound(std::span<const u32> program, u32 pointer,
                                                     u32 aligned, CbufFn&& cbuf, GridFn&& grid) {

@@ -29,110 +29,111 @@ struct Symptom: Identifiable {
     var steps: [Step]
 
     @MainActor static let all: [Symptom] = [
-        Symptom(id: "stutter", symbol: "hourglass", title: "Short freezes when something new appears",
-                what: "The first time a game shows an effect, MacGlantine builds its shader for your Mac, and the game waits for it. Every shader is built once and kept, so the same place is smooth the next time you pass it.",
+        Symptom(id: "stutter", symbol: "hourglass", title: "Brief freezes when new effects appear",
+                what: "The first time a game uses a visual effect, MacGlantine compiles its shader for your Mac. Each shader is saved after it compiles, so the same area will run smoothly next time.",
                 steps: [
-                    .combined("shaders_in_background", "Keep it On: the game then runs on while shaders build."),
-                    .combined("shaders_in_background_switch1", "Turn it On: the game then runs on while shaders build."),
-                    .row("ui.hud_shaders", "Shows when shaders are built, so you can tell these freezes from a low frame rate."),
-                    .note("Keep the shader cache: clearing it makes every freeze come back once."),
+                    .combined("shaders_in_background", "Keep on so the game doesn't pause while shaders compile."),
+                    .combined("shaders_in_background_switch1", "Turn on so the game doesn't pause while shaders compile."),
+                    .row("ui.hud_shaders", "Shows when shaders are compiling so you can tell shader stutter apart from low FPS."),
+                    .note("Keep your shader cache—clearing it makes these freezes happen again once."),
                 ]),
-        Symptom(id: "slow", symbol: "tortoise.fill", title: "The game runs slowly",
-                what: "Your Mac cannot draw frames as fast as the game asks for. Drawing fewer pixels is what helps most.",
+        Symptom(id: "slow", symbol: "tortoise.fill", title: "Game runs slowly",
+                what: "Your Mac can't render frames as fast as the game asks for. Lowering resolution helps most.",
                 steps: [
-                    .action(title: "Balanced preset", detail: "Puts resolution, smoothing and texture filtering back to the values games are tuned for.",
+                    .action(title: "Balanced preset", detail: "Resets resolution, anti-aliasing, and texture filtering to recommended defaults.",
                             button: "Use Balanced") { _, model in
                         if let preset = PicturePreset.all.first(where: { $0.id == "balanced" }) { model.apply(preset) }
                     },
-                    .row("resolution_setup", "Anything above 1X costs speed; go back to 1X first."),
-                    .row("gpu_accuracy", "Fast is the quick one."),
-                    .row("use_docked_mode", "Handheld makes games draw a smaller picture."),
-                    .row("ui.hud_performance", "Shows the frame rate while you try things."),
+                    .row("resolution_setup", "Anything above 1X slows things down. Start by returning to 1X."),
+                    .row("gpu_accuracy", "Fast gives the best speed."),
+                    .row("use_docked_mode", "Handheld lowers the game's resolution for better speed."),
+                    .row("ui.hud_performance", "Shows your live frame rate while testing changes."),
                 ]),
-        Symptom(id: "blurry", symbol: "eyeglasses", title: "The picture is blurry or has jagged edges",
-                what: "Games draw at the console's resolution, which is lower than a Mac display. A higher resolution sharpens everything; smoothing and filters tidy up the rest.",
+        Symptom(id: "blurry", symbol: "eyeglasses", title: "Blurry image or jagged edges",
+                what: "Console games render below the resolution of most Mac displays. Raising resolution sharpens the whole image; anti-aliasing smooths rough edges.",
                 steps: [
-                    .action(title: "Sharp preset", detail: "2X resolution, SMAA and 16x texture filtering for all games.",
+                    .action(title: "Sharp preset", detail: "Sets 2X resolution, SMAA anti-aliasing, and 16x texture filtering.",
                             button: "Use Sharp") { _, model in
                         if let preset = PicturePreset.all.first(where: { $0.id == "sharp" }) { model.apply(preset) }
                     },
-                    .row("resolution_setup", "2X is a clear step up on a 4K or Retina display."),
-                    .row("anti_aliasing", "SMAA removes staircase edges."),
-                    .row("scaling_filter", "Matters when the game's picture is smaller than your window."),
-                    .row("max_anisotropy", "16x keeps distant ground textures sharp."),
+                    .row("resolution_setup", "2X is a big step up on 4K or Retina screens."),
+                    .row("anti_aliasing", "SMAA smooths jagged edges cleanly."),
+                    .row("scaling_filter", "Helps when the game renders smaller than your window."),
+                    .row("max_anisotropy", "16x keeps floors and distant surfaces crisp."),
                 ]),
-        Symptom(id: "tearing", symbol: "rectangle.split.1x2", title: "The picture tears or motion is uneven",
-                what: "Tearing is a horizontal break in a moving picture: a new frame was shown in the middle of the display's refresh.",
+        Symptom(id: "tearing", symbol: "rectangle.split.1x2", title: "Screen tearing or uneven motion",
+                what: "Screen tearing appears as a horizontal split during camera movement when frames don't line up with your display's refresh.",
                 steps: [
-                    .row("vsync_mode", "FIFO waits for the display and removes tearing."),
-                    .action(title: "Frame rate", detail: "Uncapped is for measuring and makes games run too fast and unevenly. Original is the game's own pace.",
+                    .row("vsync_mode", "Smooth (FIFO) syncs with your display and eliminates tearing."),
+                    .action(title: "Frame rate", detail: "Uncapped is for benchmarking and causes uneven speed. Original uses the game's normal speed.",
                             button: "Use Original") { _, _ in SessionBridge.setUncapped(false) },
-                    .row("frame_gen", "Makes 30 fps games look smoother; turn it off if motion smears."),
+                    .row("frame_gen", "Smooths out 30 FPS games; turn off if fast motion looks blurry."),
                 ]),
-        Symptom(id: "glitches", symbol: "paintbrush.pointed.fill", title: "Things flicker, are missing or have wrong colours",
-                what: "MacGlantine takes shortcuts that are right for almost every game. A few games need the exact, slower way.",
+        Symptom(id: "glitches", symbol: "paintbrush.pointed.fill", title: "Flickering, missing effects, or wrong colors",
+                what: "MacGlantine uses speed optimizations that work in almost every game. A few games need the slower, more accurate mode.",
                 steps: [
-                    .row("gpu_accuracy", "Try Accurate; go back to Fast if nothing changes."),
-                    .combined("shaders_in_background", "Choose Off if objects appear a moment late."),
-                    .combined("shaders_in_background_switch1", "Choose Off if objects appear a moment late."),
-                    .row("post_shader_enabled", "Turn it off to rule the picture effects out."),
-                    .note("If one game stays wrong, Export Diagnostics below collects what a report needs."),
+                    .row("gpu_accuracy", "Try Accurate; switch back to Fast if nothing improves."),
+                    .combined("shaders_in_background", "Turn off if objects popping in late looks wrong."),
+                    .combined("shaders_in_background_switch1", "Turn off if objects popping in late looks wrong."),
+                    .row("post_shader_enabled", "Turn off to check whether post-processing effects are causing it."),
+                    .note("If a game still has visual issues, use Export Diagnostics below to collect info for a bug report."),
                 ]),
-        Symptom(id: "sound", symbol: "speaker.slash.fill", title: "No sound, or sound crackles",
-                what: "Sound goes to the Mac's current output unless a device is chosen. Crackling usually means the game runs slower than full speed.",
+        Symptom(id: "sound", symbol: "speaker.slash.fill", title: "No audio or crackling sound",
+                what: "Audio uses your Mac's default output unless you pick another device. Crackling usually means the game is running below full speed.",
                 steps: [
-                    .row("audio_muted", "Must be off."),
-                    .row("volume", "100 % is the game's own level."),
-                    .row("audio_output_device_id", "Auto follows the Mac's output."),
-                    .row("sink_id", "Leave it on Auto unless sound stays broken."),
-                    .row("ui.mute_when_in_background", "Silences the game while another app is in front."),
+                    .row("audio_muted", "Make sure Mute is off."),
+                    .row("volume", "100% is normal game volume."),
+                    .row("audio_output_device_id", "Auto follows your Mac's audio output."),
+                    .row("sink_id", "Keep on Auto unless sound stays broken."),
+                    .row("pause_sound_for_shaders", "Turn off if brief audio pauses during shader builds bother you."),
+                    .row("ui.mute_when_in_background", "Mutes audio whenever another app is active."),
                 ]),
-        Symptom(id: "controller", symbol: "gamecontroller.fill", title: "My controller does nothing",
-                what: "Two things have to be true: the controller is connected to the Mac (System Settings > Bluetooth, or a USB cable), and it is given to a player in Customize Buttons. Until then Player 1 is the keyboard.",
+        Symptom(id: "controller", symbol: "gamecontroller.fill", title: "Controller isn't working",
+                what: "Your controller needs to be connected to your Mac (via Bluetooth or USB) and assigned to a player in Customize Buttons. Otherwise Player 1 uses the keyboard.",
                 steps: [
-                    .action(title: "Is it connected?", detail: "Input lists the controllers your Mac sees and shows the buttons you press.",
+                    .action(title: "Check connection", detail: "Input shows connected controllers and highlights buttons as you press them.",
                             button: "Open Input") { _, model in model.pane = .input },
-                    .action(title: "Is it given to a player?", detail: "Choose the controller as a player's device and check its buttons.",
+                    .action(title: "Assign to a player", detail: "Select your controller as a player's input device and verify button mappings.",
                             button: "Customize Buttons…") { shell, _ in shell.showControllers() },
-                    .row("motion_enabled", "Turn it off if the camera drifts by itself."),
+                    .row("motion_enabled", "Turn off if the camera drifts on its own."),
                 ]),
-        Symptom(id: "start", symbol: "xmark.octagon.fill", title: "A game does not start",
-                what: "The sheet that appears names the reason. Most often keys or firmware are missing or older than the game, or the file is incomplete.",
+        Symptom(id: "start", symbol: "xmark.octagon.fill", title: "Game won't start",
+                what: "The error dialog explains why launch failed. Usually console keys or firmware are missing or outdated, or the game file is incomplete.",
                 steps: [
-                    .action(title: "Keys and firmware", detail: "Check that both are installed, from your own console.",
+                    .action(title: "Keys and firmware", detail: "Check that current keys and firmware from your console are installed.",
                             button: "Open Firmware") { _, model in model.pane = .firmware },
-                    .action(title: "Log", detail: "The last lines of the log say what the game was doing.",
+                    .action(title: "Log file", detail: "The end of the log shows what happened right before it stopped.",
                             button: "Show Log") { _, _ in Diagnostics.showLog() },
                 ]),
-        Symptom(id: "memory", symbol: "memorychip", title: "A game runs out of graphics memory, or stops on a 16 GB Mac",
-                what: "Big games need more graphics memory than a 16 GB Mac can spare. When it runs out, MacGlantine stops the game and tells you, instead of crashing. Low memory mode keeps such games running at lower picture quality.",
+        Symptom(id: "memory", symbol: "memorychip", title: "Out of graphics memory on a 16 GB Mac",
+                what: "Large games can need more memory than a 16 GB Mac has available. When memory runs out, MacGlantine stops the game cleanly instead of crashing. Low memory mode lets these games run at reduced visual quality.",
                 steps: [
-                    .action(title: "Low memory mode", detail: "Blurrier textures, and details can appear late. Applies to all games from the next game start.",
+                    .action(title: "Low memory mode", detail: "Uses softer textures and a smaller cache. Applies to all games on next launch.",
                             button: "Use Low Memory") { _, model in model.requestApply(.lowMemory) },
-                    .row("resolution_setup", "Anything above 1X needs more memory; go back to 1X first."),
-                    .note("Quit apps you are not using before you play: they share the Mac's memory with the game."),
+                    .row("resolution_setup", "Anything above 1X uses more memory. Set this back to 1X first."),
+                    .note("Close other apps before playing—macOS shares memory between apps and graphics."),
                 ]),
-        Symptom(id: "language", symbol: "globe", title: "A game is in the wrong language",
-                what: "Games ask the console for its language and region. Some only offer the languages of one region.",
+        Symptom(id: "language", symbol: "globe", title: "Game is in the wrong language",
+                what: "Games read the console's language and region settings. Some games only include languages for a specific region.",
                 steps: [
-                    .row("language_index", "The language games use for text and voices."),
-                    .row("region_index", "Try the region the game was sold in."),
+                    .row("language_index", "Sets the language for text and voices."),
+                    .row("region_index", "Try matching the region your game came from."),
                 ]),
-        Symptom(id: "cover", symbol: "photo.on.rectangle", title: "A game has no cover or the wrong name",
-                what: "Name and picture come from the game's control data. NSP, XCI and NUP files carry it; folder dumps (exefs and romfs) usually do not, so they get a generated cover and the folder's name.",
+        Symptom(id: "cover", symbol: "photo.on.rectangle", title: "Missing cover art or wrong title",
+                what: "Titles and icons come from the game file. NSP, XCI, and NUP files usually include them; extracted folders often don't, so MacGlantine generates a cover and uses the folder name.",
                 steps: [
-                    .note("After the first session, a game without a picture gets a picture of where you stopped as its cover. Right-click the game for Choose Cover…, Use Last Picture as Cover or Remove Custom Cover, or drop an image on its tile."),
-                    .note("Edit Display Name… in the same menu names a game that has no name of its own."),
-                    .note("For folder dumps: put the game's control.nacp and icon_AmericanEnglish.dat (from its control package) next to the exefs folder or in the game folder."),
-                    .row("ui.save_history_pictures", "Off: no session pictures, so no automatic covers."),
+                    .note("After your first session, games without cover art automatically use a snapshot of where you stopped. Right-click a game to pick a custom cover, or drop any image onto its tile."),
+                    .note("Use Edit Display Name… in the right-click menu to rename a game."),
+                    .note("For extracted folders, place control.nacp and icon_AmericanEnglish.dat next to the exefs folder."),
+                    .row("ui.save_history_pictures", "Turning this off disables automatic session snapshots and covers."),
                 ]),
-        Symptom(id: "overlay", symbol: "rectangle.on.rectangle.slash", title: "Something on screen is in my way",
-                what: "Everything MacGlantine draws over a game can be made smaller, moved or turned off.",
+        Symptom(id: "overlay", symbol: "rectangle.on.rectangle.slash", title: "Overlays are in the way",
+                what: "Every overlay MacGlantine draws over your game can be resized, moved, or turned off.",
                 steps: [
-                    .action(title: "Overlays", detail: "Form, position and size of the performance display, shader activity and notices.",
+                    .action(title: "Overlays", detail: "Change style, corner position, and size for FPS, shaders, and notices.",
                             button: "Open Overlays") { _, model in model.pane = .overlays },
-                    .row("ui.hud_shaders", "Dot is the smallest form; Off hides it."),
-                    .row("ui.show_game_bar", "Off: the bar never appears on pointer moves (the Game menu keeps its commands)."),
+                    .row("ui.hud_shaders", "Dot is the most minimal option; Off hides it completely."),
+                    .row("ui.show_game_bar", "Turn off to stop the bar from appearing on mouse movement (controls stay in the Game menu)."),
                 ]),
     ]
 }
@@ -152,7 +153,7 @@ struct HelpPane: View {
                     Text("Last change: \(last.name)").font(.system(size: 12.5))
                     Spacer()
                     Button("Undo") { model.undoLast() }
-                        .help("Puts back what was set before")
+                        .help("Restore previous value")
                         .padAction(model, "help.undo", order: 5, title: "Undo: \(last.name)") { model.undoLast() }
                 }
                 .padding(.horizontal, 14)
@@ -170,7 +171,7 @@ struct HelpPane: View {
                     Image(systemName: "shippingbox.fill").foregroundStyle(.secondary).frame(width: 22)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Export Diagnostics").font(.system(size: 13.5, weight: .medium))
-                        Text("One file with the log, the crash reports, your effective settings and build info, to share with whoever helps you. Saves, keys and games are not included.")
+                        Text("Creates a zip file with logs, crash reports, settings, and build info for bug reports. Saves, keys, and games are never included.")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }

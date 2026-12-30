@@ -205,6 +205,15 @@ u64 PresentLeadNs(u64 period_ns) {
     return lead_ns ? lead_ns : period_ns / 2;
 }
 
+/// Before the M5, Metal does not compress a texture that allows views in another format.
+/// KosmicKrisp offers the sampler extension from the M5's GPU family on.
+bool WantsLeanOutput(const Device& device) {
+    const auto setting = Settings::values.output_image_compression.GetValue();
+    return setting == Settings::OutputImageCompression::On ||
+           (setting == Settings::OutputImageCompression::Auto && device.IsKosmicKrisp() &&
+            !device.IsExtSamplerFilterMinmaxSupported());
+}
+
 /// Perf-window present records kept at most (census capped windows run 15-20k presents); the
 /// buffer is reserved at the first record of the window, so it never grows inside it (1.5 MiB).
 constexpr size_t MaxPresentRecords = 32768;
@@ -226,6 +235,7 @@ PresentManager::PresentManager(const vk::Instance& instance_,
     , swapchain{swapchain_}
     , surface{surface_}
     , storage_supported{CanStoreToFrame(device.GetPhysical(), swapchain.GetImageFormat())}
+    , lean_output{WantsLeanOutput(device)}
     , use_present_thread{Settings::values.async_presentation.GetValue()}
 {
     SetImageCount();
@@ -393,10 +403,24 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
         storage_usage = VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
-    frame->image = memory_allocator.CreateImage({
+    // Nothing makes a view of it in another format, and frame generation does not write it.
+    const bool lean = lean_output && frame->image_format == image_view_format && !with_storage;
+    if (const std::pair flags{lean, with_storage}; logged_output != flags) {
+        logged_output = flags;
+        LOG_INFO(Render_Vulkan,
+                 "Output image: {}, compression setting {}, format-view flag {}, shader-write "
+                 "flag {}",
+                 device.GetModelName(),
+                 Settings::CanonicalizeEnum(Settings::values.output_image_compression.GetValue()),
+                 lean ? "left out" : "set", with_storage ? "set" : "left out");
+    }
+
+    frame->image = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Present, memory_allocator.CreateImage({
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
-        .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+        .flags = lean ? VkImageCreateFlags{}
+                      : VkImageCreateFlags{VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                           VK_IMAGE_CREATE_EXTENDED_USAGE_BIT},
         .imageType = VK_IMAGE_TYPE_2D,
         .format = frame->image_format,
         .extent =
@@ -415,7 +439,7 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-    });
+    }));
 
     frame->image_view = dld.CreateImageView({
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -916,14 +940,15 @@ u64 PresentManager::PaceToDisplay(u64 now, bool behind) {
         earliest = Clock::NextVblank(grid, earliest);
     }
     u64 target = earliest;
+    u64 ideal = earliest;
     target_period_ns = grid.period_ns;
     if (last_target_ns != 0) {
-        u64 cadence_target = last_target_ns + cadence.tick_ns;
-        if (cadence.locked) {
-            cadence_target = Clock::NearestVblank(grid, cadence_target);
-        } else if (grid.from_display) {
-            cadence_target = Clock::NextVblank(grid, cadence_target);
-        }
+        // Unlocked (60 fps at 144 Hz), the cadence runs on in unrounded time: from the rounded
+        // targets the rounding would add up and every frame would be late.
+        const u64 cadence_ideal =
+            (cadence.locked ? last_target_ns : last_ideal_ns) + cadence.tick_ns;
+        const u64 cadence_target =
+            grid.from_display ? Clock::NearestVblank(grid, cadence_ideal) : cadence_ideal;
         // Lateness moves the cadence later; latency comes back only through catch-ups (a
         // frame queued behind). Stepping back after a run of slack frames measured worse:
         // the next late frame slipped again, a 1- and a 3-vblank frame each time.
@@ -933,9 +958,11 @@ u64 PresentManager::PaceToDisplay(u64 now, bool behind) {
             ++catchups; // a frame queued behind this one: give back a vblank of latency
         } else {
             target = cadence_target;
+            ideal = cadence_ideal;
         }
     }
     last_target_ns = target;
+    last_ideal_ns = ideal;
     Clock::SleepUntil(target > lead ? target - lead : 0);
     return target;
 }

@@ -24,6 +24,10 @@ enum kk_debug {
    KK_DEBUG_HMMA_PROBE_FAIL = 1ull << 7,
    /* Corrupt one forwarded result of the HMMA self-test */
    KK_DEBUG_HMMA_PROBE_FAIL_FWD = 1ull << 8,
+   /* Run the MESA_KK_GS_FOLD self-test on every start */
+   KK_DEBUG_GS_FOLD_PROBE = 1ull << 9,
+   /* Corrupt one result of it (tests that nothing folds then) */
+   KK_DEBUG_GS_FOLD_PROBE_FAIL = 1ull << 10,
 };
 
 extern enum kk_debug kk_mesa_debug_flags;

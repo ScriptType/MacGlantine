@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Guest bytes from one view to another, 16 at a time: they lie side by side in every GOB. A view
+// is its guest bytes, or the rows of an image's level and layer (scaled or not).
+// Only the bytes of the run are written that both views have (renderer_vulkan/vk_move.h).
+
+#version 450
+
+#extension GL_EXT_shader_8bit_storage : require
+
+struct Side {
+    uint base;    // of offset 0, or of row 0 (may lie before the bound range: it wraps around)
+    uint pitch;   // bytes from row to row
+    uint width;   // bytes of texels in a row at guest size; 0: guest bytes
+    uint rows;
+    uint blocks;  // in a row
+    uint at;      // the run's offset in the level, or in the guest bytes
+    uint layout_; // bits 0-3 log2 of the element, 4-7 of the block's GOBs, 8 native order, 9 scaled,
+                  // 10 (of the target) each scaled texel from its counterpart, 11-12 the rows are a
+                  // plane of depth with stencil: 1 its floats, 2 its stencils (0: the texels),
+                  // 13-14 the guest's texel of it: 0 float, stencil, three bytes of nothing; 1 24 bits
+                  // of depth below the stencil; 2 above it, 15 (of the target) by the texel's bytes
+};
+layout(push_constant) uniform PushConstants {
+    Side from;
+    Side to;
+    uint size;
+    uint up;
+    uint shift;
+};
+
+layout(binding = 0, std430) readonly buffer Source8 { uint8_t src8[]; };
+layout(binding = 0, std430) readonly buffer Source128 { uvec4 src128[]; };
+layout(binding = 1, std430) buffer Target8 { uint8_t dst8[]; };
+layout(binding = 1, std430) buffer Target128 { uvec4 dst128[]; };
+
+layout(local_size_x = 256) in;
+
+const uint NATIVE = 1u << 8;
+const uint SCALED = 1u << 9;
+const uint DETAIL = 1u << 10;
+const uint BYTES = 1u << 15;
+
+bool Plain(Side s) {
+    return (s.layout_ & SCALED) == 0;
+}
+
+uvec2 Place(Side s, uint offset) {
+    if (s.width == 0) {
+        return uvec2(offset, 0);
+    }
+    const uint block = 9 + ((s.layout_ >> 4) & 15);
+    const uint index = offset >> block;
+    uint bit5 = (offset >> 5) & 1;
+    uint bit6 = (offset >> 6) & 1;
+    if ((s.layout_ & NATIVE) != 0) {
+        const uint other = bit5;
+        bit5 = bit6;
+        bit6 = other;
+    }
+    return uvec2((index % s.blocks) * 64 + ((offset >> 8) & 1) * 32 + bit5 * 16 + (offset & 15),
+                 (((index / s.blocks) << (block - 9)) + ((offset & ((1u << block) - 1)) >> 9)) * 8 +
+                     ((offset >> 7) & 1) * 4 + bit6 * 2 + ((offset >> 4) & 1));
+}
+
+// Settings::ResolutionScalingInfo::ScaleUp
+uint Scale(uint value) {
+    return value == 0 ? 0 : max((value * up) >> shift, 1u);
+}
+// The one scaled texel that is read for a guest texel: the middle one of those Store writes for it,
+// so that from 1x on what was stored is read again
+uint Pick(uint value, uint count) {
+    return min((Scale(value) + Scale(value + 1)) / 2, Scale(count) - 1);
+}
+
+/// The bytes of 16 that a plane has of the guest's texels
+uint PlaneBytes(Side s) {
+    const uint plane = (s.layout_ >> 11) & 3;
+    const uint places = (s.layout_ >> 13) & 3;
+    if (plane == 0) {
+        return 0xffff;
+    }
+    if (places == 0) {
+        return plane == 1 ? 0x0f0f : 0x1010;
+    }
+    return (plane == 1) == (places == 1) ? (plane == 1 ? 0x7777 : 0x1111) : (plane == 1 ? 0xeeee : 0x8888);
+}
+// round(depth * 16777215) of floats from 0 to 1, in integers: no step of it is rounded. And
+// the float next to value / 16777215, which is value with 24 digits, and one more in the last.
+uint Unorm(uint bits) {
+    if (bits >= 0x3f800000u) {
+        return (bits >> 31) != 0 ? 0 : 0xffffffu;
+    }
+    const uint down = 126 - (bits >> 23); // depth = digits / 2^(24 + down)
+    if (down > 24) {
+        return 0;
+    }
+    const uint digits = (bits & 0x7fffffu) | 0x800000u;
+    // (digits * 2^24 - digits + half) >> (24 + down)
+    const uint low = digits << 24;
+    uint high = (digits >> 8) - (low < digits ? 1 : 0);
+    const uint rest = low - digits;
+    const uint shift_ = 24 + down;
+    const uint half_low = shift_ - 1 < 32 ? 1u << (shift_ - 1) : 0;
+    const uint sum = rest + half_low;
+    high += (sum < rest ? 1 : 0) + (shift_ - 1 < 32 ? 0 : 1u << (shift_ - 33));
+    return shift_ < 32 ? (high << (32 - shift_)) | (sum >> shift_) : high >> (shift_ - 32);
+}
+uint Float(uint value) {
+    if (value == 0) {
+        return 0;
+    }
+    const uint top = uint(findMSB(value));
+    return ((top + 102) << 23) + (value << (23 - top)) + 1;
+}
+
+/// The source's byte `at`, of the scaled texel `sample_` steps from the first of its texel
+uint GuestByte(uvec2 at, uvec2 sample_) {
+    if (from.width == 0) {
+        return uint(src8[from.base + at.x]);
+    }
+    const uint log2 = from.layout_ & 15;
+    uvec2 texel = uvec2(at.x >> log2, at.y);
+    if ((from.layout_ & SCALED) != 0) {
+        texel = (to.layout_ & DETAIL) != 0
+                    ? uvec2(Scale(texel.x), Scale(texel.y)) + sample_
+                    : uvec2(Pick(texel.x, from.width >> log2), Pick(texel.y, from.rows));
+    }
+    const uint k = at.x & ((1u << log2) - 1);
+    const uint plane = (from.layout_ >> 11) & 3;
+    if (plane != 0) {
+        const uint at_ = from.base + texel.y * from.pitch + texel.x * (plane == 1 ? 4 : 1);
+        const uint places = (from.layout_ >> 13) & 3;
+        if (plane == 2 || places == 0) {
+            return uint(src8[at_ + (plane == 2 ? 0 : k)]);
+        }
+        return (Unorm(uint(src8[at_]) | uint(src8[at_ + 1]) << 8 | uint(src8[at_ + 2]) << 16 |
+                      uint(src8[at_ + 3]) << 24) >> (8 * (k + 1 - places))) & 255;
+    }
+    return uint(src8[from.base + texel.y * from.pitch + (texel.x << log2) + k]);
+}
+
+uint Have(Side s, uvec2 at) {
+    if (s.width == 0) {
+        return 0xffff;
+    }
+    if (at.y >= s.rows || at.x >= s.width) {
+        return 0;
+    }
+    return (1u << min(s.width - at.x, 16u)) - 1;
+}
+
+void main() {
+    const uint lead = to.at & 15;
+    const uint first = gl_GlobalInvocationID.x * 16; // from the 16 bytes the run begins in
+    const uint end = lead + size;
+    if (first >= end) {
+        return;
+    }
+    uint mask = end - first < 16 ? (1u << (end - first)) - 1 : 0xffff;
+    if (first == 0) {
+        mask &= 0xffffu << lead;
+    }
+    const uvec2 a = Place(from, from.at - lead + first);
+    const uvec2 b = Place(to, to.at - lead + first);
+    mask &= Have(from, a) & Have(to, b);
+    if (mask == 0) {
+        return;
+    }
+    const uint plane = (to.layout_ >> 11) & 3;
+    const bool by_bytes = (to.layout_ & BYTES) != 0;
+    if (by_bytes) {
+        mask &= PlaneBytes(from) & PlaneBytes(to);
+        if (mask == 0) {
+            return;
+        }
+    } else if (plane != 0) { // (both sides have one format; whole texels only)
+        const uint log2 = to.layout_ & 15;
+        const uint whole = (1u << (1u << log2)) - 1;
+        const uint held = plane == 1 ? 4 : 1;
+        for (uint start = 0; start < 16; start += 1u << log2) {
+            if (((mask >> start) & whole) != whole) {
+                continue;
+            }
+            const uvec2 source = uvec2((a.x + start) >> log2, a.y);
+            const uvec2 target = uvec2((b.x + start) >> log2, b.y);
+            const bool scaled = !Plain(to); // (then both are, by the same factor)
+            const uvec2 first_ = scaled ? uvec2(Scale(source.x), Scale(source.y)) : source;
+            const uvec2 begin = scaled ? uvec2(Scale(target.x), Scale(target.y)) : target;
+            const uvec2 stop = scaled ? uvec2(Scale(target.x + 1), Scale(target.y + 1)) : target + 1;
+            for (uint y = begin.y; y < stop.y; ++y) {
+                for (uint x = begin.x; x < stop.x; ++x) {
+                    const uint s = from.base + (first_.y + y - begin.y) * from.pitch +
+                                   (first_.x + x - begin.x) * held;
+                    const uint t = to.base + y * to.pitch + x * held;
+                    for (uint k = 0; k < held; ++k) {
+                        dst8[t + k] = src8[s + k];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (!by_bytes && Plain(from) && Plain(to)) {
+        const uint source = from.base + a.y * from.pitch + a.x;
+        const uint target = to.base + b.y * to.pitch + b.x;
+        if (mask == 0xffff && ((source | target) & 15) == 0) {
+            dst128[target / 16] = src128[source / 16];
+            return;
+        }
+        for (uint k = 0; k < 16; ++k) {
+            if (((mask >> k) & 1) != 0) {
+                dst8[target + k] = src8[source + k];
+            }
+        }
+        return;
+    }
+    const uint log2 = to.width == 0 ? 4 : to.layout_ & 15;
+    const uint bytes = 1u << log2;
+    for (uint start = 0; start < 16; start += bytes) {
+        const uint part = (mask >> start) & ((1u << bytes) - 1);
+        if (part == 0) {
+            continue;
+        }
+        const uvec2 texel = uvec2((b.x + start) >> log2, b.y);
+        const bool scaled = (to.layout_ & SCALED) != 0;
+        const uvec2 begin = scaled ? uvec2(Scale(texel.x), Scale(texel.y)) : texel;
+        const uvec2 end = scaled ? uvec2(Scale(texel.x + 1), Scale(texel.y + 1)) : texel + 1;
+        for (uint y = begin.y; y < end.y; ++y) {
+            for (uint x = begin.x; x < end.x; ++x) {
+                if (plane != 0) { // (its own bytes of the texel, and of 24 bits the others as they stand there)
+                    const uint host = to.base + y * to.pitch + x * (plane == 1 ? 4 : 1);
+                    const uint places = (to.layout_ >> 13) & 3;
+                    const bool whole = plane == 1 && places != 0;
+                    uint value = whole ? Unorm(uint(dst8[host]) | uint(dst8[host + 1]) << 8 |
+                                               uint(dst8[host + 2]) << 16 | uint(dst8[host + 3]) << 24)
+                                       : 0;
+                    for (uint k = 0; k < bytes; ++k) {
+                        if (((part >> k) & 1) == 0) {
+                            continue;
+                        }
+                        const uint byte = GuestByte(a + uvec2(start + k, 0), uvec2(x, y) - begin);
+                        if (whole) {
+                            const uint bit = 8 * (k + 1 - places);
+                            value = (value & ~(255u << bit)) | byte << bit;
+                        } else {
+                            dst8[host + (plane == 1 ? k : 0)] = uint8_t(byte);
+                        }
+                    }
+                    if (whole) {
+                        const uint bits = Float(value);
+                        for (uint k = 0; k < 4; ++k) {
+                            dst8[host + k] = uint8_t(bits >> (8 * k));
+                        }
+                    }
+                    continue;
+                }
+                // (the bytes not asked for stay, in every host texel)
+                const uint target_ = to.width == 0 ? to.base + b.x
+                                                   : to.base + y * to.pitch + (x << log2);
+                for (uint k = 0; k < bytes; ++k) {
+                    if (((part >> k) & 1) != 0) {
+                        dst8[target_ + k] =
+                            uint8_t(GuestByte(a + uvec2(start + k, 0), uvec2(x, y) - begin));
+                    }
+                }
+            }
+        }
+    }
+}

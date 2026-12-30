@@ -2971,7 +2971,7 @@ msl_optimize_nir_ssa(struct nir_shader *nir)
       NIR_PASS(progress, nir, nir_lower_pack);
       NIR_PASS(progress, nir, nir_lower_alu_to_scalar, kk_scalarize_filter,
                NULL);
-   } while (progress);
+   } while (progress && !nir_stopped());
    /* nir_opt_shrink_stores needs to go after nir_opt_remove_phis since
     * writes may be dependent on phis. We could have a situation such that the
     * stored vector can be (valid,undef,undef,undef) or

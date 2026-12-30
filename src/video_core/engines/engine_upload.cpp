@@ -9,18 +9,17 @@
 #include "common/algorithm.h"
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "video_core/nx2_held_done.h"
 #include "common/scope_exit.h"
 #include "video_core/draw_prep.h"
 #include "video_core/engines/engine_upload.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_store_rect.h"
 #include "video_core/nx2_coh_ingress.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/textures/decoders.h"
-#ifdef NX2_COH_DIAG
-#include "video_core/nx2_l5_diag.h"
-#endif
 
 namespace Tegra::Engines::Upload {
 
@@ -54,11 +53,6 @@ void State::ProcessData(const u32 data, const bool is_last_call) {
         }
         return;
     }
-#ifdef NX2_COH_DIAG
-    // Non-partial paths consume the entire scratch buffer, not only the written prefix.
-    VideoCommon::L5::SinglePayload(regs.dest.Address(), write_offset,
-                                   u64{regs.line_length_in} * regs.line_count);
-#endif
     ProcessData(inner_buffer);
 }
 
@@ -88,24 +82,9 @@ void State::FlushPartial() {
 }
 
 void State::ProcessData(const u32* data, size_t num_data) {
-#ifdef NX2_COH_DIAG
-    if (VideoCommon::L5::path) {
-        using namespace VideoCommon::L5;
-        Note(Bulk, regs.dest.Address(), num_data * sizeof(u32), copy_size);
-        if (write_offset > flushed_offset) {
-            Note(PartialPending, regs.dest.Address(), write_offset, flushed_offset);
-            if (!(native_partial && is_linear && regs.line_count == 1)) {
-                Note(UnsatisfiedPrefix, regs.dest.Address(), write_offset, flushed_offset);
-            }
-        }
-    }
-#endif
     if (native_partial && is_linear && regs.line_count == 1) {
         FlushPartial();
         const auto count = std::min<size_t>(num_data * sizeof(u32), copy_size - write_offset);
-#ifdef NX2_COH_DIAG
-        VideoCommon::L5::InlineRange(memory_manager, regs.dest.Address() + write_offset, count);
-#endif
         if (count) {
             rasterizer->AccelerateInlineToMemory(regs.dest.Address() + write_offset, count,
                 std::span<const u8>{reinterpret_cast<const u8*>(data), count});
@@ -115,12 +94,6 @@ void State::ProcessData(const u32* data, size_t num_data) {
         return;
     }
     std::span<const u8> read_buffer(reinterpret_cast<const u8*>(data), num_data * sizeof(u32));
-#ifdef NX2_COH_DIAG
-    if (read_buffer.size() < u64{regs.line_length_in} * regs.line_count) {
-        VideoCommon::L5::Note(VideoCommon::L5::ShortPayload, regs.dest.Address(),
-                              read_buffer.size(), u64{regs.line_length_in} * regs.line_count);
-    }
-#endif
     ProcessData(read_buffer);
 }
 
@@ -129,9 +102,6 @@ void State::ProcessData(std::span<const u8> read_buffer) {
     if (is_linear) {
         for (size_t line = 0; line < regs.line_count; ++line) {
             const GPUVAddr dest_line = address + line * regs.dest.pitch;
-#ifdef NX2_COH_DIAG
-            VideoCommon::L5::InlineRange(memory_manager, dest_line, regs.line_length_in);
-#endif
             std::span<const u8> buffer(read_buffer.data() + line * regs.line_length_in,
                                        regs.line_length_in);
             rasterizer->AccelerateInlineToMemory(dest_line, regs.line_length_in, buffer);
@@ -140,6 +110,7 @@ void State::ProcessData(std::span<const u8> read_buffer) {
         // Draw prep: the back writes it at its place in the order.
         prep->UploadBlockLinear(regs, read_buffer);
     } else {
+        VideoCommon::LandHeldIn(*rasterizer, memory_manager, regs.dest.Address(), BlockLinearSize(regs), VideoCommon::GateDiag::Key::HeldWaitTarget);
         WriteBlockLinear(memory_manager, regs, read_buffer, tmp_buffer,
                          MaxwellOrderAt(*rasterizer, regs));
     }
@@ -189,14 +160,22 @@ void State::WriteBlockLinear(MemoryManager& memory_manager, const Registers& reg
     if (VideoCommon::Coh::Ingress::active && !maxwell) [[unlikely]] {
         late = VideoCommon::Coh::Ingress::MarkGpu(memory_manager, address, dst_size);
     }
+#ifdef NX2_COH_DIAG
+    if (VideoCommon::Coh::Ingress::active && maxwell) VideoCommon::Coh::Ingress::NoteMaxwellWrite(memory_manager, address, dst_size);
+#endif
 
-    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
-        tmp(memory_manager, address, dst_size, &tmp_buffer);
-
-    Tegra::Texture::SwizzleSubrect(tmp, read_buffer, bytes_per_pixel, width, regs.dest.height,
-                                   regs.dest.depth, x_offset, regs.dest.y, x_elements,
-                                   regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(),
-                                   regs.line_length_in, memory_manager.UsesNativeTiling() && !maxwell);
+    const bool native = memory_manager.UsesNativeTiling() && !maxwell;
+    VideoCommon::StoreRect::Store<Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>(
+        memory_manager, address, dst_size, Tegra::Texture::HasRuns(bytes_per_pixel, width, x_offset, x_elements), tmp_buffer,
+        [&](VideoCommon::StoreRect::Runs& runs) {
+            Tegra::Texture::SwizzledRuns(runs, bytes_per_pixel, width, regs.dest.height, regs.dest.depth, x_offset, regs.dest.y, x_elements,
+                                         regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(), native);
+        },
+        [&](std::span<u8> surface) {
+            Tegra::Texture::SwizzleSubrect(surface, read_buffer, bytes_per_pixel, width, regs.dest.height, regs.dest.depth, x_offset,
+                                           regs.dest.y, x_elements, regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(),
+                                           regs.line_length_in, native);
+        });
 }
 
 } // namespace Tegra::Engines::Upload

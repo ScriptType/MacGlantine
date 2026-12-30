@@ -18,10 +18,10 @@ add_library(video_core STATIC
     buffer_cache/buffer_cache_base.h
     buffer_cache/buffer_cache.cpp
     buffer_cache/buffer_cache.h
-    buffer_cache/memory_tracker_base.h
+    buffer_cache/closest_uses.h
+    buffer_cache/mark_ticks.h
     buffer_cache/usage_tracker.h
     buffer_cache/virtual_range_cache.h
-    buffer_cache/word_manager.h
     cache_types.h
     capture.h
     cdma_pusher.cpp
@@ -108,7 +108,6 @@ add_library(video_core STATIC
     gpu_timestamp.h
     gpu_thread.h
     guest_memory.h
-    invalidation_accumulator.h
     memory_manager.cpp
     memory_manager.h
     native_qmd.h
@@ -118,33 +117,55 @@ add_library(video_core STATIC
     nx2.h
     nx2_bind_diag.h
     nx2_direct.h
-    nx2_lc_census.h
     nx2_inval_skip.h
+    nx2_kept_programs.h
+    sort_and_merge_ranges.h
     nx2_env.h
+    nx2_held_done.h
+    nx2_loose_stores.h
+    nx2_held_why.h
+    nx2_last_done.h
+    nx2_store_beside.h
+    nx2_store_rect.h
     nx2_inline_stats.h
     nx2_perf_counters.h
+    nx2_switches.h
     nx2_upcensus.cpp
     nx2_upcensus.h
     nx2_ubo_tags.h
+    nx2_pass_ranges.h
     nx2_pipeline_log.h
-    nx2_profile.h
+    nx2_book_door.cpp
+    nx2_book_door.h
+    nx2_book_dropped.h
     nx2_coh.cpp
     nx2_coh.h
+    nx2_coh_apart.h
+    nx2_coh_store.h
+    nx2_coh_book.cpp
+    nx2_coh_book_copy.cpp
+    nx2_coh_book_copy.h
+    nx2_coh_book_feed.cpp
+    nx2_coh_book_feed.h
+    nx2_same_bytes.h
+    nx2_coh_book.h
+    nx2_coh_book_test.h
+    nx2_coh_op.cpp
+    nx2_coh_op.h
     $<$<BOOL:${NX2_COH_DIAG}>:nx2_coh_census.cpp>
     nx2_coh_census.h
-    nx2_coh_dir.cpp
-    nx2_coh_dir.h
-    nx2_coh_hold.cpp
-    nx2_coh_hold.h
-    nx2_dep_census.cpp
+    nx2_coh_book_landing.h
+    nx2_coh_ingress.cpp
+    nx2_entry_check.cpp
+    nx2_gate_diag.h
+    nx2_p40_diag.h
     nx2_dep_census.h
+    nx2_dep_edges.cpp
+    nx2_dep_edges.h
     nx2_gpu_census.cpp
     nx2_gpu_census.h
-    nx2_page_census.cpp
-    nx2_page_census.h
     nx2_prov.cpp
     nx2_prov.h
-    nx2_sgate_log.h
     present.h
     pte_kind.h
     query_cache/bank_base.h
@@ -196,8 +217,6 @@ add_library(video_core STATIC
     renderer_vulkan/maxwell_to_vk.h
     renderer_vulkan/nx2_prov_mesh.cpp
     renderer_vulkan/nx2_prov_mesh.h
-    renderer_vulkan/nx2_coh_witness_gfx.cpp
-    renderer_vulkan/nx2_coh_witness_gfx.h
     renderer_vulkan/nx2_write_bound_check.cpp
     renderer_vulkan/nx2_write_bound_check.h
     renderer_vulkan/pipeline_helper.h
@@ -230,6 +249,20 @@ add_library(video_core STATIC
     renderer_vulkan/vk_multi_range_buffer.h
     renderer_vulkan/vk_master_semaphore.cpp
     renderer_vulkan/vk_master_semaphore.h
+    renderer_vulkan/vk_move.cpp
+    renderer_vulkan/vk_move.h
+    renderer_vulkan/vk_book_looks.cpp
+    renderer_vulkan/vk_book_merge.cpp
+    renderer_vulkan/vk_book_op.cpp
+    renderer_vulkan/vk_book_saves.cpp
+    renderer_vulkan/vk_move_diag.cpp
+    renderer_vulkan/vk_cover_check.cpp
+    renderer_vulkan/vk_book_looks.h
+    renderer_vulkan/vk_book_merge.h
+    renderer_vulkan/vk_cover_check.h
+    renderer_vulkan/vk_book_op.h
+    renderer_vulkan/vk_book_saves.h
+    renderer_vulkan/vk_move_diag.h
     renderer_vulkan/vk_pipeline_cache.cpp
     renderer_vulkan/vk_pipeline_cache.h
     renderer_vulkan/vk_present_manager.cpp
@@ -306,6 +339,14 @@ add_library(video_core STATIC
     texture_cache/format_lookup_table.h
     texture_cache/image_base.cpp
     texture_cache/image_base.h
+    texture_cache/download_pages.h
+    texture_cache/image_pages.h
+    texture_cache/nx2_move.cpp
+    texture_cache/nx2_move.h
+    texture_cache/nx2_move_check.cpp
+    texture_cache/nx2_move_check.h
+    texture_cache/image_pages_diag.h
+    texture_cache/page_set.h
     texture_cache/image_info.cpp
     texture_cache/image_info.h
     texture_cache/image_view_base.cpp
@@ -320,6 +361,7 @@ add_library(video_core STATIC
     texture_cache/texture_cache_base.h
     texture_cache/types.h
     texture_cache/util.cpp
+    texture_cache/nx2_dma_texels.h
     texture_cache/util.h
     texture_cache/write_back_space.h
     textures/astc.h
@@ -336,6 +378,8 @@ add_library(video_core STATIC
     transform_feedback.h
     video_core.cpp
     video_core.h
+    write_reach_table.cpp
+    write_reach_table.h
 )
 
 if (ENABLE_LSFG)

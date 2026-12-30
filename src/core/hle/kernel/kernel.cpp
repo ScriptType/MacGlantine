@@ -21,6 +21,7 @@
 #include "common/fiber_tls.h"
 #include "common/logging.h"
 #include "common/nx2_direct_hook.h"
+#include "common/nx2_page_gate.h"
 #include "common/scope_exit.h"
 #include "common/thread.h"
 #include "common/thread_worker.h"
@@ -115,6 +116,9 @@ struct KernelCore::Impl {
             LOG_CRITICAL(Kernel, "nx2direct: {} guest mapping operations of the last session were "
                                  "still in progress at the count reset",
                          active);
+        }
+        if (const u64 owed = Common::PageGate::Reset(); owed != 0) {
+            LOG_ERROR(Kernel, "page gate: {} backing pages were still owed bytes at the reset", owed);
         }
 
         // Servers may run again, for this session's processes. Until here every server that

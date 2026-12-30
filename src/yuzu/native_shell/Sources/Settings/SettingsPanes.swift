@@ -77,23 +77,23 @@ private struct FirmwareSection: View {
         let busy = shell.state.busy || session.state.active
         SettingsSection("Keys and firmware") {
             ActionRow(title: "Keys",
-                      detail: status.keys ? "prod.keys is installed. Encrypted games (NSP, XCI) can be read."
-                          : "Not installed. Games in NSP, XCI and NCA files cannot be read without them; .nup files and loose dumps start anyway.",
+                      detail: status.keys ? "prod.keys is installed. Encrypted games (NSP, XCI) are ready to play."
+                          : "Not installed. Required for NSP, XCI, and NCA files (.nup files and extracted folders don't need keys).",
                       mark: status.keys ? .ok : .attention) {
                 Button(status.keys ? "Replace…" : "Install Keys…") { installKeys() }.disabled(busy)
-                    .padAction(model, "fw.keys", order: 10, title: status.keys ? "Replace the keys" : "Install the keys",
+                    .padAction(model, "fw.keys", order: 10, title: status.keys ? "Replace keys" : "Install keys",
                                enabled: !busy) { installKeys() }
             }
             ActionRow(title: "Firmware",
                       detail: status.firmware
-                          ? "Version \(status.firmwareVersion.isEmpty ? "unknown" : status.firmwareVersion) is installed."
-                          : (status.keys ? "Not installed. Some games and the system applets need it."
-                                         : "Not installed. Install the keys first; firmware needs them."),
+                          ? "Version \(status.firmwareVersion.isEmpty ? "unknown" : status.firmwareVersion) installed."
+                          : (status.keys ? "Not installed. Needed by some games and system features."
+                                         : "Not installed. Install keys first."),
                       mark: status.firmware ? .ok : .attention) {
                 Button(status.firmware ? "Replace…" : "Install Firmware…") { installFirmware() }
                     .disabled(busy || !status.keys)
                     .padAction(model, "fw.firmware", order: 20,
-                               title: status.firmware ? "Replace the firmware" : "Install the firmware",
+                               title: status.firmware ? "Replace firmware" : "Install firmware",
                                enabled: !busy && status.keys) { installFirmware() }
             }
             if !model.setupError.isEmpty {
@@ -102,11 +102,11 @@ private struct FirmwareSection: View {
                     .foregroundStyle(Theme.danger)
             }
             if session.state.active {
-                Text("Keys and firmware can be installed while no game runs.")
+                Text("Stop the running game to install keys or firmware.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
         } footer: {
-            Text("Both come from your own console. MacGlantine copies the files into its data folder; the originals stay where they are.")
+            Text("Dump both from your own console. MacGlantine copies them into its data folder and leaves your originals untouched.")
         }
     }
 
@@ -119,7 +119,7 @@ private struct FirmwareSection: View {
             panel.allowedContentTypes = [keys]
         }
         panel.prompt = "Install Keys"
-        panel.message = "Choose prod.keys, dumped from your console. title.keys next to it is installed too."
+        panel.message = "Select prod.keys from your console. If title.keys is in the same folder, it will be installed too."
         if panel.runModal() == .OK, let url = panel.url {
             // The same bridge call as the Library's setup screen (synchronous, returns the reason).
             model.setupError = SetupBridge.installKeys(url.path) ?? ""
@@ -134,7 +134,7 @@ private struct FirmwareSection: View {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.zip, .folder]
         panel.prompt = "Install Firmware"
-        panel.message = "Choose the dumped firmware: a folder of .nca files or a .zip with them. The installed firmware is replaced."
+        panel.message = "Select a firmware folder containing .nca files or a .zip archive. This replaces any existing firmware."
         if panel.runModal() == .OK, let url = panel.url {
             model.setupError = ""
             SetupBridge.installFirmware(url.path)
@@ -159,12 +159,12 @@ private struct PlayersSection: View {
                 }
             }
             if connected.isEmpty {
-                ActionRow(title: "No controller is set up",
-                          detail: "The keyboard is mapped to Player 1. To play with a controller, connect it to your Mac and give it to a player with Customize Buttons.",
+                ActionRow(title: "No controller assigned",
+                          detail: "Player 1 is using the keyboard. Connect a controller and assign it in Customize Buttons.",
                           mark: .attention) { EmptyView() }
             }
             ActionRow(title: "Customize Buttons",
-                      detail: "Players, controller types, devices and the button mapping of each player.",
+                      detail: "Configure players, controller types, input devices, and button mappings.",
                       symbol: "slider.horizontal.2.square") {
                 Button("Customize Buttons…") { shell.showControllers() }
                     .disabled(shell.state.busy)
@@ -183,11 +183,11 @@ private struct ControllerTestSection: View {
         let watch = shell.controllers
         SettingsSection("Test a controller") {
             if session.state.active {
-                Text("The test is paused while a game runs: the game has the controllers.")
+                Text("Paused while a game is running.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             } else if watch.pads.isEmpty {
-                ActionRow(title: "No controller connected to this Mac",
-                          detail: "Pair one in System Settings > Bluetooth or plug it in; it appears here at once.",
+                ActionRow(title: "No controller connected",
+                          detail: "Pair a controller in System Settings > Bluetooth or connect it via USB.",
                           symbol: "gamecontroller") {
                     Button("Bluetooth Settings…") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") {
@@ -202,7 +202,7 @@ private struct ControllerTestSection: View {
                             .foregroundStyle(pad.pressed.isEmpty ? Color.secondary : Theme.leaf).frame(width: 22)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(pad.name).font(.system(size: 13.5, weight: .medium))
-                            Text(pad.pressed.isEmpty ? "Press any button to try it."
+                            Text(pad.pressed.isEmpty ? "Press any button to test."
                                                      : pad.pressed.prefix(4).joined(separator: ", "))
                                 .font(.system(size: 12))
                                 .foregroundStyle(pad.pressed.isEmpty ? Color.secondary : Theme.leaf)
@@ -213,7 +213,7 @@ private struct ControllerTestSection: View {
                 }
             }
         } footer: {
-            Text("Buttons show while this window is in front. If a controller is listed but a game ignores it, assign it to a player with Customize Buttons.")
+            Text("Button presses appear while this window is active. If your controller shows up here but doesn't work in games, assign it in Customize Buttons.")
         }
         // Hints only: the watch decides from the windows' state (ControllerWatch.sync).
         .onAppear { watch.sync() }
@@ -271,13 +271,13 @@ private struct GameFoldersSection: View {
             }
             ActionRow(title: "",
                       detail: added > 0
-                          ? "\(added) \(added == 1 ? "game was" : "games were") added on \(added == 1 ? "its" : "their") own; the Library lists \(added == 1 ? "it" : "them") (Remove from Library)."
-                          : "Folders are scanned for games; single games can be added too.") {
+                          ? "\(added) \(added == 1 ? "game was" : "games were") added individually. You can remove \(added == 1 ? "it" : "them") in the Library (right-click > Remove from Library…)."
+                          : "Add whole folders to scan automatically, or add individual games.") {
                 Button("Add Games…") { shell.addGames() }
                     .padAction(model, "folders.add", order: 500, title: "Add games") { shell.addGames() }
             }
         } footer: {
-            Text("The library shows the games in these folders. Removing a folder keeps its files on disk.")
+            Text("Removing a folder only removes it from MacGlantine—your game files stay on disk.")
         }
     }
 }
@@ -296,15 +296,15 @@ final class DataFoldersModel {
     }
 
     static let kinds: [Kind] = [
-        Kind(id: "saves", title: "Save data", detail: "Every user's progress in every game.",
+        Kind(id: "saves", title: "Save data", detail: "Game progress for all user profiles.",
              symbol: "square.and.arrow.down.on.square",
-             warning: "All progress in all games is gone until you put the folder back from the Trash."),
-        Kind(id: "shaders", title: "Shader caches", detail: "Built while you play; games build them again.",
+             warning: "All game progress will be moved to the Trash. You can restore it with Put Back in Finder until you empty the Trash."),
+        Kind(id: "shaders", title: "Shader caches", detail: "Compiled graphics data; games rebuild it automatically.",
              symbol: "sparkles.rectangle.stack",
-             warning: "Games start as they did the first time: with short pauses until their shaders are built again."),
-        Kind(id: "mods", title: "Mods and cheats", detail: "What you added for single games.",
+             warning: "Games will briefly stutter again while they rebuild their shaders."),
+        Kind(id: "mods", title: "Mods and cheats", detail: "Mods and cheats installed for individual games.",
              symbol: "puzzlepiece.extension",
-             warning: "Games run without their mods and cheats until you put them back from the Trash."),
+             warning: "Games will run without your mods and cheats until you restore them from the Trash."),
     ]
 
     private(set) var paths: [String: String] = [:]
@@ -408,7 +408,7 @@ private struct DataSection: View {
                                    title: "Show \(kind.title) in the Finder") { model.show(kind) }
                     Button("Move to Trash\u{2026}") { model.clear(kind, shell: shell, window: shell.settingsNSWindow) }
                         .disabled(!idle || model.isEmpty(kind))
-                        .help(idle ? "Asks first; the files can be put back from the Trash" : "Not while a game runs")
+                        .help(idle ? "Moves files to the Trash after confirmation" : "Stop the running game first")
                 }
                 .accessibilityElement(children: .contain)
             }
@@ -416,22 +416,22 @@ private struct DataSection: View {
                 Label(model.error, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 12)).foregroundStyle(Theme.danger)
             } else if !model.trashed.isEmpty {
-                Text("\(model.trashed) is in the Trash. Put Back in the Finder restores it.")
+                Text("\(model.trashed) moved to the Trash. Use Put Back in Finder to restore.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
-            ActionRow(title: "Everything else", detail: "Installed content, logs and screenshots.",
+            ActionRow(title: "Other folders", detail: "Installed content, logs, and screenshots.",
                       symbol: "externaldrive.fill") {
                 Button("Data Folder") { Folders.data.show() }
-                    .padAction(settings, "data.folder", order: 1100, title: "Show the data folder") { Folders.data.show() }
+                    .padAction(settings, "data.folder", order: 1100, title: "Show data folder") { Folders.data.show() }
                 Button("Logs") { Folders.logs.show() }
-                    .padAction(settings, "data.logs", order: 1101, title: "Show the logs") { Folders.logs.show() }
+                    .padAction(settings, "data.logs", order: 1101, title: "Show logs") { Folders.logs.show() }
                 Button("Screenshots") { Folders.screenshots.show() }
-                    .padAction(settings, "data.screenshots", order: 1102, title: "Show the screenshots") {
+                    .padAction(settings, "data.screenshots", order: 1102, title: "Show screenshots") {
                         Folders.screenshots.show()
                     }
             }
         } footer: {
-            Text(idle ? "Sizes are what the folders take on disk." : "Data can be moved to the Trash while no game runs.")
+            Text(idle ? "Sizes show current disk usage." : "Stop the running game before clearing data.")
         }
         .onAppear { model.reload() }
     }
@@ -453,7 +453,7 @@ private struct ShortcutsSection: View {
                 }
             }
         } footer: {
-            Text("Keyboard shortcuts belong to the menu bar and always use Command, so they never collide with keys mapped to a controller.")
+            Text("Menu shortcuts always use Command so they never conflict with keyboard game controls.")
         }
         SettingsSection("Controller hotkeys") {
             GameBarChordRow(model: model)
@@ -471,8 +471,8 @@ private struct GameBarChordRow: View {
 
     static let name = "Game Bar"
     private static let choices: [(value: String, label: String)] = [
-        ("Left_Stick+Right_Stick", "Both sticks pressed in"),
-        ("Home+Dpad_Left", "Home + direction pad left"),
+        ("Left_Stick+Right_Stick", "Press both sticks"),
+        ("Home+Dpad_Left", "Home + D-pad Left"),
         ("L+R+ZL+ZR", "All four shoulder buttons"),
         ("", "Off"),
     ]
@@ -483,8 +483,8 @@ private struct GameBarChordRow: View {
         if !options.contains(where: { $0.value == current }) {
             options.insert((current, current.replacingOccurrences(of: "+", with: " + ")), at: 0)
         }
-        return ActionRow(title: "Game bar from the controller",
-                         detail: "Brings up the game bar while you play. The direction pad moves, and a line under the bar shows what the buttons do; the game gets no input until the bar closes.") {
+        return ActionRow(title: "Open game bar from controller",
+                         detail: "Opens the game bar while playing. Navigate it with the D-pad—game input pauses until you close the bar.") {
             ValueMenu(options: options, selection: current, width: 230, name: "Game bar from the controller") {
                 SettingsBridge.setControllerHotkey(Self.name, $0)
                 model.reload()
@@ -571,7 +571,7 @@ private struct ResetSection: View {
     var body: some View {
         SettingsSection("Reset") {
             ActionRow(title: "Reset all settings",
-                      detail: "Puts every standard and advanced setting back to its default. Game folders, controllers, users, per-game settings and developer switches are kept.",
+                      detail: "Restores all standard and advanced settings to defaults. Game folders, controllers, users, per-game settings, and developer switches are kept.",
                       symbol: "arrow.counterclockwise") {
                 Button("Reset All Settings…") { confirm() }
             }
@@ -587,8 +587,8 @@ private struct ResetSection: View {
     private func confirm() {
         let changed = model.items.filter { !$0.isDeveloper && $0.modified && !$0.locked }
         let alert = NSAlert()
-        alert.messageText = "Reset \(changed.count) \(changed.count == 1 ? "setting" : "settings") to the default?"
-        alert.informativeText = "Changed settings in every pane go back to their defaults. Game folders, controller mappings, users, per-game settings, developer switches and values set by the environment are kept."
+        alert.messageText = "Reset \(changed.count) \(changed.count == 1 ? "setting" : "settings") to defaults?"
+        alert.informativeText = "All modified standard and advanced settings will be reset. Game folders, controller mappings, users, per-game settings, developer switches, and environment overrides are kept."
         alert.addButton(withTitle: "Reset")
         alert.addButton(withTitle: "Cancel")
         alert.alertStyle = .warning

@@ -77,7 +77,7 @@ struct RunState {
  * At a precise-store fault (state.pc: the faulting store, fault_page: its 4 KiB page, which the
  * GPU caches protect): runs the plan's instructions from there until one is not a plain store or
  * register-only integer instruction, or a store's page is neither natively writable nor
- * cache-protected (or is traced, or holds the run's code), or more than 4 pages were stored to.
+ * cache-protected (or is traced, or leased to the GPU, or holds the run's code), or more than 4 pages were stored to.
  * Loads, branches, barriers, exclusives, release stores and SP writes end the run, and so does
  * code on a page the guest could not execute. The stores are then applied in program order, each
  * register's bytes with one Memory write of its size (8-byte halves for Q registers), so the

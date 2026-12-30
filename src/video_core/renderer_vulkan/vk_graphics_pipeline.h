@@ -107,9 +107,9 @@ class GraphicsPipeline {
 
 public:
     explicit GraphicsPipeline(
-        Scheduler& scheduler, BufferCache& buffer_cache, TextureCache& texture_cache,
-        vk::PipelineCache& pipeline_cache, VideoCore::ShaderNotify* shader_notify,
-        const Device& device, DescriptorPool& descriptor_pool,
+        const SessionStop& session_stop, Scheduler& scheduler, BufferCache& buffer_cache,
+        TextureCache& texture_cache, vk::PipelineCache& pipeline_cache,
+        VideoCore::ShaderNotify* shader_notify, const Device& device, DescriptorPool& descriptor_pool,
         GuestDescriptorQueue& guest_descriptor_queue,
         DescriptorBufferRing& descriptor_buffer_ring, Common::ThreadWorker* worker_thread,
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
@@ -135,6 +135,9 @@ public:
     /// Colour components of a render target the fragment shader writes (VkColorComponentFlags).
     /// Only the static write mask uses it: KK keeps blending static (no EDS3 blend); the dynamic
     /// mask of upstream 79c151694a is left out until a host with EDS3 blending matters.
+    /// EDEN_NX2_BOOK=paper+cover=N.plant: this pipeline once more, but each target's colour write mask without `left_out`. Null: not
+    /// to be had (not built yet, or the driver takes the masks from the command buffer). The caller owns it.
+    [[nodiscard]] vk::Pipeline CoverVariant(RenderPassCache& render_passes, const std::array<u8, 8>& left_out);
     [[nodiscard]] VkColorComponentFlags ColorOutputMask(size_t render_target) const noexcept {
         return (color_output_mask >> (render_target * 4)) & 0xF;
     }
@@ -263,7 +266,8 @@ public:
 
     /// After a Configure that succeeded: the render targets its draw writes once it is recorded
     /// with a count known not to be zero and outside a GPU predicate (colour slots 0-7, bit 8
-    /// depth/stencil; may be none: the draw's storage image writes still happen).
+    /// depth/stencil; may be none: the draw's storage image writes still happen). Never none for
+    /// a draw that may write: such an image would have no number, as if guest memory had its bytes.
     /// NoCertainWrites when the draw may still be dropped (recorded before the pipeline's build
     /// finished). Computed on demand (the rasterizer asks only for the first draws of a frame
     /// into a set of targets), so Configure itself does nothing for it.
@@ -273,6 +277,13 @@ public:
     /// with dual-source blending only output 0), for the oracle's own account of what a draw
     /// writes.
     [[nodiscard]] u32 FragmentColorOutputs() const noexcept;
+    /// ... whether a shader of the pipeline chooses the viewport (and scissor) of what it draws.
+    [[nodiscard]] bool ChoosesViewport() const noexcept {
+        return std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
+            return info.stores[Shader::IR::Attribute::ViewportIndex] ||
+                   info.stores[Shader::IR::Attribute::ViewportMask];
+        });
+    }
 
     /// The pipeline log's rej= column: why CanSkipUnbuiltNativeDraw kept a draw of the unbuilt
     /// pipeline waiting (GPU thread; all such draws' reasons).
@@ -335,7 +346,13 @@ private:
     /// The draw's geometry binds went to a command buffer that was submitted before its record.
     [[gnu::noinline]] void RebindGeometryAfterSubmit(bool is_indexed);
 
-    bool ConfigureDraw(const RescalingPushConstant& rescaling,
+    /// Before the draw asks for its pass, with folded geometry programs (FoldsGeometry): collects
+    /// what it reads and writes and orders it. Returns it for NotePassDraw, if draws are noted.
+    std::optional<VideoCommon::PassRanges::Draw> OrderFoldedDraw(
+        bool is_indexed, std::span<const VideoCommon::ImageViewInOut> views);
+
+    bool ConfigureDraw(bool is_indexed, std::span<const VideoCommon::ImageViewInOut> views,
+                       const RescalingPushConstant& rescaling,
                        const RenderAreaPushConstant& render_are);
 
     /// Scheduler thread, at the first draw recorded while the pipeline was unbuilt.
@@ -346,6 +363,7 @@ private:
     void Validate();
 
     const GraphicsPipelineCacheKey key;
+    const SessionStop& session_stop;
     Tegra::Engines::Maxwell3D* maxwell3d;
     Tegra::MemoryManager* gpu_memory;
     const Device& device;
@@ -387,11 +405,6 @@ private:
     /// notes them (made at the first call; null when the variable is unset).
     [[nodiscard, gnu::noinline]] const VideoCommon::CohCensus::SiteTable* CohSites() noexcept;
     const VideoCommon::CohCensus::SiteTable* coh_sites{};
-    /// EDEN_NX2_COH_WITNESS: the pipeline layout has the witness row's set (set 1); every
-    /// configured draw binds it right after its configure command (nx2_coh_witness_gfx.h).
-    /// Out of line; returns at once without the set.
-    [[gnu::noinline]] void CohWitnessBindRow() noexcept;
-    bool coh_witness_row{};
     /// EDEN_NX2_DEP_EDGES: what each entry of a draw's descriptor payload is
     /// (DepCensus::PAYLOAD_*, for the worker), and whether that table holds (else the
     /// pipeline's draws make their passes unknown).
@@ -414,6 +427,8 @@ private:
     vk::PipelineLayout pipeline_layout;
     vk::DescriptorUpdateTemplate descriptor_update_template;
     vk::Pipeline pipeline;
+    vk::Pipeline* cover_into{}; ///< CoverVariant is asking: MakePipeline builds into this
+    std::array<u8, 8> cover_left_out{};
 
     DescriptorBufferLayout descriptor_buffer_layout;
     std::vector<DescriptorUpdateEntry> last_descriptor_payload;
@@ -456,6 +471,12 @@ private:
     std::atomic_bool build_failed{false};
     bool configure_waited{};
     bool uses_push_descriptor{false};
+    bool geometry_writes{};       ///< The geometry program writes memory
+    bool geometry_writes_image{}; ///< The geometry program writes an image
+    bool writes_image{};          ///< Some program writes an image
+    bool untracked_writes{};      ///< Some program writes through a pointer of unknown origin
+    u64 geometry_unread_ssbos{};  ///< Its storage buffers it never reads (bit = index)
+    std::array<Shader::StoresOnly, NUM_STAGES> stores_only{};
     VkShaderStageFlags push_constant_stages{VK_SHADER_STAGE_ALL_GRAPHICS};
     bool uses_descriptor_buffer{false};
 };

@@ -28,7 +28,7 @@ class Linkage;
 /// the bundle default file (Contents/MacOS/nx2_switches.txt) > the bundle template
 /// (Contents/Resources/nx2_switches.txt) > the code default. The files become environment
 /// variables at process start (LoadAtStartup), so a change to the user file applies after a
-/// relaunch (RequestRelaunch). setenv is never called once the app runs.
+/// relaunch. setenv is never called once the app runs.
 namespace Common::Nx2Switches {
 
 enum class SwitchKind : u8 { Env, Setting, UiSetting };
@@ -108,7 +108,8 @@ enum class Source : u8 {
 /// The GUI's first statement in main(): records the real environment, sets the switch files'
 /// variables that the environment does not set and, on macOS, re-executes once so static
 /// initialisers see them (same pid; the provenance travels in an internal variable that the new
-/// image removes before anything else reads the environment). Keeps argv for RelaunchNow.
+/// image removes before anything else reads the environment). The only place where the program may
+/// replace its own image: no game has run and there is no virtual machine (common/start_request.h).
 void LoadAtStartup(char* argv[]);
 
 /// Parses a NAME=VALUE switch file the way LoadAtStartup does (trims " \t\r\"", '#' comments in
@@ -157,26 +158,23 @@ bool SetUserFlag(std::string_view id, bool on, std::string* error = nullptr);
 /// Some env row would start with a different value after a relaunch.
 [[nodiscard]] bool RelaunchPending();
 
-// ---- Relaunch --------------------------------------------------------------------------------
+// ---- Another instance -------------------------------------------------------------------------
 
-/// Marks that the app should start again once it has shut down normally; main() takes the
-/// request after the event loop (ConsumeRelaunchRequest, one-shot) and calls RelaunchNow.
-void RequestRelaunch(bool relaunch = true);
-/// The in-app updater starts the new version itself once this process has ended: from now on
-/// ConsumeRelaunchRequest returns false (a pending settings relaunch would start the old image
-/// again and keep the installer waiting).
+/// The environment of this program's first start, "NAME=value": without the variables the switch
+/// files set, the re-exec marker and what the app set itself while running. A new instance (a
+/// further game, a relaunch for edited switch files) gets this and reads the files again.
+[[nodiscard]] const std::vector<std::string>& OwnEnvironment();
+/// The environment for an instance that goes on for this one: OwnEnvironment, the switch files as
+/// they are now, and what LoadAtStartup needs to take them as such without replacing its image.
+[[nodiscard]] std::vector<std::string> NextEnvironment();
+/// A switch file had a new value although a request was there (LoadAtStartup).
+[[nodiscard]] bool LateValues();
+/// The in-app updater starts the new version itself once this process has ended: from now on no
+/// further instance of this version may be opened (it would keep the installer waiting).
 void SuppressRelaunch();
-/// The update was not installed after all (Sparkle's session aborted): relaunch requests count again.
+/// The update was not installed after all (Sparkle's session aborted): instances may be opened.
 void AllowRelaunch();
-[[nodiscard]] bool ConsumeRelaunchRequest();
-/// Re-executes the app (same pid) with the real environment of the first start only: the
-/// variables the switch files set, the re-exec marker and variables the app set itself while
-/// running are dropped, so the new image reads the (edited) files again. Restores the start
-/// working directory and passes only argv[0] (as a Finder launch: back to the library, a game
-/// from the command line is not booted again). Flushes the log first. Does not return when it
-/// worked; if the in-place exec fails it starts a separate instance and returns true (the
-/// caller exits), false when that failed too.
-bool RelaunchNow();
+[[nodiscard]] bool RelaunchSuppressed();
 
 // ---- Settings values -------------------------------------------------------------------------
 

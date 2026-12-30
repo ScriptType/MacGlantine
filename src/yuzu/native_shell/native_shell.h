@@ -139,8 +139,15 @@ public:
     /// the only state in which native actions change things at once (everything else queues
     /// or refuses). All native mutations and core-derived queries go by this.
     bool Idle() const;
+    /// This process may write saves (App::OwnSaves).
+    bool OwnSaves();
+    /// Why not, for the player (after OwnSaves said no).
+    const char* SavesInUse() const;
     /// A stop had to terminate emulation: nothing may touch the core until a relaunch.
     bool Orphaned() const;
+    /// Another instance goes on in a moment; this one ends then.
+    bool Opening() const;
+    void AnswerNext(bool stop);
     /// A boot attempt or a stop is under way.
     bool Busy() const;
     /// Live session changes (docked, frame rate, volume, settings that apply at once) are
@@ -284,11 +291,13 @@ public:
     bool game_window_shown{};
     /// The game being started has no shader cache yet (checked before the boot).
     bool first_boot{};
+    /// Before a boot of `path`: what the loading view shows starts over.
+    void BeforeBoot(const std::string& path);
+    /// After a boot of `path`: a game without a name of its own takes the library's title.
+    void UseLibraryTitle(const std::string& path);
 
 private:
     struct Command;
-    /// After a boot of `path`: a game without a name of its own takes the library's title.
-    void UseLibraryTitle(const std::string& path);
     static std::span<const Command> Table();
 
     HostApp& window;
@@ -301,8 +310,9 @@ bool Started();
 
 // ---- Host app -> shell (main thread) --------------------------------------------------------
 
-/// Creates the Host and starts the Swift shell (menu bar, Library window).
-void Start(HostApp& app);
+/// Creates the Host and starts the Swift shell (menu bar, Library window). With `own_saves` a
+/// move-in a crash interrupted is rolled back first (App::OwnSaves does it later otherwise).
+void Start(HostApp& app, bool own_saves);
 /// The host app is being destroyed: the Host goes (nothing reaches the app afterwards).
 void Shutdown();
 /// The app's event loop is about to end normally (the run is recorded as cleanly ended).
@@ -354,7 +364,7 @@ void CoverCaptured(const std::string& path);
 /// A game did not start. `reason` is plain English, `code` the error code, `detail` the
 /// loader's own text (both may be ""). `kind` tells the shell which help to offer: "keys",
 /// "file" (unreadable or damaged), "addon" (an update or DLC by itself), "format", "driver",
-/// "relaunch", "busy" or "" (none).
+/// "relaunch", "busy" (an installation), "later" (`reason` says what to do) or "" (none).
 struct LoadFailure {
     std::string reason;
     std::string code;
@@ -368,6 +378,13 @@ void GuestError(const std::string& text);
 void GraphicsFault(int kind);
 /// Emulation had to be terminated: no game starts until MacGlantine is relaunched.
 void RelaunchNeeded(const std::string& text);
+/// The next game's instance takes long: asks whether to go on waiting (Host::AnswerNext), or
+/// (NextNone) takes the question away. NextLibrary: a relaunch, no game follows.
+enum NextWait { NextNone, NextGame, NextLibrary };
+void NextQuestion(NextWait what);
+/// EDEN_NX2_UI_SCRIPT: the step to go on with (the next game's image does not start it over).
+u64 UiScriptNext();
+void SetUiScriptNext(u64 step);
 /// A controller hotkey toggled full screen.
 void ToggleFullScreen();
 /// The "Game Bar" controller hotkey fired while a game runs.

@@ -2,21 +2,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
-precision mediump int;
-precision highp float;
+#include "x8d24_conversion.glsl"
 
 layout(binding = 0) uniform sampler2D depth_tex;
 layout(binding = 1) uniform usampler2D stencil_tex;
 
 layout(location = 0) out vec4 color;
 
+// D24_UNORM_S8_UINT: depth in bits 0-23, stencil in bits 24-31.
 void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
-    highp uint depth_val =
-        uint(textureLod(depth_tex, coord, 0).r * (exp2(32.0) - 1.0));
-    lowp uint stencil_val = textureLod(stencil_tex, coord, 0).r;
-    highp uvec4 components =
-        uvec4(stencil_val, (uvec3(depth_val) >> uvec3(24u, 16u, 8u)) & 0x000000FFu);
-    color.abgr = vec4(components) / (exp2(8.0) - 1.0);
+    float depth = textureLod(depth_tex, coord, 0).r;
+    uint stencil = textureLod(stencil_tex, coord, 0).r;
+    color = unpackUnorm4x8(EncodeX8D24(depth) | (stencil << 24));
 }

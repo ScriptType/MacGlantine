@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <string>
 #include <semaphore>
 #include <span>
+#include <thread>
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -292,25 +294,16 @@ public:
             .offset = 0,
             .size = size,
         };
-        // EDEN_NX2_COH_WITNESS: a graphics pipeline's witness row as a second set, behind the
-        // first (bitwise: the function's shape is the profile's)
-        const std::array<VkDescriptorSetLayout, 2> set_layouts{descriptor_set_layout,
-                                                               witness_set_layout};
-        const u32 witness_sets = static_cast<u32>(descriptor_set_layout != VK_NULL_HANDLE) &
-                                 static_cast<u32>(witness_set_layout != VK_NULL_HANDLE);
         return device->GetLogical().CreatePipelineLayout({
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
-            .setLayoutCount = (descriptor_set_layout ? 1U : 0U) + witness_sets,
-            .pSetLayouts = bindings.empty() ? nullptr : set_layouts.data(),
+            .setLayoutCount = descriptor_set_layout ? 1U : 0U,
+            .pSetLayouts = bindings.empty() ? nullptr : &descriptor_set_layout,
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &range,
         });
     }
-
-    /// EDEN_NX2_COH_WITNESS: the second set layout of the pipeline layout to create (null: none)
-    VkDescriptorSetLayout witness_set_layout{};
 
     /// The stages the push constant range covers (ALL_GRAPHICS lacks task and mesh).
     VkShaderStageFlags PushConstantStages() const {
@@ -488,8 +481,6 @@ static inline void PushImageDescriptors(TextureCache& texture_cache,
         const bool table{VideoCommon::IsHandleTable(desc)};
         const bool notes{table && VideoCommon::HandleTableNotes::Wanted()};
         std::vector<VideoCommon::HandleTableNotes::Element> noted; // filled only with notes
-        u32 real_views{};
-        u32 nulled{};
         for (u32 index = 0; index < desc.count; ++index) {
             const VideoCommon::ImageViewInOut& view{*(views++)};
             const VideoCommon::SamplerId sampler_id{*(samplers++)};
@@ -505,20 +496,11 @@ static inline void PushImageDescriptors(TextureCache& texture_cache,
                     const bool typed{bound.Handle(desc.type) != VK_NULL_HANDLE};
                     const bool comparable{bound.SupportsDepthComparison() && bound.HasDepthAspect()};
                     const bool bindable{bound.TableBindable(desc.type, desc.is_depth)};
-                    // FillImageViews decided the same before preparing (EDEN_NX2_LT_REJECT_EARLY;
-                    // checked only with EDEN_NX2_PERF_TRIGGER).
-                    if (VideoCommon::Nx2Perf::enabled && VideoCommon::LtRejectEarly() &&
-                        view.table && view.rejected == bindable) [[unlikely]] {
-                        VideoCommon::Nx2Perf::Add(
-                            VideoCommon::Nx2Perf::Counter::LtRejectMismatch);
-                    }
                     if (!bindable) {
                         what = !typed ? "NULLED-type" : "NULLED-cmp";
                         image_view_id = VideoCommon::NULL_IMAGE_VIEW_ID;
-                        ++nulled;
                     } else {
                         what = comparable ? "cmp" : "nocmp";
-                        ++real_views;
                     }
                     if (notes) {
                         noted.push_back({view.index, fmt::format("{} {}x{} {}",
@@ -542,10 +524,6 @@ static inline void PushImageDescriptors(TextureCache& texture_cache,
                                                  view.tic_mip_lod_bias));
             const bool element_rescaled{texture_cache.IsRescaling(image_view)};
             is_rescaled |= element_rescaled;
-        }
-        if (table) [[unlikely]] {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::LtRealViews, real_views);
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::LtNulled, nulled);
         }
         if (notes) [[unlikely]] {
             VideoCommon::HandleTableNotes::Note(
@@ -615,6 +593,73 @@ inline unsigned KosmicKrispCompileSlots() {
     return slots;
 }
 
+/// The end of a game session for its pipeline builds: goes from 0 to the time of the stop
+/// (CLOCK_MONOTONIC_RAW, ns) once and dies with the session's PipelineCache. Every game pipeline
+/// create carries it (PipelineNext): KosmicKrisp ends the ones still running at the next border
+/// between two of its steps. The emulator's own pipelines (blits, presentation) carry none:
+/// recorded commands still need them.
+class SessionStop {
+public:
+    /// False (diagnosis, EDEN_NX2_TEST_QUIT_PLAIN=1): a stop marks and raises nothing.
+    static bool Enabled() {
+        static const bool on = [] {
+            const char* const value = std::getenv("EDEN_NX2_TEST_QUIT_PLAIN");
+            return value == nullptr || std::string_view{value} != "1";
+        }();
+        return on;
+    }
+
+    /// Any thread.
+    void Set() noexcept {
+        if (Enabled()) {
+            u64 running{};
+            stopped_ns.compare_exchange_strong(running, VideoCommon::PipelineLog::NowNs(),
+                                               std::memory_order_acq_rel);
+        }
+    }
+
+    [[nodiscard]] bool Stopped() const noexcept {
+        return stopped_ns.load(std::memory_order_acquire) != 0;
+    }
+
+    /// For the driver, which only reads it.
+    [[nodiscard]] const u64* Mark() const noexcept {
+        static_assert(sizeof(std::atomic<u64>) == sizeof(u64) &&
+                      std::atomic<u64>::is_always_lock_free);
+        return reinterpret_cast<const u64*>(&stopped_ns);
+    }
+
+private:
+    std::atomic<u64> stopped_ns{};
+};
+
+/// kk_pipeline_stop_info (KosmicKrisp, kk_shader.h)
+struct PipelineStopInfo {
+    VkStructureType sType{static_cast<VkStructureType>(0x4B4B5702)};
+    const void* pNext{};
+    const u64* stopped_ns{};
+};
+
+/// Counts a pipeline the driver failed and says why, for the log. KosmicKrisp has one result per
+/// reason (kk_shader.c, kk_compile_failure); its draws stay skipped for the session either way.
+inline std::string BuildFailureText(const vk::Exception& exception) {
+    static std::atomic<u32> rejected{0}, given_up{0}, service_lost{0};
+    const char* reason = "rejected by the Metal compiler";
+    std::atomic<u32>* count = &rejected;
+    if (exception.GetResult() == VK_ERROR_UNKNOWN) {
+        reason = "compile given up at its time limit";
+        count = &given_up;
+    } else if (exception.GetResult() == VK_ERROR_INITIALIZATION_FAILED) {
+        reason = "Metal compiler service lost";
+        count = &service_lost;
+    }
+    count->fetch_add(1, std::memory_order_relaxed);
+    return fmt::format("{}: {} (so far rejected {}, given up {}, service lost {})",
+                       exception.what(), reason, rejected.load(std::memory_order_relaxed),
+                       given_up.load(std::memory_order_relaxed),
+                       service_lost.load(std::memory_order_relaxed));
+}
+
 /// Before the Vulkan device: KosmicKrisp takes its compile slot count from the emulator
 /// (MESA_KK_COMPILE_SLOTS, unless the user set it), so both use the same number.
 inline void PublishKosmicKrispCompileSlots() {
@@ -665,7 +710,13 @@ public:
     static std::shared_ptr<PipelineBuildJob> Queue(Common::ThreadWorker& worker,
                                                    Common::UniqueFunction<void> build, Log log) {
         auto job{std::make_shared<PipelineBuildJob>(worker, std::move(build), std::move(log))};
-        worker.QueueWork([job] { job->Run("bg"); }, Common::QueuePriority::Background);
+        worker.QueueWork(
+            [job] {
+                if (!job->LeftToDemand()) {
+                    job->Run("bg");
+                }
+            },
+            Common::QueuePriority::Background);
         return job;
     }
 
@@ -696,10 +747,8 @@ public:
         // Urgent is 0, Demand 1: no select (callers this is inlined into keep their control flow).
         static_assert(static_cast<int>(Common::QueuePriority::Urgent) == 0 &&
                       static_cast<int>(Common::QueuePriority::Demand) == 1);
-        if (!worker.QueueWork([job = shared_from_this()] { job->Run("demand"); },
-                              static_cast<Common::QueuePriority>(1 - static_cast<int>(urgent)))) {
-            Perf::Add(Perf::Counter::DemandBuildBusy);
-        }
+        static_cast<void>(worker.QueueWork([job = shared_from_this()] { job->Run("demand"); },
+                              static_cast<Common::QueuePriority>(1 - static_cast<int>(urgent))));
     }
 
     /// On the thread that waits for the pipeline: builds it here unless a worker took it. True
@@ -709,6 +758,18 @@ public:
     }
 
 private:
+    /// A build is queued just before the draw that made it decides whether to wait for it (about
+    /// 50 us). A worker with nothing to do would take it at background priority first, and a
+    /// raise then does not make up for that start. So the background entry gives the draw a
+    /// moment and leaves a promoted build to the demand entry, which runs at high priority.
+    bool LeftToDemand() const {
+        const auto decided = queued_at + std::chrono::milliseconds{1};
+        if (std::chrono::steady_clock::now() < decided) {
+            std::this_thread::sleep_until(decided);
+        }
+        return promoted.load(std::memory_order_relaxed);
+    }
+
     bool Run(const char* queue) {
         if (claimed.exchange(true, std::memory_order_acq_rel)) {
             // A worker took the job before this demand entry: it is needed now.
@@ -745,6 +806,7 @@ private:
     Common::ThreadWorker& worker;
     Common::UniqueFunction<void> build; ///< Only the thread that claimed the job touches it.
     const Log log;
+    const std::chrono::steady_clock::time_point queued_at{std::chrono::steady_clock::now()};
     std::atomic_bool claimed{};
     std::atomic_bool promoted{};
     /// The first Promote, with the perf trigger (GPU thread), 0 before.

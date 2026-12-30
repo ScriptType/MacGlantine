@@ -53,7 +53,7 @@ Result CreateCodeMemory(Core::System& system, Handle* out, u64 address, uint64_t
     R_UNLESS(GetCurrentProcess(system.Kernel()).GetPageTable().Contains(address, size), ResultInvalidCurrentMemory);
 
     // Initialize the code memory.
-    R_TRY(code_mem->Initialize(system.Kernel(), system.DeviceMemory(), address, size));
+    R_TRY(code_mem->Initialize(system.Kernel(), address, size));
 
     // Register the code memory.
     KCodeMemory::Register(system.Kernel(), code_mem);

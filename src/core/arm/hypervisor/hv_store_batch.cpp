@@ -20,6 +20,7 @@
 #include "core/memory.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
+#include "video_core/nx2_gate_diag.h"
 
 namespace Core::Hv::StoreBatch {
 namespace {
@@ -1098,7 +1099,12 @@ private:
             return false; // a run stores to at most PageStores::MaxPages pages
         }
         const auto state = Vm::Get().Query(page);
-        if (!state.mapped || state.traced || !(state.writable || state.cached)) {
+        using VideoCommon::GateDiag::Key;
+        VideoCommon::GateDiag::Add(Key::BatchPages);
+        // A leased page ends the run: the GPU still has to read (or write) it, and the stores below reserve nothing (3.7n). The store then
+        // faults by itself, and the fault waits for that work.
+        if (!state.mapped || state.traced || !(state.writable || (state.cached && !state.leased))) {
+            if (VideoCommon::GateDiag::On && state.mapped && !state.traced && state.cached && state.leased) VideoCommon::GateDiag::Add(Key::BatchPagesLeased);
             return false;
         }
         m_checked[m_checked_count++] = page;

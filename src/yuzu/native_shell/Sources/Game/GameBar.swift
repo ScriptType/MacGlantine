@@ -115,7 +115,7 @@ struct GameBarView: View {
     private var controls: some View {
         HStack(spacing: 3) {
             // Navigation
-            BarIcon(symbol: "chevron.left", help: "Show the Library (the game keeps running)") {
+            BarIcon(symbol: "chevron.left", help: "Show Library (keeps game running)") {
                 shell.showLibrary()
             }
             Text(session.title)
@@ -146,11 +146,11 @@ struct GameBarView: View {
             volume
             separator
             // Tools
-            BarIcon(symbol: "camera", focused: pad == .screenshot, help: "Save a screenshot (Cmd-S)") {
+            BarIcon(symbol: "camera", focused: pad == .screenshot, help: "Take screenshot (Cmd-S)") {
                 SessionBridge.screenshot()
             }
             .disabled(state.phase != .running)
-            BarIcon(symbol: "photo", focused: pad == .cover, help: "Use this picture as the game's cover") {
+            BarIcon(symbol: "photo", focused: pad == .cover, help: "Use current frame as cover art") {
                 SessionBridge.captureCover()
             }
             .disabled(state.phase != .running)
@@ -161,11 +161,11 @@ struct GameBarView: View {
             BarIcon(symbol: game.state.fullScreen ? "arrow.down.right.and.arrow.up.left"
                                                   : "arrow.up.left.and.arrow.down.right",
                     focused: pad == .fullScreen,
-                    help: game.state.fullScreen ? "Leave full screen (Esc)" : "Full screen (Ctrl-Cmd-F)") {
+                    help: game.state.fullScreen ? "Exit full screen (Esc)" : "Enter full screen (Ctrl-Cmd-F)") {
                 game.toggleFullScreen()
             }
             BarIcon(symbol: "stop.fill", tint: Theme.danger, focused: pad == .stop,
-                    help: "Stop the game (Cmd-.)") {
+                    help: "Stop game (Cmd-.)") {
                 SessionBridge.stop()
             }
             .disabled(state.phase == .stopping)
@@ -209,7 +209,7 @@ struct GameBarView: View {
         case .volume: return [move, (.accept, "Adjust"), (.back, "Close")]
         case .screenshot where state.phase != .running, .cover where state.phase != .running:
             return [move, (.back, "Close")]
-        case .pause, .screenshot, .cover, .fullScreen, .stop: return [move, (.accept, "Do it"), (.back, "Close")]
+        case .pause, .screenshot, .cover, .fullScreen, .stop: return [move, (.accept, "Select"), (.back, "Close")]
         case .quick: return [move, (.accept, "Open"), (.back, "Close")]
         default: return [move, (.accept, "Change"), (.back, "Close")]
         }
@@ -223,7 +223,7 @@ struct GameBarView: View {
         BarValue(symbol: "gauge.with.dots.needle.67percent",
                  caption: state.uncapped ? "Uncapped" : "Original", highlighted: state.uncapped,
                  focused: pad == .frameRate,
-                 help: "Frame rate: Original runs the game at its own rate; Uncapped (measuring) removes the limit until the game stops (Cmd-U)") {
+                 help: "Frame rate: Original uses the game's normal speed; Uncapped removes the limit for benchmarking (Cmd-U)") {
             SessionBridge.setUncapped(!state.uncapped)
         }
         .contextMenu {
@@ -303,8 +303,8 @@ struct GameBarView: View {
         let item: PadItem = id == "vsync_mode" ? .vsync : id == "scaling_filter" ? .filter
             : id == "hdr_mode" ? .hdr : .antiAliasing
         return BarValue(symbol: symbol, custom: custom, caption: caption, focused: pad == item,
-                        help: "\(name): \(full). Click for the next one, right-click for all." +
-                            (override.map { " This game uses its own value: \($0)." } ?? "")) {
+                        help: "\(name): \(full). Click to cycle, right-click for all options." +
+                            (override.map { " Overridden for this game: \($0)." } ?? "")) {
             bar.cycle(id)
         }
         .contextMenu {
@@ -526,7 +526,7 @@ struct QuickSettingsView: View {
                 Text("Quick Settings").font(.display(15))
                 Spacer()
                 Text("All games").font(.caption).foregroundStyle(.secondary)
-                    .help("Changes here apply to every game at once and are saved.")
+                    .help("Changes apply immediately to all games.")
             }
             row("Frame rate") {
                 Picker("", selection: Binding(get: { session.state.uncapped },
@@ -548,7 +548,7 @@ struct QuickSettingsView: View {
                     if let error = model.errors[item.id] {
                         Text(error).font(.caption).foregroundStyle(.red)
                     } else if item.gameOverride, let effective = item.effective {
-                        Text("This game uses its own value: \(item.label(of: effective.value)).")
+                        Text("Overridden by this game's settings: \(item.label(of: effective.value)).")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }

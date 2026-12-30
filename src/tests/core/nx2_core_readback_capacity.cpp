@@ -26,7 +26,7 @@ TEST_CASE("NX2 core readback cache retains a 128-page certified working set",
         page = {&backing, backing.data() + index * YUZU_PAGESIZE,
                 (index + 1) * YUZU_PAGESIZE, 3, 1};
         const VideoCore::RasterizerDownloadArea area{
-            page.device_page, page.device_page + YUZU_PAGESIZE, false, 11};
+            page.device_page, page.device_page + YUZU_PAGESIZE, 11};
         REQUIRE(cache->Remember(page, area, page, 1, 11));
         REQUIRE(original.Remember(page, area, page, 1, 11));
     }
@@ -42,7 +42,7 @@ TEST_CASE("NX2 larger core cache retains identity and generation guards",
           "[core][nx2][readback_cache]") {
     std::array<u8, YUZU_PAGESIZE * 2> backing{};
     const HostReadbackCache::Page page{&backing, backing.data(), 0x8000, 3, 1};
-    const VideoCore::RasterizerDownloadArea area{0x8000, 0x9000, false, 11};
+    const VideoCore::RasterizerDownloadArea area{0x8000, 0x9000, 11};
     auto cache = std::make_unique<LargerReadbackCache>();
     auto changed = page;
     SECTION("mapping epoch") { ++changed.trap_generation; }
@@ -68,10 +68,10 @@ TEST_CASE("NX2 larger core cache rejects incomplete certificates",
     const HostReadbackCache::Page page{&backing, backing.data(), 0x8000, 3, 1};
     auto cache = std::make_unique<LargerReadbackCache>();
     for (const VideoCore::RasterizerDownloadArea area : std::array{
-             VideoCore::RasterizerDownloadArea{0x8001, 0x9000, true, 11},
-             VideoCore::RasterizerDownloadArea{0x8000, 0x8fff, true, 11},
-             VideoCore::RasterizerDownloadArea{0x8000, 0x9000, true, 0},
-             VideoCore::RasterizerDownloadArea{0x8000, 0x9000, true, 12}}) {
+             VideoCore::RasterizerDownloadArea{0x8001, 0x9000, 11},
+             VideoCore::RasterizerDownloadArea{0x8000, 0x8fff, 11},
+             VideoCore::RasterizerDownloadArea{0x8000, 0x9000, 0},
+             VideoCore::RasterizerDownloadArea{0x8000, 0x9000, 12}}) {
         REQUIRE_FALSE(cache->Remember(page, area, page, 1, 11));
         REQUIRE_FALSE(cache->CanReuse(page, 1, 11, 0, 4));
     }

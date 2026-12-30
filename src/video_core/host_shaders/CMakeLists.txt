@@ -18,9 +18,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/astc_decoder.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/bc_encoder.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/blit_color_float.frag
-    ${CMAKE_CURRENT_SOURCE_DIR}/coh_witness_selftest.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/block_linear_unswizzle_2d.comp
-    ${CMAKE_CURRENT_SOURCE_DIR}/block_linear_copy.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/blit_color_msaa.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/blit_depth.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/blit_depth_msaa.frag
@@ -28,6 +26,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/block_linear_unswizzle_3d.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/block_linear_unswizzle_3d_bcn.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/convert_abgr8_to_d24s8.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/convert_abgr8_to_s8d24.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/convert_abgr8_to_x8d24.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/convert_x8d24_to_abgr8.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/convert_abgr8_to_d32f.frag
@@ -47,6 +46,8 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/full_screen_triangle.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/fxaa.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/fxaa.vert
+    ${CMAKE_CURRENT_SOURCE_DIR}/nx2_merge.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/nx2_move.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_convert_s8d24.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_copy_bc4.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/opengl_fidelityfx_fsr.frag
@@ -165,7 +166,11 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
     if (NOT ${FILENAME} MATCHES "opengl.*")
         set(SPIRV_DEPENDENCIES)
         if (FILENAME STREQUAL "convert_abgr8_to_x8d24.frag" OR
-            FILENAME STREQUAL "convert_x8d24_to_abgr8.frag")
+            FILENAME STREQUAL "convert_abgr8_to_d24s8.frag" OR
+            FILENAME STREQUAL "convert_abgr8_to_s8d24.frag" OR
+            FILENAME STREQUAL "convert_x8d24_to_abgr8.frag" OR
+            FILENAME STREQUAL "convert_d24s8_to_abgr8.frag" OR
+            FILENAME STREQUAL "convert_s8d24_to_abgr8.frag")
             list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/x8d24_conversion.glsl)
         endif()
         string(TOUPPER ${SHADER_NAME}_SPV SPIRV_VARIABLE_NAME)

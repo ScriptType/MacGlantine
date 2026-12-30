@@ -163,6 +163,12 @@ private final class UpdaterDelegate: NSObject, SPUUpdaterDelegate, @preconcurren
         Task { @MainActor [owner] in owner.resumeDeferred() }
     }
 
+    // From here on the installer waits for this instance to end, also after "later". Then it quits
+    // every instance and replaces the app: no second one may be open.
+    func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) {
+        AppBridge.updateRelaunch()
+    }
+
     // Sparkle starts the new version itself: a pending settings relaunch must not.
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
         AppBridge.updateRelaunch()

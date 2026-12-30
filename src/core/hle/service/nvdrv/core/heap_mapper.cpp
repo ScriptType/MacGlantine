@@ -35,7 +35,7 @@ HeapMapper::~HeapMapper() {
     });
 }
 
-DAddr HeapMapper::Map(VAddr start, size_t size) {
+DAddr HeapMapper::Map(VAddr start, size_t size, std::vector<std::pair<DAddr, size_t>>& made) {
     std::scoped_lock lk(m_internal->m_guard);
     // Add the mapping range to a temporary range set.
     m_internal->m_temporary_set.Clear();
@@ -48,10 +48,11 @@ DAddr HeapMapper::Map(VAddr start, size_t size) {
         });
 
     // Map anything that has not been mapped yet.
-    m_internal->m_temporary_set.ForEach([this](VAddr start_addr, VAddr end_addr) {
+    m_internal->m_temporary_set.ForEach([this, &made](VAddr start_addr, VAddr end_addr) {
         const size_t sub_size = end_addr - start_addr;
         const size_t offset = start_addr - m_vaddress;
         m_internal->m_device_memory.Map(m_daddress + offset, m_vaddress + offset, sub_size, m_asid);
+        made.emplace_back(m_daddress + offset, sub_size);
     });
 
     // Add the mapping range to the split map, to register the map and overlaps.

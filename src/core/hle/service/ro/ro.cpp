@@ -468,7 +468,8 @@ public:
                     R_ASSERT(patch_memory->Unmap(*process, patch_address, patch_size));
                 }
                 R_TRY(add_shared_memory_result);
-                std::memcpy(patch_memory->GetPointer(), instructions.data(), instructions.size_bytes());
+                std::memcpy(Common::GuestBytes::ServiceMemory(patch_memory->GetPointer()), instructions.data(),
+                            instructions.size_bytes());
                 auto* ptr = reinterpret_cast<char*>(patch_address);
                 __builtin___clear_cache(ptr, ptr + instructions.size_bytes());
                 for (const auto& instruction : tls_patches) {

@@ -9,6 +9,7 @@
 
 #include "kk_cmd_buffer.h"
 #include "kk_debug.h"
+#include "kk_diag.h"
 #include "kk_descriptor_set_layout.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
@@ -22,6 +23,7 @@
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/ns_process_info.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+#include "kosmickrisp/compiler/nir_to_air.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
 #include "kk_air.h"
 
@@ -310,6 +312,22 @@ kk_make_feature_key(const struct vk_features *feats,
    return key;
 }
 
+/* Vulkan's last vertex of the topology's primitives */
+static enum msl_flat_vertex
+kk_topology_last_vertex(const struct vk_graphics_pipeline_state *state)
+{
+   switch (vk_primitive_topology_to_mtl_primitive_topology_class(
+      state->ia->primitive_topology)) {
+   case MTL_PRIMITIVE_TOPOLOGY_CLASS_LINE:
+      return MSL_FLAT_VERTEX_SECOND;
+   case MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE:
+      return MSL_FLAT_VERTEX_THIRD;
+   default:
+      /* A point is its own provoking vertex */
+      return MSL_FLAT_VERTEX_FIRST;
+   }
+}
+
 /* Vertex the fragment shader reads flat inputs from when the last vertex may
  * provoke. Metal orders list primitives and line strips like Vulkan, so the
  * provoking vertex is the second of a line and the third of a triangle. Odd
@@ -324,21 +342,16 @@ kk_flat_last_vertex(const struct kk_physical_device *pdev,
    if (pdev->info.gpu_apple_family < 10 || tess_or_gs || !state->ia ||
        !state->rs)
       return MSL_FLAT_VERTEX_FIRST;
+#ifdef KK_DIAG
+   if (kk_diag_flat_first())
+      return MSL_FLAT_VERTEX_FIRST;
+#endif
 
    if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
        state->rs->provoking_vertex != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT)
       return MSL_FLAT_VERTEX_FIRST;
 
-   switch (vk_primitive_topology_to_mtl_primitive_topology_class(
-      state->ia->primitive_topology)) {
-   case MTL_PRIMITIVE_TOPOLOGY_CLASS_LINE:
-      return MSL_FLAT_VERTEX_SECOND;
-   case MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE:
-      return MSL_FLAT_VERTEX_THIRD;
-   default:
-      /* A point is its own provoking vertex */
-      return MSL_FLAT_VERTEX_FIRST;
-   }
+   return kk_topology_last_vertex(state);
 }
 
 static enum kk_flat_last
@@ -587,12 +600,22 @@ kk_hash_graphics_state(struct vk_physical_device *device,
       enum msl_flat_vertex flat_vertex =
          kk_flat_last_vertex(pdev, state, tess_or_gs);
       flat_key = flat_vertex | (kk_flat_last_mode(state, flat_vertex) << 4);
+#ifdef KK_DIAG
+      flat_key |= kk_diag_flat_check() ? 0x80 : 0;
+#endif
       _mesa_blake3_update(&blake3_ctx, &flat_key, sizeof(flat_key));
    }
 
    enum kk_feature_key feature_key =
       kk_make_feature_key(enabled_features, pdev);
    _mesa_blake3_update(&blake3_ctx, &feature_key, sizeof(feature_key));
+
+   /* MESA_KK_GS_FOLD: only these pipelines carry a second vertex shader, so
+    * turning it on or off keeps every other cache entry */
+   if ((stages & VK_SHADER_STAGE_GEOMETRY_BIT) && pdev->settings.gs_fold) {
+      const uint8_t marker = 'G';
+      _mesa_blake3_update(&blake3_ctx, &marker, sizeof(marker));
+   }
 
    /* A parent never shares a key with an ordinary pipeline of the same
     * (reduced) state: its Metal pipeline is unspecialized. The fs_key does
@@ -1261,6 +1284,16 @@ kk_msl_lazy_free(struct msl_compile_data *data)
    }
 }
 
+/* Whether the shader holds a pipeline with a folded vertex shader */
+static bool
+kk_has_fold(const struct kk_shader_info *info)
+{
+   return info->stage == MESA_SHADER_VERTEX &&
+          (info->vs.additional_stages_bits &
+           BITFIELD_BIT(MESA_SHADER_GEOMETRY)) &&
+          info->fold.why == KK_FOLD_OK;
+}
+
 static void
 kk_msl_free(struct msl_compile_data *data)
 {
@@ -1281,17 +1314,22 @@ kk_msl_free(struct msl_compile_data *data)
  * it, both done by the time a shader is dropped: it is either serialized
  * (once, into the disk cache when it is added) or came from a cache. A
  * dropped shader is no longer serialized (as in vkGetPipelineCacheData); the
- * disk cache still has it. */
+ * disk cache still has it. keep_fold: not what kk_fold_note_cut builds from. */
 static void
-kk_shader_drop_msl(struct kk_shader *shader)
+kk_shader_drop_msl(struct kk_shader *shader, bool keep_fold)
 {
+   keep_fold = keep_fold && kk_has_fold(&shader->info);
    if (kk_shader_holds_pipeline(&shader->info)) {
-      u_foreach_bit(i, shader->info.vs.additional_stages_bits)
-         kk_msl_free(&shader->msl_data[i]);
+      u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
+         if (!keep_fold || i != MESA_SHADER_FRAGMENT)
+            kk_msl_free(&shader->msl_data[i]);
+      }
    }
    kk_msl_free(&shader->msl_data[shader->info.stage]);
    kk_msl_free(&shader->gs_main);
    kk_msl_free(&shader->fs_flat_last);
+   if (!keep_fold)
+      kk_msl_free(&shader->fold_vs);
 }
 
 /* One child of a mesh parent: the attachment state it is specialized for */
@@ -1379,11 +1417,16 @@ kk_mesh_child(struct kk_device *dev, struct kk_shader *shader,
    return result;
 }
 
+static void kk_fold_job_cancel(struct kk_fold_job *job);
+
 static void
 kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
                   const VkAllocationCallbacks *pAllocator)
 {
    struct kk_device *dev = container_of(vk_dev, struct kk_device, vk);
+
+   if (shader->fold_build.job)
+      kk_fold_job_cancel(shader->fold_build.job);
 
    struct kk_pipeline_handles *pipe = &shader->pipeline;
 
@@ -1417,14 +1460,17 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
       mtl_release(pipe->gfx.render);
       if (pipe->gfx.render_flat_last)
          mtl_release(pipe->gfx.render_flat_last);
+      if (pipe->gfx.render_fold)
+         mtl_release(pipe->gfx.render_fold);
       pipe->gfx.render = NULL;
       pipe->gfx.render_flat_last = NULL;
+      pipe->gfx.render_fold = NULL;
 
       for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i)
          mtl_release(pipe->gfx.pre_render[i]);
    }
 
-   kk_shader_drop_msl(shader);
+   kk_shader_drop_msl(shader, false);
    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
 }
 
@@ -1440,35 +1486,27 @@ gather_vs_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return false;
 }
 
-static bool
-fs_uses_flat_varying(nir_shader *nir)
+/* Flat user varyings a fragment shader reads; info->flat_vars names them
+ * unless info->flat_unknown */
+static void
+gather_fs_flat_inputs(nir_shader *nir, struct kk_shader_info *info)
 {
    nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block_safe(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic) {
-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (intr->intrinsic != nir_intrinsic_load_input)
-                  continue;
-
-               /* Metal attributes of the whole primitive, not varyings: the
-                * primitive and view are the same whichever vertex provokes,
-                * and layer/viewport are written uniformly per primitive by
-                * any sane VS. */
-               switch (nir_intrinsic_io_semantics(intr).location) {
-               case VARYING_SLOT_PRIMITIVE_ID:
-               case VARYING_SLOT_LAYER:
-               case VARYING_SLOT_VIEWPORT:
-               case VARYING_SLOT_VIEW_INDEX:
-                  break;
-               default:
-                  return true;
-               }
-            }
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            uint32_t var;
+            const enum msl_flat_input in =
+               msl_nir_flat_input(nir_instr_as_intrinsic(instr), &var);
+            if (in == MSL_FLAT_INPUT_NONE)
+               continue;
+            info->fs.uses_flat_varyings = true;
+            info->fs.flat_vars |= var;
+            info->fs.flat_unknown |= in == MSL_FLAT_INPUT_UNKNOWN;
          }
       }
    }
-   return false;
 }
 
 static void
@@ -1477,6 +1515,7 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
 {
    shader->info.stage = nir->info.stage;
    shader->info.uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
+   shader->info.writes_memory = nir->info.writes_memory;
    shader->info.num_cull_distances = nir->info.cull_distance_array_size;
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       nir_shader_intrinsics_pass(nir, gather_vs_inputs, nir_metadata_all,
@@ -1487,7 +1526,7 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
        * which is not a valid Metal layout */
       if (nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE)
          nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
-      shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(nir);
+      gather_fs_flat_inputs(nir, &shader->info);
    } else if (nir->info.stage == MESA_SHADER_COMPUTE) {
       shader->info.cs.local_size.x = nir->info.workgroup_size[0];
       shader->info.cs.local_size.y = nir->info.workgroup_size[1];
@@ -1705,14 +1744,31 @@ kk_msl_from_nir(nir_shader *nir, struct nir_to_msl_options *options,
    data->entrypoint_name = (char *)entrypoint_name;
 }
 
+/* A border between two steps of a pipeline create: whether it ends here (its
+ * kk_pipeline_stop_info mark is set). step: the one that just ran. When that
+ * was slow to see the stop, its name goes to the log. */
+static bool
+kk_stop_look(const char *step)
+{
+   if (likely(!nir_stopped()))
+      return false;
+   const uint64_t late_ns = kk_stats_mono_ns() - *nir_stop_mark;
+   if (late_ns > 1000000000ull && late_ns < 1ull << 40)
+      fprintf(stderr, "kk: a stopped pipeline create ends %.1f s after the stop, last step: %s\n",
+              late_ns / 1e9, step);
+   return true;
+}
+
 /* Consumes nir. hash and stage name the MESA_KK_DEBUG=msl dump: the
  * kk_gputime_shader_hash of the shader (0 when it has no cache key) and its
- * Vulkan stage; stage also limits fast math. */
+ * Vulkan stage; stage also limits fast math. flat_vary: filled for a vertex
+ * shader, may be NULL. */
 static void
 kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
                const struct vk_graphics_pipeline_state *state,
                enum msl_flat_vertex flat_vertex, struct msl_compile_data *data,
-               uint64_t hash, mesa_shader_stage stage, const bool apply_wa19)
+               uint64_t hash, mesa_shader_stage stage, const bool apply_wa19,
+               struct msl_flat_vary *flat_vary)
 {
    NIR_PASS(_, nir, kk_nir_lower_poly);
    kk_mark_hmma_hw(nir, pdev->hmma_hw);
@@ -1748,8 +1804,25 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
       }
    }
 
+#ifdef KK_DIAG
+   /* MESA_KK_DIAG_FLAT_CHECK: flat inputs become per-vertex values, MSL only */
+   const enum msl_flat_vertex diag_last =
+      stage == MESA_SHADER_FRAGMENT && kk_diag_flat_check() &&
+            pdev->info.gpu_apple_family >= 10 && state && state->ia
+         ? kk_topology_last_vertex(state)
+         : MSL_FLAT_VERTEX_FIRST;
+   if (diag_last != MSL_FLAT_VERTEX_FIRST)
+      translate_options.flat_vertex = diag_last;
+#endif
+
+   if (nir_stopped()) {
+      ralloc_free(nir);
+      return;
+   }
    /* nir_to_air takes the shader in SSA, nir_to_msl out of it */
    msl_optimize_nir_ssa(nir);
+   if (flat_vary)
+      msl_nir_gather_flat_vary(nir, flat_vary);
    /* nir_to_air reads the system values, the fast math choice the outputs
     * (modify_nir_info gathers again after nir_to_msl's way out of SSA) */
    if ((pdev->air_compute && nir->info.stage == MESA_SHADER_COMPUTE) ||
@@ -1774,8 +1847,18 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
       msl_nir_forward_hmma(nir, MSL_HMMA_INLINE_MAX, NULL);
    /* The hardware vertex shader of a tessellation or geometry pipeline
     * stays MSL (kk_compile_graphics_pipeline): no AIR for it */
-   if (nir->info.stage != MESA_SHADER_VERTEX || stage == MESA_SHADER_VERTEX)
+#ifdef KK_DIAG
+   data->diag_hash = hash;
+   data->diag_stage = nir->info.stage + 1;
+   if (diag_last == MSL_FLAT_VERTEX_FIRST)
+#endif
+   if ((nir->info.stage != MESA_SHADER_VERTEX || stage == MESA_SHADER_VERTEX) && !nir_stopped())
       kk_air_emit(pdev, nir, &translate_options, fast_math, data, hash);
+   /* Also when nir_to_air declined because of the stop: no MSL instead */
+   if (!dump && nir_stopped()) {
+      ralloc_free(nir);
+      return;
+   }
    /* A compute shader with AIR: no MSL text unless Metal rejects the AIR
     * (kk_compile_compute_pipeline). Both emitters name the entry point the
     * same. Not while a dump or the MSL log wants the text. */
@@ -1795,6 +1878,13 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
    }
 
    kk_msl_from_nir(nir, &translate_options, fast_math, data);
+#ifdef KK_DIAG
+   if (diag_last != MSL_FLAT_VERTEX_FIRST)
+      kk_diag_flat_msl(&data->code,
+                       diag_last == MSL_FLAT_VERTEX_SECOND ? "second" : "third",
+                       flat_vertex == MSL_FLAT_VERTEX_FIRST,
+                       offsetof(struct kk_root_descriptor_table, diag_flat_check));
+#endif
 
    {
       static const char *const dump_stages[] = {
@@ -1843,6 +1933,11 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
 
    struct kk_shader *shader;
    VkResult result = VK_SUCCESS;
+
+   if (kk_stop_look("lowering")) {
+      ralloc_free(nir);
+      return VK_ERROR_UNKNOWN;
+   }
 
    mesa_shader_stage stage = nir->info.stage;
    mesa_shader_stage next_stage = nir->info.next_stage;
@@ -1948,7 +2043,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
       nir->xfb_info = NULL;
       kk_compile_msl(pdev, nir, state, MSL_FLAT_VERTEX_FIRST,
-                     &shader->gs_main, hash, stage, apply_wa19);
+                     &shader->gs_main, hash, stage, apply_wa19, NULL);
 
       /* From here on, nir is the rasterization VS of the GS */
       nir = rast;
@@ -1971,16 +2066,25 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       shader->info.fs.flat_last = kk_flat_last_mode(state, flat_vertex);
       if (shader->info.fs.flat_last == KK_FLAT_LAST_VARIANT)
          kk_compile_msl(pdev, nir_shader_clone(NULL, nir), state, flat_vertex,
-                        &shader->fs_flat_last, hash, stage, false);
+                        &shader->fs_flat_last, hash, stage, false, NULL);
       else if (shader->info.fs.flat_last == KK_FLAT_LAST_ONLY)
          main_flat_vertex = flat_vertex;
    }
 
-   /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
-    * through the buggy Metal entry point. */
-   apply_wa19 &= next_stage == MESA_SHADER_GEOMETRY;
+   /* KK_WORKAROUND_19 Only the stages that feed tessellation control or
+    * geometry will be dispatched through the buggy Metal entry point. */
+   apply_wa19 &= next_stage == MESA_SHADER_TESS_CTRL ||
+                 next_stage == MESA_SHADER_GEOMETRY;
    kk_compile_msl(pdev, nir, state, main_flat_vertex,
-                  &shader->msl_data[stage], hash, stage, apply_wa19);
+                  &shader->msl_data[stage], hash, stage, apply_wa19,
+                  stage == MESA_SHADER_VERTEX ? &shader->flat_vary : NULL);
+
+   /* Stopped under it: the AIR or MSL may be missing, which no cache may
+    * keep */
+   if (kk_stop_look("translation")) {
+      kk_shader_destroy(&dev->vk, shader, pAllocator);
+      return VK_ERROR_UNKNOWN;
+   }
 
    *shader_out = shader;
 
@@ -2049,7 +2153,50 @@ nir_opts(nir_shader *nir, void *data)
 
       NIR_PASS(progress, nir, nir_opt_undef);
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
-   } while (progress);
+   } while (progress && !nir_stopped());
+}
+
+/* The vertex and the geometry shader of a pipeline as one hardware vertex
+ * shader, before either is lowered for the compute path; NULL with the reason
+ * in info */
+static nir_shader *
+kk_fold_shaders(const nir_shader *vs, const nir_shader *gs,
+                const struct vk_pipeline_robustness_state *vs_robustness,
+                const struct vk_graphics_pipeline_state *state,
+                struct kk_fold_info *info)
+{
+   if (state->mv->view_mask) {
+      *info = (struct kk_fold_info){.why = KK_FOLD_STAGES};
+      return NULL;
+   }
+
+   nir_shader *v = nir_shader_clone(NULL, vs);
+   nir_shader *g = nir_shader_clone(NULL, gs);
+   kk_lower_vs_vbo(v, vs_robustness);
+   NIR_PASS(_, v, msl_nir_lower_instance_id);
+   NIR_PASS(_, v, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
+   NIR_PASS(_, g, nir_lower_io_to_scalar,
+            nir_var_shader_in | nir_var_shader_out, NULL, NULL);
+   /* Unrolls the loops around its emits (the driver's own options never do) */
+   const nir_shader_compiler_options *own_options = g->options;
+   nir_shader_compiler_options unroll_options = *own_options;
+   unroll_options.max_unroll_iterations = 32;
+   g->options = &unroll_options;
+   nir_opts(g, NULL);
+   g->options = own_options;
+
+   nir_shader *nir = kk_nir_fold_gs(v, g, info);
+   ralloc_free(v);
+   ralloc_free(g);
+   if (nir == NULL)
+      return NULL;
+
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   kk_lower_hw_vs(nir, state, info->prim == MESA_PRIM_POINTS);
+   msl_nir_lower_clip_cull_distance(nir, 0);
+   /* The system values the two lowerings above added */
+   NIR_PASS(_, nir, kk_nir_lower_descriptors, vs_robustness, 0, NULL);
+   return nir;
 }
 
 static nir_shader *
@@ -2115,6 +2262,9 @@ kk_compile_compute_air(struct kk_device *device,
    mtl_library *library =
       kk_device_get_air_library(device, data->air, data->air_size);
    if (library == NULL) {
+#ifdef KK_DIAG
+      kk_diag_reject_identity(data->air, data->air_size, data->diag_hash, data->diag_stage);
+#endif
       kk_air_note_reject("library", 0);
       return NULL;
    }
@@ -2132,9 +2282,35 @@ kk_compile_compute_air(struct kk_device *device,
       mtl_release(pipeline);
       pipeline = NULL;
    }
+#ifdef KK_DIAG
+   if (pipeline == NULL)
+      kk_diag_reject_identity(data->air, data->air_size, data->diag_hash, data->diag_stage);
+#endif
    if (pipeline == NULL)
       kk_air_note_reject("pipeline state", 0);
    return pipeline;
+}
+
+/* The result of a pipeline Metal gave no pipeline state for, by the reason the
+ * compile of this thread ran into (since mtl_compile_interrupted_reset). Only
+ * the first is an answer about the shader; the other two may work later. Not
+ * all are in Vulkan's list for pipeline creation: the emulator is the only
+ * client and names them (pipeline_helper.h, BuildFailureText). */
+static VkResult
+kk_compile_failure(void)
+{
+   /* MESA_KK_COMPILE_DEADLINE_S */
+   if (mtl_compile_timed_out()) {
+      kk_stat_inc(KK_STAT_PIPE_FAIL_GIVEN_UP);
+      return VK_ERROR_UNKNOWN;
+   }
+   /* MTLCompilerService went away under every attempt */
+   if (mtl_compile_interrupted()) {
+      kk_stat_inc(KK_STAT_PIPE_FAIL_SERVICE_LOST);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   kk_stat_inc(KK_STAT_PIPE_FAIL_REJECTED);
+   return VK_ERROR_INVALID_SHADER_NV;
 }
 
 static VkResult
@@ -2156,7 +2332,7 @@ kk_compile_compute_pipeline(struct kk_device *device,
       /* Given up at the deadline: no MSL attempt (it would take as long),
        * and not a rejection */
       if (mtl_compile_timed_out())
-         return VK_ERROR_INVALID_SHADER_NV;
+         return kk_compile_failure();
       /* Not again: recorded for later processes (the shader cache keeps the
        * AIR), and a shader serialized from here on carries only MSL. Not
        * when the compiler service was lost under it. */
@@ -2203,7 +2379,7 @@ kk_compile_compute_pipeline(struct kk_device *device,
    }
 
    if (pipeline == NULL)
-      return VK_ERROR_INVALID_SHADER_NV;
+      return kk_compile_failure();
 
    *pipe = pipeline;
 
@@ -2313,6 +2489,10 @@ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
 {
    dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
    dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
+#ifdef KK_DIAG
+   dst->diag_hash = src->diag_hash;
+   dst->diag_stage = src->diag_stage;
+#endif
    /* Direct AIR: the stage's AIR goes along (a failed copy only means
     * this stage compiles from MSL) */
    if (src->air && (dst->air = malloc(src->air_size)) != NULL) {
@@ -2323,6 +2503,30 @@ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
          dst->air_stub_size = src->air_stub_size;
       }
    }
+}
+
+static_assert(offsetof(struct kk_root_descriptor_table, draw.attrib_fetch) == MSL_ROOT_ATTRIB_FETCH,
+              "root table offset known to the compiler");
+static_assert(KK_VBO_FETCH_INSTANCED == MSL_ATTRIB_FETCH_INSTANCED, "fetch word bit known to the compiler");
+
+/* Which vertex of a primitive the flat inputs of fs may come from (enum
+ * kk_flat_vary), for the pipeline info of vs, which feeds it directly */
+static void
+kk_link_flat_vary(struct kk_shader_info *info, const struct msl_flat_vary *vary,
+                  const struct kk_shader_info *fs)
+{
+   info->vs.flat_vary = KK_FLAT_VARY_UNKNOWN;
+   info->vs.flat_attribs = 0u;
+   if (!vary->known || fs->fs.flat_unknown ||
+       (fs->fs.flat_vars & ~vary->written))
+      return;
+   if (fs->fs.flat_vars & vary->per_vertex) {
+      info->vs.flat_vary = KK_FLAT_VARY_VERTEX;
+      return;
+   }
+   info->vs.flat_vary = KK_FLAT_VARY_ATTRIBS;
+   u_foreach_bit(i, fs->fs.flat_vars)
+      info->vs.flat_attribs |= vary->attribs[i];
 }
 
 /* Copies all msl shader data to the vertex and gathers information for pipeline
@@ -2392,6 +2596,9 @@ gather_graphics_pipeline_create_info(
          info->vs.flat_last = s->info.fs.flat_last;
          if (info->vs.flat_last == KK_FLAT_LAST_VARIANT)
             kk_msl_copy(&vs->fs_flat_last, &s->fs_flat_last);
+         /* Not with a tessellator, GS or mesh shader in between */
+         if (vs->info.stage == MESA_SHADER_VERTEX && shader_count == 2)
+            kk_link_flat_vary(info, &vs->flat_vary, &s->info);
       }
 
       if (s->info.stage == MESA_SHADER_GEOMETRY) {
@@ -2472,6 +2679,10 @@ struct kk_library_job {
    struct kk_device *dev;
    const char *msl;
    mtl_library *library;
+   /* Why a worker's compile gave no library (kk_compile_failure) */
+   bool interrupted, timed_out;
+   /* mtl_compile_stop_mark of the creating thread */
+   const uint64_t *stop_mark;
    /* MESA_KK_PIPELINE_LOG recording of a worker compile, merged into the
     * creating thread's by kk_library_job_finish */
    bool record;
@@ -2504,8 +2715,13 @@ kk_library_job_run(void *data)
    struct kk_library_job *job = data;
    if (p_atomic_cmpxchg(&job->claimed, 0u, 1u) == 0u) {
       kk_pipe_cur = job->record ? &job->log : NULL;
+      mtl_compile_interrupted_reset();
+      mtl_compile_set_stop_mark(job->stop_mark);
       job->library = kk_get_fast_library(
          job->dev, kk_device_get_compiler(job->dev), job->msl);
+      mtl_compile_set_stop_mark(NULL);
+      job->interrupted = mtl_compile_interrupted();
+      job->timed_out = mtl_compile_timed_out();
       kk_pipe_cur = NULL;
       util_queue_fence_signal(&job->done);
    }
@@ -2531,6 +2747,7 @@ kk_library_job_start(struct kk_device *dev, const char *msl)
    job->dev = dev;
    job->msl = msl;
    job->record = kk_pipe_log() != NULL;
+   job->stop_mark = mtl_compile_stop_mark();
    job->refs = 2u;
    util_queue_fence_init(&job->done);
    util_queue_fence_reset(&job->done);
@@ -2548,6 +2765,8 @@ kk_library_job_wait(struct kk_library_job *job)
 {
    const uint64_t t0 = kk_pipe_time_begin();
    util_queue_fence_wait(&job->done);
+   if (job->library == NULL)
+      mtl_compile_note(job->interrupted, job->timed_out);
 
    struct kk_pipe_log *log = kk_pipe_log();
    if (log && job->record) {
@@ -2681,6 +2900,9 @@ kk_air_stage_library(struct kk_device *device,
       kk_device_get_air_library(device, data->air, data->air_size);
    if (library == NULL) {
       kk_device_air_mark_rejected(device, data->air, data->air_size);
+#ifdef KK_DIAG
+      kk_diag_reject_identity(data->air, data->air_size, data->diag_hash, data->diag_stage);
+#endif
       kk_air_note_reject("library", 0);
    }
    return library;
@@ -2789,7 +3011,7 @@ kk_compile_mesh_pipeline(struct kk_device *device, struct kk_shader *first)
                                &libs[i]);
       jobs[i] = NULL;
       if (fns[i] == NULL) {
-         result = VK_ERROR_INVALID_SHADER_NV;
+         result = kk_compile_failure();
          for (uint32_t j = i + 1; j < 3; j++)
             kk_library_job_cancel(device, jobs[j]);
          goto out;
@@ -2829,6 +3051,12 @@ kk_compile_mesh_pipeline(struct kk_device *device, struct kk_shader *first)
    /* No MSL attempt after one given up at the deadline: it would take as
     * long */
    if (pipe->gfx.render == NULL && any_air && !mtl_compile_timed_out()) {
+#ifdef KK_DIAG
+      kk_diag_reject_identity(first->msl_data[MESA_SHADER_MESH].air,
+                              first->msl_data[MESA_SHADER_MESH].air_size,
+                              first->msl_data[MESA_SHADER_MESH].diag_hash,
+                              first->msl_data[MESA_SHADER_MESH].diag_stage);
+#endif
       kk_air_note_reject("mesh pipeline state", 0);
       kk_air_combo_init(&combo, info, 2);
       for (uint32_t i = has_task ? 0 : 1; i < 3; i++)
@@ -2854,7 +3082,7 @@ kk_compile_mesh_pipeline(struct kk_device *device, struct kk_shader *first)
          kk_device_air_mark_rejected(device, combo.bytes, combo.size);
    }
    if (pipe->gfx.render == NULL)
-      result = VK_ERROR_INVALID_SHADER_NV;
+      result = kk_compile_failure();
    else if (info->mesh.parent) {
       pipe->gfx.children = calloc(1, sizeof(*pipe->gfx.children));
       if (pipe->gfx.children == NULL)
@@ -2872,6 +3100,41 @@ out:
          mtl_release(libs[i]);
    }
    return result;
+}
+
+/* A render pipeline descriptor with everything but the functions */
+static mtl_render_pipeline_descriptor *
+kk_new_render_descriptor(const struct kk_shader_info *info)
+{
+   mtl_render_pipeline_descriptor *descriptor =
+      mtl_new_render_pipeline_descriptor();
+
+   /* Layered rendering in Metal requires setting primitive topology class */
+   mtl_render_pipeline_descriptor_set_input_primitive_topology(
+      descriptor, info->vs.topology);
+
+   /* If color attachments are reordered there might be unused / invalid gaps
+    * in the array so need to check them all, not just first
+    * color_attachment_count entries.
+    */
+   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
+      if (info->vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+         mtl_render_pipeline_descriptor_set_color_attachment_format(
+            descriptor, i, info->vs.rt_formats[i]);
+   }
+
+   if (info->vs.view_mask) {
+      uint32_t max_amplification = util_bitcount(info->vs.view_mask);
+      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
+         descriptor, max_amplification);
+   }
+
+   if (info->vs.has_ms) {
+      mtl_render_pipeline_descriptor_set_raster_sample_count(
+         descriptor, info->vs.sample_count);
+   }
+
+   return descriptor;
 }
 
 static VkResult
@@ -2953,10 +3216,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
                                            local_thread_size,
                                            &pipe->gfx.pre_render[i]);
 
-      if (result != VK_SUCCESS) {
-         result = VK_ERROR_INVALID_SHADER_NV;
+      if (result != VK_SUCCESS)
          goto cancel_fs;
-      }
       vs_stage = u_bit_scan(&stages_bits);
    }
 
@@ -2967,10 +3228,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       result = kk_compile_compute_pipeline(
          device, &vs->gs_main, KK_POLY_WG_SIZE,
          &pipe->gfx.pre_render[pipe->gfx.pre_render_count++]);
-      if (result != VK_SUCCESS) {
-         result = VK_ERROR_INVALID_SHADER_NV;
+      if (result != VK_SUCCESS)
          goto cancel_fs;
-      }
    }
 
    mtl_compiler *compiler = kk_device_get_compiler(device);
@@ -2983,7 +3242,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    if (vertex_library == NULL)
       vertex_library = kk_get_fast_library(device, compiler, vs_data->code);
    if (vertex_library == NULL) {
-      result = VK_ERROR_INVALID_SHADER_NV;
+      result = kk_compile_failure();
       goto cancel_fs;
    }
 
@@ -2997,7 +3256,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    fs_air = NULL;
    fs_job = NULL;
    if (fragment_library == NULL) {
-      result = VK_ERROR_INVALID_SHADER_NV;
+      result = kk_compile_failure();
       goto destroy_vertex;
    }
    mtl_function_descriptor *fragment_function =
@@ -3005,36 +3264,11 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
                                           fs_data->entrypoint_name);
 
    mtl_render_pipeline_descriptor *pipeline_descriptor =
-      mtl_new_render_pipeline_descriptor();
+      kk_new_render_descriptor(&vs->info);
    mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
                                                     vertex_function);
    mtl_render_pipeline_descriptor_set_fragment_shader(pipeline_descriptor,
                                                       fragment_function);
-
-   /* Layered rendering in Metal requires setting primitive topology class */
-   mtl_render_pipeline_descriptor_set_input_primitive_topology(
-      pipeline_descriptor, vs->info.vs.topology);
-
-   /* If color attachments are reordered there might be unused / invalid gaps
-    * in the array so need to check them all, not just first
-    * color_attachment_count entries.
-    */
-   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
-      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
-         mtl_render_pipeline_descriptor_set_color_attachment_format(
-            pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
-   }
-
-   if (vs->info.vs.view_mask) {
-      uint32_t max_amplification = util_bitcount(vs->info.vs.view_mask);
-      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
-         pipeline_descriptor, max_amplification);
-   }
-
-   if (vs->info.vs.has_ms) {
-      mtl_render_pipeline_descriptor_set_raster_sample_count(
-         pipeline_descriptor, vs->info.vs.sample_count);
-   }
 
    /* MESA_KK_PSO_HALVES: both stages AIR with stubs. Only for this pipeline
     * state: the flat-last variant has another fragment shader, a retry MSL
@@ -3072,6 +3306,9 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    /* No MSL attempt after one given up at the deadline */
    if (pipe->gfx.render == NULL && (vs_is_air || fs_is_air) &&
        !mtl_compile_timed_out()) {
+#ifdef KK_DIAG
+      kk_diag_reject_identity(vsd->air, vsd->air_size, vsd->diag_hash, vsd->diag_stage);
+#endif
       kk_air_note_reject("render pipeline state", 0);
       kk_air_combo_init(&combo, &vs->info, 0);
       kk_air_combo_stage(&combo, vsd, vs_is_air);
@@ -3101,7 +3338,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
          kk_device_air_mark_rejected(device, combo.bytes, combo.size);
    }
    if (pipe->gfx.render == NULL)
-      result = VK_ERROR_INVALID_SHADER_NV;
+      result = kk_compile_failure();
 
    if (result == VK_SUCCESS && has_flat) {
       const bool flat_is_air = flat_air != NULL;
@@ -3148,6 +3385,9 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
                break;
             /* Every AIR stage of this variant from MSL; the combination is
              * recorded */
+#ifdef KK_DIAG
+            kk_diag_reject_identity(vsd->air, vsd->air_size, vsd->diag_hash, vsd->diag_stage);
+#endif
             kk_air_note_reject("render pipeline state", 0);
             kk_air_combo_init(&combo, &vs->info, 1);
             kk_air_combo_stage(&combo, vsd, flat_vs_air);
@@ -3175,7 +3415,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
             mtl_release(flat_library);
       }
       if (pipe->gfx.render_flat_last == NULL)
-         result = VK_ERROR_INVALID_SHADER_NV;
+         result = kk_compile_failure();
    }
 
    mtl_release(pipeline_descriptor);
@@ -3197,6 +3437,208 @@ cancel_fs:
       mtl_release(flat_air);
 
    return result;
+}
+
+/* render_fold of a VS: its pipeline with the folded vertex shader. NULL when
+ * Metal refuses it or the compile is lost (mtl_compile_interrupted,
+ * mtl_compile_timed_out). */
+static mtl_render_pipeline_state *
+kk_compile_fold_pipeline(struct kk_device *device, const struct kk_shader *vs)
+{
+   const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+   mtl_compiler *compiler = kk_device_get_compiler(device);
+   mtl_render_pipeline_state *pipeline = NULL;
+   mtl_function_descriptor *vs_function = NULL, *fs_function = NULL;
+
+   mtl_library *vs_library =
+      kk_get_fast_library(device, compiler, vs->fold_vs.code);
+   mtl_library *fs_library = kk_air_stage_library(device, fs_data);
+   bool fs_is_air = fs_library != NULL;
+   if (!fs_is_air)
+      fs_library = kk_get_fast_library(device, compiler, fs_data->code);
+   if (vs_library)
+      vs_function = mtl_new_library_function_descriptor(
+         vs_library, vs->fold_vs.entrypoint_name);
+   if (fs_library)
+      fs_function = mtl_new_library_function_descriptor(
+         fs_library, fs_data->entrypoint_name);
+
+   while (vs_function && fs_function) {
+      mtl_render_pipeline_descriptor *descriptor =
+         kk_new_render_descriptor(&vs->info);
+      mtl_render_pipeline_descriptor_set_vertex_shader(descriptor, vs_function);
+      mtl_render_pipeline_descriptor_set_fragment_shader(descriptor,
+                                                         fs_function);
+      uint64_t t0 = kk_stat_time_begin();
+      pipeline = mtl_new_render_pipeline(compiler, descriptor);
+      kk_stat_time_end(KK_STAT_PSO_CREATES, KK_STAT_PSO_US, t0);
+      mtl_release(descriptor);
+      if (pipeline || !fs_is_air || mtl_compile_interrupted() ||
+          mtl_compile_timed_out())
+         break;
+      fs_is_air = false;
+      kk_air_stage_to_msl(device, fs_data, &fs_library, &fs_function);
+   }
+
+   if (vs_function)
+      mtl_release(vs_function);
+   if (fs_function)
+      mtl_release(fs_function);
+   if (vs_library)
+      mtl_release(vs_library);
+   if (fs_library)
+      mtl_release(fs_library);
+   return pipeline;
+}
+
+/* The background build of a shader's render_fold. Whoever sets claimed first
+ * has it: the queue, or the shader's destruction, which waits for a running
+ * one. Both hold a reference. */
+struct kk_fold_job {
+   struct kk_device *dev;
+   struct kk_shader *shader;
+   uint32_t claimed;
+   uint32_t done; /* the shader is not touched any more */
+   uint32_t refs;
+   /* mtl_compile_set_stop_mark of the build: when its shader's destruction
+    * began to wait for it */
+   uint64_t stop;
+};
+
+/* One build at a time, behind everything a draw waits for */
+static dispatch_queue_t kk_fold_queue;
+
+static void
+kk_fold_queue_init(void *data)
+{
+   kk_fold_queue = dispatch_queue_create_with_target(
+      "kk.fold", DISPATCH_QUEUE_SERIAL,
+      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+}
+
+static void
+kk_fold_job_unref(struct kk_fold_job *job)
+{
+   if (p_atomic_dec_zero(&job->refs))
+      free(job);
+}
+
+/* A shader is being destroyed, and no picture was presented since: most
+ * likely the application ends. Builds begun now would only be waited for. */
+static bool
+kk_fold_builds_held(struct kk_device *dev)
+{
+   return p_atomic_read(&dev->fold_held) == p_atomic_read(&dev->pictures) + 1u;
+}
+
+static void
+kk_fold_job_build(struct kk_fold_job *job)
+{
+   struct kk_shader *shader = job->shader;
+   if (kk_fold_builds_held(job->dev)) {
+      /* Not a try: its draws may ask again */
+      shader->fold_build.tries--;
+      p_atomic_set(&shader->fold_build.started, 0u);
+      return;
+   }
+
+   mtl_compile_interrupted_reset();
+#ifdef KK_DIAG
+   const uint64_t begin_ns = kk_stats_mono_ns();
+#endif
+   mtl_compile_set_stop_mark(&job->stop);
+   mtl_render_pipeline_state *pipeline =
+      kk_compile_fold_pipeline(job->dev, shader);
+   mtl_compile_set_stop_mark(NULL);
+#ifdef KK_DIAG
+   /* A build given up when its shader goes is no failure */
+   if (pipeline || !p_atomic_read(&job->stop))
+      fprintf(stderr, "kkfoldbuild ok=%d ms=%.1f picture=%u\n",
+              pipeline != NULL, (kk_stats_mono_ns() - begin_ns) / 1e6,
+              p_atomic_read(&job->dev->pictures));
+#endif
+   if (pipeline) {
+      p_atomic_set(&shader->pipeline.gfx.render_fold, pipeline);
+      return;
+   }
+
+   if (p_atomic_read(&job->stop))
+      return;
+
+   /* Only kept in this shader object: no cache learns of it */
+   const bool lost = mtl_compile_interrupted() || mtl_compile_timed_out();
+   const bool again = lost && shader->fold_build.tries < KK_FOLD_TRIES;
+   fprintf(stderr, "kk: a folded geometry pipeline %s%s\n",
+           lost ? "was lost in the compiler" : "was refused by Metal",
+           again ? ", will try again" : "; its draws keep the old path");
+   if (again)
+      p_atomic_set(&shader->fold_build.started, 0u);
+}
+
+static void
+kk_fold_job_run(void *data)
+{
+   struct kk_fold_job *job = data;
+   if (p_atomic_cmpxchg(&job->claimed, 0u, 1u) == 0u) {
+      kk_fold_job_build(job);
+      p_atomic_set(&job->done, 1u);
+   }
+   kk_fold_job_unref(job);
+}
+
+static void
+kk_fold_nothing(void *data)
+{
+}
+
+static void
+kk_fold_job_cancel(struct kk_fold_job *job)
+{
+   if (p_atomic_cmpxchg(&job->claimed, 0u, 1u) != 0u &&
+       !p_atomic_read(&job->done)) {
+      p_atomic_set(&job->dev->fold_held, p_atomic_read(&job->dev->pictures) + 1u);
+      p_atomic_set(&job->stop, kk_stats_mono_ns());
+      /* Behind the running build, which gets this thread's priority (a fence
+       * would not raise it); the held ones between take no time */
+      dispatch_sync_f(kk_fold_queue, NULL, kk_fold_nothing);
+   }
+   kk_fold_job_unref(job);
+}
+
+void
+kk_fold_note_cut(struct kk_device *dev, struct kk_shader *shader)
+{
+   if (p_atomic_read_relaxed(&shader->fold_build.started))
+      return;
+   const uint32_t picture = p_atomic_read_relaxed(&dev->pictures);
+   if (p_atomic_read_relaxed(&shader->fold_build.picture) != picture) {
+      p_atomic_set(&shader->fold_build.picture, picture);
+      p_atomic_set(&shader->fold_build.cuts, 0u);
+   }
+   const bool now = unlikely(dev->fold_mode == KK_FOLD_MODE_NOW);
+   if (p_atomic_inc_return(&shader->fold_build.cuts) <
+          (now ? 1u : KK_FOLD_MIN_CUTS) ||
+       p_atomic_cmpxchg(&shader->fold_build.started, 0u, 1u) != 0u)
+      return;
+
+   struct kk_fold_job *job = calloc(1, sizeof(*job));
+   if (job == NULL)
+      return;
+   job->dev = dev;
+   job->shader = shader;
+   job->refs = 2u;
+   /* An earlier build of it is over */
+   if (shader->fold_build.job)
+      kk_fold_job_unref(shader->fold_build.job);
+   shader->fold_build.job = job;
+   shader->fold_build.tries++;
+
+   static dispatch_once_t once;
+   dispatch_once_f(&once, NULL, kk_fold_queue_init);
+   if (now)
+      dispatch_sync_f(kk_fold_queue, job, kk_fold_job_run);
+   else
+      dispatch_async_f(kk_fold_queue, job, kk_fold_job_run);
 }
 
 struct kk_primitive_id_forward {
@@ -3373,6 +3815,13 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
       nir_shader *nir = info->nir;
+      nir_shaders[i] = nir;
+      if (kk_stop_look(i ? "lowering" : "SPIR-V")) {
+         for (uint32_t j = 0; j < shader_count; j++)
+            ralloc_free(infos[j].nir);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return VK_ERROR_UNKNOWN;
+      }
 
       /* Stages before the tessellator or a GS run as compute */
       bool emulated_stage =
@@ -3404,8 +3853,10 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       total_shaders += 1u;
    }
 
-   /* KK_WORKAROUND_19 */
-   bool apply_wa19 = false;
+   /* KK_WORKAROUND_19 kk_compile_shader narrows this down to the stages that
+    * need it */
+   const bool apply_wa19 =
+      !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
 
    /* nir_opt_varyings_bulk removes a GS or mesh shader primitive ID output
     * that the FS does not read as an input. The FS is last and the GS or mesh
@@ -3415,18 +3866,21 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
         nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_MESH)) {
       kk_forward_gs_primitive_id(nir_shaders[total_shaders - 2u],
                                  nir_shaders[total_shaders - 1u]);
-      apply_wa19 =
-         nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_GEOMETRY &&
-         !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
    }
 
-   nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
-                         UINT32_MAX, nir_opts, NULL, NULL);
-   /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
+   for (unsigned pass = 0; pass < 2; pass++) {
+      if (kk_stop_look(pass ? "linking" : "lowering")) {
+         for (uint32_t j = 0; j < total_shaders; j++)
+            ralloc_free(nir_shaders[j]);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return VK_ERROR_UNKNOWN;
+      }
+      nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                            UINT32_MAX, nir_opts, NULL, NULL);
+   }
+   /* The second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
     * would fail otherwise due to vertex outputting vec4 while fragments reading
     * vec3 when in reality only vec3 is needed. */
-   nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
-                         UINT32_MAX, nir_opts, NULL, NULL);
 
    /* The size bound, before any emission or Metal compile */
    int too_big = -1;
@@ -3470,6 +3924,29 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
       flat_vertex = kk_flat_last_vertex(pdev, state, tess_or_gs);
    }
 
+   struct kk_fold_info fold_info = {.why = KK_FOLD_OFF};
+   struct msl_compile_data fold_vs = {0};
+   if (state && pdev->settings.gs_fold && total_shaders == 3u &&
+       nir_shaders[0]->info.stage == MESA_SHADER_VERTEX &&
+       nir_shaders[1]->info.stage == MESA_SHADER_GEOMETRY) {
+      nir_shader *fold = kk_fold_shaders(nir_shaders[0], nir_shaders[1],
+                                         vertex_robustness, state, &fold_info);
+      if (fold && kk_nir_size(fold).phis > kk_max_stage_phis()) {
+         ralloc_free(fold);
+         fold = NULL;
+         fold_info.why = KK_FOLD_COST;
+      }
+      uint64_t hash = 0;
+      if (infos[1].cache_key)
+         memcpy(&hash, infos[1].cache_key, sizeof(hash));
+      if (fold)
+         kk_compile_msl(pdev, fold, state, MSL_FLAT_VERTEX_FIRST, &fold_vs,
+                        hash, MESA_SHADER_GEOMETRY, false, NULL);
+#ifdef KK_DIAG
+      kk_diag_fold_program(hash, &fold_info);
+#endif
+   }
+
    for (uint32_t i = 0; i < total_shaders; i++) {
       struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
       /* kk_gputime_shader_hash of the shader-to-be, for MESA_KK_DEBUG=msl */
@@ -3489,6 +3966,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
          /* Clean up all the NIR after this point */
          for (uint32_t j = i + 1; j < total_shaders; j++)
             ralloc_free(nir_shaders[j]);
+         kk_msl_free(&fold_vs);
 
          /* Memset the output array */
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
@@ -3513,6 +3991,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    } else {
       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
       shaders[0]->info.mesh.parent = parent;
+      shaders[0]->info.fold = fold_info;
+      shaders[0]->fold_vs = fold_vs;
       result = kk_compile_graphics_pipeline(dev, shaders[0]);
 
       /* Free generated fragment shader */
@@ -3590,12 +4070,14 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
    if (shader->info.stage == MESA_SHADER_VERTEX &&
        shader->info.vs.flat_last == KK_FLAT_LAST_VARIANT)
       kk_msl_serialize(&shader->fs_flat_last, blob);
+   if (kk_has_fold(&shader->info))
+      kk_msl_serialize(&shader->fold_vs, blob);
 
    const bool ok = !blob->out_of_memory;
    /* Only the disk-cache add writes a growable blob. vkGetPipelineCacheData
     * writes fixed ones (a size query and the copy) and must keep the MSL. */
    if (ok && !blob->fixed_allocation)
-      kk_shader_drop_msl((struct kk_shader *)shader);
+      kk_shader_drop_msl((struct kk_shader *)shader, true);
    simple_mtx_unlock(&kk_msl_drop_lock);
    return ok;
 }
@@ -3682,6 +4164,12 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
          goto fail;
    }
 
+   if (kk_has_fold(&info)) {
+      result = kk_msl_deserialize(blob, &shader->fold_vs);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
+
    if (info.stage == MESA_SHADER_COMPUTE) {
       uint32_t local_size_threads = shader->info.cs.local_size.x *
                                     shader->info.cs.local_size.y *
@@ -3697,7 +4185,7 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       goto fail;
 
    /* It came from a cache, which keeps it */
-   kk_shader_drop_msl(shader);
+   kk_shader_drop_msl(shader, true);
    *shader_out = &shader->vk;
 
    return VK_SUCCESS;
@@ -3913,8 +4401,28 @@ kk_pipeline_warm_up(const void *pNext)
    return false;
 }
 
+/* The kk_pipeline_stop_info mark of a create info, NULL without one */
+static const uint64_t *
+kk_pipeline_stop_mark(const void *pNext)
+{
+   for (const VkBaseInStructure *s = pNext; s; s = s->pNext) {
+      if (s->sType == KK_STRUCTURE_TYPE_PIPELINE_STOP_INFO)
+         return ((const struct kk_pipeline_stop_info *)s)->stopped_ns;
+   }
+   return NULL;
+}
+
+/* For the creates on this thread until the next call */
+static void
+kk_set_stop_mark(const uint64_t *mark)
+{
+   nir_stop_mark = mark;
+   mtl_compile_set_stop_mark(mark);
+}
+
 /* A call with a warm-up create info compiles all of its pipelines as
- * warm-ups (the pipeline states compile on this thread) */
+ * warm-ups (the pipeline states compile on this thread). The stop mark of the
+ * first one counts for the call. */
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
                            uint32_t createInfoCount,
@@ -3925,15 +4433,19 @@ kk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
    bool warm_up = false;
    for (uint32_t i = 0; i < createInfoCount && !warm_up; i++)
       warm_up = kk_pipeline_warm_up(pCreateInfos[i].pNext);
-   if (likely(!warm_up))
-      return kk_create_graphics_pipelines(_device, pipelineCache,
-                                          createInfoCount, pCreateInfos,
-                                          pAllocator, pPipelines);
-   mtl_pso_cache_set_warm_up(true);
+   const uint64_t *const stop_mark =
+      createInfoCount ? kk_pipeline_stop_mark(pCreateInfos[0].pNext) : NULL;
+   if (stop_mark)
+      kk_set_stop_mark(stop_mark);
+   if (unlikely(warm_up))
+      mtl_pso_cache_set_warm_up(true);
    const VkResult result =
       kk_create_graphics_pipelines(_device, pipelineCache, createInfoCount,
                                    pCreateInfos, pAllocator, pPipelines);
-   mtl_pso_cache_set_warm_up(false);
+   if (unlikely(warm_up))
+      mtl_pso_cache_set_warm_up(false);
+   if (stop_mark)
+      kk_set_stop_mark(NULL);
    return result;
 }
 
@@ -3948,14 +4460,19 @@ kk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    bool warm_up = false;
    for (uint32_t i = 0; i < createInfoCount && !warm_up; i++)
       warm_up = kk_pipeline_warm_up(pCreateInfos[i].pNext);
-   if (likely(!warm_up))
-      return kk_create_compute_pipelines(_device, pipelineCache, createInfoCount,
-                                         pCreateInfos, pAllocator, pPipelines);
-   mtl_pso_cache_set_warm_up(true);
+   const uint64_t *const stop_mark =
+      createInfoCount ? kk_pipeline_stop_mark(pCreateInfos[0].pNext) : NULL;
+   if (stop_mark)
+      kk_set_stop_mark(stop_mark);
+   if (unlikely(warm_up))
+      mtl_pso_cache_set_warm_up(true);
    const VkResult result =
       kk_create_compute_pipelines(_device, pipelineCache, createInfoCount,
                                   pCreateInfos, pAllocator, pPipelines);
-   mtl_pso_cache_set_warm_up(false);
+   if (unlikely(warm_up))
+      mtl_pso_cache_set_warm_up(false);
+   if (stop_mark)
+      kk_set_stop_mark(NULL);
    return result;
 }
 

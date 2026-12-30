@@ -72,21 +72,21 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     /// One line under the pane's title: what the pane is for.
     var subtitle: String {
         switch self {
-        case .overview: "What MacGlantine needs, and how games should look and run."
-        case .graphics: "How games look and how fast they run."
-        case .audio: "Where game sound goes and how loud it is."
-        case .input: "Controllers, motion, vibration, keyboard and mouse."
-        case .overlays: "What MacGlantine shows over a running game, and where."
-        case .system: "The console games believe they run on."
-        case .firmware: "Keys and firmware from your own console."
-        case .profiles: "Who plays: each user (the console's profiles) has their own save data."
-        case .library: "Where your games are, and the data MacGlantine keeps."
-        case .general: "How the app and the game window behave."
+        case .overview: "Setup status, graphics presets, and troubleshooting."
+        case .graphics: "Visual quality, resolution, and performance."
+        case .audio: "Volume, audio output, and microphone."
+        case .input: "Controllers, motion, vibration, keyboard, and mouse."
+        case .overlays: "On-screen FPS, shader activity, notices, and game bar."
+        case .system: "Console mode, language, region, and hardware options."
+        case .firmware: "Console keys and system firmware."
+        case .profiles: "User profiles and save data."
+        case .library: "Game folders, saves, caches, and mods."
+        case .general: "Window behavior, auto-pause, and confirmations."
         case .shortcuts: "Keyboard shortcuts and controller hotkeys."
-        case .advanced: "Reset, logs and features for developers."
-        case .help: "Something not right? Start with what you see."
-        case .switches: "Every switch, by its raw name."
-        case .buildInfo: "What this build was made from."
+        case .advanced: "Reset settings, log privacy, and developer tools."
+        case .help: "Fix common issues by choosing what you're seeing."
+        case .switches: "All internal switches by raw name."
+        case .buildInfo: "Version, graphics driver, and build details."
         }
     }
 
@@ -422,8 +422,8 @@ final class SettingsModel {
     /// Writes a game's own value (nil: same as all games again).
     private func changeGame(_ game: LibraryGame, _ item: SettingItem, _ value: String?) {
         switch GameSettingsBridge.change(game, item.id, value) {
-        case .rejected: errors[item.id] = "Not a valid value for this setting."
-        case .busy: errors[item.id] = "Not while a game runs, starts or stops."
+        case .rejected: errors[item.id] = "Invalid value for this setting."
+        case .busy: errors[item.id] = "Close any running game and wait for library scanning to finish."
         default: break
         }
         refresh()
@@ -523,7 +523,7 @@ final class SettingsModel {
             }
         } else {
             switch SettingsBridge.change(item.id, value ?? item.defaultValue) {
-            case .rejected: errors[item.id] = "Not a valid value for this setting."
+            case .rejected: errors[item.id] = "Invalid value for this setting."
             case .busy: errors[item.id] = Self.busyText
             default: break
             }
@@ -720,7 +720,7 @@ final class SettingsModel {
         refresh()
     }
 
-    static let busyText = "Not now: a game is starting or stopping, or the last game had to be terminated (then relaunch MacGlantine first)."
+    static let busyText = "Unavailable while a game is starting or stopping. If the last game had to be force-stopped, relaunch MacGlantine first."
 
     /// Env values are written as text; the reader parses them, so the type is checked here.
     static func check(_ row: RegistryRow, _ value: String) -> String? {

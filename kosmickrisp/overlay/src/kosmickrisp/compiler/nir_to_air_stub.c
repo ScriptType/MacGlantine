@@ -5,6 +5,8 @@
 
 #include "nir_to_air.h"
 
+__thread const uint64_t *nir_stop_mark;
+
 /* Built without the static LLVM the AIR emitter needs */
 bool
 nir_to_air_available(void)

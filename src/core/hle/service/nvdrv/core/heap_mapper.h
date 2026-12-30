@@ -4,6 +4,8 @@
 #pragma once
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "core/device_memory_manager.h"
@@ -25,7 +27,8 @@ public:
         return start >= m_vaddress && end <= (m_vaddress + m_size);
     }
 
-    DAddr Map(VAddr start, size_t size);
+    /// `made`: the device ranges mapped just now, for DeviceMemoryManager::TellMapped after the caller's locks.
+    DAddr Map(VAddr start, size_t size, std::vector<std::pair<DAddr, size_t>>& made);
 
     void Unmap(VAddr start, size_t size);
 

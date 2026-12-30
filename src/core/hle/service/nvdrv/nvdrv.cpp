@@ -137,7 +137,6 @@ Module::Module(Core::System& system)
     Devices::Nx2GpuMemoryRegistry::Get().Reset();
     Tegra::Nx2ClearSemaphoreRegions();
     Tegra::Nx2ClearGpuWrittenPages();
-    Tegra::Nx2ClearGpuModifiedPages();
     VideoCommon::InvalSkip::ResetSession();
     Tegra::Nx2ClearSparseRegions();
     Devices::g_nx2_driver = false;

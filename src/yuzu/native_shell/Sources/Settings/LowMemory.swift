@@ -13,8 +13,8 @@ import SwiftUI
 extension PicturePreset {
     static let lowMemory = PicturePreset(
         id: "lowmem", name: "Low memory", symbol: "memorychip",
-        summary: "Uses less memory, with somewhat softer textures.",
-        points: ["Reduced textures", "Smaller graphics cache", "For Macs with little memory"],
+        summary: "Uses less memory with softer textures. Helps large games run on 16 GB Macs.",
+        points: ["Lower texture detail", "Smaller graphics cache", "For 16 GB Macs"],
         // MemoryProfile::Low; the picture rows stay at their defaults, as in Balanced.
         options: ["memory_profile": "1"])
 
@@ -66,8 +66,8 @@ extension SettingsModel {
         }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Use Low memory mode?"
-        alert.informativeText = "For Macs with little memory. Games keep running where they would otherwise run out of memory and stop, but they look worse: blurrier textures, and details can appear late. Some games may show graphical errors. Applies to all games from the next game start. You can switch back at any time in Settings > Overview."
+        alert.messageText = "Enable Low memory mode?"
+        alert.informativeText = "Designed for 16 GB Macs. Helps large games keep running instead of running out of memory, but textures look softer, details may pop in late, and some games can show visual glitches. Applies on next launch—you can switch back anytime in Settings > Overview."
         alert.addButton(withTitle: "Use Low Memory")
         alert.addButton(withTitle: "Cancel")
         guard let shell = Shell.shared else {
@@ -101,32 +101,32 @@ extension Shell {
         showPendingLowMemoryOffer()
     }
 
-    /// Shows what is waiting, when no game runs and no other sheet is up: the stop after a
+    /// Shows what is waiting, when no game runs or starts and no other sheet is up: the stop after a
     /// graphics fault, or the offer after a run that did not end normally (Macs under 32 GB).
     func showPendingLowMemoryOffer() {
-        guard !session.state.active, alert == nil else { return }
+        guard !session.state.active, !state.busy, alert == nil else { return }
         if pendingGraphicsFault {
             pendingGraphicsFault = false
             pendingAbnormalRunOffer = false
             if pendingFaultOutOfMemory {
                 offerLowMemory(
-                    afterFault: true, title: "The game ran out of graphics memory",
-                    text: "MacGlantine stopped the game to avoid a crash. Low memory mode uses much less memory at lower picture quality.",
-                    stopText: "MacGlantine stopped the game to avoid a crash. Low memory mode is already on.")
+                    afterFault: true, title: "Out of graphics memory",
+                    text: "MacGlantine stopped the game to prevent a crash. Low memory mode uses much less memory at reduced texture quality.",
+                    stopText: "MacGlantine stopped the game to prevent a crash. Low memory mode is already enabled—closing other apps may help.")
             } else {
                 // No cause is claimed; on a Mac under 32 GB the mode is still worth a try.
-                let stop = "The graphics device stopped responding. MacGlantine stopped the game to avoid a crash."
+                let stop = "The graphics driver stopped responding, so MacGlantine closed the game to prevent a crash."
                 offerLowMemory(
-                    afterFault: true, title: "The game was stopped",
-                    text: stop + " If this happens again, Low memory mode may help.",
+                    afterFault: true, title: "Game stopped unexpectedly",
+                    text: stop + " If this keeps happening, Low memory mode may help.",
                     stopText: stop, offerable: LowMemory.hostGiB < 32)
             }
         } else if pendingAbnormalRunOffer {
             pendingAbnormalRunOffer = false
             guard LowMemory.hostGiB < 32 else { return }
             offerLowMemory(
-                afterFault: false, title: "Use Low memory mode?",
-                text: "The last game did not end normally. On this Mac, Low memory mode can prevent that.")
+                afterFault: false, title: "Try Low memory mode?",
+                text: "Your last game didn't close cleanly. On this Mac, Low memory mode can help prevent crashes.")
         }
     }
 

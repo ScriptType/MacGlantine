@@ -7,9 +7,27 @@
 #include <algorithm>
 
 #include "common/assert.h"
+#include "common/nx2_early_done.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/surface.h"
+#include "video_core/textures/decoders.h"
 
 namespace Tegra {
+
+u64 RawPictureSize(const FramebufferConfig& framebuffer) {
+    using namespace VideoCore::Surface;
+    return Tegra::Texture::CalculateSize(true, BytesPerBlock(PixelFormatFromGPUPixelFormat(framebuffer.pixel_format)), framebuffer.stride,
+                                         framebuffer.height, 1, RawBlockHeightLog2, 0);
+}
+
+RawSpan FindRawSpan(const FramebufferConfig& framebuffer, MaxwellDeviceMemoryManager& device_memory) {
+    const u64 offset =
+        Common::EarlyDone::Offset(device_memory.GetPointer<u8>(framebuffer.address + framebuffer.offset));
+    if (offset == ~u64{0}) {
+        return {};
+    }
+    return {offset, RawPictureSize(framebuffer)};
+}
 
 std::span<const FramebufferConfig> FilterLayerStack(
     std::span<const FramebufferConfig> layers, Service::Nvnflinger::LayerStackId stack,

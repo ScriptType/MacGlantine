@@ -104,11 +104,6 @@ public:
                                                             u32 vertex_offset,
                                                             u32 first_instance);
 
-    /// Hoist dry run: the kind of work a draw or clear about to resume the predicate is.
-    enum class HcrUse : u8 { Draw, Instanced, Mesh, Indirect, Clear, Texture };
-    /// Counts the first consumer of the predicate set last (cond_use_*, cond_hoist_draw).
-    void NoteHostConditionalUse(HcrUse use);
-
     /// IfEqual/IfNotEqual of the u64 values at `first` and `second` on the GPU, for operands
     /// QueryCacheBase found landed or written into the cache buffer in stream (`*_in_stream`).
     /// False (host conditional rendering ended) when it can't be exact: the CPU compares.
@@ -122,10 +117,13 @@ public:
     /// Timestamps of query values copied into direct memory (QueryCacheBase).
     void SetGpu(Tegra::GPU& gpu);
 
-    /// A release into direct guest memory (direct storage buffers): recorded as a copy into its
-    /// window, in order with the GPU work around it, and noted as a pending GPU write (class G).
-    /// False when [addr, addr + data.size()) is not direct: the caller writes guest memory.
-    bool DirectWrite(DAddr addr, std::span<const u8> data);
+    /// GPU work a CPU-written report at [addr, addr + size) must land behind.
+    enum class OverGpuWork : u8 {
+        None,
+        WindowRead, ///< A draw reads bytes of it through a window (DirectMemory::WindowReadPending)
+        Write,      ///< An older direct write of bytes of it has not run (EDEN_NX2_UBO_DIRECT)
+    };
+    [[nodiscard]] OverGpuWork ReportOverGpuWork(DAddr addr, u64 size);
 
     template <typename Func>
     void View3DRegs(Func&& func);

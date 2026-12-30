@@ -20,6 +20,7 @@
 //   Another sheet    (start failed, a notice, a question, a file panel): B leaves it the way
 //                    Escape would.
 //   "Add your keys"  (shown in the Library's place when a game needs them): B is Not Now.
+//   "MacGlantine is still opening": A stops waiting, B goes on.
 //   A stop that hangs: once the closing sheet offers Force Stop, A takes it.
 //   A paused game    (its card led to Settings or the Library): Settings as above, with B and
 //                    Menu leading back to the game; in the Library only B, back to the game.
@@ -49,6 +50,8 @@ import Observation
 /// Where the controller is while no game runs.
 enum PadPlace: Equatable {
     case library, setup, settings, gameSettings, whoPlays, failure, sheet, closing
+    /// "MacGlantine is still opening".
+    case next
     /// The Library in front of a paused game: back returns to the game.
     case pausedGame
     /// The welcome flow of a fresh install.
@@ -215,6 +218,15 @@ final class AppPad {
 
     // MARK: presses
 
+    /// A press as from a controller, for a script or a test: the same way from here on.
+    func press(_ name: String) -> Bool {
+        let named: [String: Button] = ["a": .a, "b": .b]
+        guard armed, let button = named[name] else { return false }
+        changed(button, true)
+        changed(button, false)
+        return true
+    }
+
     private func changed(_ button: Button, _ pressed: Bool) {
         // Whose turn it is, asked at the moment of the press.
         guard let shell = Shell.shared, let now = shell.padPlace else { return }
@@ -246,6 +258,8 @@ final class AppPad {
             if button == .a || button == .b { shell.endFailureSheet() }
         case .sheet:
             if button == .b { shell.padCancelsSheet() }
+        case .next:
+            if button == .a || button == .b { shell.padAnswersNext(stop: button == .a) }
         case .setup:
             // Not Now (the files themselves are chosen with the pointer).
             if button == .b, let task = shell.library.setupTask(shell.setup.status) {
@@ -489,7 +503,7 @@ final class AppPad {
         case .welcome:
             // The picture step's preset cards, left and right.
             return shell.library.padWelcomePreset(dx: dx)
-        case .failure, .sheet, .setup, .closing, .pausedGame:
+        case .failure, .sheet, .next, .setup, .closing, .pausedGame:
             return false
         }
         return true

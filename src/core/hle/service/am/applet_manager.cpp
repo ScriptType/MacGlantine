@@ -279,6 +279,22 @@ std::unique_lock<std::mutex> LockAtEnd(std::mutex& lock) {
 }
 } // namespace
 
+void AppletManager::StopLoop() {
+    // A start that is not finished may still be making the objects: EndSession looks at them once
+    // the cores are joined.
+    if (!m_loop_started) {
+        return;
+    }
+#ifdef NX2_COH_DIAG
+    if (EventObserver::TestLateStop()) {
+        return;
+    }
+#endif
+    // The button callbacks first: they reach the observer through the window system.
+    m_loop_button_poller->Stop();
+    m_loop_event_observer->Stop();
+}
+
 bool AppletManager::EndSession() {
     // Only a finished start is torn down: one ended inside SetWindowSystem holds the lock or
     // left its objects half made (quarantined below).

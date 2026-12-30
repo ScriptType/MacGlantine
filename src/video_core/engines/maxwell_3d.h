@@ -3083,9 +3083,9 @@ public:
             Maxwell3D::Regs::VertexBuffer vertex_buffer;
             Maxwell3D::Regs::IndexBuffer index_buffer;
             u32 base_instance{};
+            /// Instances of the current loop that wait to be drawn together (DrawDeferred). The
+            /// buffers, base index, base instance and topology above are theirs.
             u32 instance_count{};
-            /// Deferred instances already drawn by flushes in the middle of the current loop.
-            u32 drawn_instances{};
             std::vector<u8> inline_index_draw_indexes;
         };
         struct DrawTextureState {
@@ -3118,11 +3118,14 @@ public:
         };
         void ProcessMethodCall(Maxwell3D& maxwell3d, u32 method, u32 argument);
         void Clear(Maxwell3D& maxwell3d, u32 layer_count);
-        /// Draws the waiting instances. loop_continues is set when the loop goes on afterwards.
-        void DrawDeferred(Maxwell3D& maxwell3d, bool loop_continues = false);
-        /// Instances after the first wait to be drawn together (DrawDeferred).
+        /// Draws the waiting instances. A loop that goes on starts a new batch.
+        void DrawDeferred(Maxwell3D& maxwell3d);
+        /// The instances of a loop wait to be drawn together (DrawDeferred). Every write but the
+        /// loop's own methods draws them first: ProcessDirtyRegisters (also for the method sink)
+        /// and CallMultiMethod ask this, MacroStateWrite leaves its stores to CallMethod then.
+        /// Only a state register that keeps its value (NextChangingMacroWrite too) passes them.
         [[nodiscard]] bool HasDeferredDraw() const noexcept {
-            return draw_state.draw_mode == DrawMode::Instance && draw_state.instance_count != 0;
+            return draw_state.instance_count != 0;
         }
         /// Methods an instance loop writes between its draws; any other write ends the loop.
         [[nodiscard]] static bool IsInstanceLoopMethod(u32 method) noexcept;
@@ -3135,7 +3138,9 @@ public:
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method, const u32* base_start, u32 amount);
         void DrawBegin(Maxwell3D& maxwell3d);
-        void DrawEnd(Maxwell3D& maxwell3d, u32 instance_count = 1, bool force_draw = false);
+        void DrawEnd(Maxwell3D& maxwell3d);
+        /// Adds the instance an END closes to the waiting ones.
+        void DeferInstance(Maxwell3D& maxwell3d);
         void DrawIndexSmall(Maxwell3D& maxwell3d, u32 argument);
         void DrawTexture(Maxwell3D& maxwell3d);
         void UpdateTopology(Maxwell3D& maxwell3d);
@@ -3143,6 +3148,11 @@ public:
         void ProcessDrawIndirect(Maxwell3D& maxwell3d);
         State draw_state{};
         u32 instance_index{};
+        /// A macro call runs: a draw's first instance waits too, for the rest of its loop. Nothing
+        /// but the macro's own writes comes before the call's end, which draws it at the latest.
+        bool hold_first{};
+        /// The waiting instances are drawn indexed.
+        bool deferred_indexed{};
         DrawTextureState draw_texture_state{};
         IndirectParams indirect_state{};
     };
@@ -3188,8 +3198,6 @@ public:
     /// Reads a register value located at the input method address
     u32 GetRegisterValue(u32 method) const;
 
-    void TraceFirstMethodWrite(u32 method, u32 argument);
-
     /// GPU memory, for Turing macros that read memory into their FIFO or data RAM.
     MemoryManager& GetMemoryManager() {
         return memory_manager;
@@ -3213,6 +3221,10 @@ public:
     bool TryNativeGpuMacroParameters(Core::System& system, u32 method, GPUVAddr source, u32 count);
     /// EDEN_NX2_NATIVE_ARRAY_DRAW: the DrawArrays macro with both parameters GPU-written.
     bool TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr source);
+#ifdef NX2_COH_DIAG
+    /// The front reads this indirect record itself: it answered clean (nx2_book_dropped.h).
+    void NoteIndirectRead(u32 method, GPUVAddr source, u32 count);
+#endif
     void MaterializeNativeIndirectDraw(u32 observer = 0, bool wait = true);
     void PrepareNativeDrawBegin(bool first_instance);
     void PrepareNativeDrawEnd();
@@ -3481,12 +3493,12 @@ private:
     /// Stores a register's value and sets its dirty flags. Defined here for the same reason.
     void ProcessDirtyRegisters(u32 method, u32 argument) {
         OverwriteNativeDrawRegister(method, false);
-        // The instances after the first are drawn together once their loop ends, and they must
-        // see the state they were begun with: NVN's draw macros reset the base instance (and its
+        // The instances of a loop are drawn together once the loop ends, and they must see the
+        // state they were begun with: NVN's draw macros reset the base instance (and its
         // copy in c[0][0x644]) right after the loop, before the macro returns.
         if (draw_manager.HasDeferredDraw() && !DrawManager::IsInstanceLoopMethod(method))
             [[unlikely]] {
-            draw_manager.DrawDeferred(*this, true);
+            draw_manager.DrawDeferred(*this);
         }
         regs.reg_array[method] = argument;
         NotePrepReg(method);
@@ -3535,9 +3547,6 @@ private:
     /// Handles a write to the QUERY_GET register.
     void ProcessQueryGet();
 
-    /// Writes the query result accordingly.
-    void StampQueryResult(Core::System& system, u64 payload, bool long_query);
-
     /// Handles conditional rendering.
     void ProcessQueryCondition();
 
@@ -3549,7 +3558,7 @@ private:
 
     void RefreshParametersImpl();
 
-    bool IsMethodExecutable(u32 method);
+    static constexpr bool IsMethodExecutable(u32 method);
 
     MemoryManager& memory_manager;
 

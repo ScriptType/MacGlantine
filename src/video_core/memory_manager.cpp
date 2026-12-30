@@ -23,6 +23,7 @@
 #include "common/fiber_tls.h"
 #include "common/logging.h"
 #include "common/nx2_direct_hook.h"
+#include "video_core/nx2_held_words.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
@@ -31,17 +32,19 @@
 #include "video_core/gpu_split.h"
 #include "video_core/guest_memory.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_book_door.h"
+#include "video_core/nx2_coh_book_feed.h"
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_coh_census.h"
-#include "video_core/nx2_coh_dir.h"
 #include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/host1x/host1x.h"
-#include "video_core/invalidation_accumulator.h"
+#include "video_core/sort_and_merge_ranges.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/nx2_gpu_census.h"
 #include "video_core/nx2_inval_skip.h"
+#include "video_core/nx2_store_short.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "video_core/texture_cache/util.h"
@@ -75,7 +78,6 @@ MemoryManager::MemoryManager(Core::System& system_, MaxwellDeviceMemoryManager& 
     , entries{}, big_entries{}
     , page_table{address_space_bits, address_space_bits + page_bits - 38, page_bits != big_page_bits ? page_bits : 0}
     , kind_map{PTEKind::INVALID}, unique_identifier{unique_identifier_generator.fetch_add(1, std::memory_order_acq_rel)}
-    , accumulator{}
 {
     address_space_size = 1ULL << address_space_bits;
     page_size = 1ULL << page_bits;
@@ -114,11 +116,7 @@ void MemoryManager::SetNativeSyncpointShim(GPUVAddr address) {
     BumpMappingGeneration(address, NumShimSyncpoints * sizeof(u32));
 }
 
-MemoryManager::~MemoryManager() {
-    if (deferred_backing_writes) {
-        Core::Memory::DeferredBackingWrites().fetch_sub(1, std::memory_order_acq_rel);
-    }
-}
+MemoryManager::~MemoryManager() = default;
 
 MemoryManager::EntryType MemoryManager::GetEntry(size_t position, bool is_big_page) const {
     // Acquire: a reader that sees Mapped sees the device address written before it (SetEntry).
@@ -617,6 +615,7 @@ T MemoryManager::Read(GPUVAddr addr) const {
 
 template <typename T>
 void MemoryManager::Write(GPUVAddr addr, T data) {
+    if (WritesByPage()) return WriteBlock(addr, &data, sizeof(T));
     if ((addr & (DevicePageSize - 1)) + sizeof(T) > DevicePageSize) [[unlikely]] {
         // As in Read: written page by page (sparse blocks get their memory there too).
         WriteBlockUnsafe(addr, &data, sizeof(T));
@@ -632,7 +631,7 @@ void MemoryManager::Write(GPUVAddr addr, T data) {
     }
     if (auto page_pointer{GetPointerUnprobed(addr)}; page_pointer) {
         // NOTE: Avoid adding any extra logic to this fast-path block
-        std::memcpy(page_pointer, &data, sizeof(T));
+        std::memcpy(Common::GuestBytes::Store(page_pointer), &data, sizeof(T));
         return;
     }
     // A Switch 2 sparse block nobody wrote yet gets its memory now.
@@ -641,7 +640,7 @@ void MemoryManager::Write(GPUVAddr addr, T data) {
     const bool unbacked = Tegra::t_nx2_sparse_write_unbacked;
     Tegra::t_nx2_sparse_write_unbacked = unbacked_before || unbacked;
     if (auto page_pointer{GetPointerUnprobed(addr)}; page_pointer) {
-        std::memcpy(page_pointer, &data, sizeof(T));
+        std::memcpy(Common::GuestBytes::Store(page_pointer), &data, sizeof(T));
         return;
     }
     if (unbacked) {
@@ -649,6 +648,80 @@ void MemoryManager::Write(GPUVAddr addr, T data) {
     }
 
     ASSERT(false);
+}
+
+std::optional<std::pair<u32, u32>> MemoryManager::ReduceWord(
+    GPUVAddr addr, const std::function<u32(u32)>& reduce) {
+    ASSERT(Common::IsAligned(addr, sizeof(u32)));
+    const VideoCommon::HeldWords::Landing* const landing = VideoCommon::HeldWords::t_landing;
+    // A held one goes where it was accepted: its address can lead to other memory by now.
+    const u8* const place = landing != nullptr ? landing->host : nullptr;
+    if (place == nullptr && GetPointerUnprobed(addr) == nullptr) [[unlikely]] {
+        Write<u32>(addr, 0); // a sparse block nobody wrote yet gets its memory
+    }
+    const auto device = place != nullptr ? std::optional{landing->addr} : GpuToCpuAddress(addr);
+    u8* const host = Common::GuestBytes::Store(place != nullptr ? place : GetPointerUnprobed(addr));
+    if (!device || host == nullptr) [[unlikely]] {
+        return std::nullopt;
+    }
+    if (!Common::Nx2Direct::BeforeGuestWrite(*device, sizeof(u32))) [[unlikely]] {
+        return std::nullopt; // the recorder's wait for GPU work, before the caches' locks
+    }
+    if (Common::Nx2Direct::g_pending_writes.load(std::memory_order_relaxed)) [[unlikely]] {
+        Common::Nx2Direct::BeforeGuestRead(*device, sizeof(u32));
+    }
+    std::pair<u32, u32> word{};
+    bool stored = false;
+    namespace Held = VideoCommon::HeldWords;
+    // A vCPU can still store into a page no cache counts: exchanged, not overwritten. `accept`: is this value it?
+    const auto exchange = [&](auto&& accept) {
+        std::atomic_ref<u32> value{*reinterpret_cast<u32*>(host)};
+        word.first = value.load(std::memory_order_acquire);
+        do {
+            word.second = reduce(word.first);
+            if (!accept(word.second)) {
+                return false;
+            }
+        } while (!value.compare_exchange_weak(word.first, word.second, std::memory_order_acq_rel,
+                                              std::memory_order_acquire));
+        return true;
+    };
+    const bool held = landing != nullptr && landing->addr == *device;
+    if (held) {
+        // The views were told its value at its packet: nobody is told again, unless a store of the game's came between
+        // and no newer held word tells them of the result (then below, as a store of its own).
+        std::scoped_lock page{Core::Memory::CachedWriteLock(host)};
+        const Common::Nx2Direct::DeviceWriteScope guard{*device, sizeof(u32), place};
+        if (!guard) [[unlikely]] {
+            return std::nullopt;
+        }
+        const Core::Memory::BackingWriteScope backing_write;
+        const auto permit = VideoCommon::CohBook::Feed::PermitReport(host, sizeof(u32));
+        if (place != nullptr && permit.gone) [[unlikely]] {
+            return std::nullopt; // the page is not the game's any more (3.9m); SignalReduction ends it and wakes
+        }
+        // With no ticket, Reduced takes Q's W1 branch at this physical word.
+        (void)Held::Land(landing->id, [&](bool) { return exchange([](u32) { return true; }); });
+        permit.Reduced(landing->told, word.second);
+        landing->stored = true;
+        return word;
+    }
+    system.ApplicationMemory().StoreBacking(host, sizeof(u32), [&] {
+        // Reserved only here, after the caches' locks were free again: the recorder waits for
+        // reservations while it holds the buffer cache's (NoteGpuAccess).
+        Common::Nx2Direct::DeviceWriteScope guard{*device, sizeof(u32)};
+        if (!guard) [[unlikely]] {
+            return;
+        }
+        const auto store = [&](bool) { return exchange([](u32) { return true; }); };
+        if (held) { // (the entry goes with the store: laid over the new word it would hide it)
+            (void)Held::Land(landing->id, store);
+        } else {
+            store(false);
+        }
+        stored = true;
+    });
+    return stored ? std::optional{word} : std::nullopt;
 }
 
 template u8 MemoryManager::Read<u8>(GPUVAddr addr) const;
@@ -660,7 +733,7 @@ template void MemoryManager::Write<u16>(GPUVAddr addr, u16 data);
 template void MemoryManager::Write<u32>(GPUVAddr addr, u32 data);
 template void MemoryManager::Write<u64>(GPUVAddr addr, u64 data);
 
-u8* MemoryManager::GetPointerUnprobed(GPUVAddr gpu_addr) const {
+const u8* MemoryManager::GetPointerUnprobed(GPUVAddr gpu_addr) const {
     const auto address{GpuToCpuAddress(gpu_addr)};
     if (!address) {
         return {};
@@ -671,7 +744,7 @@ u8* MemoryManager::GetPointerUnprobed(GPUVAddr gpu_addr) const {
     return memory.GetPointer<u8>(*address);
 }
 
-u8* MemoryManager::GetPointer(GPUVAddr gpu_addr) {
+const u8* MemoryManager::GetPointer(GPUVAddr gpu_addr) {
     if (VideoCommon::GpuCensus::gap_probe_on) [[unlikely]] {
         // The dlpages tripwire (gc_dlp_unsafe_read_gap_pages_ptr): callers read a few bytes, the
         // first page is probed.
@@ -788,11 +861,9 @@ void MemoryManager::ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std:
         Common::Nx2Direct::BeforeGuestRead(dev_addr_base, copy_amount);
         // A device page without memory (a sparse block nobody wrote yet) reads zero.
         if (const u8* physical = memory.GetPointer<u8>(dev_addr_base)) [[likely]] {
+            const VideoCommon::HeldWords::Laid held{dev_addr_base, copy_amount};
             std::memcpy(dest_buffer, physical, copy_amount);
-            if (VideoCommon::CohCensus::on && VideoCommon::CohDir::settle) {
-                VideoCommon::CohDir::WitnessRead(dev_addr_base, copy_amount,
-                                                  static_cast<const u8*>(dest_buffer));
-            }
+            held.Over(dest_buffer);
         } else {
             std::memset(dest_buffer, 0, copy_amount);
         }
@@ -809,11 +880,9 @@ void MemoryManager::ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std:
             IsBigPageContinuous(page_index) ? memory.GetPointer<u8>(dev_addr_base) : nullptr;
         if (physical != nullptr) {
             Common::Nx2Direct::BeforeGuestRead(dev_addr_base, copy_amount);
+            const VideoCommon::HeldWords::Laid held{dev_addr_base, copy_amount};
             std::memcpy(dest_buffer, physical, copy_amount);
-            if (VideoCommon::CohCensus::on && VideoCommon::CohDir::settle) {
-                VideoCommon::CohDir::WitnessRead(dev_addr_base, copy_amount,
-                                                  static_cast<const u8*>(dest_buffer));
-            }
+            held.Over(dest_buffer);
         } else {
             memory.ReadBlockUnsafe(dev_addr_base, dest_buffer, copy_amount);
         }
@@ -878,8 +947,15 @@ void MemoryManager::ReadBlockUnsafeFrom(GPUVAddr gpu_src_addr, void* dest_buffer
                 Common::Nx2Direct::BeforeGuestRead(*device_addr, size);
             }
         }
+        std::optional<VideoCommon::HeldWords::Laid> held;
+        if (VideoCommon::HeldWords::count.load(std::memory_order_acquire) != 0) [[unlikely]] {
+            held.emplace(GpuToCpuAddress(gpu_src_addr).value_or(0), size);
+        }
         if (const u8* const pointer = GetPointerUnprobed(gpu_src_addr)) {
             std::memcpy(dest_buffer, pointer, size);
+            if (held) [[unlikely]] {
+                held->Over(dest_buffer);
+            }
             return;
         }
     }
@@ -906,17 +982,17 @@ void MemoryManager::ReadWordsUnsafe(GPUVAddr gpu_src_addr, u32* dest, u32 count)
     ReadBlockUnsafeFrom(gpu_src_addr, dest, size, __builtin_return_address(0));
 }
 
-bool MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, [[maybe_unused]] VideoCommon::CacheType which, bool unsafe, bool scoped) {
-    // EDEN_NX2_COH: the invalidation before each copy only announces the write; it is
-    // published when the copies are in guest memory (EndBlockWrite below)
-    VideoCommon::Coh::BeginBlockWrite();
+bool MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, bool scoped) {
     bool cancelled = false;
     std::optional<Core::Memory::BackingWriteScope> backing_write;
     if (scoped) {
         backing_write.emplace();
     }
-    // Give Switch 2 sparse pages the write lands on their memory first (otherwise it is dropped).
-    Tegra::Nx2BackSparseWrite(gpu_dest_addr, size, src_buffer);
+    if (scoped) {
+        // Give Switch 2 sparse pages the write lands on their memory first (otherwise it is
+        // dropped). Other callers did, before they took the ranges they tell.
+        Tegra::Nx2BackSparseWrite(gpu_dest_addr, size, src_buffer);
+    }
     auto just_advance = [&]([[maybe_unused]] std::size_t page_index, [[maybe_unused]] std::size_t offset, std::size_t copy_amount) {
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
     };
@@ -925,14 +1001,11 @@ bool MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
             return;
         }
         const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
-        if (!unsafe) {
-            FrontOr(rasterizer)->InvalidateRegion(dev_addr_base, copy_amount, which);
-        }
         if (!Common::Nx2Direct::BeforeGuestWrite(dev_addr_base, copy_amount)) [[unlikely]] {
             cancelled = true;
             return;
         }
-        if (u8* physical = memory.GetPointer<u8>(dev_addr_base)) [[likely]] {
+        if (u8* physical = Common::GuestBytes::Store(memory.GetPointer<u8>(dev_addr_base))) [[likely]] {
             std::memcpy(physical, src_buffer, copy_amount);
         }
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
@@ -942,12 +1015,10 @@ bool MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
             return;
         }
         const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
-        if (!unsafe) {
-            FrontOr(rasterizer)->InvalidateRegion(dev_addr_base, copy_amount, which);
-        }
         // As in ReadBlockImpl: without host memory the per-page copy drops the missing pages.
-        u8* const physical =
-            IsBigPageContinuous(page_index) ? memory.GetPointer<u8>(dev_addr_base) : nullptr;
+        u8* const physical = IsBigPageContinuous(page_index)
+                                 ? Common::GuestBytes::Store(memory.GetPointer<u8>(dev_addr_base))
+                                 : nullptr;
         if (physical != nullptr) {
             if (!Common::Nx2Direct::BeforeGuestWrite(dev_addr_base, copy_amount)) [[unlikely]] {
                 cancelled = true;
@@ -964,55 +1035,367 @@ bool MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
         MemoryOperation(base, copy_amount, false, mapped_normal, just_advance, just_advance);
     };
     MemoryOperation(gpu_dest_addr, size, true, mapped_big, just_advance, write_short_pages);
-    if (cancelled) [[unlikely]] {
-        VideoCommon::Coh::CancelBlockWrite();
+    return !cancelled;
+}
+
+MemoryManager::StoreScope::StoreScope(const MemoryManager& manager_, GPUVAddr gpu_addr,
+                                      std::size_t size, VideoCommon::CacheType which_, u32 rows,
+                                      std::size_t pitch)
+    : manager{manager_}, which{which_} {
+    // The front's stores reach the caches in order only through its packets; it makes none.
+    DEBUG_ASSERT(VideoCommon::t_prep_front == nullptr);
+    for (u32 row = 0; row < rows; ++row) {
+        manager.GetSubmappedRangeImpl<false>(gpu_addr + row * pitch, size, ranges);
+    }
+    for (const auto& [addr, bytes] : ranges) {
+        if (!Common::Nx2Direct::BeforeGuestWrite(addr, bytes)) [[unlikely]] {
+            return;
+        }
+    }
+    Open();
+}
+
+MemoryManager::StoreScope::StoreScope(const MemoryManager& manager_, GPUVAddr gpu_addr,
+                                      std::size_t size, InPlace)
+    : manager{manager_}, which{VideoCommon::CacheType::All} {
+    DEBUG_ASSERT(VideoCommon::t_prep_front == nullptr);
+    manager.GetSubmappedRangeImpl<false>(gpu_addr, size, ranges);
+    if constexpr (VideoCommon::GateDiag::On) {
+        VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::StoreInPlace);
+        if (const auto read = Common::Nx2Direct::g_gpu_reads) {
+            const bool any = std::ranges::any_of(
+                ranges, [read](const auto& range) { return read(range.first, range.second); });
+            VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::StoreInPlaceRead, any ? 1 : 0);
+        }
+    }
+    Open();
+}
+
+void MemoryManager::StoreScope::Open() {
+    // The same memory at other device addresses: a view there is told too, of everything (a
+    // buffer's copy there has no part in what the buffer cache did at this address).
+    const std::size_t own = ranges.size();
+    for (std::size_t i = 0; i < own; ++i) {
+        const auto [addr, bytes] = ranges[i];
+        if (manager.memory.AnyBackingMultiMapped(addr, bytes)) [[unlikely]] {
+            manager.memory.GatherOtherAddresses(addr, bytes, ranges);
+        }
+    }
+    if (ranges.size() != own) {
+        which = VideoCommon::CacheType::All;
+    }
+    VideoCommon::SortAndMergeRanges(ranges);
+    open = true;
+    if (ranges.empty()) [[unlikely]] {
+        return; // nothing mapped there
+    }
+#ifdef NX2_COH_DIAG
+    for (const auto& [addr, bytes] : ranges) Common::Nx2Direct::g_watched.Device(addr, bytes, Common::Nx2Direct::Watched::Recorder);
+#endif
+    // A report of the GPU that waits for its fence has no ticket to cut: the query cache forgets it
+    // now, before the first byte, or it would write its older count over the store. That is a cut
+    // too, no telling: it takes no number, and the telling at the end is the store's only one.
+    for (const auto& [addr, bytes] : ranges) {
+        if (VideoCommon::InvalSkip::FlagsIn(addr, bytes) & VideoCommon::InvalSkip::QueryBit) {
+            manager.rasterizer->InvalidateRegion(addr, bytes, VideoCommon::CacheType::QueryCache);
+        }
+    }
+    if constexpr (VideoCommon::GateDiag::On) {
+        opened = std::chrono::steady_clock::now();
+    }
+}
+
+bool MemoryManager::WritesByPage() noexcept {
+    return VideoCommon::BookDoor::Active();
+}
+
+void MemoryManager::StoreScope::CopyPages(GPUVAddr dest, const void* src, size_t size) {
+    // Sparse backing and the permission to store were obtained before this
+    // call. Keep each physical stripe continuously from the copy through W1.
+    for (size_t i = 0, bytes; i < size; i += bytes) {
+        const GPUVAddr address = dest + i;
+        bytes = (std::min<size_t>)(size - i, DevicePageSize - (address & (DevicePageSize - 1)));
+        const auto device = manager.GpuToCpuAddressWalked(address);
+        if (!device) continue;
+        u8* const host = Common::GuestBytes::Store(manager.memory.GetPointer<u8>(*device));
+        if (!host) continue;
+        const std::scoped_lock stripe{Core::Memory::CachedWriteLock(host)};
+        std::memcpy(host, static_cast<const u8*>(src) + i, bytes);
+        VideoCommon::Coh::PublishBlock(host, bytes, *device, published);
+    }
+}
+
+MemoryManager::StoreScope::~StoreScope() {
+    if (!open || ranges.empty()) {
+        return;
+    }
+    {
+        std::optional<VideoCommon::Coh::StoreNumber> number;
+        if (True(which & VideoCommon::CacheType::BufferCache)) [[likely]] {
+            number.emplace(published);
+        }
+        for (const auto& [addr, bytes] : ranges) {
+            manager.rasterizer->InvalidateRegion(addr, bytes, which);
+        }
+    }
+    if constexpr (VideoCommon::GateDiag::On) {
+        using VideoCommon::GateDiag::Key;
+        const auto time = std::chrono::steady_clock::now() - opened;
+        VideoCommon::GateDiag::Add(Key::StoreScopes);
+        VideoCommon::GateDiag::Max(Key::StoreScopeMaxRanges, ranges.size());
+        VideoCommon::GateDiag::Max(
+            Key::StoreScopeMaxNs,
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(time).count()));
+    }
+}
+
+namespace {
+constexpr GPUVAddr PageOf(GPUVAddr address) noexcept {
+    return address & ~(DevicePageSize - 1);
+}
+/// Whether [dest, dest + size) is a piece of the page
+constexpr bool LiesIn(GPUVAddr page, GPUVAddr dest, std::size_t size) noexcept {
+    return PageOf(dest) == page && size - 1 < DevicePageSize - (dest - page); // (size 0: no)
+}
+/// Whether the page's memory is there for sure (Nx2BackSparseWrite backs the others first).
+bool NeverSparse(GPUVAddr page) noexcept {
+    return page + DevicePageSize <= Tegra::g_nx2_sparse_low.load(std::memory_order_relaxed) || page >= Tegra::g_nx2_sparse_high.load(std::memory_order_relaxed);
+}
+} // Anonymous namespace
+
+GuestPtrMemo MemoryManager::FindStorePage(GPUVAddr dest) const {
+    GuestPtrMemo at{.page = PageOf(dest), .generation = StoreTables()}; // (the number before the walk: a change meanwhile makes it old)
+    if (const auto device = GpuToCpuAddressWalked(at.page)) {
+        at.device_page = *device;
+        at.pointer = memory.GetPointer<u8>(*device);
+    }
+    return at;
+}
+
+GuestPtrMemo MemoryManager::FindStorePage(GPUVAddr dest, StorePages& pages) const {
+    GuestPtrMemo& kept = pages[(dest / DevicePageSize) % pages.size()];
+    if (kept.page == PageOf(dest) && kept.generation == StoreTables()) [[likely]] return kept;
+    const u64 device_generation = memory.MappingGeneration();
+    const GuestPtrMemo at = FindStorePage(dest);
+    if ((device_generation & 1) == 0 && at.generation == StoreTables()) kept = at; // (odd: the device's table is being rewritten)
+    return at;
+}
+
+DAddr MemoryManager::StoreDevicePage(GPUVAddr dest, StorePages& pages) const {
+    return FindStorePage(dest, pages).device_page;
+}
+
+void MemoryManager::TellLate(std::span<const VideoCommon::StoreShort::Block> stores, DAddr page, u64 first) {
+    for (const auto& store : stores) {
+        const DAddr device = page + (store.dest & (DevicePageSize - 1));
+        std::remove_reference_t<decltype(memory)>::DeviceRanges ranges{{device, store.size}};
+        if (memory.AnyBackingMultiMapped(device, store.size)) memory.GatherOtherAddresses(device, store.size, ranges);
+        const VideoCommon::Coh::StoreNumber number{first++}; // (told already: the caches hear it, the book not a second time)
+        for (const auto& [addr, bytes] : ranges) rasterizer->InvalidateRegion(addr, bytes, VideoCommon::CacheType::All);
+    }
+}
+
+std::size_t MemoryManager::StoreOnePage(std::span<const VideoCommon::StoreShort::Block> stores, StorePages* pages) {
+    using VideoCommon::StoreShort::Way;
+    const auto full = [](Way why) {
+#ifdef NX2_COH_DIAG
+        VideoCommon::CohBook::Feed::CountStoreWay(why);
+#endif
+        return std::size_t{0};
+    };
+    const GPUVAddr dest = stores[0].dest;
+    if (!LiesIn(PageOf(dest), dest, stores[0].size)) return full(Way::Pages);
+    if (!NeverSparse(PageOf(dest))) return full(Way::Sparse);
+    const GuestPtrMemo at = pages ? FindStorePage(dest, *pages) : FindStorePage(dest);
+    if (!at.pointer) return full(Way::Memory);
+    u8* const host = Common::GuestBytes::Store(at.pointer);
+    std::size_t count = 1;
+    while (count < stores.size() && LiesIn(at.page, stores[count].dest, stores[count].size)) ++count;
+    const auto in = [&](std::size_t i) { return stores[i].dest - at.page; };
+    Way way = Way::Memory;
+    u64 first = 0; // the number of the first; each has its own
+#ifdef NX2_COH_DIAG
+    const bool recorder = Common::Nx2Direct::t_reader_mode == Common::Nx2Direct::ReaderMode::Recorder;
+    if (recorder) Common::Nx2Direct::g_row_page.store(reinterpret_cast<u64>(host)); // (before the wait: a stamp is seen by the wait, or its thread sees this)
+#endif
+    const std::size_t done = VideoCommon::StoreShort::OnePage(
+        at.device_page, count, Core::Memory::CachedWriteLock(host), way, [&] { return Common::Nx2Direct::BeforeGuestWrite(at.device_page + in(0), stores[0].size); },
+        [&] { return VideoCommon::StoreShort::WhoActs(VideoCommon::InvalSkip::FlagsIn(at.device_page, 1)); }, [&] { return StoreTables() == at.generation; },
+        [&](std::size_t i) {
+#ifdef NX2_COH_DIAG
+            Common::Nx2Direct::g_watched.Host(host + in(i), stores[i].size, Common::Nx2Direct::Watched::Recorder);
+#endif
+            if (stores[i].size == sizeof(u32)) { // (most of them: Mario Kart, the driver's tables, 23,000 a picture)
+                std::memcpy(host + in(i), stores[i].src, sizeof(u32));
+            } else {
+                std::memcpy(host + in(i), stores[i].src, stores[i].size);
+            }
+        },
+        [&](std::size_t n) { first = VideoCommon::Coh::PublishRow(host, at.device_page, stores.first(n)); },
+        [&](std::size_t n) { TellLate(stores.first(n), at.device_page, first); });
+#ifdef NX2_COH_DIAG
+    if (recorder) Common::Nx2Direct::g_row_page.store(0);
+#endif
+    if (done == 0) return full(way);
+#ifdef NX2_COH_DIAG
+    for (std::size_t i = 0; i < done; ++i) VideoCommon::CohBook::Feed::CountStoreWay(way);
+    {
+        const GuestPtrMemo now = FindStorePage(at.page);
+        VideoCommon::CohBook::Feed::CountStoreRow(count, done, now.generation == at.generation && StoreTables() == at.generation && now.pointer != at.pointer);
+    }
+#endif
+    return done;
+}
+
+void MemoryManager::WriteBlocks(std::span<const VideoCommon::StoreShort::Block> stores, StorePages& pages) {
+    // Said by this thread's state and by switches: the same for all of them. (Without a mode a thread waits by the bytes, not by the page: BeforeGuestWrite)
+    const bool rows = WritesByPage() && rasterizer->StoreNeeds() == VideoCommon::StoreShort::Way::Short &&
+                      (Common::Nx2Direct::g_store_device == nullptr || Common::Nx2Direct::t_reader_mode == Common::Nx2Direct::ReaderMode::Recorder);
+    while (!stores.empty()) {
+        const auto& next = stores.front();
+        std::size_t done = rows ? StoreOnePage(stores, &pages) : 0;
+        if (done == 0) {
+            if (rows) {
+                WriteBlockScoped(next.dest, next.src, next.size);
+            } else {
+                WriteBlock(next.dest, next.src, next.size);
+            }
+            done = 1;
+        }
+        stores = stores.subspan(done);
+    }
+}
+
+void MemoryManager::WriteBlock(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size) {
+    if (WritesByPage()) {
+        const VideoCommon::StoreShort::Block one{gpu_dest_addr, static_cast<const u8*>(src_buffer), size};
+        if (const auto way = rasterizer->StoreNeeds(); way == VideoCommon::StoreShort::Way::Short) {
+            if (StoreOnePage({&one, 1}, nullptr) != 0) return;
+        }
+#ifdef NX2_COH_DIAG
+        else VideoCommon::CohBook::Feed::CountStoreWay(way);
+#endif
+    }
+    WriteBlockScoped(gpu_dest_addr, src_buffer, size);
+}
+
+void MemoryManager::WriteBlockScoped(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size) {
+    Tegra::Nx2BackSparseWrite(gpu_dest_addr, size, src_buffer); // (a map: before the cut)
+    if (StoreScope store{*this, gpu_dest_addr, size}) {
+        if (WritesByPage()) return store.CopyPages(gpu_dest_addr, src_buffer, size);
+        WriteBlockImpl(gpu_dest_addr, src_buffer, size, false);
+    }
+}
+
+void MemoryManager::CopyRows(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std::size_t size, u32 rows,
+                             s64 dest_pitch, s64 src_pitch) {
+    namespace Ingress = VideoCommon::Coh::Ingress;
+    const u32 most = static_cast<u32>(
+        std::clamp<std::size_t>(BytesTogether / (std::max<std::size_t>)(size, 1), 1, RowsTogether));
+    for (u64 first = 0; first < rows; first += most) {
+        const u32 count = static_cast<u32>((std::min<u64>)(rows - first, most));
+        const auto dest = [&](u32 row) { return gpu_dest_addr + (first + row) * dest_pitch; };
+        const auto src = [&](u32 row) { return gpu_src_addr + (first + row) * src_pitch; };
+        RowSpans to;
+        const bool together = count > 1 && size != 0 &&
+                              RowsApart(dest(0), src(0), size, count, dest_pitch, src_pitch, to);
+        VideoCommon::GateDiag::Add(together ? VideoCommon::GateDiag::Key::CopyRowsTogether
+                                            : VideoCommon::GateDiag::Key::CopyRowsAlone, count);
+        if (!together) [[unlikely]] {
+            for (u32 row = 0; row < count; ++row) {
+                CopyBlock(dest(row), src(row), size);
+            }
+            continue;
+        }
+        // Row by row as CopyBlock: the source's bytes, the walk over its evidence, the read-back of
+        // the target. Only the bytes come later, for all rows at once: every wait lies before the cut.
+        ingress_copy.resize_destructive(count * size);
+        u32 late = 0;
+        for (u32 row = 0; row < count; ++row) {
+            ReadBlock(src(row), ingress_copy.data() + row * size, size);
+            if (Ingress::active && Ingress::CopyGpu(*this, dest(row), src(row), size)) [[unlikely]] {
+                late |= 1U << row;
+            }
+            FlushRegion(dest(row), size);
+        }
+        if (StoreScope store{*this, dest(0), size, VideoCommon::CacheType::All, count,
+                                   static_cast<std::size_t>(dest_pitch)}) {
+            for (u32 row = 0; row < count; ++row) {
+                if (WritesByPage()) {
+                    store.CopyPages(dest(row), ingress_copy.data() + row * size, size);
+                    continue;
+                }
+                std::memcpy(to[row], ingress_copy.data() + row * size, size);
+            }
+        }
+        for (; late != 0; late &= late - 1) {
+            const u32 row = static_cast<u32>(std::countr_zero(late));
+            (void)Ingress::CopyGpu(*this, dest(row), src(row), size);
+        }
+    }
+}
+
+bool MemoryManager::RowsApart(GPUVAddr dest, GPUVAddr src, std::size_t size, u32 rows, s64 dest_pitch,
+                              s64 src_pitch, RowSpans& to) {
+    // Where the rows lie in host memory: two addresses can mean the same bytes.
+    const auto locate = [&](GPUVAddr first, s64 pitch, RowSpans& at) {
+        const s64 reach = pitch * (rows - 1);
+        const s64 low = (std::min<s64>)(reach, 0);
+        const std::size_t whole = static_cast<std::size_t>(reach < 0 ? -reach : reach) + size;
+        // All of them in one look, unless they lie far apart or a look at the bytes between could
+        // wait for the GPU.
+        if (whole <= 4 * BytesTogether &&
+            Common::Nx2Direct::g_pending_writes.load(std::memory_order_relaxed) == 0) [[likely]] {
+            if (u8* const base = Common::GuestBytes::Store(GetSpan(first + low, whole))) [[likely]] {
+                for (u32 row = 0; row < rows; ++row) {
+                    at[row] = base + (row * pitch - low);
+                }
+                return true;
+            }
+        }
+        for (u32 row = 0; row < rows; ++row) {
+            at[row] = Common::GuestBytes::Store(GetSpan(first + row * pitch, size));
+            if (at[row] == nullptr) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (u32 row = 0; row < rows; ++row) {
+        const GPUVAddr target = dest + row * dest_pitch;
+        if (target + size > Tegra::g_nx2_sparse_low.load(std::memory_order_relaxed) &&
+            target < Tegra::g_nx2_sparse_high.load(std::memory_order_relaxed)) {
+            return false;
+        }
+    }
+    RowSpans from;
+    if (!locate(dest, dest_pitch, to) || !locate(src, src_pitch, from)) {
         return false;
     }
-    VideoCommon::Coh::EndBlockWrite();
-    return true;
-}
-
-void MemoryManager::WriteBlock(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which) {
-    WriteBlockImpl(gpu_dest_addr, src_buffer, size, which, false);
-}
-
-void MemoryManager::WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size) {
-    WriteBlockImpl(gpu_dest_addr, src_buffer, size, VideoCommon::CacheType::None, true);
-}
-
-void MemoryManager::WriteBlockCached(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, bool in_scope) {
-    // Counted before a transfer can see the bytes (the guard share spans both).
-    std::optional<Core::Memory::BackingWriteScope> backing_write;
-    if (!in_scope) {
-        backing_write.emplace();
+    const auto [to_low, to_high] = std::minmax_element(to.begin(), to.begin() + rows);
+    const auto [from_low, from_high] = std::minmax_element(from.begin(), from.begin() + rows);
+    if (*to_high + size <= *from_low || *from_high + size <= *to_low) [[likely]] {
+        return true;
     }
-    NoteDeferredBackingWrite();
-    // A store within one 4 KiB page outside the sparse spans (whose pages may still lack
-    // memory: Nx2BackSparseWrite) is one translation and a copy, as small reads are
-    // (ReadBlockUnsafe), under this one scope. Anything else takes the page walk.
-    bool done = false;
-    constexpr std::size_t SmallPage = 0x1000;
-    if (size <= SmallPage && (gpu_dest_addr & (SmallPage - 1)) + size <= SmallPage &&
-        (gpu_dest_addr + size <= Tegra::g_nx2_sparse_low.load(std::memory_order_relaxed) ||
-         gpu_dest_addr >= Tegra::g_nx2_sparse_high.load(std::memory_order_relaxed))) {
-        if (const auto device_addr = GpuToCpuAddress(gpu_dest_addr)) {
-            if (u8* const physical = memory.GetPointer<u8>(*device_addr)) [[likely]] {
-                if (!Common::Nx2Direct::BeforeGuestWrite(*device_addr, size)) [[unlikely]] {
-                    return;
-                }
-                std::memcpy(physical, src_buffer, size);
-                done = true;
-                if (VideoCommon::Nx2Perf::DrawPrepStats()) [[unlikely]] {
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::StoreFastHits);
-                }
+    for (u32 row = 0; row < rows; ++row) {
+        for (u32 before = 0; before <= row; ++before) { // (itself too: copied in place, piece by piece)
+            if (from[row] < to[before] + size && to[before] < from[row] + size) {
+                return false;
             }
         }
     }
-    if (!done && !WriteBlockImpl(gpu_dest_addr, src_buffer, size, VideoCommon::CacheType::None,
-                                 true, false)) [[unlikely]] {
-        return;
+    return true;
+}
+
+void MemoryManager::MirrorFill(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size) {
+    Tegra::Nx2BackSparseWrite(gpu_dest_addr, size, src_buffer);
+    if (const StoreScope store{*this, gpu_dest_addr, size, VideoCommon::CacheType::NoBufferCache}) {
+        WriteBlockImpl(gpu_dest_addr, src_buffer, size, false);
     }
-    accumulator.Add(gpu_dest_addr, size);
+}
+
+void MemoryManager::WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size) {
+    WriteBlockImpl(gpu_dest_addr, src_buffer, size);
 }
 
 void MemoryManager::FlushRegion(GPUVAddr gpu_addr, size_t size,
@@ -1034,6 +1417,14 @@ void MemoryManager::FlushRegion(GPUVAddr gpu_addr, size_t size,
         MemoryOperation(base, copy_amount, false, mapped_normal, do_nothing, do_nothing);
     };
     MemoryOperation(gpu_addr, size, true, mapped_big, do_nothing, flush_short_pages);
+}
+
+void MemoryManager::FlushRuns(GPUVAddr gpu_addr, size_t size, VideoCommon::CacheType which) const {
+    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> runs;
+    GetSubmappedRangeImpl<false>(gpu_addr, size, runs);
+    for (const auto& [device_addr, bytes] : runs) {
+        FrontOr(rasterizer)->FlushRegion(device_addr, bytes, which);
+    }
 }
 
 bool MemoryManager::IsMemoryDirty(GPUVAddr gpu_addr, size_t size,
@@ -1112,7 +1503,9 @@ bool MemoryManager::MappingUnchangedSince(u64 generation, u64 current, GPUVAddr 
 
 namespace {
 // Runs of GPU addresses this thread's MaxContinuousRange walks proved mapped onto one device
-// range: [start, end), and when `exact_end` the run stops at `end`.
+// range: [start, end), and when `exact_end` the run stops at `end`. Every address of a run leads to its end, so it answers for all addresses and
+// sizes in it. In order of (owner, start), none over another: a walk that reaches the next run takes it in. A few long runs then stand for the pools
+// of a game, whatever pointers it makes into them.
 struct ContinuousRun {
     size_t owner; // MemoryManager::GetID() + 1, 0 when empty
     u64 generation;
@@ -1120,7 +1513,7 @@ struct ContinuousRun {
     GPUVAddr end;
     bool exact_end;
 };
-constexpr size_t ContinuousRunCount = 16;
+constexpr size_t MostContinuousRuns = 1024; ///< Then all are forgotten and walked again (mcr_runs_forgotten)
 // MaxContinuousRange answers by (address, size) for one generation: the page tables were the
 // same for every answer kept with it (a binding asks again for each draw).
 struct ContinuousAnswer {
@@ -1130,12 +1523,8 @@ struct ContinuousAnswer {
     size_t size;
     size_t result;
 };
-struct ContinuousRuns {
-    std::array<ContinuousRun, ContinuousRunCount> runs{};
-    size_t next{};
-};
-thread_local ContinuousRuns tls_continuous_runs;
-ContinuousRuns& ThreadContinuousRuns() {
+thread_local std::vector<ContinuousRun> tls_continuous_runs;
+std::vector<ContinuousRun>& ThreadContinuousRuns() {
     return *Common::FiberSafeTls([] { return &tls_continuous_runs; });
 }
 
@@ -1211,13 +1600,19 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
     // unmaps memory every frame). EDEN_NX2_MCR_VERIFY=<n> walks every n-th answer again.
     static const u64 verify_every = [] {
         const char* value = std::getenv("EDEN_NX2_MCR_VERIFY");
+#ifdef NX2_COH_DIAG
+        return value ? std::strtoull(value, nullptr, 10) : u64{127};
+#else
         return value ? std::strtoull(value, nullptr, 10) : u64{0};
+#endif
     }();
     static std::atomic<u64> calls{};
     static std::atomic<u64> walks{};
     static std::atomic<u64> extensions{};
     static std::atomic<u64> checks{};
     static std::atomic<u64> mismatches{};
+    static std::atomic<u64> joined{};
+    static std::atomic<u64> forgotten{};
     namespace Census = VideoCommon::GpuCensus;
     static const bool census = Census::On();
     if (census) [[unlikely]] {
@@ -1226,7 +1621,6 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
     // Read before any walk: a run kept for this generation was proven after the last mapping
     // change finished.
     const u64 generation = MappingGeneration();
-    ContinuousRuns& cache = ThreadContinuousRuns();
     // A kept answer still holds when no change since touched the entries its walk read.
     const auto answer_holds = [&](u64 kept_generation) {
         return kept_generation == generation ||
@@ -1304,33 +1698,41 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
             }
         }
     }
-    ContinuousRun* found = nullptr;
+    bool found = false; // (a kept run lies over the address)
     size_t result = answered.value_or(0);
     // EDEN_NX2_MCR_VERIFY: an answer kept goes to the check below.
     if (!answered) {
-        for (ContinuousRun& run : cache.runs) {
-            if (run.owner != unique_identifier + 1 || gpu_addr < run.start ||
-                gpu_addr >= run.end) {
-                continue;
-            }
+        std::vector<ContinuousRun>& runs = ThreadContinuousRuns();
+        const size_t owner = unique_identifier + 1;
+        const GPUVAddr end = gpu_addr + size;
+        // Whether the run still holds. Its walk read the page entries from the run's start through the page at its end.
+        const auto holds = [&](ContinuousRun& run) {
             if (run.generation != generation) {
-                // The walk read the page entries from the run's start through the page at its
-                // end.
                 const GPUVAddr first = Common::AlignDown(run.start, big_page_size);
                 const GPUVAddr last = Common::AlignUp(run.end, big_page_size) + big_page_size;
                 if (!UnchangedSince(run.generation, generation, first, last)) {
-                    run.owner = 0;
-                    run_dropped = true;
-                    continue;
+                    return false;
                 }
                 run.generation = generation;
             }
-            found = &run;
-            break;
+            return true;
+        };
+        // Past the address space the walk visits nothing, whatever run lies before it.
+        const bool inside = size != 0 && IsWithinGPUAddressRange(gpu_addr) && size <= address_space_size - gpu_addr;
+        // The first run behind the address: the one before it may lie over the address.
+        size_t at = static_cast<size_t>(std::ranges::upper_bound(runs, std::pair{owner, gpu_addr}, {}, [](const ContinuousRun& run) { return std::pair{run.owner, run.start}; }) - runs.begin());
+        if (inside && at != 0 && runs[at - 1].owner == owner && gpu_addr < runs[at - 1].end) {
+            --at;
+            found = holds(runs[at]);
+            if (!found) {
+                runs.erase(runs.begin() + static_cast<ptrdiff_t>(at));
+                run_dropped = true;
+            }
         }
+        const bool extends = found && runs[at].end < end && !runs[at].exact_end;
         if (census) [[unlikely]] {
-            Census::Add(found != nullptr ? Census::Key::McrRunHits : Census::Key::McrWalks, 1);
-            if (found == nullptr) {
+            Census::Add(found ? Census::Key::McrRunHits : Census::Key::McrWalks, 1);
+            if (!found) {
                 Census::Add(run_dropped    ? Census::Key::McrWalkRunStale
                             : answer_stale ? Census::Key::McrWalkAnswerStale
                                            : Census::Key::McrWalkNew,
@@ -1342,45 +1744,50 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
                                     1);
                     }
                 }
-            } else if (size > found->end - gpu_addr && !found->exact_end) {
+            } else if (extends) {
                 Census::Add(Census::Key::McrRunExtends, 1);
             }
         }
-        if (found != nullptr) {
-            ContinuousRun& run = *found;
-            if (size <= run.end - gpu_addr) {
-                result = size;
-            } else if (run.exact_end) {
-                result = run.end - gpu_addr;
-            } else {
-                // Walk on from the run's last byte, so the walk checks that the next page continues
-                // it: from an address in the run, the run goes on as far as from that byte.
-                const GPUVAddr last = run.end - 1;
-                const size_t wanted = gpu_addr + size - last;
-                const size_t extension = MaxContinuousRangeUncached(last, wanted);
-                run.end = last + extension;
-                run.exact_end = extension < wanted;
-                result = (std::min)(size, static_cast<size_t>(run.end - gpu_addr));
-                if (verify_every != 0) {
-                    extensions.fetch_add(1, std::memory_order_relaxed);
+        if (verify_every != 0 && (!found || extends)) {
+            (found ? extensions : walks).fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool mapped = found || (inside && MaxContinuousRangeUncached(gpu_addr, 1) != 0);
+        if (mapped && !found) {
+            if (runs.size() >= MostContinuousRuns) {
+                runs.clear();
+                at = 0;
+                forgotten.fetch_add(1, std::memory_order_relaxed);
+                if (census) [[unlikely]] {
+                    Census::Add(Census::Key::McrRunsForgotten, 1);
                 }
             }
-        } else {
-            result = MaxContinuousRangeUncached(gpu_addr, size);
-            if (result != 0) {
-                cache.runs[cache.next] = ContinuousRun{
-                    .owner = unique_identifier + 1,
-                    .generation = generation,
-                    .start = gpu_addr,
-                    .end = gpu_addr + result,
-                    .exact_end = result < size,
-                };
-                cache.next = (cache.next + 1) % ContinuousRunCount;
+            runs.insert(runs.begin() + static_cast<ptrdiff_t>(at), ContinuousRun{.owner = owner, .generation = generation, .start = gpu_addr, .end = gpu_addr + 1, .exact_end = false});
+        }
+        // Walk on from the run's last byte, so the walk checks that the next page continues it: from an address in the run, the run goes on as far as
+        // from that byte. No further than the first byte of the next run: if that continues it too, the next run is a part of this one.
+        while (mapped && runs[at].end < end && !runs[at].exact_end) {
+            const bool next = at + 1 < runs.size() && runs[at + 1].owner == owner && runs[at + 1].start < end;
+            if (next && !holds(runs[at + 1])) {
+                runs.erase(runs.begin() + static_cast<ptrdiff_t>(at + 1));
+                continue;
             }
-            if (verify_every != 0) {
-                walks.fetch_add(1, std::memory_order_relaxed);
+            ContinuousRun& run = runs[at];
+            const GPUVAddr last = run.end - 1;
+            const GPUVAddr stop = next ? runs[at + 1].start + 1 : end;
+            const GPUVAddr reached = last + MaxContinuousRangeUncached(last, stop - last);
+            if (reached < stop) {
+                run.end = reached;
+                run.exact_end = true;
+            } else if (next) {
+                run.end = runs[at + 1].end;
+                run.exact_end = runs[at + 1].exact_end;
+                runs.erase(runs.begin() + static_cast<ptrdiff_t>(at + 1));
+                joined.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                run.end = end;
             }
         }
+        result = mapped ? (std::min)(size, static_cast<size_t>(runs[at].end - gpu_addr)) : 0;
     }
     if (!answered) {
         *answer_slot = ContinuousAnswer{
@@ -1398,18 +1805,17 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
             if (walked != result && MappingGeneration() == generation &&
                 mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_ERROR(HW_GPU,
-                          "MaxContinuousRange verify mismatch: address={:#x} size={:#x} kept={:#x} "
+                          "MaxContinuousRange verify mismatch: WRONG address={:#x} size={:#x} kept={:#x} "
                           "walked={:#x} kept run={} kept answer={}",
-                          gpu_addr, size, result, walked, found != nullptr, answered.has_value());
+                          gpu_addr, size, result, walked, found, answered.has_value());
             }
-            if ((n & ((u64{1} << 14) - 1)) == 0) {
+            if ((n & ((u64{1} << 12) - 1)) == 0) {
+                const u64 wrong = mismatches.load(std::memory_order_relaxed);
                 LOG_INFO(HW_GPU,
-                         "MaxContinuousRange verify: {} checks {} mismatches; {} calls {} walks "
-                         "{} extensions",
-                         n, mismatches.load(std::memory_order_relaxed),
-                         calls.load(std::memory_order_relaxed),
-                         walks.load(std::memory_order_relaxed),
-                         extensions.load(std::memory_order_relaxed));
+                         "coh_op continuous ranges {}: looked={} wrong={}; calls={} walks={} runs walked on={} joined={} all forgotten={}",
+                         wrong != 0 ? "WRONG" : "RIGHT", n, wrong, calls.load(std::memory_order_relaxed),
+                         walks.load(std::memory_order_relaxed), extensions.load(std::memory_order_relaxed),
+                         joined.load(std::memory_order_relaxed), forgotten.load(std::memory_order_relaxed));
             }
         }
     }
@@ -1583,10 +1989,9 @@ void MemoryManager::CopyBlock(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std
         }
         return;
     }
-    Tegra::Memory::GpuGuestMemoryScoped<u8, GuestMemoryFlags::SafeReadWrite> data(
-        *this, gpu_src_addr, size);
-    data.SetAddressAndSize(gpu_dest_addr, size);
+    const Tegra::Memory::GpuGuestMemory<u8, GuestMemoryFlags::SafeRead> data(*this, gpu_src_addr, size);
     FlushRegion(gpu_dest_addr, size, which);
+    WriteBlock(gpu_dest_addr, data.data(), size);
 }
 
 bool MemoryManager::IsGranularRange(GPUVAddr gpu_addr, std::size_t size) const {
@@ -1787,161 +2192,6 @@ void MemoryManager::GetSubmappedRangeImpl(GPUVAddr gpu_addr, std::size_t size, b
     }
 }
 
-void MemoryManager::FlushCaching() {
-    if (rasterizer != nullptr) {
-        rasterizer->ApplyDeferredCpuWrites();
-    }
-    const bool stats = VideoCommon::Nx2Perf::DrawPrepStats();
-    if (stats) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DpFlushCalls);
-    }
-    // EDEN_NX2_FLUSH_VERIFY=1: the device ranges of the accumulated ranges as added (the caches'
-    // invalidation before the joins) must cover exactly the bytes of the joined ranges.
-    // EDEN_NX2_FLUSH_STATS=1: ranges per flush before and after the joins.
-    static const bool verify = [] {
-        const char* value = std::getenv("EDEN_NX2_FLUSH_VERIFY");
-        return value && value[0] == '1';
-    }();
-    static const bool flush_stats = [] {
-        const char* value = std::getenv("EDEN_NX2_FLUSH_STATS");
-        return value && value[0] == '1';
-    }();
-    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> unjoined;
-    size_t gpu_ranges_added = 0;
-    if (verify || flush_stats) [[unlikely]] {
-        accumulator.ForEachPending([&](GPUVAddr addr, size_t size) {
-            ++gpu_ranges_added;
-            if (verify) {
-                GetSubmappedRangeImpl<false>(addr, size, unjoined);
-            }
-        });
-    }
-    size_t gpu_ranges = 0;
-    const auto take = [this, stats, &gpu_ranges](GPUVAddr addr, size_t size) {
-        if (stats) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DpFlushRanges);
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DpFlushBytes, size);
-        }
-        ++gpu_ranges;
-        GetSubmappedRangeImpl<false>(addr, size, page_stash2);
-    };
-    // The ranges as accumulated (not joined) go to the rasterizer, which drops the provable
-    // no-ops (RasterizerVulkan::DropNoOpInvalidations); the survivors are sorted and joined
-    // below. Not with the verify / stats diagnostics above.
-    const bool skip_path = !verify && !flush_stats;
-    // With the perf trigger: the flushes counted; with EDEN_NX2_INVAL_SKIP set, one in 16 of
-    // them also timed (from the ranges' translation on; the clock read costs as much as a
-    // flush's invalidation), the ns times 16.
-    namespace Perf = VideoCommon::Nx2Perf;
-    auto& skip_counters = VideoCommon::InvalSkip::t_counters;
-    const bool counting = Perf::enabled;
-    const bool timed = counting && VideoCommon::InvalSkip::timed &&
-                       (++skip_counters.time_tick & 15) == 0;
-    const u64 flush_start = timed ? Perf::CsNowNs() : 0;
-    // Flush from the invalidate accumulator
-    if (skip_path ? accumulator.TakeAll(take) : accumulator.InvalidateAll(take)) {
-        if (stats) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DpFlushNonEmpty);
-        }
-        bool all_dropped = false;
-        if (skip_path && !page_stash2.empty()) {
-            const size_t kept = rasterizer->DropNoOpInvalidations(
-                std::span{page_stash2.data(), page_stash2.size()});
-            all_dropped = kept == 0;
-            page_stash2.resize(kept);
-        }
-        const size_t device_ranges = page_stash2.size();
-        // Distinct GPU ranges can be mapped onto overlapping or adjacent device memory, and one
-        // GPU range onto device ranges out of order.
-        VideoCommon::SortAndMergeRanges(page_stash2);
-        if (verify) [[unlikely]] {
-            VerifyFlushCoverage(unjoined, page_stash2);
-        }
-        if (flush_stats) [[unlikely]] {
-            static std::array<u64, 6> counts{}; // flushes, GPU added/joined, device split/joined, pages
-            counts[0] += 1;
-            counts[1] += gpu_ranges_added;
-            counts[2] += gpu_ranges;
-            counts[3] += device_ranges;
-            counts[4] += page_stash2.size();
-            for (const auto& [addr, size] : page_stash2) {
-                counts[5] += ((addr + size - 1) >> 12) - (addr >> 12) + 1;
-            }
-            if ((counts[0] & ((u64{1} << 16) - 1)) == 0) {
-                LOG_INFO(HW_GPU,
-                         "Flush stats: {} flushes, GPU ranges {} added {} joined, device ranges {} "
-                         "translated {} joined, {} pages",
-                         counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
-            }
-        }
-        if (!all_dropped) {
-            const u64 inner_start = timed ? Perf::CsNowNs() : 0;
-            rasterizer->InnerInvalidation(page_stash2);
-            if (timed) {
-                skip_counters.Add(Perf::Counter::InvalSkipInnerNs,
-                                  (Perf::CsNowNs() - inner_start) * 16);
-            }
-        }
-        page_stash2.clear();
-        if (counting) {
-            skip_counters.Add(Perf::Counter::InvalSkipFlushes, 1);
-            skip_counters.Add(Perf::Counter::InvalSkipAllDropped, all_dropped ? 1 : 0);
-            if (timed) {
-                skip_counters.Add(Perf::Counter::InvalSkipFlushNs,
-                                  (Perf::CsNowNs() - flush_start) * 16);
-            }
-            skip_counters.EndFlush();
-        }
-    }
-    if (deferred_backing_writes) {
-        deferred_backing_writes = false;
-        Core::Memory::DeferredBackingWrites().fetch_sub(1, std::memory_order_acq_rel);
-    }
-}
-
-void MemoryManager::VerifyFlushCoverage(
-    std::span<const std::pair<DAddr, std::size_t>> unjoined,
-    std::span<const std::pair<DAddr, std::size_t>> joined) const {
-    static u64 checks{};
-    static u64 mismatches{};
-    // Joined: sorted, disjoint and not adjacent; every unjoined range inside one of them; and as
-    // many bytes as the union of the unjoined ranges.
-    bool same = true;
-    for (size_t i = 1; i < joined.size(); ++i) {
-        same &= joined[i - 1].first + joined[i - 1].second < joined[i].first;
-    }
-    for (const auto& [addr, size] : unjoined) {
-        const auto it = std::upper_bound(joined.begin(), joined.end(), addr,
-                                         [](DAddr a, const auto& range) { return a < range.first; });
-        same &= it != joined.begin() && std::prev(it)->first <= addr &&
-                addr + size <= std::prev(it)->first + std::prev(it)->second;
-    }
-    std::vector<std::pair<DAddr, std::size_t>> sorted(unjoined.begin(), unjoined.end());
-    std::sort(sorted.begin(), sorted.end());
-    u64 union_bytes = 0;
-    DAddr covered_end = 0;
-    for (const auto& [addr, size] : sorted) {
-        const DAddr begin = (std::max)(addr, covered_end);
-        if (addr + size > begin) {
-            union_bytes += addr + size - begin;
-            covered_end = addr + size;
-        }
-    }
-    u64 joined_bytes = 0;
-    for (const auto& range : joined) {
-        joined_bytes += range.second;
-    }
-    same &= union_bytes == joined_bytes;
-    ++checks;
-    if (!same && mismatches++ < 16) {
-        LOG_ERROR(HW_GPU, "Flush verify mismatch: {} ranges {} bytes before, {} ranges {} bytes after",
-                  unjoined.size(), union_bytes, joined.size(), joined_bytes);
-    }
-    if ((checks & ((u64{1} << 18) - 1)) == 0) {
-        LOG_INFO(HW_GPU, "Flush verify: {} checks {} mismatches", checks, mismatches);
-    }
-}
-
 const u8* MemoryManager::GetSpan(const GPUVAddr src_addr, const std::size_t size) const {
     if (!IsContinuousRange(src_addr, size)) {
         return nullptr;
@@ -1953,7 +2203,7 @@ const u8* MemoryManager::GetSpan(const GPUVAddr src_addr, const std::size_t size
     return nullptr;
 }
 
-u8* MemoryManager::GetSpan(const GPUVAddr src_addr, const std::size_t size) {
+const u8* MemoryManager::GetSpan(const GPUVAddr src_addr, const std::size_t size) {
     if (!IsContinuousRange(src_addr, size)) {
         return nullptr;
     }

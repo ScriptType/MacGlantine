@@ -548,6 +548,7 @@ struct TrackingConditions {
         IR::Block* merge;
     };
     std::unordered_map<const IR::Inst*, IR::Block*> owners;
+    std::unordered_map<const IR::Inst*, IR::Block*> loads; ///< Blocks of the 64-bit loads
     std::unordered_map<IR::Block*, std::vector<Scope>> scopes;
     std::unordered_map<IR::Block*, std::vector<Scope>> merges;
     std::unordered_map<IR::Block*, IR::Block*> loops;
@@ -560,6 +561,8 @@ struct TrackingConditions {
             for (IR::Inst& inst : block->Instructions()) {
                 if (inst.GetOpcode() == IR::Opcode::Phi) {
                     owners.emplace(&inst, block);
+                } else if (inst.GetOpcode() == IR::Opcode::LoadGlobal64) {
+                    loads.emplace(&inst, block);
                 }
             }
         }
@@ -800,6 +803,84 @@ struct TrackingConditions {
         }
         return true;
     }
+
+    /// A condition that was kept as one bit of a word (a predicate stored and read again) as the
+    /// condition itself: "-bit & 0xffffffff" is not zero exactly where the bit is set.
+    Predicate Unpacked(Predicate condition) const {
+        const auto value = condition.first.Resolve();
+        if (value.IsImmediate()) {
+            return condition;
+        }
+        const auto* const compare = value.InstRecursive();
+        const bool is_equal = compare->GetOpcode() == IR::Opcode::IEqual;
+        if ((!is_equal && compare->GetOpcode() != IR::Opcode::INotEqual) ||
+            !compare->Arg(1).IsImmediate() || compare->Arg(1).U32() != 0) {
+            return condition;
+        }
+        IR::Value word = compare->Arg(0).Resolve();
+        for (u32 depth = 0; depth < 8 && !word.IsImmediate(); ++depth) {
+            const auto* const inst = word.InstRecursive();
+            if (inst->GetOpcode() == IR::Opcode::INeg32) {
+                word = inst->Arg(0).Resolve();
+                continue;
+            }
+            if (inst->GetOpcode() != IR::Opcode::BitwiseAnd32) {
+                break;
+            }
+            const auto all = [&](size_t arg) {
+                const auto mask = inst->Arg(arg).Resolve();
+                return mask.IsImmediate() && mask.U32() == ~u32{0};
+            };
+            if (!all(0) && !all(1)) {
+                break;
+            }
+            word = inst->Arg(all(0) ? 1 : 0).Resolve();
+        }
+        if (word.IsImmediate() ||
+            word.InstRecursive()->GetOpcode() != IR::Opcode::BitFieldUExtract ||
+            !word.InstRecursive()->Arg(2).IsImmediate() ||
+            word.InstRecursive()->Arg(2).U32() != 1) {
+            return condition;
+        }
+        auto bit = Bit(word, 0, 256);
+        if (!bit) {
+            return condition;
+        }
+        bit->second = bit->second == (condition.second != is_equal);
+        return *bit;
+    }
+
+    /// Whether a load can never have read the address that a phi took from this argument: the load stands
+    /// in a branch on the very condition whose other arm the argument comes from. Only for the plain join
+    /// of one branch (as BitImpl): with several at one block an argument need not belong to this one.
+    bool RulesOut(const IR::Inst* phi, size_t arg, const IR::Inst* load) const {
+        const auto at = loads.find(load);
+        const auto owner = owners.find(phi);
+        if (at == loads.end() || owner == owners.end() || phi->NumArgs() != 2) {
+            return false;
+        }
+        const auto merge = merges.find(owner->second);
+        if (merge == merges.end() || merge->second.size() != 1 ||
+            (phi->PhiBlock(0) == merge->second.front().header) ==
+                (phi->PhiBlock(1) == merge->second.front().header)) {
+            return false;
+        }
+        const auto scope = scopes.find(at->second);
+        if (scope == scopes.end() || !loops.contains(owner->second) ||
+            !loops.contains(at->second) || loops.at(owner->second) != loops.at(at->second)) {
+            return false;
+        }
+        const auto& branch = merge->second.front();
+        const auto [condition, positive] = Unpacked(branch.condition);
+        if (condition.IsImmediate()) {
+            return false;
+        }
+        const bool bypass = phi->PhiBlock(arg) == branch.header;
+        return std::ranges::any_of(scope->second, [&](const Scope& known) {
+            const auto [known_condition, known_positive] = Unpacked(known.condition);
+            return known_condition == condition && (positive == known_positive) == bypass;
+        });
+    }
 };
 
 /// Bounds of written storage offsets (StorageBufferDescriptor::written_bound): unsigned interval
@@ -809,9 +890,13 @@ struct TrackingConditions {
 /// blocks with the condition true.
 class WriteBoundContext {
 public:
-    explicit WriteBoundContext(const IR::Program& program)
+    /// `single_lane`: a geometry program after GeometryCompactionPass, on a host that runs each
+    /// invocation in a subgroup of its own; `dead_args`: phi arguments no invocation takes then.
+    explicit WriteBoundContext(const IR::Program& program, bool single_lane_ = false,
+                               std::span<const std::pair<const IR::Inst*, size_t>> dead_args_ = {})
         : workgroup_size{program.workgroup_size}, stage{program.stage},
-          compute{program.stage == Stage::Compute} {
+          compute{program.stage == Stage::Compute}, invocations{program.invocations},
+          single_lane{single_lane_}, dead_args{dead_args_} {
         const auto& list{program.syntax_list};
         size_t depth{};
         for (size_t index = 0; index < list.size(); ++index) {
@@ -843,13 +928,12 @@ public:
     /// `imm_offset`, from the binding's aligned base; nothing when it is unbounded, with the reason
     /// in `reject` (WRITE_BOUND_REJECT_*). conditions.current must be the write's block: phi
     /// arguments its enclosing branches rule out are skipped (TrackingConditions::AllowsPhi).
-    /// `any_stage`: an access of any stage (read bounds); written bounds are compute only.
     std::optional<std::vector<u32>> WriteEnd(const IR::Block& block, const IR::U32& low,
                                              s32 imm_offset, u32 bytes, StorageBufferAddr buffer,
-                                             const TrackingConditions& conditions, u32& reject,
-                                             bool any_stage = false) const {
+                                             const TrackingConditions& conditions,
+                                             u32& reject) const {
         const auto it{order.find(&block)};
-        if ((!compute && !any_stage) || bytes == 0 || it == order.end()) {
+        if (bytes == 0 || it == order.end()) {
             reject = WRITE_BOUND_REJECT_STAGE;
             return std::nullopt;
         }
@@ -1162,7 +1246,7 @@ private:
                 // undefined value from the path where the store is skipped).
                 bool any{};
                 for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
-                    if (!conditions.AllowsPhi(&inst, arg)) {
+                    if (!conditions.AllowsPhi(&inst, arg) || context.IsDead(&inst, arg)) {
                         continue;
                     }
                     if (!Emit(inst.Arg(arg))) {
@@ -1204,10 +1288,32 @@ private:
             case IR::Opcode::LaneId:
                 Op(WriteBoundOp::Range, MaxLane);
                 return true;
+            case IR::Opcode::BitCount32:
+                // Alone in its subgroup an invocation counts at most its own vote.
+                if (!context.CountsOwnVote(inst.Arg(0))) {
+                    return Reject(inst);
+                }
+                Op(WriteBoundOp::Range, 1);
+                return true;
+            case IR::Opcode::ShuffleIndex:
+                // Alone in its subgroup an invocation gets its own value back (EmitShuffleIndex).
+                return context.single_lane ? Emit(inst.Arg(0)) : Reject(inst);
+            case IR::Opcode::InvocationId:
+                if (context.stage != Stage::Geometry || context.invocations == 0) {
+                    return Reject(inst);
+                }
+                Op(WriteBoundOp::Range, context.invocations - 1);
+                return true;
             case IR::Opcode::GetAttributeU32: {
-                // The vertex index and instance id of a vertex program (the host knows them for
-                // the draw: WriteBoundOp::Vertex, Instance).
+                // The vertex index and instance id of a vertex program, a geometry program's input
+                // primitive (the host knows them for the draw: WriteBoundOp::Vertex, Instance,
+                // Primitive).
                 const IR::Value attribute{inst.Arg(0)};
+                if (context.stage == Stage::Geometry && attribute.IsImmediate() &&
+                    attribute.Attribute() == IR::Attribute::PrimitiveId) {
+                    Op(WriteBoundOp::Primitive);
+                    return true;
+                }
                 const bool vertex{context.stage == Stage::VertexA ||
                                   context.stage == Stage::VertexB};
                 if (!vertex || !attribute.IsImmediate()) {
@@ -1229,11 +1335,30 @@ private:
         }
     };
 
+    [[nodiscard]] bool IsDead(const IR::Inst* phi, size_t arg) const {
+        return std::ranges::find(dead_args, std::pair{phi, arg}) != dead_args.end();
+    }
+
+    /// The value is a subgroup vote, or one masked: with a single lane bit 0 alone can be set.
+    [[nodiscard]] bool CountsOwnVote(const IR::Value& raw) const {
+        const IR::Value value{raw.Resolve()};
+        if (!single_lane || value.IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* const inst{value.InstRecursive()};
+        return inst->GetOpcode() == IR::Opcode::SubgroupBallot ||
+               (inst->GetOpcode() == IR::Opcode::BitwiseAnd32 &&
+                (CountsOwnVote(inst->Arg(0)) || CountsOwnVote(inst->Arg(1))));
+    }
+
     std::unordered_map<const IR::Block*, size_t> order;
     std::vector<Guard> guards;
     std::array<u32, 3> workgroup_size;
     Stage stage;
     bool compute;
+    u32 invocations;
+    bool single_lane;
+    std::span<const std::pair<const IR::Inst*, size_t>> dead_args;
 };
 
 /// Visits the constant buffer words summed into a value, nearest first, looking through phis
@@ -1627,7 +1752,8 @@ void CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u3
 /// read from an array at a dynamic offset contributes every mapped slot of the array.
 small_vector<StorageBufferAddr, 4> NativePointerCandidates(const IR::U32& low_addr,
                                                            Environment& env, bool& dynamic,
-                                                           StorageInfo& info) {
+                                                           StorageInfo& info,
+                                                           const TrackingConditions& conditions) {
     small_vector<StorageBufferAddr, 4> candidates;
     small_vector<const IR::Inst*, 16> pending{low_addr.InstRecursive()};
     // Whether the walk reached the instruction through a phi, select or shuffle: a load found
@@ -1775,14 +1901,28 @@ small_vector<StorageBufferAddr, 4> NativePointerCandidates(const IR::U32& low_ad
                 candidates.push_back(pointer);
                 dynamic = true;
             };
+            // An address the load itself rules out is no table: the branch it stands in was taken
+            // on the condition that chose the other one (Ocarina: a register holds a table or the
+            // group counts of an indirect dispatch, and only the arm of the table loads through
+            // it). Behind a loop's back edge the choice is an earlier turn's: nothing is ruled out.
+            std::unordered_set<const IR::Inst*> earlier_turn;
             small_vector<std::pair<const IR::Inst*, bool>, 4> holders{{holder_root, false}};
             std::unordered_set<const IR::Inst*> holder_visited{holder_root};
             for (size_t pending_holder = 0; pending_holder < holders.size(); ++pending_holder) {
                 const auto [holder, via_phi] = holders[pending_holder];
-                const auto enqueue_holder = [&](const IR::Value& value, bool branch) {
-                    if (!value.IsImmediate() && holders.size() < 8 &&
-                        holder_visited.insert(value.InstRecursive()).second) {
-                        holders.emplace_back(value.InstRecursive(), via_phi || branch);
+                const bool is_earlier{earlier_turn.contains(holder)};
+                const auto enqueue_holder = [&](const IR::Value& value, bool branch,
+                                                bool back_edge = false) {
+                    if (value.IsImmediate() || holders.size() >= 8) {
+                        return;
+                    }
+                    // (met again behind a back edge: once more, for what was ruled out before)
+                    const IR::Inst* const next_holder{value.InstRecursive()};
+                    const bool fresh{holder_visited.insert(next_holder).second};
+                    const bool now_earlier{(is_earlier || back_edge) &&
+                                           earlier_turn.insert(next_holder).second};
+                    if (fresh || now_earlier) {
+                        holders.emplace_back(next_holder, via_phi || branch);
                     }
                 };
                 switch (holder->GetOpcode()) {
@@ -1798,7 +1938,8 @@ small_vector<StorageBufferAddr, 4> NativePointerCandidates(const IR::U32& low_ad
                     // 0x3f000000)). The immediate arm can be another table, which no binding
                     // names: the access is not routed to this one alone (constant_arm), the
                     // backend picks among the bound buffers at run time.
-                    const size_t first{holder->GetOpcode() == IR::Opcode::Phi ? 0U : 1U};
+                    const bool is_phi{holder->GetOpcode() == IR::Opcode::Phi};
+                    const size_t first{is_phi ? 0U : 1U};
                     size_t pointers{};
                     for (size_t arg = first; arg < holder->NumArgs(); ++arg) {
                         pointers += holder->Arg(arg).IsImmediate() ? 0U : 1U;
@@ -1807,7 +1948,13 @@ small_vector<StorageBufferAddr, 4> NativePointerCandidates(const IR::U32& low_ad
                         constant_arm = true;
                     }
                     for (size_t arg = first; arg < holder->NumArgs(); ++arg) {
-                        enqueue_holder(holder->Arg(arg), pointers > 1);
+                        // (one that is ruled out still counts in `pointers`: the other tables
+                        // stay what they were)
+                        if (is_phi && !is_earlier && conditions.RulesOut(holder, arg, inst)) {
+                            continue;
+                        }
+                        enqueue_holder(holder->Arg(arg), pointers > 1,
+                                       is_phi && conditions.IsBackEdge(holder, arg));
                     }
                     continue;
                 }
@@ -1998,7 +2145,7 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         if (it == info.native_candidates.end()) {
             bool dynamic{};
             it = info.native_candidates
-                     .emplace(start, NativePointerCandidates(low_addr, env, dynamic, info))
+                     .emplace(start, NativePointerCandidates(low_addr, env, dynamic, info, conditions))
                      .first;
             if (dynamic) {
                 info.native_dynamic.insert(start);
@@ -2215,8 +2362,7 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
             info.access_rejects.emplace(*storage_buffer, WRITE_BOUND_REJECT_LOADED);
         } else if (auto bound{write_bound_context.WriteEnd(
                        block, low_addr_info->value, low_addr_info->imm_offset,
-                       AccessBytes(inst.GetOpcode()), *storage_buffer, conditions, reject,
-                       true)}) {
+                       AccessBytes(inst.GetOpcode()), *storage_buffer, conditions, reject)}) {
             info.access_bounds[*storage_buffer].push_back(std::move(*bound));
         } else {
             info.unbounded_accesses.insert(*storage_buffer);
@@ -2584,6 +2730,155 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
     program.info.untracked_global_stores = info.untracked_stores;
 }
 
+namespace {
+/// Bytes a storage buffer write or atomic stores at most (0: another instruction).
+u32 StorageWriteBytes(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::WriteStorageU8:
+    case IR::Opcode::WriteStorageS8:
+        return 1;
+    case IR::Opcode::WriteStorageU16:
+    case IR::Opcode::WriteStorageS16:
+        return 2;
+    case IR::Opcode::WriteStorage32:
+        return 4;
+    case IR::Opcode::WriteStorage64:
+        return 8;
+    case IR::Opcode::WriteStorage128:
+        return 16;
+    default:
+        return opcode >= IR::Opcode::StorageAtomicIAdd32 &&
+                       opcode <= IR::Opcode::StorageAtomicMaxF32x2
+                   ? 8
+                   : 0;
+    }
+}
+} // Anonymous namespace
+
+void BoundCompactedWrites(IR::Program& program,
+                          std::span<const std::pair<const IR::Inst*, size_t>> dead_args) {
+    if (program.info.native_global_bounds || program.info.untracked_global_stores != 0) {
+        return; // a store may reach any buffer
+    }
+    TrackingConditions conditions{program};
+    const WriteBoundContext context{program, true, dead_args};
+    auto& descriptors{program.info.storage_buffers_descriptors};
+    for (size_t index = 0; index < descriptors.size(); ++index) {
+        StorageBufferDescriptor& desc{descriptors[index]};
+        if (!desc.is_written || desc.written_size != 0 || !desc.written_bound.empty() ||
+            desc.indirect_offset != ~0U || desc.paired_range) {
+            continue;
+        }
+        const StorageBufferAddr buffer{.index = desc.cbuf_index, .offset = desc.cbuf_offset};
+        std::vector<u32> bound;
+        u32 reject{};
+        bool bounded{true};
+        for (IR::Block* const block : program.post_order_blocks) {
+            for (IR::Inst& inst : block->Instructions()) {
+                const u32 bytes{StorageWriteBytes(inst.GetOpcode())};
+                if (!bounded || bytes == 0) {
+                    continue;
+                }
+                const IR::Value binding{inst.Arg(0).Resolve()};
+                if (binding.IsImmediate() && binding.U32() != index) {
+                    continue;
+                }
+                // The address less the binding's base (StorageOffset)
+                const IR::Value offset{inst.Arg(1).Resolve()};
+                if (!binding.IsImmediate() || offset.IsImmediate() ||
+                    offset.InstRecursive()->GetOpcode() != IR::Opcode::ISub32) {
+                    bounded = false;
+                    continue;
+                }
+                conditions.current = block;
+                const auto end{context.WriteEnd(*block, IR::U32{offset.InstRecursive()->Arg(0)}, 0,
+                                                bytes, buffer, conditions, reject)};
+                if (!end || bound.size() + end->size() > 1024) {
+                    bounded = false;
+                    continue;
+                }
+                const bool first{bound.empty()};
+                bound.insert(bound.end(), end->begin(), end->end());
+                if (!first) {
+                    bound.push_back(static_cast<u32>(WriteBoundOp::UMax));
+                }
+            }
+        }
+        if (bounded && !bound.empty()) {
+            desc.written_bound = std::move(bound);
+            desc.written_bound_reject = 0;
+        } else if (reject != 0) {
+            desc.written_bound_reject = reject;
+        }
+    }
+}
+
+void ProveStorageUnread(IR::Program& program) {
+    if (program.info.native_global_bounds || program.info.untracked_global_accesses != 0) {
+        return; // a global access may read any buffer
+    }
+    auto& descriptors{program.info.storage_buffers_descriptors};
+    std::vector<bool> read(descriptors.size());
+    for (const IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            const IR::Opcode opcode{inst.GetOpcode()};
+            const bool load{opcode >= IR::Opcode::LoadStorageU8 &&
+                            opcode <= IR::Opcode::LoadStorage128};
+            if (!load && (StorageWriteBytes(opcode) == 0 || !inst.HasUses())) {
+                continue;
+            }
+            const IR::Value binding{inst.Arg(0).Resolve()};
+            if (!binding.IsImmediate() || binding.U32() >= read.size()) {
+                return; // picked at run time
+            }
+            read[binding.U32()] = true;
+        }
+    }
+    for (size_t index = 0; index < read.size(); ++index) {
+        descriptors[index].is_read = read[index];
+    }
+}
+
+void ProveStorageNeverLoaded(IR::Program& program, const HostTranslateInfo& host_info) {
+    auto& descriptors{program.info.storage_buffers_descriptors};
+    if (program.info.native_global_bounds || program.info.untracked_global_accesses != 0 ||
+        std::ranges::any_of(descriptors, [](const StorageBufferDescriptor& desc) {
+            return desc.indirect_offset != ~0U || desc.count != 1; // its pointer stands in a buffer, or it is one of several
+        })) {
+        return;
+    }
+    const auto within{[](IR::Opcode opcode, IR::Opcode first, IR::Opcode last) {
+        return opcode >= first && opcode <= last;
+    }};
+    std::vector<bool> loaded(descriptors.size());
+    for (const IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            const IR::Opcode opcode{inst.GetOpcode()};
+            if (within(opcode, IR::Opcode::LoadGlobalU8, IR::Opcode::LoadGlobal128) ||
+                within(opcode, IR::Opcode::GlobalAtomicIAdd32, IR::Opcode::GlobalAtomicMaxF32x2) ||
+                within(opcode, IR::Opcode::WriteGlobalU8, IR::Opcode::WriteGlobal128)) {
+                return; // it may take a byte of any buffer (a narrow store: where the backend swaps the word around it)
+            }
+            // (without them the backend loads the word around it and swaps it)
+            const bool swaps{!host_info.support_narrow_storage &&
+                             within(opcode, IR::Opcode::WriteStorageU8, IR::Opcode::WriteStorageS16)};
+            if (!swaps && !within(opcode, IR::Opcode::LoadStorageU8, IR::Opcode::LoadStorage128) &&
+                !within(opcode, IR::Opcode::StorageAtomicIAdd32,
+                        IR::Opcode::StorageAtomicMaxF32x2)) {
+                continue;
+            }
+            const IR::Value binding{inst.Arg(0).Resolve()};
+            if (!binding.IsImmediate() || binding.U32() >= loaded.size()) {
+                return; // picked at run time
+            }
+            loaded[binding.U32()] = true;
+        }
+    }
+    for (size_t index = 0; index < loaded.size(); ++index) {
+        descriptors[index].never_loaded = !loaded[index];
+    }
+}
+
 size_t StorageBufferLimit(const HostTranslateInfo& host_info) {
     size_t limit{Info::MAX_SSBOS};
     for (const u32 device_limit : {host_info.max_per_stage_descriptor_storage_buffers,
@@ -2600,6 +2895,9 @@ void JoinStorageInfo(Info& base, Info& source, size_t limit) {
     base.native_global_bounds |= source.native_global_bounds;
     base.uses_storage_host_bases |= source.uses_storage_host_bases;
     auto& descriptors = base.storage_buffers_descriptors;
+    // Proven for each half alone: the other one may load from any of them.
+    for (auto& desc : descriptors) desc.never_loaded = false;
+    for (auto& desc : source.storage_buffers_descriptors) desc.never_loaded = false;
     for (auto& desc : source.storage_buffers_descriptors) {
         auto it{std::ranges::find_if(descriptors, [&desc](const auto& existing) {
             return desc.cbuf_index == existing.cbuf_index &&

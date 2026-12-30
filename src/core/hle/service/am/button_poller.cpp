@@ -54,6 +54,14 @@ ButtonPoller::ButtonPoller(Core::System& system, WindowSystem& window_system) {
 }
 
 ButtonPoller::~ButtonPoller() {
+    this->Stop();
+}
+
+void ButtonPoller::Stop() {
+    if (m_stopped) {
+        return;
+    }
+    m_stopped = true;
     m_handheld->DeleteCallback(m_handheld_key);
     m_player1->DeleteCallback(m_player1_key);
 }

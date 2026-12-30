@@ -18,7 +18,7 @@ struct Readback {
     int owner{};
     std::array<u8, YUZU_PAGESIZE * 2> backing{};
     HostReadbackCache::Page page{&owner, backing.data(), 0x8000, 3, 1};
-    VideoCore::RasterizerDownloadArea area{0x8000, 0x9000, false, 11};
+    VideoCore::RasterizerDownloadArea area{0x8000, 0x9000, 11};
     HostReadbackCache cache;
 };
 } // namespace
@@ -27,12 +27,6 @@ TEST_CASE("NX2 host readback cache requires an actual completed whole page",
           "[core][nx2][readback_cache]") {
     Readback read;
     REQUIRE_FALSE(read.cache.CanReuse(read.page, 1, 11, 4, 4));
-    SECTION("the preflushable policy bit is false") {
-        read.area.preemtive = false;
-    }
-    SECTION("the preflushable policy bit is true") {
-        read.area.preemtive = true;
-    }
     read.cache.Remember(read.page, read.area, read.page, 1, 11);
     REQUIRE(read.cache.CanReuse(read.page, 1, 11, 4, 4));
     REQUIRE(read.cache.CanReuse(read.page, 1, 11, YUZU_PAGESIZE - 1, 1));
@@ -51,8 +45,7 @@ TEST_CASE("NX2 host readback cache rejects partial and uncertified downloads",
     SECTION("an empty area") {
         read.area.end_address = read.area.start_address;
     }
-    SECTION("a policy-only area") {
-        read.area.preemtive = true;
+    SECTION("an area without a completed generation") {
         read.area.completed_generation = 0;
     }
     SECTION("an invalid current GPU generation") {

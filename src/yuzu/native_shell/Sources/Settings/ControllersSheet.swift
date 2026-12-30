@@ -276,7 +276,7 @@ struct ControllersSheet: View {
                 }
                 Spacer()
                 if gameRunning {
-                    Label("The game gets no input while this is open", systemImage: "pause.circle")
+                    Label("Game input is paused while this is open", systemImage: "pause.circle")
                         .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
             }
@@ -286,7 +286,7 @@ struct ControllersSheet: View {
             if model.refused {
                 VStack(spacing: 10) {
                     Image(systemName: "gamecontroller").font(.system(size: 30, weight: .light)).foregroundStyle(.tertiary)
-                    Text("The controllers are in use right now (the game bar or a screen of the game has them). Close that and open this again.")
+                    Text("Controllers are currently in use by the game bar or an in-game dialog. Close that first, then try again.")
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center).frame(maxWidth: 420)
                 }
@@ -304,10 +304,10 @@ struct ControllersSheet: View {
             HStack(spacing: 10) {
                 Button("Revert Changes") { model.revert() }
                     .disabled(!model.changed)
-                    .help("Gives back the mapping this sheet opened with")
+                    .help("Restore the mappings from when you opened this window")
                 Spacer()
                 if model.capturing != nil {
-                    Text("Press a key or a controller button. Esc cancels.")
+                    Text("Press a key or controller button, or press Esc to cancel.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .transition(.opacity)
                 } else if model.padShown, let current = model.current {
@@ -386,20 +386,20 @@ private struct PlayerPage: View {
         SettingsPage {
             SettingsSection(player.name) {
                 row("Connected", detail: player.index == 0
-                    ? "Player 1 is the one most games expect."
-                    : "Turn on for each extra person playing.") {
+                    ? "Primary player used by most games."
+                    : "Enable for additional players.") {
                     Toggle("Connected", isOn: Binding(
                         get: { player.connected },
                         set: { on in model.edit { InputBridge.setConnected(player.index, on) } }))
                         .labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
-                row("Controller", detail: "What the game sees this player holding.") {
+                row("Controller", detail: "Controller style emulated for this player.") {
                     ValueMenu(options: player.types.map { ($0.value, $0.label) }, selection: player.type,
                               name: "Controller") { value in
                         model.edit { InputBridge.setType(player.index, value) }
                     }
                 }
-                row("Input device", detail: "Choosing a device maps all of its buttons at once.") {
+                row("Input device", detail: "Selecting a device maps all of its buttons automatically.") {
                     ValueMenu(options: model.state.devices.map { ($0.token, $0.index == 0 ? "Mixed or none" : $0.name) },
                               selection: player.device, name: "Input device") { token in
                         if !token.isEmpty {
@@ -428,29 +428,29 @@ private struct PlayerPage: View {
                                target: "button:\(stick.id == 0 ? 4 : 5)", player: player.index,
                                symbol: PadElement.symbol(stick.pressElement, device: device))
                     if stick.axis {
-                        PercentRow(title: "Dead zone", detail: "How far the stick moves before it counts.",
+                        PercentRow(title: "Dead zone", detail: "How far the stick must move before input registers.",
                                    value: stick.deadzone, range: 0...50) { value in
                             model.edit { InputBridge.setStickValue(player.index, stick.id, "deadzone", value) }
                         }
-                        PercentRow(title: "Range", detail: "How far it has to go to count as all the way.",
+                        PercentRow(title: "Range", detail: "How far the stick must move to reach full tilt.",
                                    value: stick.range, range: 25...150) { value in
                             model.edit { InputBridge.setStickValue(player.index, stick.id, "range", value) }
                         }
-                        row("Direction", detail: "Turn an axis around if the stick moves the wrong way.") {
+                        row("Direction", detail: "Invert an axis if the stick moves the opposite way.") {
                             Button("Flip Left/Right") { model.edit { InputBridge.invertStick(player.index, stick.id, vertical: false) } }
                             Button("Flip Up/Down") { model.edit { InputBridge.invertStick(player.index, stick.id, vertical: true) } }
                         }
                     } else {
                         BindingRow(model: model, title: "Walk (modifier)", binding: stick.modifier,
                                    target: "stick:\(stick.id):modifier", player: player.index)
-                        PercentRow(title: "Walk distance", detail: "How far the stick goes while the modifier is held.",
+                        PercentRow(title: "Walk speed", detail: "How far the stick tilts while holding the walk key.",
                                    value: stick.modifierScale, range: 5...100) { value in
                             model.edit { InputBridge.setStickValue(player.index, stick.id, "modifier_scale", value) }
                         }
                     }
                 } footer: {
-                    Text(stick.axis ? "To map another stick, choose a direction and move that stick."
-                                    : "Keys stand in for the stick. To use a real one, choose a direction and move the stick.")
+                    Text(stick.axis ? "To remap this stick, click any direction and move a stick."
+                                    : "Mapped to keys. To switch to an analog stick, click a direction and move the stick.")
                 }
             }
             SettingsSection("Motion and vibration") {

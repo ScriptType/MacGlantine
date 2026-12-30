@@ -56,7 +56,7 @@ public:
      * @param offset Offset from the start of the shared memory block to get pointer
      * @return A pointer to the shared memory block from the specified offset
      */
-    u8* GetPointer(std::size_t offset = 0) {
+    const u8* GetPointer(std::size_t offset = 0) {
         return m_device_memory->GetPointer<u8>(m_physical_address + offset);
     }
 

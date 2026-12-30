@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <string_view>
 #include <vector>
 #include "common/common_types.h"
@@ -70,8 +71,14 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
         !is(4, 0x7357, 0, 0))
         return fail(0, "native exit handler installation");
     const size_t handler = target / 16;
-    if (target % 16 || handler <= Setup + 1 || handler + 3 != count)
-        return fail(1, "native exit handler location");
+    if (target % 16 || handler <= Setup + 1)
+        return fail(1, "native exit handler address is misaligned or before the body");
+    // A program with a jump table is captured up to the self-branch after the handler.
+    const bool self_branch =
+        handler + 4 == count && is(count - 1, 0x7947, 0xfffffff0, 0x0383ffff);
+    if (handler + 3 != count && !self_branch)
+        return fail(std::min(handler + 3, count),
+                    "native program does not end with its exit handler");
     if (!is(handler, 0x00ff7324, 0xff, 0) || !is(handler + 1, 0x7957, 0, 0) ||
         !is(handler + 2, 0x794d, 0, 0x03800000))
         return fail(handler, "native exit handler body");
@@ -95,6 +102,17 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             opcode == 0x948)
             continue;
         const auto& words = code[index].words;
+        if (opcode == 0x949) {
+            // BRX through a table of native program counters (relative to the program start).
+            const u64 base = words[1] | (u64{words[2] & 0x3ffff} << 32);
+            if (!self_branch)
+                return fail(index, "native computed branch without a self-branch after the handler");
+            if (bits(index, 12, 4) != 7 || (words[2] & ~0x3ffffU) != 0x03800000 ||
+                (words[3] & ModeMask) != 0 ||
+                static_cast<s64>(index + 1) * 16 + (static_cast<s64>(base << 14) >> 14) != 0)
+                return fail(index, "native computed branch mode in exit envelope body");
+            continue;
+        }
         const bool noinc_call = opcode == 0x944 && (words[2] & 0x400000) != 0;
         if (opcode != 0x945 && opcode != 0x947 && !noinc_call)
             return fail(index, "native control flow in exit envelope body");
@@ -177,6 +195,26 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             // I2FP: register, immediate, constant buffer or uniform source in operand b.
             if (form == 1) read_register(bits(index, 32, 8));
             write_register(bits(index, 16, 8));
+        } else if (family == 0x019 && form != 0) {
+            // SHF.
+            read_sources(true);
+            write_register(bits(index, 16, 8));
+        } else if (family == 0x017 && form != 0) {
+            // IMNMX; the predicate selects the minimum or the maximum.
+            read_sources(false);
+            read_predicate(bits(index, 87, 3));
+            write_register(bits(index, 16, 8));
+        } else if (family == 0x108 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+            // MUFU: register, immediate, constant buffer or uniform source in operand b.
+            if (form == 1) read_register(bits(index, 32, 8));
+            write_register(bits(index, 16, 8));
+        } else if (opcode == 0xb60 && bits(index, 60, 1) && bits(index, 61, 3) == 1 &&
+                   (bits(index, 87, 3) == 0 || bits(index, 87, 3) == 1) &&
+                   !bits(index, 76, 3)) {
+            // TEX of a 2D texture with x in a and y in b, without LOD, offset or reference. Its
+            // results are not counted as writes.
+            read_register(bits(index, 24, 8));
+            read_register(bits(index, 32, 8));
         } else if (family == 0x105 && (form == 1 || form == 5 || form == 6)) {
             // F2I: register, constant buffer or uniform source in operand b; a is unused.
             if (form == 1) read_register(bits(index, 32, 8));

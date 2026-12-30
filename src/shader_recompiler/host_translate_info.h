@@ -31,6 +31,7 @@ struct HostTranslateInfo {
     u32 max_descriptor_set_sampled_images{};
     u32 max_descriptor_set_storage_images{};
     u32 max_descriptor_set_input_attachements{};
+    bool support_narrow_storage{}; ///< 8 and 16 bit stores into storage buffers are plain stores
     bool support_float64{};      ///< True when the device supports 64-bit floats
     bool support_float16{};      ///< True when the device supports 16-bit floats
     bool support_int64{};        ///< True when the device supports 64-bit integers
@@ -55,6 +56,8 @@ struct HostTranslateInfo {
     /// constant buffer word. Without that indexing every texture pass hunk of it takes the old
     /// path.
     bool support_handle_table_arrays{};
+    /// Keep the stores without a bound for EvaluateWriteReach (Info::write_reach).
+    bool keep_write_reach{};
 
     void ApplyDescriptorLimitPolicy() noexcept {
         if (min_ssbo_alignment == 0) {

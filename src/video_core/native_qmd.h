@@ -20,7 +20,6 @@ public:
     using Descriptor = std::array<Word, 64>;
     struct RejectShaderDispatch { bool operator()(const Descriptor&) const { return false; } };
     // Optional diagnostics: called with "load"/"count"/"defer"/"run" events.
-    std::function<void(std::string_view, Address, std::int32_t)> trace;
     // Optional diagnostics: called with the QMD, slot and raw words of a release it skips.
     std::function<void(Address, std::size_t, std::span<const Word, 4>)> skipped_release;
     // QMD V03_00 release flags: 7:0 address high, 19 membar, 22:20 reduction op, 23 enable,
@@ -73,8 +72,6 @@ public:
                             return "native shader dispatch required";
                     }
                     state.dependencies = std::int32_t((qmd[4] >> 14) & 0xffff) + state.deferred;
-                    if (trace) trace("base", request.address, std::int32_t((qmd[4] >> 14) & 0xffff));
-                    if (trace) trace("load", request.address, state.dependencies);
                     state.deferred = 0;
                     state.loaded = true;
                     state.completed = false;
@@ -84,11 +81,9 @@ public:
                 const auto delta = request.action == 7 ? -std::int32_t(request.count) : std::int32_t(request.count);
                 if (!state.loaded || state.completed) {
                     state.deferred += delta;
-                    if (trace) trace("defer", request.address, state.deferred);
                     continue;
                 }
                 state.dependencies += delta;
-                if (trace) trace("count", request.address, state.dependencies);
             } else if (request.action == 0 || request.action == 1) {
                 continue;
             } else {
@@ -114,7 +109,6 @@ public:
                 }
             }();
             if (!dispatched) error = "native shader dispatch required";
-            if (trace) trace("run", request.address, dispatched ? 1 : 0);
             state.completed = true;
             for (std::size_t slot = 0; slot < ReleaseSlots.size(); ++slot) {
                 const Word base = ReleaseSlots[slot];

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/awake_mutex.h"
 #include "common/common_types.h"
 
 // Direct guest memory (direct storage buffers, on with the hypervisor CPU backend): the GPU
@@ -78,9 +80,9 @@ inline bool (*g_write_pending)(u64 device_addr, u64 size) = nullptr;
 /// Direct guest memory leases: a guest store into a page leased to the GPU (DRAM backing offset
 /// `backing_offset`) waits here until the GPU work holding the lease completed, and the lease is
 /// lifted. False when no lease covers the page. Set by the renderer.
-/// When none does, `clear(clear_arg)` lifts the stale lease bits under the same lock that decided
-/// it (a lease installed meanwhile must not be lifted).
-inline bool (*g_lease_wait)(u64 backing_offset, bool is_write, void (*clear)(u64),
+/// When none does, `clear(clear_arg, backing_offset)` lifts the stale lease bits under the same lock that decided
+/// it (a lease installed meanwhile must not be lifted, nor that of another page the address has got since).
+inline bool (*g_lease_wait)(u64 backing_offset, bool is_write, void (*clear)(u64, u64),
                             u64 clear_arg) = nullptr;
 
 /// A kernel or HLE access of the DRAM backing [backing_offset, backing_offset + size), which
@@ -97,6 +99,28 @@ inline void (*g_host_access_end)() = nullptr;
 
 /// Some direct range is owned by GPU work (demand ownership): writes check it.
 inline std::atomic<bool> g_owned_any{false};
+
+#ifdef NX2_COH_DIAG
+/// The memory page (host address) into which the recorder stores a row of the command stream, 0: none. The row waits for the chip once: a stamp by another
+/// thread on this page would come behind that wait. DirectMemory counts them.
+inline std::atomic<u64> g_row_page{};
+
+/// The bytes DirectMemory::WatchBehind has a copy of, by device and by host address, and who of us noted a store there since. None of our own stores
+/// opens the page, so a change behind one of them says nothing about the program. DirectMemory sets the range; every writer notes before it stores.
+struct Watched {
+    enum Who : u32 { Chip = 1, Recorder = 2, Kernel = 4, Landing = 8 };
+    std::atomic<u64> from{}, to{}, host_from{}, host_to{};
+    std::atomic<u32> stored{};
+    void Device(u64 addr, u64 size, Who who) noexcept {
+        if (addr < to.load() && from.load() < addr + size) stored.fetch_or(who);
+    }
+    void Host(const void* host, u64 size, Who who) noexcept {
+        const u64 at = reinterpret_cast<u64>(host);
+        if (at < host_to.load() && host_from.load() < at + size) stored.fetch_or(who);
+    }
+};
+inline Watched g_watched;
+#endif
 
 /// Where a lease recorded as installed may be gone (g_lease_lost).
 enum class LeaseLoss : u8 {
@@ -232,11 +256,18 @@ inline std::atomic<bool> g_gpu_stopping{false};
 /// The recording thread is inside a kernel memory operation (BackSparseWrite): the lifetime
 /// fault's log names it (diagnostic only).
 inline std::atomic<u32> g_recorder_in_kernel{0};
+/// The recorder is about to enter the kernel: submits its open work if somebody can wait for it. Set by the renderer.
+inline void (*g_recorder_hands_over)() = nullptr;
 /// Around a kernel memory operation the recording thread makes (nx2:gpu's GPU-only backing):
-/// counted in g_recorder_in_kernel for the lifetime fault's log.
+/// counted in g_recorder_in_kernel for the lifetime fault's log. Its open work is handed over first: a thread that holds
+/// the page table lock can be waiting for just that work (a mapping onto pages the GPU still uses), and only the recorder
+/// can submit it, which would wait for the lock here.
 struct RecorderInKernelScope {
     RecorderInKernelScope() : counted{t_reader_mode == ReaderMode::Recorder} {
         if (counted) {
+            if (const auto hook = g_recorder_hands_over) {
+                hook();
+            }
             g_recorder_in_kernel.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -296,8 +327,9 @@ inline std::atomic<u64> g_lease_domain{0};
 /// Resolve memo and HostRange cache, the storage binding memo) is then taken again under the new
 /// domain, and a conversion whose walk saw the old domain sees the generation move
 /// (BufferCache::EnsureDirect); the memo hits pay nothing. Registration and the write under
-/// g_lease_domain_mutex (the manager may be destroyed meanwhile). Lock order: the VM's lock,
-/// g_lease_domain_mutex, the manager's mapping lock.
+/// g_lease_domain_mutex (the manager may be destroyed meanwhile). Lock order: Vm::attach_mutex,
+/// g_lease_domain_mutex, the manager's mapping lock; never with the VM's lock in hand, which is
+/// taken under the mapping lock.
 inline std::mutex g_lease_domain_mutex;
 inline void (*g_lease_domain_writer)(void* target, u64 domain) = nullptr;
 inline void* g_lease_domain_target = nullptr;
@@ -314,7 +346,7 @@ inline void SetLeaseDomain(u64 domain) {
 }
 
 /// Pages of a lease request (DeviceMemoryManager::MarkLeased with mode 1 or 2) whose guest mapping
-/// it could not protect, by reason (the lease_miss_*_kib counters). Every one is a guest CPU
+/// it could not protect, by reason. Every one is a guest CPU
 /// access the GPU work it was requested for does not keep out.
 struct LeaseMiss {
     u64 unattached{}; ///< No owner process, or its page table is not the hypervisor's
@@ -361,15 +393,9 @@ inline constexpr u64 NO_EXPECTED_BACKING = ~u64{0};
 ///   paths).
 /// - noleasebind:<n>: every n-th compute storage admission lease (BufferCache::
 ///   AdmitComputeStorage, after the uniform buffers are bound) is refused: the dispatch's update
-///   runs again with that slot legacy (direct_bind_rerouted, direct_reroute_passes).
-/// - remapcheck:<n>: every n-th device mapping generation comparison of a shadow writer (its
-///   bind's, its write-back's) reads as changed: the bind's retry and, after two, its legacy
-///   path run (writer_route_remap_retries, writer_route_remap_raced), the write-back's host range
-///   walk (writer_writeback_walks).
-/// - wbsubmit:<n>: every n-th shadow writer write-back submits and waits (runtime.Finish) inside
-///   its record window before its copy is recorded.
+///   runs again with that slot legacy.
 /// - retirehold:<n>: every n-th guest unmap event reports its first 64 pages as in flight at the
-///   current tick: the kernel holds them (retire_held_kib, then retire_released_kib).
+///   current tick: the kernel holds them.
 /// - aliaswait:<n>: every n-th new guest mapping waits for the oldest incomplete GPU tick when it
 ///   is submitted already (retire_waits).
 /// - retirestuck:<n>: the n-th new guest mapping waits for a tick that never completes: the
@@ -384,8 +410,6 @@ struct DirectTest {
     u64 nolease_every{};     ///< 0: off
     u64 nolease_all_every{};  ///< 0: off
     u64 nolease_bind_every{}; ///< 0: off
-    u64 remapcheck_every{};   ///< 0: off
-    u64 wbsubmit_every{};     ///< 0: off
     u64 retirehold_every{};   ///< 0: off
     u64 aliaswait_every{};    ///< 0: off
     u64 retirestuck_every{};  ///< 0: off (the n-th, once)
@@ -409,8 +433,7 @@ struct DirectTest {
                 t.stale = true;
                 understood = true;
             } else if (token.starts_with("nolease:") || token.starts_with("noleaseall:") ||
-                       token.starts_with("noleasebind:") || token.starts_with("remapcheck:") ||
-                       token.starts_with("wbsubmit:") || token.starts_with("retirehold:") ||
+                       token.starts_with("noleasebind:") || token.starts_with("retirehold:") ||
                        token.starts_with("aliaswait:") || token.starts_with("retirestuck:")) {
                 const size_t colon = token.find(':');
                 const std::string text{token.substr(colon + 1)};
@@ -420,8 +443,6 @@ struct DirectTest {
                 if (end != text.c_str() && *end == '\0' && every != 0) {
                     (name == "noleaseall"    ? t.nolease_all_every
                      : name == "noleasebind" ? t.nolease_bind_every
-                     : name == "remapcheck"  ? t.remapcheck_every
-                     : name == "wbsubmit"    ? t.wbsubmit_every
                      : name == "retirehold"  ? t.retirehold_every
                      : name == "aliaswait"   ? t.aliaswait_every
                      : name == "retirestuck" ? t.retirestuck_every
@@ -456,40 +477,59 @@ struct DirectTest {
 /// work that reads or writes it in direct memory.
 inline bool (*g_wait_owned_write)(u64 device_addr, u64 size) = nullptr;
 
+/// Whether GPU work that is not done reads direct memory in the range. Waits for nothing; asked by
+/// a count of diagnosis builds only.
+inline bool (*g_gpu_reads)(u64 device_addr, u64 size) = nullptr;
+/// The same by a host pointer into the DRAM backing; `offset`: the first backing page found.
+inline bool (*g_gpu_reads_host)(const u8* host, u64 size, u64& offset) = nullptr;
+
 /// Recorder only. A successful probe retains exclusion of non-recorder stamps
 /// in `owner` through the copy. A refusal has not attempted a wait.
-inline bool (*g_try_inline_write)(const u8* host, std::unique_lock<std::mutex>& owner) = nullptr;
+inline bool (*g_try_inline_write)(const u8* host, std::unique_lock<Common::AwakeMutex>& owner) = nullptr;
+
+/// EDEN_NX2_EARLY_DONE (null when off): a store into device memory by a thread without a mode (the video engines) waits for
+/// the GPU work that reads or writes the bytes.
+inline void (*g_store_device)(u64 device_addr, u64 size) = nullptr;
 
 /// Before a CPU write of device memory [device_addr, device_addr + size).
 /// False cancels the store; it does not mean the bytes are unowned.
 [[nodiscard]] inline bool BeforeGuestWrite(u64 device_addr, u64 size) {
+#ifdef NX2_COH_DIAG
+    g_watched.Device(device_addr, size, Watched::Recorder);
+#endif
     if (g_owned_any.load(std::memory_order_relaxed) &&
         t_reader_mode == ReaderMode::Recorder) [[unlikely]] {
         return g_wait_owned_write(device_addr, size);
+    }
+    if (g_store_device != nullptr) [[unlikely]] {
+        g_store_device(device_addr, size);
     }
     return true;
 }
 
 /// A report or semaphore write into device memory [device_addr, device_addr + size) by a thread
-/// that doesn't record GPU work (the fencing thread): reserves the bytes as a kernel/HLE access
-/// (no new GPU ownership of them until g_host_access_end) when no GPU work owns them; true when
-/// reserved. It never waits for the GPU (the recorder may be waiting for this thread). Set by
-/// the renderer.
-inline bool (*g_device_write_begin)(u64 device_addr, u64 size) = nullptr;
+/// that doesn't record GPU work (the fencing thread). A known landing pointer names the actual
+/// bytes, even after a remap. A nonzero reservation is returned to its owner at scope exit.
+/// Never waits for the GPU (the recorder may be waiting for this thread).
+inline u64 (*g_device_write_begin)(u64 device_addr, u64 size, const u8* landing) = nullptr;
+inline void (*g_device_write_end)(u64 reservation) = nullptr;
 
 /// Around a report or semaphore value the CPU writes into device memory: the recorder waits for
 /// the GPU work that reads or writes the bytes (BeforeGuestWrite), another thread reserves them
 /// (g_device_write_begin) for the scope. Keep the scope to the write.
 class DeviceWriteScope {
 public:
-    DeviceWriteScope(u64 device_addr, u64 size) {
+    DeviceWriteScope(u64 device_addr, u64 size, const u8* landing = nullptr) {
+#ifdef NX2_COH_DIAG
+        g_watched.Device(device_addr, size, Watched::Recorder);
+#endif
         if (!g_owned_any.load(std::memory_order_relaxed)) [[likely]] {
             return;
         }
         if (t_reader_mode == ReaderMode::Recorder) {
             allowed = g_wait_owned_write(device_addr, size);
         } else if (t_reader_mode == ReaderMode::None && g_device_write_begin != nullptr) {
-            reserved = g_device_write_begin(device_addr, size);
+            reserved = g_device_write_begin(device_addr, size, landing);
         }
     }
     [[nodiscard]] explicit operator bool() const noexcept {
@@ -497,7 +537,7 @@ public:
     }
     ~DeviceWriteScope() {
         if (reserved) [[unlikely]] {
-            g_host_access_end();
+            g_device_write_end(reserved);
         }
     }
     DeviceWriteScope(const DeviceWriteScope&) = delete;
@@ -505,12 +545,59 @@ public:
 
 private:
     bool allowed{true}; // Independent of the fencing thread's optional reservation.
-    bool reserved{};
+    u64 reserved{};
+};
+
+/// EDEN_NX2_EARLY_DONE (null when off): a read of device memory by a thread without a mode asks as every reader that goes
+/// round the guest's page protection (Common::EarlyDone::AskRound).
+inline void (*g_ask_device)(u64 device_addr, u64 size) = nullptr;
+
+/// The two threads that read the GPU's commands never ask there (EarlyDone::Thread::commands), but read guest memory tens of thousands of times a
+/// picture. One lives on the stack of each such thread for as long as it runs: its thread register is known here, so no call and no thread-local is
+/// needed. The register's value can come back with a later thread, hence the end. No place or no register: the hook decides, as for everybody.
+class CommandThread {
+public:
+    CommandThread() noexcept {
+        for (auto& mark : marks) {
+            if (u64 none = 0; Self() != 0 && mark.compare_exchange_strong(none, Self())) {
+                mine = &mark;
+                break;
+            }
+        }
+    }
+    ~CommandThread() {
+        if (mine) mine->store(0);
+    }
+    CommandThread(const CommandThread&) = delete;
+    CommandThread& operator=(const CommandThread&) = delete;
+    [[nodiscard]] static bool Here() noexcept {
+        const u64 self = Self();
+        return self != 0 && (marks[0].load(std::memory_order_relaxed) == self || marks[1].load(std::memory_order_relaxed) == self);
+    }
+
+private:
+    static u64 Self() noexcept {
+#if defined(__APPLE__) && defined(__aarch64__)
+        u64 self;
+        asm volatile("mrs %0, tpidrro_el0" : "=r"(self)); // (volatile: a fiber can go on elsewhere)
+        return self & ~u64{7};
+#else
+        return 0;
+#endif
+    }
+    static inline std::array<std::atomic<u64>, 2> marks{};
+    std::atomic<u64>* mine{};
 };
 
 /// Before a CPU read of device memory [device_addr, device_addr + size). The hook reads this
 /// thread's mode only when a write is pending in the range: most reads skip the thread-local.
 inline void BeforeGuestRead(u64 device_addr, u64 size) {
+    if (g_ask_device != nullptr) [[unlikely]] {
+#ifndef NX2_COH_DIAG // (there the hook is asked all the same and compares)
+        if (!CommandThread::Here())
+#endif
+            g_ask_device(device_addr, size);
+    }
     if (g_pending_writes.load(std::memory_order_relaxed)) [[unlikely]] {
         if (const auto hook = g_wait_gpu_writes) {
             hook(device_addr, size);
@@ -518,47 +605,8 @@ inline void BeforeGuestRead(u64 device_addr, u64 size) {
     }
 }
 
-/// legacycost census (EDEN_NX2_LC_MAPS): device memory mapped (`mapped`) or about to be unmapped,
-/// from DeviceMemoryManager::Map / Unmap. Set once before the guest maps GPU memory.
+/// Diagnostic (texture_cache/nx2_sparse_tile_diag.h): device memory mapped (`mapped`) or about to
+/// be unmapped, from DeviceMemoryManager::Map / Unmap. Set once before the guest maps GPU memory.
 inline std::atomic<void (*)(u64 address, u64 size, bool mapped)> g_device_map_note{nullptr};
-
-/// While KickDeferScopes are open on this thread (with
-/// EDEN_NX2_HV_TLBI_BATCH=1), Hv::Vm::MarkCached takes guest access away without invalidating or
-/// kicking the vCPUs at once and notes what it owes here; each scope's end makes it
-/// (g_kick_owed), one for the rounds since. The caller reads the guest
-/// bytes it took as clean only after that end. `g_kicks_owed`: threads owing one now (raised
-/// under the page counter lock the re-protect holds): another thread that takes such a page as
-/// clean meanwhile (its count goes up without a protection change) kicks before it reads
-/// (Core::NoteTrackedAgain, g_kick_cross).
-inline thread_local u32 t_kick_defer = 0;
-inline thread_local bool t_kick_owed = false;
-inline std::atomic<u32> g_kicks_owed{0};
-inline void (*g_kick_owed)() = nullptr;
-inline void (*g_kick_cross)() = nullptr;
-
-struct KickDeferScope {
-    explicit KickDeferScope(bool on_) : on{on_} {
-        if (on) {
-            ++t_kick_defer;
-        }
-    }
-    ~KickDeferScope() {
-        if (!on) {
-            return;
-        }
-        --t_kick_defer;
-        // At every scope's end, nested or not: its caller reads guest bytes after it.
-        if (t_kick_owed) {
-            t_kick_owed = false;
-            if (const auto kick = g_kick_owed) {
-                kick();
-            }
-            g_kicks_owed.fetch_sub(1, std::memory_order_release);
-        }
-    }
-    KickDeferScope(const KickDeferScope&) = delete;
-    KickDeferScope& operator=(const KickDeferScope&) = delete;
-    bool on;
-};
 
 } // namespace Common::Nx2Direct

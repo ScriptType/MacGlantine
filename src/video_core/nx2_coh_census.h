@@ -22,11 +22,11 @@
 // image, the last guest write through each view and how much of the other views' writes each
 // view holds. It shares no code with the caches' own invalidation and fan-out. Its inputs:
 // - the executed command stream on the scheduler's worker thread, as EDEN_NX2_DEP_VERIFY
-//   captures it (nx2_dep_census.cpp: render passes with their attachments, draws and dispatches
+//   captures it (nx2_dep_edges.cpp: render passes with their attachments, draws and dispatches
 //   with every descriptor's exact range, copies, fills, clears, blits), mapped from VkBuffer and
 //   VkImage back to guest memory. The variable turns that capture on;
 // - guest CPU stores, noted before the caches filter them (RasterizerVulkan);
-// - write-back landings (downloads written into guest memory) and resource deaths.
+// - resource deaths. (Since the book decides it hears of no write-back landing any more: a landing never emits.)
 // The last three reach the worker in recording order (Scheduler::CohDrain), so one stream
 // orders everything.
 //
@@ -84,8 +84,12 @@
 //        publish of unproven extent over it (the gather, a batch, an epoch's close); any
 //        other noted store by any publish over it. A store that did not happen (a failed
 //        exclusive store, a refused reservation, a mark without a store) is taken back
-//        (StoreVoid). Only under images: the oracle keeps no state for other memory (a query
-//        report's or a batch's dropped publish there is not seen).
+//        (StoreVoid). A store fault's note takes its whole page, whose other bytes the guest
+//        can store unheard once it is open; for a page that stayed closed it is no store
+//        (NoteStillClosed). A page closed meanwhile is judged when its close, and the publish
+//        before it, has come through the notes (NoteEpoch). Only under images: the oracle
+//        keeps no state for other memory (a query report's or a batch's dropped publish there
+//        is not seen).
 // An emit that is not certain and finds no write is counted as possible; a write of unproven
 // extent without an emit as unproven (a helper pass, or a binding of guessed size: the limit
 // of the check, a dropped emit of that kind is not told apart from a write the fabric rightly
@@ -131,11 +135,6 @@
 //   line budgets and the "sinfo" lines are not started over;
 // - the colour clear hook classifies the clear value (all zero or not) also when only the
 //   dependency census is on.
-// The fabric's own known gap: a GPU-thread block write (MemoryManager::WriteBlock) is
-// published by its invalidation, which runs before the copy. Both run back to back on one
-// thread (with the draw-prep split the copy is done at once and the invalidation is queued
-// behind it), so no GPU operation sees the publish without the bytes; only a mapping
-// withdrawn between the two would leave a publish for bytes that never arrive.
 // A pair's id is made of the image's shape and the low 20 bits of its GPU address and of the
 // other party (a site's kind, stage, index and shader): the same in every run of a title. Two
 // images of one shape whose addresses differ by whole megabytes share it; "i" and "pt" tell
@@ -305,15 +304,12 @@ struct ImageDesc {
     u32 id{};
     u8 type{};
     bool scattered{};
-    u64 coh_stamp{};
-#ifdef NX2_COH_DIAG
     u32 block_height{}, block_depth{}, tile_spacing{}, samples{}, native_tiling{};
-#endif
 };
 /// Where CPU stores come from (NoteCpuStore).
 enum StoreKind : u8 {
     StoreTrap = 0,     ///< a guest CPU store fault, applied at once
-    StoreDeferred = 1, ///< ... applied by the GPU thread later
+    StoreBookOpen = 1, ///< a store fault after the book handed the page to memory, not a completed store
     StoreInline = 2,   ///< an inline write of the GPU's (exact bytes)
     StoreFlush = 3,    ///< the accumulated guest writes of FlushCaching (exact ranges)
     StoreCached = 4,   ///< gathered dirty memory (OnCachedWrite)
@@ -333,6 +329,9 @@ enum StoreKind : u8 {
     StoreMarked = 11,
     /// Not a store: the thread's store section ended (HostSectionPublish), aux = the section
     StoreSectionEnd = 12,
+    /// Not a store: the page of the thread's last StoreTrap note is still closed, so the store
+    /// that faulted does not run natively (NoteStillClosed), aux = that note
+    StoreClosed = 13,
 };
 
 // ---- Any thread -------------------------------------------------------------------------------
@@ -352,13 +351,14 @@ COH_SINK void NoteCompared(u64 device_addr, u64 size) noexcept COH_END
 /// A registered image. Unregistered: Dead.
 COH_SINK void ImageBorn(const ImageDesc& desc) noexcept COH_END
 COH_SINK void ImageDead(u64 handle) noexcept COH_END
+/// The host image `handle` is about to be destroyed: the driver may give the handle to another
+/// image, which commands can name before it is registered (JoinImages copies into it first), or
+/// that never is. Until then it names the dead image, so a write into one is still seen.
+COH_SINK void ImageFreed(u64 handle) noexcept COH_END
 /// An image's second host image (the scaled-up one of a rescaled image): operations on either
 /// handle are the same image's. Whichever of the two is registered names it. The scale blits
 /// between the two are no guest operation (WorkerCopy drops a copy of an image onto itself).
 COH_SINK void ImageAlias(u64 handle, u64 other) noexcept COH_END
-/// The image's guest bytes are now in this GOB order (Coh::Ingress re-decision): the padding
-/// mask of its payload is recomputed from the new layout.
-COH_SINK void ImageOrder(u64 handle, bool native_tiling) noexcept COH_END
 
 /// The guest CPU (or an inline write) stored into [device_addr, device_addr + size).
 COH_SINK void NoteCpuStore(u64 device_addr, u64 size, u8 kind) noexcept COH_END
@@ -410,6 +410,19 @@ COH_SINK void HostSectionPublish(bool begin) noexcept COH_END
 /// Any thread (Coh::StoreMarked): the host store just noted on the range is marked, its store
 /// section's end publishes it (StoreMarked).
 COH_SINK void NoteHostMarked(u64 device_addr, u64 size) noexcept COH_END
+/// A store fault's thread: the caches gave the page up (its StoreTrap note took all of it, as
+/// the guest could store anywhere in it from then on), but it is still write protected. The store
+/// is emulated and noted by itself (StoreHost). The note then stands for no store until the page
+/// opens (NoteWritable).
+COH_SINK void NoteStillClosed(u64 device_page) noexcept COH_END
+/// Hv::Vm::StoreEntry: the guest can write the 4 KiB page of the backing at `phys` from now on.
+/// Not from Coh::EdgeOpen: an opening the fabric was not told of has to be seen too. Kept only for
+/// a page that had a StoreTrap note (else a whole process's mapping would queue up).
+COH_SINK void NoteWritable(u64 phys) noexcept COH_END
+/// The write epochs of `count` device pages from `first` open for a guest write (before their
+/// state says so) or are closed (after the close's publish): the state in the order of the
+/// publishes, which Coh::EpochStateAt is ahead of.
+COH_SINK void NoteEpoch(u64 first, u64 count, bool open) noexcept COH_END
 COH_SINK void NoteGuestBytes(u64 device_addr, u64 size, u64 src_buffer,
                                       u64 src_offset) noexcept COH_END
 /// Recording thread: the open guest operation's draw or dispatch was recorded with a count
@@ -507,7 +520,7 @@ COH_SINK void WorkerEnd() noexcept COH_END
 /// A new table for a pipeline (never freed).
 [[nodiscard]] COH_SINK SiteTable* NewSiteTable() COH_RESULT
 
-// ---- Worker thread (nx2_dep_census.cpp, in recording order) ------------------------------------
+// ---- Worker thread (nx2_dep_edges.cpp, in recording order) ------------------------------------
 
 // The hooks call these unconditionally (they test the switch first) and pass plain pointers and
 // counts: no branch and no call that can throw is added to a hooked function.
@@ -534,10 +547,6 @@ COH_SINK void WorkerCopy(const DepCensus::Access* pair, u8 kind) noexcept COH_EN
 COH_SINK void WorkerFill(const DepCensus::Access* dst, u32 data) noexcept COH_END
 /// vkCmdClearColorImage / vkCmdClearDepthStencilImage (`zero`: an all-zero value).
 COH_SINK void WorkerClearImage(const DepCensus::Access* dst, bool zero) noexcept COH_END
-/// EDEN_NX2_COH_WITNESS: the witness row of the operation whose capture named it (`id`:
-/// Capture::witness_id) was read back after the GPU ran it: `words` in the layout of
-/// shader_recompiler/coh_witness.h. The cells parked for it are resolved.
-COH_SINK void WorkerWitnessRow(u32 id, const u32* words, size_t count) noexcept COH_END
 /// vkCmdClearAttachments of the open pass: attachment `index` (colour index, or ~0 depth) with
 /// a rect of `width` x `height` at (x, y), `zero`: an all-zero colour that is certain to be
 /// written. `value`: a colour's raw words (RGBA); `certain`: not predicated.

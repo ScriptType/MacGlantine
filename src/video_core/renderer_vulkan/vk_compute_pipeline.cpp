@@ -22,6 +22,7 @@
 #include "video_core/draw_prep.h"
 #include "video_core/shader_handle_program.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
+#include "video_core/renderer_vulkan/vk_book_op.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/nx2_write_bound_check.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
@@ -39,6 +40,7 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/sound_hold.h"
 #include "common/scope_exit.h"
 
 namespace Vulkan {
@@ -91,7 +93,7 @@ using Shader::ImageBufferDescriptor;
 using Shader::Backend::SPIRV::RESCALING_LAYOUT_WORDS_OFFSET;
 using Tegra::Texture::TexturePair;
 
-ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk::PipelineCache& pipeline_cache_,
+ComputePipeline::ComputePipeline(const SessionStop& session_stop_, const Device& device_, Scheduler& scheduler, vk::PipelineCache& pipeline_cache_,
                                  DescriptorPool& descriptor_pool,
                                  GuestDescriptorQueue& guest_descriptor_queue_,
                                  DescriptorBufferRing& descriptor_buffer_ring_,
@@ -100,12 +102,16 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                                  VideoCore::ShaderNotify* shader_notify, const Shader::Info& info_,
                                  vk::ShaderModule spv_module_, u64 shader_hash_,
                                  std::shared_ptr<VideoCommon::PipelineLog::Build> build_log_)
-    : device{device_},
+    : session_stop{session_stop_}, device{device_},
       pipeline_cache(pipeline_cache_), guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, info{info_},
       storage_pointer_handles{VideoCommon::HasStoragePointerHandle(info)},
       shader_hash{shader_hash_}, spv_module(std::move(spv_module_)),
       build_log{std::move(build_log_)} {
+    for (size_t index = 0; index < info.storage_buffers_descriptors.size() && index < 64; ++index) {
+        never_loaded |= u64{info.storage_buffers_descriptors[index].never_loaded} << index;
+    }
+    stores_only = Shader::FindStoresOnly(info);
     untracked_stores_dropped =
         info.untracked_global_stores != 0 && Shader::Backend::RoutableStorageBuffers(info) == 0;
     const u32 storage_buffers = Shader::NumDescriptors(info.storage_buffers_descriptors) +
@@ -221,9 +227,13 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         if (split_first_wg) {
             flags |= VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
         }
+        const PipelineStopInfo stop_info{
+            .pNext = WarmUpNext(device),
+            .stopped_ns = session_stop.Mark(),
+        };
         const VkComputePipelineCreateInfo compute_ci{
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .pNext = WarmUpNext(device),
+            .pNext = &stop_info,
             .flags = flags,
             .stage{
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -240,6 +250,9 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             .basePipelineIndex = 0,
         };
         try {
+            if (session_stop.Stopped()) {
+                throw vk::Exception(VK_ERROR_UNKNOWN); // As the driver's: dropped, not failed.
+            }
             const u64 slot_begin_ns = build_log ? VideoCommon::PipelineLog::NowNs() : 0;
             const PipelineCompileSlot compile_slot{device};
             if (build_log) {
@@ -258,8 +271,10 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                 build_log->create_end_ns = VideoCommon::PipelineLog::NowNs();
             }
         } catch (const vk::Exception& exception) {
-            LOG_CRITICAL(Render_Vulkan, "Compute pipeline {:016x} build failed: {}", shader_hash,
-                         exception.what());
+            if (!session_stop.Stopped()) {
+                LOG_CRITICAL(Render_Vulkan, "Compute pipeline {:016x} build failed: {}", shader_hash,
+                             BuildFailureText(exception));
+            }
             if (build_log) {
                 build_log->failed = true;
             }
@@ -347,30 +362,12 @@ void ProvNoteGraphicsViews(const Shader::Info* stage_infos, u32 stage_mask,
 bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                 Tegra::MemoryManager& gpu_memory, Scheduler& scheduler,
                                 BufferCache& buffer_cache, TextureCache& texture_cache) {
-    // From the descriptor queue on until the dispatch is recorded nothing may submit.
-    texture_cache.draw_setup_in_progress = true;
-    SCOPE_EXIT {
-        texture_cache.draw_setup_in_progress = false;
-    };
-    // Buffer uses and writes are noted from here on; RasterizerVulkan::DispatchCompute closes
-    // the window once the dispatch is recorded.
-    scheduler.OpenRecordWindow();
-    // EDEN_NX2_DRAWPREP_STATS: the dispatch's phases (cs_*_ns, RasterizerVulkan::DispatchCompute).
-    using CsPhaseScope = VideoCommon::Nx2Perf::CsPhaseScope;
-    using CsPhase = VideoCommon::Nx2Perf::CsPhase;
-    {
-        CsPhaseScope cs_phase{CsPhase::Desc};
-        guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
-    }
-    scheduler.BeginDispatchCapture();
-    SCOPE_EXIT {
-        // Not configured after all: nothing is known (no-op after the regular end below)
-        scheduler.EndDispatchCapture(std::numeric_limits<size_t>::max());
-    };
-
-    std::optional<CsPhaseScope> cs_bind{std::in_place, CsPhase::Bind};
     buffer_cache.SetComputeUniformBufferState(info.constant_buffer_mask, &uniform_buffer_sizes);
     buffer_cache.UnbindComputeStorageBuffers();
+    buffer_cache.CohNeverLoaded(never_loaded);
+    buffer_cache.CohStoresOnly(5, stores_only);
+    // (stores the backend drops are not made)
+    buffer_cache.BeginReach(untracked_stores_dropped ? nullptr : info.write_reach, info.nvn_storage_slots);
     size_t ssbo_index{};
     for (const auto& desc : info.storage_buffers_descriptors) {
         ASSERT(desc.count == 1);
@@ -382,6 +379,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                               info.storage_bases_first != ~0U,
                                               static_cast<u8>(Shader::ClassifyReadBound(desc)),
                                               &desc.read_bound);
+        if (desc.is_written) buffer_cache.CohDeclare(5, ssbo_index, shader_hash, desc);
         ++ssbo_index;
     }
     if (info.degraded != 0) [[unlikely]] {
@@ -402,6 +400,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
     }
 
     texture_cache.SynchronizeDescriptors(true);
+    buffer_cache.CohUniformReads(5, info.constant_buffer_read_sizes);
 
     boost::container::small_vector<VideoCommon::ImageViewInOut, 64> views;
     boost::container::small_vector<VideoCommon::SamplerId, 64> samplers;
@@ -466,9 +465,6 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         for (u32 index = 0; index < desc.count; ++index) {
             const bool pointer_word{storage_pointer_handles &&
                                     VideoCommon::HandleIsStoragePointer(info, desc, index)};
-            if (pointer_word) [[unlikely]] {
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::TexPtrHandleNull);
-            }
             auto handle{pointer_word ? VideoCommon::NULL_TEXTURE_HANDLE : read_handle(desc, index)};
             if (switch2_handles) {
                 handle.second = Tegra::Texture::TextureHeaderIndex(
@@ -481,13 +477,38 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
 
             VideoCommon::SamplerId sampler = texture_cache.GetSamplerId(handle.second, true);
             samplers.push_back(sampler);
+            if (desc.count == 1 && !desc.is_fetched) views.back().only_sampled = sampler;
         }
     }
     for (const auto& desc : info.image_descriptors) {
         // (Storage images: written, or read where the memory profile trims images.)
         add_image(desc, desc.is_written | texture_cache.storage_read, desc.is_written);
     }
+    // Before the set-up below, as a draw's: here the look-up may still submit and wait for bytes
+    // the images need.
     texture_cache.FillImageViews(std::span(views.data(), views.size()), true);
+
+    // From the descriptor queue on until the dispatch is recorded nothing may submit.
+    texture_cache.draw_setup_in_progress = true;
+    if (VideoCommon::BookDoor::decide) {
+        buffer_cache.book_window_image = [&texture_cache, &views](DAddr addr, u64 size) {
+            return texture_cache.WindowImageOutput({views.data(), views.size()}, false, addr, size);
+        };
+    }
+    SCOPE_EXIT {
+        if (VideoCommon::BookDoor::decide) buffer_cache.book_window_image = {};
+        texture_cache.draw_setup_in_progress = false;
+    };
+    // Buffer uses and writes are noted from here on; RasterizerVulkan::DispatchCompute closes
+    // the window once the dispatch is recorded.
+    scheduler.OpenRecordWindow();
+    guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+    scheduler.BeginDispatchCapture();
+    SCOPE_EXIT {
+        // Not configured after all: nothing is known (no-op after the regular end below)
+        scheduler.EndDispatchCapture(std::numeric_limits<size_t>::max());
+    };
+
     if (VideoCommon::Prov::On()) {
         // Storage images are the last views (provenance dsp record).
         size_t image = views.size();
@@ -529,21 +550,20 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
     std::ranges::for_each(info.image_buffer_descriptors, add_buffer);
 
     buffer_cache.UpdateComputeBuffers();
-    buffer_cache.BindHostComputeBuffers();
-    cs_bind.reset();
+    // The proof of what its images' stores cover can need constants as the chip reads them.
+    buffer_cache.compute_image_proof = VideoCommon::BookDoor::decide && info.paper_images && std::ranges::any_of(info.image_descriptors, [](const auto& desc) { return desc.is_written; });
+    buffer_cache.BindHostComputeBuffers(pointer_words.words ? pointer_words.bank : ~0U);
+    texture_cache.LookAgain(std::span<const VideoCommon::ImageViewInOut>{views.data(), views.size()}, false);
     if (buffer_cache.any_buffer_uploaded) {
-        CsPhaseScope cs_phase{CsPhase::Barrier};
         buffer_cache.runtime.PostCopyBarrier(VideoCommon::Nx2Perf::BreakReason::Upload);
         buffer_cache.any_buffer_uploaded = false;
     }
     {
-        CsPhaseScope cs_phase{CsPhase::MarkWritten};
-        // Images under the dispatch's direct storage writes are re-uploaded at their next use.
-        buffer_cache.RefreshRedemotedDirectWrites();
-        for (const auto& [addr, size] : buffer_cache.direct_written_ranges) {
-            texture_cache.DirectWriteMemory(addr, size);
-        }
-        buffer_cache.direct_written_ranges.clear();
+        texture_cache.OpenDoorTargets(info.image_descriptors, std::span<const VideoCommon::ImageViewInOut>{views.data(), views.size()}.last(Shader::NumDescriptors(info.image_descriptors)));
+        SCOPE_EXIT {
+            texture_cache.CloseDoorTargets();
+        };
+        OperateForBook(texture_cache, buffer_cache, std::span<const VideoCommon::ImageViewInOut>{views.data(), views.size()}, false, false, true, this);
     }
     if (VideoCommon::g_prep_check_writes) [[unlikely]] {
         // Draw-prep verify: the dispatch's storage and texel buffer writes (storage images stay
@@ -568,7 +588,6 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         }
     }
 
-    std::optional<CsPhaseScope> cs_desc{std::in_place, CsPhase::Desc};
     RescalingPushConstant rescaling;
     rescaling.PushStorageBases(info, buffer_cache.ComputeStorageHostBases());
     const VideoCommon::SamplerId* samplers_it{samplers.data()};
@@ -599,7 +618,6 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             note_image(view, desc.is_written);
         }
     }
-    cs_desc.reset();
     if (info.shared_spill_stride != 0) {
         // A slot per workgroup of a direct dispatch; an indirect one gets them all. With more
         // workgroups than slots the shader takes the flat workgroup index modulo the slot count:
@@ -613,7 +631,6 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             slots = static_cast<u32>(std::clamp<u64>(*groups, 1, slots));
         } else if (const auto device_addr = gpu_memory.GpuToCpuAddress(*indirect);
                    device_addr && !buffer_cache.IsRegionGpuModified(*device_addr, 12) &&
-                   !buffer_cache.R1OwesInline(*device_addr, 12) &&
                    !buffer_cache.IsDirectWritePending(*device_addr, 12)) {
             std::array<u32, 3> dim{};
             gpu_memory.ReadBlockUnsafe(*indirect, dim.data(), sizeof(dim));
@@ -672,6 +689,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                     build_log->sched_wait_begin_ns = VideoCommon::PipelineLog::NowNs();
                 }
             }
+            const Common::SoundHold::BuildWait build_wait;
             if (const std::shared_ptr<PipelineBuildJob> job{build_job}; job && job->TrySteal()) {
                 return;
             }
@@ -686,7 +704,6 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         GPU::Logging::GPULogger::GetInstance().LogPipelineBind(true, "compute pipeline");
     }
 
-    cs_desc.emplace(CsPhase::Desc);
     const DescriptorUpdateEntry* const descriptor_data{guest_descriptor_queue.UpdateData()};
     VkDeviceSize descriptor_buffer_offset{};
     u32 descriptor_buffer_chunk{};

@@ -99,13 +99,10 @@ option(NX2_COH_DIAG "Compile coherence census, witnesses, fault controls and ver
 if (NX2_COH_DIAG)
     add_compile_definitions(NX2_COH_DIAG=1)
 endif()
-# Separate from NX2_COH_DIAG: measure the ordinary feed without verification or witness work.
-option(NX2_COH_MEASURE "Diagnostic GPUBack coherence path probes and bounded event trace" OFF)
-if (NX2_COH_MEASURE)
-    if (NOT APPLE OR NX2_COH_DIAG)
-        message(FATAL_ERROR "NX2_COH_MEASURE requires Apple thread counters and NX2_COH_DIAG=OFF")
-    endif()
-    add_compile_definitions(NX2_COH_MEASURE=1)
+# Frame timeline: the CPU time of the recording thread, and two waits of guest cores.
+set(NX2_TIMELINE_WAITS "" CACHE STRING "CPU time and guest core waits in the frame timeline: ON, OFF, empty = as NX2_COH_DIAG")
+if (NX2_TIMELINE_WAITS OR (NX2_TIMELINE_WAITS STREQUAL "" AND NX2_COH_DIAG))
+    add_compile_definitions(NX2_TIMELINE_WAITS=1)
 endif()
 option(ENABLE_DEBUG_TOOLS "Enable debugging tools (maxwell disassembler, SPIRV translator, etc)" OFF)
 option(ENABLE_WERROR "Enable -Werror diagnostics" ON)

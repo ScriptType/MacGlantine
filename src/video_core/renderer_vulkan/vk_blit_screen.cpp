@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <vulkan/vulkan_core.h>
+#include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/present.h"
@@ -41,7 +42,12 @@ bool BlitScreen::WaitIdle(const Device& device) {
 void BlitScreen::SetWindowAdaptPass(const Device& device) {
     // Caller established full queue retirement via WaitIdle.
     layers.clear();
-    scaling_filter = filters.get_scaling_filter();
+    const auto wanted = filters.get_scaling_filter();
+    if (!window_adapt || scaling_filter != wanted) { // not at every resize
+        LOG_INFO(Render_Vulkan, "Scaling filter: {} (an HDR output is always Bilinear)",
+                 Settings::CanonicalizeEnum(wanted));
+    }
+    scaling_filter = wanted;
 
     hdr10_encode.reset();
     hdr10_composite.clear();
@@ -262,7 +268,6 @@ void BlitScreen::DrawHdr10(const Device& device, RasterizerVulkan& rasterizer, F
                              .input = HdrEncoding::Scrgb,
                              .output = HdrEncoding::Pq,
                              .reference_white = output.reference_white,
-                             .peak = output.peak,
                              .nits_per_unit = output.reference_white, // scRGB out is EDR
                          },
                          *composite.image, *composite.image_view, *frame->image,

@@ -15,6 +15,7 @@
 #include "common/common_types.h"
 #include "common/thread_worker.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/pointer_words.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_pipeline_log.h"
@@ -49,6 +50,7 @@ public:
     /// notes them (made at the first call; null when the variable is unset).
     [[nodiscard, gnu::noinline]] const VideoCommon::CohCensus::SiteTable* CohSites() noexcept;
     [[nodiscard]] const Shader::Info& Info() const noexcept { return info; }
+    Shader::PointerWords pointer_words; ///< From this module's final SPIR-V, rebuilt with the pipeline.
     /// Global stores whose address could not be tracked to a storage buffer (provenance).
     [[nodiscard]] u32 UntrackedGlobalWrites() const noexcept {
         return info.untracked_global_writes;
@@ -64,7 +66,7 @@ public:
     [[nodiscard]] u8 SplitFirstWorkgroupAxisMasks() const noexcept {
         return split_first_wg_axis_masks;
     }
-    explicit ComputePipeline(const Device& device, Scheduler& scheduler, vk::PipelineCache& pipeline_cache,
+    explicit ComputePipeline(const SessionStop& session_stop, const Device& device, Scheduler& scheduler, vk::PipelineCache& pipeline_cache,
                              DescriptorPool& descriptor_pool,
                              GuestDescriptorQueue& guest_descriptor_queue,
                              DescriptorBufferRing& descriptor_buffer_ring,
@@ -131,6 +133,7 @@ public:
     std::unique_ptr<ComputePipeline> pending_rebuild;
 
 private:
+    const SessionStop& session_stop;
     const Device& device;
     vk::PipelineCache& pipeline_cache;
     GuestDescriptorQueue& guest_descriptor_queue;
@@ -144,6 +147,8 @@ private:
     /// Nx2Diag: storage bindings already reported smaller than the shader reaches (bit = index).
     std::atomic<u64> small_ssbo_reported{};
     /// Nx2Diag: the shader stores through untracked pointers with no buffer to route them to.
+    u64 never_loaded{}; ///< StorageBufferDescriptor::never_loaded, by index
+    Shader::StoresOnly stores_only;
     bool untracked_stores_dropped{};
     bool split_first_wg{};
     u8 split_first_wg_axis_masks{};

@@ -18,6 +18,8 @@
 #                       KK_WORK_DIR/venv from PYTHON or the newest python3.1x on PATH)
 #   PYTHON              the Python >= 3.10 to make that venv from
 #   KK_BUILDTYPE        release (default) | debugoptimized | debug
+#   KK_PGO              off (default) | generate: the instrumented driver that writes a profile |
+#                       FILE.profdata: optimise with this profile. No LTO: Mesa calls it broken.
 #
 # Needs: Xcode command line tools, Homebrew meson ninja pkg-config bison llvm spirv-llvm-translator
 # spirv-tools glslang python (Python >= 3.10; mako, packaging and pyyaml are installed into a venv).
@@ -30,6 +32,14 @@ case $out in /*) ;; *) out=$(pwd)/$out ;; esac
 buildtype=${KK_BUILDTYPE:-release}
 llvm_config=${LLVM_CONFIG:-$(brew --prefix llvm)/bin/llvm-config}
 export MACOSX_DEPLOYMENT_TARGET=27.0
+pgo=${KK_PGO:-off}
+case $pgo in
+    off | generate) pgo_id=$pgo ;;
+    *)
+        [ -s "$pgo" ] || die "KK_PGO: no profile at $pgo"
+        pgo_id=$(shasum -a 256 "$pgo" | cut -d' ' -f1)
+        ;;
+esac
 
 [ "$(uname -m)" = arm64 ] || die "only Apple Silicon hosts are supported"
 command -v meson > /dev/null || die "meson not found"
@@ -104,6 +114,8 @@ setup() {
 
 tools="$WORK/build-tools"
 target="$WORK/build-target"
+# A folder for each kind and each profile: ninja does not see that a profile has changed.
+[ "$pgo_id" = off ] || target="$target-$(printf %.12s "$pgo_id")"
 log "host tools"
 # shellcheck disable=SC2086
 LLVM_CONFIG="$llvm_config" setup "$tools" --buildtype=release -Dinstall-mesa-clc=true \
@@ -112,8 +124,17 @@ LLVM_CONFIG="$llvm_config" meson compile -C "$tools" mesa_clc vtn_bindgen2 kk_cl
 
 log "driver"
 PATH="$tools/src/compiler/clc:$tools/src/compiler/spirv:$tools/src/kosmickrisp/clc:$PATH"
+case $pgo_id in
+    off) pgo_arg= ;;
+    generate) pgo_arg=-Db_pgo=generate ;;
+    *)
+        pgo_arg=-Db_pgo=use
+        mkdir -p "$target"
+        cp "$pgo" "$target/default.profdata" # where clang looks: ninja compiles in this folder
+        ;;
+esac
 # shellcheck disable=SC2086
-setup "$target" --buildtype="$buildtype" --cross-file="$KK_ROOT/mesa-aarch64.ini" \
+setup "$target" $pgo_arg --buildtype="$buildtype" --cross-file="$KK_ROOT/mesa-aarch64.ini" \
     --prefer-static -Dmesa-clc=system -Dprecomp-compiler=system -Dspirv-tools=disabled \
     -Dshader-cache=enabled "-Dkosmickrisp-air-llvm-config=$air_llvm_config" $common
 meson compile -C "$target" vulkan_kosmickrisp kosmickrisp_mesa_icd
@@ -142,7 +163,7 @@ python3 - "$icd" "$out" "$(upstream_get MESA_REPO)" "$(upstream_get MESA_SHA)" \
     "$(upstream_get MESA_TARBALL_SHA256)" "$(overlay_hash)" "$buildtype" "$(meson --version)" \
     "$("$llvm_config" --version)" "$("$air_llvm_config" --version)" \
     "$(clang --version | head -n 1)" "$(xcrun --show-sdk-version 2> /dev/null || echo unknown)" \
-    "$MACOSX_DEPLOYMENT_TARGET" << 'PY'
+    "$MACOSX_DEPLOYMENT_TARGET" "$pgo_id" << 'PY'
 import datetime
 import hashlib
 import json
@@ -150,7 +171,7 @@ import os
 import sys
 
 (icd, out, repo, sha, tarball, overlay, buildtype, meson, llvm, air_llvm, clang, sdk,
- deploy) = sys.argv[1:14]
+ deploy, pgo) = sys.argv[1:15]
 data = json.load(open(icd))
 data["ICD"]["library_path"] = "./libvulkan_kosmickrisp.dylib"
 with open(os.path.join(out, "kosmickrisp_icd.json"), "w") as f:
@@ -164,6 +185,7 @@ info = {
     "overlay_sha256": overlay,
     "dylib_sha256": hashlib.sha256(dylib).hexdigest(),
     "buildtype": buildtype,
+    "pgo": pgo,
     "toolchain": {"meson": meson, "llvm_host_tools": llvm, "llvm_air": air_llvm, "clang": clang,
                   "macos_sdk": sdk, "macos_deployment_target": deploy},
     "date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),

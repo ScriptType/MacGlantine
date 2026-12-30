@@ -197,11 +197,10 @@ struct KeySlot {
 };
 inline std::array<std::array<KeySlot, KeySlots>, static_cast<size_t>(Counter::Count)> key_slots{};
 
-/// The slot of `key` in kind `index`, claimed for it when new (`claimed` set; the caller writes
+/// The slot of `key` in `table`, claimed for it when new (`claimed` set; the caller writes
 /// the label and publishes it), or null when the table is full or the probe meets a slot being
 /// claimed.
-inline KeySlot* FindKey(size_t index, u64 key, bool& claimed) {
-    auto& table = key_slots[index];
+inline KeySlot* FindKey(std::array<KeySlot, KeySlots>& table, u64 key, bool& claimed) {
     size_t pos = static_cast<size_t>((key * 0x9E3779B97F4A7C15ULL) >> 57) % KeySlots;
     for (size_t probe = 0; probe < KeySlots; ++probe, pos = (pos + 1) % KeySlots) {
         KeySlot& slot = table[pos];
@@ -231,7 +230,7 @@ inline void NoteKeyAmount(Counter counter, u64 key, u64 amount, Label&& label, D
     const size_t index = static_cast<size_t>(counter);
     counts[index].fetch_add(amount, std::memory_order_relaxed);
     bool claimed{};
-    KeySlot* const slot = FindKey(index, key, claimed);
+    KeySlot* const slot = FindKey(key_slots[index], key, claimed);
     if (!slot) {
         return;
     }
@@ -270,6 +269,83 @@ inline void NoteKey(Counter counter, u64 key, Label&& label, Detail&& detail) {
 template <typename Label>
 inline void NoteKey(Counter counter, u64 key, Label&& label) {
     NoteKeyAmount(counter, key, 1, std::forward<Label>(label), [] { return std::string{}; });
+}
+
+/// Dropped dispatches by program address, for LostCauses only (compute_rejected is not keyed).
+inline std::array<KeySlot, KeySlots> lost_compute{};
+
+inline void NoteLostCompute(u64 program) {
+    bool claimed{};
+    KeySlot* const slot = FindKey(lost_compute, program, claimed);
+    if (!slot) {
+        return;
+    }
+    slot->count.fetch_add(1, std::memory_order_relaxed);
+    if (claimed) {
+        *fmt::format_to_n(slot->label, LabelBytes - 1, "{:#x}", program).out = '\0';
+        slot->state.store(2, std::memory_order_release);
+    }
+}
+
+/// Dispatches lost for good so far.
+inline u64 LostDispatches() {
+    u64 total = 0;
+    for (const Counter counter : {Counter::ComputeRejected, Counter::PipelineFailedDispatches,
+                                  Counter::ComputeGridLimitDrop}) {
+        total += counts[static_cast<size_t>(counter)].load(std::memory_order_relaxed);
+    }
+    return total;
+}
+
+/// The three most frequent causes of draws and dispatches lost since the last call, as
+/// "cause:id=count,...". The keyed tables are bounded, so the counts may not add up to the
+/// losses. One thread (the present path) calls it.
+inline std::string LostCauses() {
+    static std::array<std::array<u64, KeySlots>, 5> seen{};
+    static u64 seen_grid{};
+    std::vector<std::pair<u64, std::string>> causes;
+    const auto collect = [&](size_t source, const std::array<KeySlot, KeySlots>& table,
+                             std::string_view cause) {
+        for (size_t i = 0; i < KeySlots; ++i) {
+            if (table[i].state.load(std::memory_order_acquire) != 2) {
+                continue;
+            }
+            const u64 count = table[i].count.load(std::memory_order_relaxed);
+            const u64 lost = count - std::exchange(seen[source][i], count);
+            const std::string_view label{table[i].label};
+            // Skipped draws by reason: the first is no loss, the other two are in the tables of
+            // the programs and pipelines at fault.
+            if (lost == 0 || (cause == "other" && (label.starts_with("pipeline_compiling") ||
+                                                   label == "pipeline_build_failed" ||
+                                                   label == "no_pipeline"))) {
+                continue;
+            }
+            causes.emplace_back(lost, label.starts_with("pipe:")
+                                          ? fmt::format("pipeline:{}", label.substr(5))
+                                          : fmt::format("{}:{}", cause, label));
+        }
+    };
+    const auto table = [](Counter counter) -> const auto& {
+        return key_slots[static_cast<size_t>(counter)];
+    };
+    collect(0, table(Counter::GraphicsRejected), "program");
+    collect(1, table(Counter::PipelineFailedDraws), "pipeline");
+    collect(2, table(Counter::PipelineFailedDispatches), "pipeline");
+    collect(3, lost_compute, "compute");
+    collect(4, table(Counter::SkippedDraws), "other");
+    const u64 grid = counts[static_cast<size_t>(Counter::ComputeGridLimitDrop)].load(
+        std::memory_order_relaxed);
+    if (const u64 lost = grid - std::exchange(seen_grid, grid); lost != 0) {
+        causes.emplace_back(lost, "other:compute_grid_limit_drop");
+    }
+    const size_t shown = (std::min)(causes.size(), size_t{3});
+    std::partial_sort(causes.begin(), causes.begin() + shown, causes.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string text;
+    for (size_t i = 0; i < shown; ++i) {
+        text += fmt::format("{}{}={}", i ? "," : "", causes[i].second, causes[i].first);
+    }
+    return text;
 }
 
 /// Totals as of the last line. Atomic and trivially destructible: the exit report (from the

@@ -311,6 +311,8 @@ public:
     /// CollectedChunks). Always answers. `page_locked`: the caller holds the page's
     /// CachedWriteLock, so managers with nothing collected may be skipped (AnyCollected).
     void CollectedCpuChunks(DAddr page, u64& mask, bool page_locked);
+    /// Any collected CPU write no gather took yet (one load per core, no lock).
+    [[nodiscard]] bool AnyCollectedCpuWrites();
 
     /// CachedWriteLock held. A busy manager or gather is not a negative answer.
     [[nodiscard]] bool TryNoCpuChunks(DAddr page);

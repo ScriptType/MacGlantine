@@ -36,7 +36,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/query_cache/query_cache.h"
 #include "video_core/rasterizer_interface.h"
-#include "video_core/buffer_cache/buffer_cache.h" // PrepareGuestWrite (a member template)
+#include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/nx2_pipeline_log.h"
@@ -62,25 +62,15 @@ namespace {
 /// The destinations of one vkCmdCopyBuffer must not overlap (the KK fork copies more than 8
 /// small regions with one unordered dispatch), but two query values of one SyncValues can go to
 /// the same address. The values are in submission order, so the last one to a byte wins.
-/// Returns the copies (values, timestamps) that lost bytes to a later one, and whether one
-/// overlapped only in part.
-struct QueryCopyOverlap {
-    u32 overwritten = 0;
-    bool partial = false;
-};
 
-/// The general case: every byte from its last writer (fork 650fe2f0c6). `lost`: the copies that
-/// lost bytes to a later one.
-std::vector<VkBufferCopy> NonOverlappingQueryCopies(std::span<const VkBufferCopy> copies,
-                                                    u32& lost) {
-    lost = 0;
+/// The general case: every byte from its last writer (fork 650fe2f0c6).
+std::vector<VkBufferCopy> NonOverlappingQueryCopies(std::span<const VkBufferCopy> copies) {
     std::map<VkDeviceSize, VkDeviceSize> covered;
     std::vector<VkBufferCopy> result;
     result.reserve(copies.size());
     for (auto copy = copies.rbegin(); copy != copies.rend(); ++copy) {
         const VkDeviceSize end = copy->dstOffset + copy->size;
         VkDeviceSize cursor = copy->dstOffset;
-        VkDeviceSize kept = 0;
         auto next = covered.lower_bound(cursor);
         if (next != covered.begin() && std::prev(next)->second > cursor) {
             --next;
@@ -88,7 +78,6 @@ std::vector<VkBufferCopy> NonOverlappingQueryCopies(std::span<const VkBufferCopy
         const auto append = [&](VkDeviceSize begin, VkDeviceSize finish) {
             if (begin < finish) {
                 result.push_back({copy->srcOffset + begin - copy->dstOffset, begin, finish - begin});
-                kept += finish - begin;
             }
         };
         for (; next != covered.end() && next->first < end; ++next) {
@@ -96,7 +85,6 @@ std::vector<VkBufferCopy> NonOverlappingQueryCopies(std::span<const VkBufferCopy
             cursor = (std::max)(cursor, next->second);
         }
         append(cursor, end);
-        lost += kept < copy->size ? 1 : 0;
 
         VkDeviceSize begin = copy->dstOffset;
         VkDeviceSize finish = end;
@@ -116,17 +104,17 @@ std::vector<VkBufferCopy> NonOverlappingQueryCopies(std::span<const VkBufferCopy
 
 /// Ascending destinations (one pass) need nothing; values to the same address and size keep
 /// the last; any other overlap goes through the splitter above. `order` is scratch.
-QueryCopyOverlap KeepLastQueryCopies(std::vector<VkBufferCopy>& copies, std::vector<u32>& order) {
+bool KeepLastQueryCopies(std::vector<VkBufferCopy>& copies, std::vector<u32>& order) {
     const size_t count = copies.size();
     if (count < 2) {
-        return {};
+        return false;
     }
     bool ascending = true;
     for (size_t i = 1; i < count && ascending; ++i) {
         ascending = copies[i].dstOffset >= copies[i - 1].dstOffset + copies[i - 1].size;
     }
     if (ascending) {
-        return {};
+        return false;
     }
     order.resize(count);
     std::iota(order.begin(), order.end(), 0U);
@@ -136,24 +124,25 @@ QueryCopyOverlap KeepLastQueryCopies(std::vector<VkBufferCopy>& copies, std::vec
                    ? copies[lhs].dstOffset < copies[rhs].dstOffset
                    : lhs < rhs;
     });
-    QueryCopyOverlap result;
+    bool overlap = false;
+    bool partial = false;
     VkDeviceSize max_end = copies[order[0]].dstOffset + copies[order[0]].size;
     for (size_t k = 1; k < count; ++k) {
         const VkBufferCopy& previous = copies[order[k - 1]];
         const VkBufferCopy& current = copies[order[k]];
         if (current.dstOffset < max_end) {
-            ++result.overwritten;
-            result.partial |=
+            overlap = true;
+            partial |=
                 current.dstOffset != previous.dstOffset || current.size != previous.size;
         }
         max_end = (std::max)(max_end, current.dstOffset + current.size);
     }
-    if (result.overwritten == 0) {
-        return result;
+    if (!overlap) {
+        return false;
     }
-    if (result.partial) {
-        copies = NonOverlappingQueryCopies(copies, result.overwritten);
-        return result;
+    if (partial) {
+        copies = NonOverlappingQueryCopies(copies);
+        return true;
     }
     // Only whole duplicates: all but the last of each are dropped (size 0 marks them).
     for (size_t k = 1; k < count; ++k) {
@@ -163,7 +152,7 @@ QueryCopyOverlap KeepLastQueryCopies(std::vector<VkBufferCopy>& copies, std::vec
         }
     }
     std::erase_if(copies, [](const VkBufferCopy& copy) { return copy.size == 0; });
-    return result;
+    return true;
 }
 
 class SamplesQueryBank : public VideoCommon::BankBase {
@@ -270,18 +259,6 @@ private:
 
 using BaseStreamer = VideoCommon::SimpleStreamer<VideoCommon::HostQueryBase>;
 
-// EDEN_NX2_NO_HOST_OCCLUSION=1 (measurement only): never begin host occlusion queries; every
-// guest Z-pass pixel count report reads EDEN_NX2_NO_HOST_OCCLUSION_VALUE (default 0xFFFFFF, i.e.
-// "visible", so occlusion culling never hides anything).
-const bool no_host_occlusion = [] {
-    const char* value = std::getenv("EDEN_NX2_NO_HOST_OCCLUSION");
-    return value != nullptr && *value != '\0' && std::string_view{value} != "0";
-}();
-const u64 no_host_occlusion_value = [] {
-    const char* value = std::getenv("EDEN_NX2_NO_HOST_OCCLUSION_VALUE");
-    return value != nullptr ? std::strtoull(value, nullptr, 0) : u64{0xFFFFFF};
-}();
-
 /// EDEN_NX2_OCCL_CARRY_BOUND=<slots> (default 1024, four banks; diagnostic: a small bound drives
 /// carries inside report windows): the running query's size past which a submit carries it. It
 /// is carried past occl_carry_bound_banks banks too: each fence with unsynced queries closes the
@@ -295,9 +272,9 @@ constexpr size_t occl_carry_bound_banks = 4;
 
 /// EDEN_NX2_OCCL_CHECK=<n> (diagnostic, off unless set to n >= 1): every guest Z-pass report is
 /// compared, when its value lands, with the sum of every host slot since the guest's last reset
-/// (occl_check_*; the first 16 mismatches are logged). The GPU copy of an in-stream value (the
+/// (the first 16 mismatches are logged). The GPU copy of an in-stream value (the
 /// bytes a host compare or a shader reads before the fence) is read back right after the copy's
-/// barrier and compared with the fence value too (occl_check_copies / _copy_mismatch). n > 1:
+/// barrier and compared with the fence value too. n > 1:
 /// also an extra submit after every n-th draw, dispatch or copy that ends while a Z-pass epoch is
 /// open (Scheduler::SubmitIfRequested), to move host submits inside report windows.
 const u32 occl_check = [] {
@@ -313,6 +290,7 @@ struct HostSyncValues {
     bool timestamp{};  ///< The query has a timestamp (after the 8-byte value)
     bool direct{};     ///< Set by SyncValues: copied into direct memory, timestamp and all
 
+    u64 book_report{};
     static constexpr bool GeneratesBaseBuffer = false;
 };
 
@@ -354,7 +332,7 @@ public:
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
         };
-        accumulation_buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
+        accumulation_buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Query, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal));
         scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Query);
         scheduler.Record([buffer = *accumulation_buffer](vk::CommandBuffer cmdbuf) {
             cmdbuf.FillBuffer(buffer, 0, 8, 0);
@@ -364,7 +342,7 @@ public:
     ~SamplesStreamer() = default;
 
     void StartCounter() override {
-        if (has_started || no_host_occlusion) {
+        if (has_started) {
             return;
         }
 
@@ -382,7 +360,6 @@ public:
 
         has_started = true;
     }
-
 
     void PauseCounter() override {
         if (!has_started) {
@@ -427,9 +404,6 @@ public:
     /// written for the guest (WriteReport), whatever the fence timeline does meanwhile (an
     /// inline fence report, a sync's amend value).
     void AddPhantomSamples(u64 count, bool additive) override {
-        if (no_host_occlusion) {
-            return;
-        }
         // QueryBase::phantom is 32 bits.
         phantom_samples = additive ? (std::min<u64>)(phantom_samples + count, 0xffff'ffffULL)
                                    : (std::max)(phantom_samples, count);
@@ -456,8 +430,6 @@ public:
             return;
         }
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCarries);
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCarryBanks,
-                                  current_query->size_banks);
         if (current_query->size_banks > running_banks_max) {
             running_banks_max = current_query->size_banks;
             LOG_INFO(Render_Vulkan, "occl carry: running query reached {} banks ({} slots)",
@@ -470,10 +442,8 @@ public:
         if (!pending_sync.empty()) {
             // A report's sync (the next fence's NotifyWFI) carries it; its guest writes aren't
             // made here, in the middle of a submit.
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCarryBoundPending);
             return;
         }
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCarryBound);
         CarryRunningQuery();
     }
 
@@ -597,12 +567,6 @@ public:
                 u8 expected = VideoCommon::QueryBase::ValueNotInStream;
                 std::atomic_ref{query->value_in_stream}.compare_exchange_strong(
                     expected, VideoCommon::QueryBase::ValueInStream, std::memory_order_relaxed);
-            } else {
-                using Q = VideoCommon::QueryBase;
-                query->stream_miss = query->phantom != 0      ? Q::MissPhantom
-                                     : query->amend_nonzero   ? Q::MissAmend
-                                     : query->size_slots > 1  ? Q::MissSlots
-                                                              : Q::MissAccumulated;
             }
             if (query->phantom != 0 &&
                 VideoCommon::Nx2Direct::Pages::AnyIn(
@@ -615,12 +579,17 @@ public:
             auto loc_data = offsets[query->start_bank_id];
             sync_values_stash[sync_value_slot].emplace_back(HostSyncValues{
                 .address = query->guest_address,
-                .size = SamplesQueryBank::QUERY_SIZE,
+                // (a report without a timestamp is 4 bytes, in the guest's memory too: the word
+                // after it may hold a store since)
+                .size = True(query->flags & VideoCommon::QueryFlagBits::HasTimestamp)
+                            ? SamplesQueryBank::QUERY_SIZE
+                            : sizeof(u32),
                 .offset =
                     loc_data.second + (query->start_slot - loc_data.first + query->size_slots - 1) *
                                           SamplesQueryBank::QUERY_SIZE,
                 .query = q,
                 .timestamp = True(query->flags & VideoCommon::QueryFlagBits::HasTimestamp),
+                .book_report = query->book_report,
             });
         }
 
@@ -666,7 +635,7 @@ public:
             new_query->flags |= VideoCommon::QueryFlagBits::HasTimestamp;
         }
         new_query->phantom = static_cast<u32>(phantom_samples);
-        if (occl_check != 0 && !no_host_occlusion) {
+        if (occl_check != 0) {
             RecordCheck(index);
         }
         if (phantom_samples != 0) [[unlikely]] {
@@ -678,11 +647,6 @@ public:
                                        });
         }
         if (!current_query) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclReportsNoHost);
-            if (no_host_occlusion) {
-                new_query->value = no_host_occlusion_value;
-            }
-            new_query->stream_miss = VideoCommon::QueryBase::MissNoHost;
             new_query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;
             return index;
         }
@@ -706,11 +670,6 @@ public:
             u8 expected = VideoCommon::QueryBase::ValueInStream;
             std::atomic_ref{query->value_in_stream}.compare_exchange_strong(
                 expected, VideoCommon::QueryBase::ValueNotInStream, std::memory_order_relaxed);
-            if (query->stream_miss == VideoCommon::QueryBase::MissNoHost) {
-                // Its fence adds the carried count (or phantom samples).
-                query->stream_miss = query->phantom != 0 ? VideoCommon::QueryBase::MissPhantom
-                                                         : VideoCommon::QueryBase::MissAmend;
-            }
         }
         accumulation_maybe_nonzero = true; // the operation sets accumulation_value to the value
     }
@@ -791,14 +750,7 @@ private:
                 span.last = (std::max)(span.last, amount + start);
             });
         }
-        [[maybe_unused]] size_t previous_bank = 0;
         for (auto& [key, span] : indexer) {
-            if constexpr (is_ordered) {
-                if (span.bank < previous_bank) {
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclResolveWraps);
-                }
-                previous_bank = span.bank;
-            }
             func(&bank_pool.GetBank(span.bank), span.first, span.last - span.first);
         }
     }
@@ -807,7 +759,6 @@ private:
         current_bank_id =
             bank_pool.ReserveBank([this](auto& queue, size_t index) {
                 queue.emplace_back(device, scheduler, index);
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclBanksNew);
                 if (index + 1 >= 16 && std::has_single_bit(index + 1)) {
                     LOG_INFO(Render_Vulkan, "occl: {} sample query banks", index + 1);
                 }
@@ -991,7 +942,6 @@ private:
     /// A report (WriteCounter): its expected value is the sum of the epoch's slots so far.
     void RecordCheck(size_t query_id) {
         if (check_epoch_overflow) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckSkipped);
             return;
         }
         for (const CheckSlot& slot : check_epoch) {
@@ -1032,7 +982,6 @@ private:
             std::memory_order_acquire);
         if (!scheduler.IsFree(record.tick) || True(flags & VideoCommon::QueryFlagBits::IsInvalidated) ||
             False(flags & VideoCommon::QueryFlagBits::IsFinalValueSynced)) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckSkipped);
             return;
         }
         u64 expected = 0;
@@ -1045,7 +994,6 @@ private:
             }
             const auto sum = bank_pool.GetBank(first.bank).SumResults(first.slot, run);
             if (!sum) {
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckSkipped);
                 return;
             }
             expected += *sum;
@@ -1055,12 +1003,9 @@ private:
         // The GPU's copy of the value (the bytes a host compare or a shader read before the
         // fence) against the fence value.
         if (copied) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckCopies);
             const u64 mask = copied_size >= sizeof(u64) ? ~u64{0}
                                                         : (u64{1} << (copied_size * 8)) - 1;
             if (*copied != (query->value & mask)) {
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckCopyMismatch);
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckMismatch);
                 if (check_mismatch_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
                     LOG_WARNING(Render_Vulkan,
                                 "occl check: GPU copy of report {:#x} wrote {} value {} expected "
@@ -1077,7 +1022,6 @@ private:
             if (const u8* const pointer = device_memory.GetPointer<u8>(query->guest_address)) {
                 std::memcpy(&deposited, pointer, sizeof(deposited));
                 if (deposited != static_cast<u32>(expected + record.phantom)) {
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckMismatch);
                     if (check_mismatch_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
                         LOG_WARNING(Render_Vulkan,
                                     "occl check: report {:#x} deposited {} expected {} (value {}, "
@@ -1091,10 +1035,6 @@ private:
         }
         if (query->value == expected) {
             return;
-        }
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckMismatch);
-        if (query->value == 0) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckZero);
         }
         if (check_mismatch_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
             LOG_WARNING(Render_Vulkan,
@@ -1128,7 +1068,7 @@ private:
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
         };
-        buffers.emplace_back(memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal));
+        buffers.emplace_back(VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Query, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal)));
         if constexpr (is_resolve) {
             resolve_table[log_2] = buffers.size();
         } else {
@@ -1220,7 +1160,7 @@ public:
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
         };
-        buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
+        buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Query, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal));
     }
 
     ~TFBQueryBank() = default;
@@ -1300,7 +1240,7 @@ public:
             .pQueueFamilyIndices = nullptr,
         };
 
-        counters_buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
+        counters_buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Query, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal));
         for (auto& c : counter_buffers) {
             c = *counters_buffer;
         }
@@ -1366,6 +1306,7 @@ public:
                 .offset = query->start_slot * TFBQueryBank::QUERY_SIZE,
                 .query = q,
                 .timestamp = True(query->flags & VideoCommon::QueryFlagBits::HasTimestamp),
+                .book_report = query->book_report,
             });
         }
         for (auto& p : sync_values_stash) {
@@ -1818,7 +1759,7 @@ public:
                 num_vertices = dependant_query->value / safe_stride;
                 tfb_streamer.Free(query->dependant_index);
             } else {
-                u8* pointer = device_memory.GetPointer<u8>(query->dependant_address);
+                const u8* pointer = device_memory.GetPointer<u8>(query->dependant_address);
                 if (pointer != nullptr) {
                     u32 result;
                     std::memcpy(&result, pointer, sizeof(u32));
@@ -1899,7 +1840,7 @@ namespace {
 /// instance, not mesh) under it draw indirectly with its flag copied into their instance count,
 /// the rest take the slot as the predicate. Refused ones (or a full ring) resolve in place.
 /// EDEN_NX2_COND_HOIST=verify (diagnostic): also the in-place resolve into a check slot,
-/// compared on the host once done (cond_hoist_verify_*).
+/// compared on the host once done.
 bool CondHoistVerify() {
     static const bool verify = [] {
         const char* const value = std::getenv("EDEN_NX2_COND_HOIST");
@@ -1940,7 +1881,7 @@ struct QueryCacheRuntimeImpl {
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
         };
-        hcr_resolve_buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
+        hcr_resolve_buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Query, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal));
         if (conditional_resolve_pass) {
             hoist_stride = static_cast<u32>(
                 (std::max)(VkDeviceSize{32}, device.GetStorageBufferAlignment()));
@@ -1956,7 +1897,7 @@ struct QueryCacheRuntimeImpl {
                 .queueFamilyIndexCount = 0,
                 .pQueueFamilyIndices = nullptr,
             };
-            hoist_ring = memory_allocator.CreateBuffer(ring_ci, MemoryUsage::Download);
+            hoist_ring = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Query, memory_allocator.CreateBuffer(ring_ci, MemoryUsage::Download));
             hoist_slot_tick.assign(HoistSlots, 0);
         }
     }
@@ -1992,11 +1933,9 @@ struct QueryCacheRuntimeImpl {
             u32 in_place;
             std::memcpy(&hoisted, base + size_t{check.slot} * hoist_stride, sizeof(u32));
             std::memcpy(&in_place, base + size_t{check.check} * hoist_stride, sizeof(u32));
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CondHoistVerifyChecks);
             ++hoist_verify_totals[0];
             if (hoisted != in_place) {
                 ++hoist_verify_totals[1];
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CondHoistVerifyMismatch);
                 static u32 logged{};
                 if (logged < 32) {
                     ++logged;
@@ -2042,8 +1981,6 @@ struct QueryCacheRuntimeImpl {
     size_t hcr_offset;
     bool hcr_is_set;
     bool is_hcr_running;
-    bool hcr_first_pending{}; ///< Hoist dry run: the predicate set last has no consumer yet
-    bool hcr_hoistable{};     ///< ... and the capture-hoist rule would have hoisted its resolve
 
     // Hoisted GPU predicates: predicate flags and draw arguments in slots of hoist_stride bytes.
     static constexpr u32 HoistSlots = 4096;
@@ -2053,7 +1990,6 @@ struct QueryCacheRuntimeImpl {
     u32 hoist_next{};
     bool hcr_hoisted{}; ///< The set predicate's flag is hoist slot hcr_slot (1 = draw)
     u32 hcr_slot{};
-    u64 hoist_refused_tick{}; ///< The command buffer of the last tick refusal (episodes)
     struct HoistCheck {
         u32 slot;
         u32 check;
@@ -2138,7 +2074,7 @@ struct QueryCacheRuntimeImpl {
                 .queueFamilyIndexCount = 0,
                 .pQueueFamilyIndices = nullptr,
             };
-            copy_ring = memory_allocator.CreateBuffer(ring_ci, MemoryUsage::Download);
+            copy_ring = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Query, memory_allocator.CreateBuffer(ring_ci, MemoryUsage::Download));
             copy_slot_tick.assign(CopySnapSlots, 0);
             copy_slot_gen.assign(CopySnapSlots, 0);
         }
@@ -2156,7 +2092,6 @@ struct QueryCacheRuntimeImpl {
                 const u32 slot = copy_next;
                 copy_next = (copy_next + 1) % CopySnapSlots;
                 if (!scheduler.IsFree(copy_slot_tick[slot])) {
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckSkipped);
                     continue;
                 }
                 copy_slot_tick[slot] = tick;
@@ -2208,17 +2143,15 @@ void QueryCacheRuntime::SetGpu(Tegra::GPU& gpu) {
     impl->gpu = &gpu;
 }
 
-bool QueryCacheRuntime::DirectWrite(DAddr addr, std::span<const u8> data) {
-    if (!VideoCommon::Nx2Direct::Pages::AnyIn(addr, data.size())) [[likely]] {
-        return false;
+auto QueryCacheRuntime::ReportOverGpuWork(DAddr addr, u64 size) -> OverGpuWork {
+    auto& direct = impl->buffer_cache.runtime.Direct();
+    if (direct.WindowReadPending(addr, size)) {
+        return OverGpuWork::WindowRead;
     }
-    std::scoped_lock lk(impl->buffer_cache.mutex);
-    if (!impl->buffer_cache.DirectInlineMemory(addr, data)) {
-        return false;
-    }
-    impl->buffer_cache.WriteMemory(addr, data.size());
-    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DirectReleases);
-    return true;
+    // Window binds do not wait for such a write, so it stays pending for longer.
+    return direct.WritePending(addr, size)
+               ? OverGpuWork::Write
+               : OverGpuWork::None;
 }
 
 void QueryCacheRuntime::Bind3DEngine(Maxwell3D* maxwell3d) {
@@ -2236,7 +2169,6 @@ void QueryCacheRuntime::EndHostConditionalRendering() {
     PauseHostConditionalRendering();
     impl->hcr_is_set = false;
     impl->is_hcr_running = false;
-    impl->hcr_first_pending = false;
     impl->hcr_hoisted = false;
     impl->hcr_buffer = VkBuffer{};
     impl->hcr_offset = 0;
@@ -2264,7 +2196,6 @@ void QueryCacheRuntime::ResumeHostConditionalRendering() {
     if (!impl->is_hcr_running) {
         if (impl->hcr_hoisted) {
             impl->hoist_slot_tick[impl->hcr_slot] = impl->scheduler.CurrentTick();
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CondFlagUses);
         }
         impl->scheduler.Record([hcr_setup = impl->hcr_setup](vk::CommandBuffer cmdbuf) {
             cmdbuf.BeginConditionalRenderingEXT(hcr_setup);
@@ -2299,19 +2230,8 @@ void QueryCacheRuntime::HostConditionalRenderingCompareBCImpl(DAddr address, boo
             const u64 write_tick = impl->buffer_cache.PendingGpuWriteTick(operand, 8);
             return write_tick == 0 || impl->scheduler.RecordedTick(write_tick) < current;
         };
-        if (cpu_sync) {
-            Perf::Add(Perf::Counter::CondHoistRefusedCpu);
-        } else if (!written_before(address) ||
-                   (resolve_size == 24 && !written_before(address + 16))) {
-            Perf::Add(Perf::Counter::CondHoistRefusedTick);
-            if (current != impl->hoist_refused_tick) {
-                impl->hoist_refused_tick = current;
-                Perf::Add(Perf::Counter::CondHoistRefusedEpisodes);
-            }
-        } else {
-            hoistable = true;
-            Perf::Add(Perf::Counter::CondHoistable);
-        }
+        hoistable = !cpu_sync && written_before(address) &&
+                    (resolve_size != 24 || written_before(address + 16));
         to_resolve = buffer->Handle();
         to_resolve_offset = static_cast<u32>(offset);
     }
@@ -2321,9 +2241,6 @@ void QueryCacheRuntime::HostConditionalRenderingCompareBCImpl(DAddr address, boo
     std::optional<u32> slot;
     if (hoistable) {
         slot = impl->TakeHoistSlot();
-        if (!slot) {
-            Perf::Add(Perf::Counter::CondHoistRingFull);
-        }
     }
     if (slot) {
         // Ahead of the submission (no pass break), 1 = draw.
@@ -2331,7 +2248,6 @@ void QueryCacheRuntime::HostConditionalRenderingCompareBCImpl(DAddr address, boo
         impl->conditional_resolve_pass->Resolve(*impl->hoist_ring, slot_offset, to_resolve,
                                                 to_resolve_offset, compare_to_zero, compare_value,
                                                 !is_equal, true);
-        Perf::Add(Perf::Counter::CondHoisted);
         if (CondHoistVerify()) {
             if (const std::optional<u32> check = impl->TakeHoistSlot()) {
                 impl->conditional_resolve_pass->Resolve(
@@ -2357,8 +2273,6 @@ void QueryCacheRuntime::HostConditionalRenderingCompareBCImpl(DAddr address, boo
     }
     impl->hcr_is_set = true;
     impl->is_hcr_running = false;
-    impl->hcr_first_pending = Perf::enabled;
-    impl->hcr_hoistable = hoistable;
 }
 
 void QueryCacheRuntime::DrainHoistChecks(bool report) {
@@ -2378,7 +2292,6 @@ std::optional<std::pair<VkBuffer, u32>> QueryCacheRuntime::HoistedDrawArgs(
     bool indexed, u32 count, u32 first, u32 vertex_offset, u32 first_instance) {
     const std::optional<u32> slot = impl->TakeHoistSlot();
     if (!slot) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CondHoistRingFull);
         return std::nullopt;
     }
     impl->hoist_slot_tick[impl->hcr_slot] = impl->scheduler.CurrentTick();
@@ -2407,25 +2320,7 @@ std::optional<std::pair<VkBuffer, u32>> QueryCacheRuntime::HoistedDrawArgs(
                              .dstOffset = offset + offsetof(VkDrawIndirectCommand, instanceCount),
                              .size = sizeof(u32)});
         });
-    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CondArgsDraws);
     return std::make_pair(ring, offset);
-}
-
-void QueryCacheRuntime::NoteHostConditionalUse(HcrUse use) {
-    if (!impl->hcr_first_pending) [[likely]] {
-        return;
-    }
-    impl->hcr_first_pending = false;
-    namespace Perf = VideoCommon::Nx2Perf;
-    static constexpr std::array<Perf::Counter, 6> counters{
-        Perf::Counter::CondUseDraw,     Perf::Counter::CondUseInstanced,
-        Perf::Counter::CondUseMesh,     Perf::Counter::CondUseIndirect,
-        Perf::Counter::CondUseClear,    Perf::Counter::CondUseTexture,
-    };
-    Perf::Add(counters[static_cast<size_t>(use)]);
-    if (use == HcrUse::Draw && impl->hcr_hoistable) {
-        Perf::Add(Perf::Counter::CondHoistDraw);
-    }
 }
 
 bool QueryCacheRuntime::HostConditionalRenderingSet() const {
@@ -2473,11 +2368,8 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareReports(DAddr first, DAdd
     bool second_in_cache = second_in_stream;
     {
         std::scoped_lock lk(impl->buffer_cache.mutex);
-        // (EDEN_NX2_COH_R1: or a recorded constant not filled yet: the cache path's sync fills)
-        first_in_cache = first_in_cache || impl->buffer_cache.IsRegionGpuModified(first, 8) ||
-                         impl->buffer_cache.R1OwesInline(first, 8);
-        second_in_cache = second_in_cache || impl->buffer_cache.IsRegionGpuModified(second, 8) ||
-                          impl->buffer_cache.R1OwesInline(second, 8);
+        first_in_cache = first_in_cache || impl->buffer_cache.IsRegionGpuModified(first, 8);
+        second_in_cache = second_in_cache || impl->buffer_cache.IsRegionGpuModified(second, 8);
     }
     if (first_in_cache && second_in_cache) {
         if (second != first + 16) [[unlikely]] {
@@ -2493,6 +2385,8 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareReports(DAddr first, DAdd
     }
     const DAddr gpu_operand = first_in_cache ? first : second;
     const DAddr cpu_operand = first_in_cache ? second : first;
+    Common::Nx2Direct::BeforeGuestRead(cpu_operand, sizeof(u64));
+    const VideoCommon::HeldWords::Laid held{cpu_operand, sizeof(u64)};
     const u8* const pointer = impl->device_memory.GetPointer<u8>(cpu_operand);
     if (pointer == nullptr) [[unlikely]] {
         EndHostConditionalRendering();
@@ -2500,6 +2394,7 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareReports(DAddr first, DAdd
     }
     u64 value;
     std::memcpy(&value, pointer, sizeof(value));
+    held.Over(&value);
     HostConditionalRenderingCompareBCImpl(gpu_operand, equal, false, value);
     return true;
 }
@@ -2662,26 +2557,10 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
         for (size_t i = 0; i < impl->little_cache.size(); ++i) {
             const auto& pair = impl->little_cache[i];
             const u32 size = static_cast<u32>(pair.second - pair.first);
+            auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
             if (impl->little_direct[i]) {
-                // D3.2: the canonical guest write (committed per value below). Its page's write
-                // lease now, on the slice's backing: refused, the value takes a cache buffer.
-                if (impl->buffer_cache.PrepareGuestWrite(
-                        pair.first, size,
-                        [&](const auto& slice) {
-                            if (!impl->buffer_cache.LeaseGuestWrite(
-                                    pair.first, size, slice.host,
-                                    BufferCache::GuestWriteKind::Query)) {
-                                return false;
-                            }
-                            impl->little_host[i] = slice.host;
-                            impl->buffers_to_upload_to.emplace_back(slice.buffer, slice.offset);
-                            return true;
-                        })) {
-                    continue;
-                }
                 // Guest memory gets the value from the CPU later, as for other pages.
                 impl->little_direct[i] = false;
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DirectQueryFallback);
                 static std::atomic<u32> logged{};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                     LOG_CRITICAL(Render_Vulkan,
@@ -2689,8 +2568,13 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
                                  "window or were demoted since: copied into a cache buffer",
                                  pair.first, size);
                 }
+            } else if (!Direct::Pages::AnyIn(pair.first, size) &&
+                       !Direct::Pages::DemotedIn(pair.first, size)) {
+                // A report only writes its value. It never reads the destination or makes the
+                // buffer a holder of its neighbours. Their next reader takes them, behind the
+                // pending transfer marked below. Keep the full path for any window handoff.
+                sync_info = VideoCommon::ObtainBufferSynchronize::NoSynchronize;
             }
-            static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
             const auto post_op = VideoCommon::ObtainBufferOperation::DoNothing;
             const auto [buffer, offset] =
                 impl->buffer_cache.ObtainCPUBuffer(pair.first, size, sync_info, post_op);
@@ -2733,10 +2617,9 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
                         BufferCache::GuestWriteKind::Query)) [[unlikely]] {
                     impl->little_host[group] = 0;
                     values[i].direct = false;
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DirectQueryFallback);
                     continue;
                 }
-                impl->buffer_cache.WriteMemory(values[i].address, bytes);
+                impl->buffer_cache.NoteStore(values[i].address, bytes);
                 // EDEN_NX2_COH_CENSUS: this copy is the deferred report's write
                 VideoCommon::CohCensus::NoteReportCopy(values[i].address, bytes);
                 values[i].direct = true;
@@ -2772,55 +2655,52 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     const auto dropped = [&](size_t i) {
         return impl->little_direct[impl->redirect_cache[i]] && !values[i].direct;
     };
-    VkBuffer src_buffer;
+    VkBuffer src_buffer = base_src_buffer;
     [[maybe_unused]] StagingBufferRef ref;
     impl->copies_setup.clear();
     impl->copies_setup.resize(impl->little_cache.size());
     if constexpr (SyncValuesType::GeneratesBaseBuffer) {
         ref = impl->staging_pool.Request(total_size, MemoryUsage::Upload);
-        size_t current_offset = ref.offset;
-        size_t accumulated_size = 0;
-        for (size_t i = 0; i < values.size(); i++) {
-            size_t which_copy = impl->redirect_cache[i];
-            if (dropped(i)) [[unlikely]] {
-                std::memcpy(ref.mapped_span.data() + accumulated_size, &values[i].value,
-                            values[i].size);
-                accumulated_size += values[i].size;
-                continue;
-            }
-            impl->copies_setup[which_copy].emplace_back(VkBufferCopy{
-                .srcOffset = current_offset + accumulated_size,
-                .dstOffset = impl->buffers_to_upload_to[which_copy].second + values[i].address -
-                             impl->little_cache[which_copy].first,
-                .size = value_bytes(i),
-            });
-            if (occl_check != 0) [[unlikely]] {
-                impl->LogQueryCopy(values[i], impl->buffers_to_upload_to[which_copy].first,
-                                   impl->copies_setup[which_copy].back().dstOffset);
-            }
-            std::memcpy(ref.mapped_span.data() + accumulated_size, &values[i].value,
-                        values[i].size);
-            accumulated_size += values[i].size;
-        }
         src_buffer = ref.buffer;
-    } else {
-        for (size_t i = 0; i < values.size(); i++) {
-            size_t which_copy = impl->redirect_cache[i];
-            if (dropped(i)) [[unlikely]] {
-                continue;
-            }
-            impl->copies_setup[which_copy].emplace_back(VkBufferCopy{
-                .srcOffset = values[i].offset,
-                .dstOffset = impl->buffers_to_upload_to[which_copy].second + values[i].address -
-                             impl->little_cache[which_copy].first,
-                .size = value_bytes(i),
-            });
-            if (occl_check != 0) [[unlikely]] {
-                impl->LogQueryCopy(values[i], impl->buffers_to_upload_to[which_copy].first,
-                                   impl->copies_setup[which_copy].back().dstOffset);
-            }
+    }
+    // Q: after the last obtain, before recording. A later store strikes the buffer
+    // again; its upload stays behind the pending mark even if this whole list drops.
+    // The book refuses direct query values (including stamps).
+    boost::container::small_vector<VideoCommon::CohBook::ReportCopy, 8> results;
+    results.reserve(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto buffer = impl->buffers_to_upload_to[impl->redirect_cache[i]].first;
+        results.push_back({values[i].address, reinterpret_cast<u64>(buffer),
+                           values[i].book_report, static_cast<u32>(values[i].size)});
+    }
+    VideoCommon::CohBook::Feed::ReportCopies(results);
+    [[maybe_unused]] size_t accumulated_size = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        VkDeviceSize source;
+        if constexpr (SyncValuesType::GeneratesBaseBuffer) {
+            source = ref.offset + accumulated_size;
+            std::memcpy(ref.mapped_span.data() + accumulated_size, &values[i].value, values[i].size);
+            accumulated_size += values[i].size;
+        } else {
+            source = values[i].offset;
         }
-        src_buffer = base_src_buffer;
+        if (dropped(i)) [[unlikely]] continue;
+        const size_t group = impl->redirect_cache[i];
+        const auto [buffer, offset] = impl->buffers_to_upload_to[group];
+        const VkDeviceSize dest = offset + values[i].address - impl->little_cache[group].first;
+        auto& copies = impl->copies_setup[group];
+        if (results[i].mask != (1U << results[i].size) - 1) {
+            // Preserve each run, including a partial word. No snapshot comparison
+            // against a whole value that was not copied whole.
+            for (u32 mask = results[i].mask; mask;) {
+                const u32 lo = std::countr_zero(mask), n = std::countr_one(mask >> lo);
+                copies.push_back({source + lo, dest + lo, n});
+                mask &= ~(((1U << n) - 1) << lo);
+            }
+            continue;
+        }
+        copies.push_back({source, dest, value_bytes(i)});
+        if (occl_check != 0) [[unlikely]] impl->LogQueryCopy(values[i], buffer, dest);
     }
     // A direct value's timestamp goes into the same destination, after the value: it takes part
     // in the last-writer selection in report order (a later short report at a timestamp's
@@ -2845,14 +2725,10 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
         impl->copies_setup.swap(merged);
     }
     for (auto& copies : impl->copies_setup) {
-        const QueryCopyOverlap overlap = KeepLastQueryCopies(copies, impl->copy_order);
-        if (overlap.overwritten != 0 && VideoCommon::Nx2Perf::DrawPrepStats()) [[unlikely]] {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::QcopyDstOverlap,
-                                      overlap.overwritten);
-            if (overlap.partial) {
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::QcopyDstPartial);
-            }
-        }
+        [[maybe_unused]] const bool overlap = KeepLastQueryCopies(copies, impl->copy_order);
+#ifdef NX2_COH_DIAG
+        if (overlap) VideoCommon::CohBook::Feed::ReportCopyOverlap();
+#endif
     }
     // The surviving timestamps (byte-disjoint from the values now), by guest address too.
     std::vector<std::pair<DAddr, u64>> stamp_ranges;
@@ -2885,7 +2761,7 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     // KosmicKrisp (patch 0030) batches small copies across vkCmdCopyBuffer calls into one
     // unordered dispatch until the next barrier: copies to words an earlier copy since the last
     // barrier wrote (an older query's value, another SyncValues of the same SyncWrites, the
-    // timestamps below) get a transfer barrier first. Per batch, counted (qcopy_cross_barrier).
+    // timestamps below) get a transfer barrier first.
     const auto order_copies = [&](auto&& for_each_range) {
         const u64 tick = impl->scheduler.CurrentTick();
         if (impl->copied_tick != tick) {
@@ -2912,7 +2788,6 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    0, COPY_ORDER_BARRIER);
         });
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::QcopyCrossBarrier);
         impl->copied_words.clear();
         for_each_range(note); // the copies after the barrier
     };

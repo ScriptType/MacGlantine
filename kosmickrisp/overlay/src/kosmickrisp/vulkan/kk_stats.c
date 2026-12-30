@@ -4,6 +4,7 @@
 
 #include "kk_stats.h"
 #include "kk_format.h"
+#include "kk_diag.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "vk_format.h"
@@ -172,6 +173,9 @@ static const struct {
    {"dep_compute_encoders", KK_STAT_DEP_COMPUTE_ENCODERS},
    {"dep_fence_waits", KK_STAT_DEP_FENCE_WAITS},
    {"dep_sync_waits", KK_STAT_DEP_SYNC_WAITS},
+   {"dep_alias_compute", KK_STAT_DEP_ALIAS_COMPUTE},
+   {"dep_alias_render", KK_STAT_DEP_ALIAS_RENDER},
+   {"dep_alias_writers", KK_STAT_DEP_ALIAS_WRITERS},
    {"dep_own_waits", KK_STAT_DEP_OWN_WAITS},
    {"dep_cb_drains", KK_STAT_DEP_CB_DRAINS},
    {"dep_full_unknown", KK_STAT_DEP_FULL_UNKNOWN},
@@ -184,6 +188,12 @@ static const struct {
    {"residency_commits", KK_STAT_RESIDENCY_COMMITS},
    {"residency_import_commits", KK_STAT_RESIDENCY_IMPORT_COMMITS},
    {"residency_commit_ns", KK_STAT_RESIDENCY_COMMIT_NS},
+   {"pipe_fail_rejected", KK_STAT_PIPE_FAIL_REJECTED},
+   {"pipe_fail_given_up", KK_STAT_PIPE_FAIL_GIVEN_UP},
+   {"pipe_lent", KK_STAT_PIPE_LENT},
+   {"pipe_fail_service_lost", KK_STAT_PIPE_FAIL_SERVICE_LOST},
+   {"tess_draws", KK_STAT_TESS_DRAWS},
+   {"tess_draws_indirect", KK_STAT_TESS_DRAWS_INDIRECT},
 };
 static_assert(ARRAY_SIZE(kk_stat_keys) == KK_STAT_COUNT,
               "every counter must be printed");
@@ -624,6 +634,9 @@ kk_stats_feedback(const struct mtl_feedback_data *data)
 void
 kk_stats_present(void)
 {
+#ifdef KK_DIAG
+   kk_diag_present();
+#endif
    if (likely(!kk_stats_enabled))
       return;
 

@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -162,7 +161,6 @@ public:
             }
             memory = static_cast<std::uint32_t*>(mapped);
         }
-        const auto begin = std::chrono::steady_clock::now();
         bool compiled = false;
         try {
             const WritableScope writable;
@@ -170,9 +168,6 @@ public:
         } catch (...) { // oaknut's range errors, bad_alloc
             compiled = false;
         }
-        compile_us += static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin)
-                .count());
         ++compiles;
         if (!compiled) {
             failed_generation = generation;
@@ -235,12 +230,6 @@ public:
 
     std::uint64_t Compiles() const {
         return compiles;
-    }
-    std::uint64_t CompileMicroseconds() const {
-        return compile_us;
-    }
-    std::size_t CompiledBytes() const {
-        return compiled_bytes;
     }
     /// Whether the last failed compile failed because the code did not fit the buffer.
     bool LastCompileFull() const {
@@ -994,7 +983,6 @@ private:
     std::thread::id owner;
 #endif
     std::uint64_t compiles{};
-    std::uint64_t compile_us{};
 };
 
 } // namespace Tegra

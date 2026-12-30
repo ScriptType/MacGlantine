@@ -13,12 +13,17 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 #include <span>
+#include <unordered_map>
+#include <boost/container/small_vector.hpp>
 
 #include "common/common_types.h"
 #include "common/fiber_tls.h"
 #include "common/nx2_direct_hook.h"
+#include "common/nx2_page_gate.h"
+#include "common/nx2_early_done.h"
 #include "common/range_mutex.h"
 #include "common/scratch_buffer.h"
 #include "common/sparse_large_vector.h"
@@ -53,16 +58,6 @@ alignas(128) inline std::atomic<u64> g_pages_tracked_generation{};
 inline void NoteTrackedAgain() {
     g_pages_tracked_generation.fetch_add(1, std::memory_order_seq_cst);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    // KickDeferScope: another thread re-protected pages and has not kicked the vCPUs yet:
-    // pages this caller takes as clean may be among them (tracked again here without a protection
-    // change), so the kick comes now, before the caller reads them. This thread's own owed kick
-    // comes at its scope's end, before it reads.
-    if (Common::Nx2Direct::g_kicks_owed.load(std::memory_order_acquire) >
-        (Common::Nx2Direct::t_kick_owed ? 1U : 0U)) [[unlikely]] {
-        if (const auto kick = Common::Nx2Direct::g_kick_cross) {
-            kick();
-        }
-    }
 }
 
 template <typename DTraits>
@@ -96,7 +91,6 @@ public:
 
     VideoCommon::Preserve::Backings preserves;
     void PreserveDevice(DAddr address, size_t size, bool release);
-    void ObservePreserve(const VideoCommon::Preserve::Run& run, bool add);
     struct PreserveOrigin {
         std::shared_ptr<Kernel::KProcess> process;
         u64 epoch;
@@ -122,7 +116,7 @@ public:
 
     // Write / Read
     template <typename T>
-    T* GetPointer(DAddr address);
+    const T* GetPointer(DAddr address);
 
     template <typename T>
     const T* GetPointer(DAddr address) const;
@@ -148,6 +142,11 @@ public:
         ApplyOpOnPAddr(address, buffer, operation);
     }
 
+    /// Whether a device page maps the backing page at this DRAM offset (one load, no lock).
+    [[nodiscard]] bool HasDevicePage(PAddr offset) const noexcept {
+        return LoadDeviceOf(offset >> page_bits) != 0;
+    }
+
     PAddr GetPhysicalRawAddressFromDAddr(DAddr address) const {
         PAddr subbits = PAddr(address & page_mask);
         auto paddr = LoadPhysical(address >> page_bits);
@@ -158,15 +157,12 @@ public:
     }
 
     template <typename T>
-    void Write(DAddr address, T value);
-
-    template <typename T>
     T Read(DAddr address) const;
 
     /// The guest DRAM backing every device page maps into (host_memory.cpp): its host base and
     /// size. Direct windows import parts of it (direct storage buffers).
-    [[nodiscard]] u8* PhysicalBase() const noexcept {
-        return reinterpret_cast<u8*>(physical_base);
+    [[nodiscard]] const u8* PhysicalBase() const noexcept {
+        return reinterpret_cast<const u8*>(physical_base);
     }
     [[nodiscard]] size_t PhysicalSize() const noexcept {
         return physical_size;
@@ -178,7 +174,7 @@ public:
     /// Common::Nx2Direct::g_lease_domain), else nullptr. `unleasable` is set when a mapped page
     /// fails the owner check (the walk stops there, contiguous or not); a range that is only not
     /// contiguous (or has unmapped pages) leaves it false. Does not read the memory.
-    u8* HostSpan(const DAddr src_addr, const std::size_t size, bool& unleasable);
+    const u8* HostSpan(const DAddr src_addr, const std::size_t size, bool& unleasable);
 
     /// Some backing page of [addr, addr + size) has more than one device mapping (or a page is
     /// unmapped): such a range is not shadow-writer eligible (a draw could write one backing
@@ -187,15 +183,26 @@ public:
         if (size == 0) {
             return false;
         }
-        const size_t last = (addr + size - 1) >> page_bits;
-        for (size_t page = addr >> page_bits; page <= last; ++page) {
+        const size_t end = ((addr + size - 1) >> page_bits) + 1;
+        return FirstMultiMapped(addr >> page_bits, end) != end;
+    }
+    /// The first such page of [page, end), else `end`.
+    [[nodiscard]] size_t FirstMultiMapped(size_t page, size_t end) const noexcept {
+        for (; page < end; ++page) {
             const u32 physical = LoadPhysical(page);
             if (physical == 0 || (LoadDeviceOf(physical - 1U) >> MULTI_FLAG_BITS) != 0) {
-                return true;
+                break;
             }
         }
-        return false;
+        return page;
     }
+
+    using DeviceRanges = boost::container::small_vector<std::pair<DAddr, size_t>, 32>;
+    /// Adds the other device addresses of the memory in [addr, addr + size) to `ranges`, as runs.
+    void GatherOtherAddresses(DAddr addr, size_t size, DeviceRanges& ranges);
+    /// ... for who holds a leaf lock of the caches: it takes the lists' own lock only, and none for a page with one address
+    /// (two loads). Returns the pages with several. The caller keeps the mapping of [addr, addr + size) from changing.
+    size_t OtherAddresses(DAddr addr, size_t size, DeviceRanges& ranges);
 
     /// `func(begin, size)` for each run of mapped device pages in [addr, addr + size) whose owner
     /// fails HostSpan's lease check (the pages to take out of direct, not the whole range).
@@ -240,12 +247,11 @@ public:
         return mapping_generation.load(std::memory_order_acquire);
     }
 
-    u8* GetSpan(const DAddr src_addr, const std::size_t size);
+    const u8* GetSpan(const DAddr src_addr, const std::size_t size);
     const u8* GetSpan(const DAddr src_addr, const std::size_t size) const;
 
     void ReadBlock(DAddr address, void* dest_pointer, size_t size);
     void ReadBlockUnsafe(DAddr address, void* dest_pointer, size_t size);
-    void WriteBlock(DAddr address, const void* src_pointer, size_t size);
     bool WriteBlockUnsafe(DAddr address, const void* src_pointer, size_t size);
 
     /// A process whose page table the hypervisor runs becomes the one leases protect, under the
@@ -259,14 +265,77 @@ public:
     }
 
     void UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta);
-    // Cover a borrowed PTE from shadow sampling through membership publication.
-    // Every ordinary zero edge and direct fault clear takes this same lock.
+    /// Taken over each look at a page's reasons with the protection change it leads to (gate rule 2).
     std::mutex& HoldAliasGuard() noexcept { return alias_guard; }
-    [[nodiscard]] bool GuestCachedLocked(PAddr offset, VAddr guest, Memory::Memory* owner,
-                                         size_t skip_page = 0);
+    /// The gate's rule 1 for the memory page at `offset` of the backing: a device page of it is counted, or a
+    /// download owes it bytes (Common::PageGate). @pre alias_guard is held
+    [[nodiscard]] bool GateClosedLocked(PAddr offset);
+    [[nodiscard]] u32 CountOf(DAddr addr) const {
+        const size_t page = addr >> DEVICE_PAGEBITS;
+        return cached_pages->at(page >> subentries_shift).Count(page).load(std::memory_order_seq_cst);
+    }
+    /// ... without the lock: true is a reason seen just now, false means ask again under the lock.
+    [[nodiscard]] bool GateClosedHint(PAddr offset);
+    /// Common::PageGate::g_close_mapped: a new guest mapping of closed pages starts closed.
+    void CloseMapped(Memory::Memory* memory, VAddr vaddr, u64 size, PAddr offset);
+    /// The page is about to be opened by a store that found no reason (rule 7): the write epochs of its device
+    /// pages open, as at the page edge. @pre alias_guard is held
+    void GateOpenLocked(PAddr offset);
+    /// Gate rule 3: a download takes a debt on each page of [addr, addr + size) it has none for yet and that is
+    /// closed: a cache counts it, or another download owes it bytes. An open page gives none: a store there
+    /// was heard by nobody. The revocations of those counts have ended on every core when this returns.
+    void TakeDebt(DAddr addr, size_t size, Common::PageGate::Debt& debt);
+    /// EDEN_NX2_EARLY_DONE: the debts of the reports of one fence, one for each memory page. Given back once, by End or with the object.
+    class ReportDebts {
+    public:
+        ReportDebts() = default;
+        ~ReportDebts() {
+            End();
+        }
+        ReportDebts(const ReportDebts&) = delete;
+        ReportDebts& operator=(const ReportDebts&) = delete;
+        void End() {
+            if (DeviceMemoryManager* const from = std::exchange(owner, nullptr)) {
+                from->EndReports(pages, fence);
+            }
+        }
 
-    // New batch API to update multiple ranges with a single lock acquisition.
-    void UpdatePagesCachedBatch(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
+    private:
+        friend class DeviceMemoryManager;
+        DeviceMemoryManager* owner{};
+        std::vector<u64> pages;
+        u64 fence{};
+    };
+    /// Memory pages (each once) take a debt although perhaps no cache counts them, and are closed to stores at every address until it ends. The
+    /// cores know it after the next acknowledgement. False: one of them is marked, at the limit of its debts or cannot be closed at every address,
+    /// so no look would pass it; the caller lets `debts` go and its fence is waited for. Recording thread only.
+    [[nodiscard]] bool OwePages(std::span<const u64> pages, ReportDebts& debts);
+    /// Whether a core has to wait before it reads the page: for a save, or for a report that a "done" was announced over. Not for later reports:
+    /// OpenToReads opens the page past them, to reads only.
+    [[nodiscard]] bool ReadsWait(u64 page);
+    /// EDEN_NX2_EARLY_DONE. The one closing to reads, for window writes and saves alike: memory pages [first, last], at every guest address. The
+    /// cores know it after the next acknowledgement.
+    /// This is also where a "done" is announced for the reports there: whoever opens a page afterwards asks for all that were due on it by now.
+    u32 CloseToReads(u64 first, u64 last); ///< How many were open
+    /// The look after that acknowledgement: all of them shut, nobody reads one round the protection, and no address there that cannot be closed.
+    [[nodiscard]] bool ClosedToReads(u64 first, u64 last);
+    /// Opens the page to reads, and some of the shut ones behind it (ReadRun) that are owed nothing, each only if no save is owed to it, no report that a "done" was announced over
+    /// (ReadsWait), and no window write is under way there that a "done" can have promised. False if the page stays closed.
+    bool OpenToReads(u64 page);
+    /// ... for the runs of one download, noted once.
+    void TakeDebts(auto& runs) {
+        for (auto& run : runs) {
+            TakeDebtUnnoted(run.begin, run.end - run.begin, run.debt);
+        }
+        NoteTrackedAgain();
+    }
+    void TakeDebtUnnoted(DAddr addr, size_t size, Common::PageGate::Debt& debt);
+    /// The game mapped memory at device pages that may have been holes (formal-v3/hole-map.tla): a cache read them
+    /// as zeros and takes its copy as up to date. Tells the caches as an unmap does, without a number. Only for
+    /// parts really mapped just now, after the mapper's locks are released and before the game's call returns.
+    /// Not for memory the emulator puts behind a sparse block itself (hole-back.tla): it is cleared, as the hole
+    /// read, and an image's landing in progress there would be cut.
+    void TellMapped(DAddr addr, size_t size);
 
     /// Direct guest memory: guest accesses to these pages fault while the GPU uses them (`mode`
     /// 1: writes, 2: every access, 0: none). Revocations take effect once acknowledged.
@@ -281,7 +350,7 @@ public:
     /// Traps the next guest CPU read of these pages, to learn which GPU writes the CPU reads.
     void ArmReadTraps(DAddr addr, size_t size);
 
-    /// EDEN_NX2_COH_HOLD: the guest virtual page that backs the device page of `addr` (0:
+    /// The guest virtual page that backs the device page of `addr` (0:
     /// unmapped)
     [[nodiscard]] VAddr GuestPageOf(DAddr addr);
 
@@ -298,7 +367,7 @@ public:
 private:
     struct TranslationEntry {
         DAddr guest_page{};
-        u8* host_ptr{};
+        const u8* host_ptr{};
     };
 
     /// A thread's last four page translations of one manager. Several threads read through
@@ -340,13 +409,13 @@ private:
     static constexpr u32 MULTI_MASK = ~MULTI_FLAG;
 
     template <typename T>
-    T* GetPointerFromRaw(PAddr addr) {
-        return reinterpret_cast<T*>(physical_base + addr);
+    const T* GetPointerFromRaw(PAddr addr) {
+        return reinterpret_cast<const T*>(physical_base + addr);
     }
 
     template <typename T>
     const T* GetPointerFromRaw(PAddr addr) const {
-        return reinterpret_cast<T*>(physical_base + addr);
+        return reinterpret_cast<const T*>(physical_base + addr);
     }
 
     template <typename T>
@@ -358,7 +427,16 @@ private:
                    auto increment);
 
     void CutContinuityAt(size_t page);
+    /// One more device page leads to the memory page. @pre mapping_guard is held
+    void AddDevicePage(size_t backing_page, u32 device_page);
 
+    /// Gate rule 1: closes the memory of the device page at every guest address but `vpage` of `owner`, which the caller
+    /// closes itself. @pre alias_guard is held
+    void CloseOtherAddresses(size_t page, const Memory::Memory* owner, u64 vpage);
+
+    /// Whether `func` holds for a device page of the memory page.
+    template <typename F>
+    bool AnyDevicePageOf(PAddr offset, F&& func);
     void InnerGatherDeviceAddresses(Common::ScratchBuffer<u32>& buffer, PAddr address);
 
     /// EDEN_NX2_DIRECT_TEST=foreign: [addr, addr + size) overlaps the range taken as foreign.
@@ -463,14 +541,14 @@ private:
     }
     /// The physical-to-device reverse map's word of a backing page (a device page, or
     /// MULTI_FLAG and a list), read without the lock (ApplyOpOnPAddr); stored atomically under
-    /// mapping_guard.
+    /// mapping_guard, with a list also under device_list_guard.
     [[nodiscard]] u32 LoadDeviceOf(size_t backing_page) const noexcept {
         return std::atomic_ref<u32>(const_cast<u32&>(compressed_device_addr[backing_page]))
-            .load(std::memory_order_acquire);
+            .load(std::memory_order_seq_cst); // (CloseMapped)
     }
     void StoreDeviceOf(size_t backing_page, u32 value) noexcept {
         std::atomic_ref<u32>(compressed_device_addr.GetAndFault(backing_page))
-            .store(value, std::memory_order_release);
+            .store(value, std::memory_order_seq_cst);
     }
     [[nodiscard]] u32 LoadContinuity(size_t page) const noexcept {
         return std::atomic_ref<u32>(const_cast<u32&>(tracked_entries[page].continuity_tracker))
@@ -541,9 +619,37 @@ private:
     [[gnu::noinline]] void FreePhysCached() noexcept;
     [[gnu::noinline]] void NoteCachedTransition(size_t page, bool cached) noexcept;
     std::mutex alias_guard;
+    /// The reports due on a memory page: by the fences that bring them, ascending, a number each (`report_fences`). Together with the other debts
+    /// they are the page's count in the gate. Under alias_guard, as every change of the count that belongs to them.
+    struct ReportsOn {
+        boost::container::small_vector<u64, 4> due;
+        u64 covered{}; ///< The newest that a "done" was announced over
+    };
+    std::unordered_map<u64, ReportsOn> reports_on; ///< Only pages with one due
+    u64 report_fences{};
+    /// Whether pages can be closed in this address space (Core::Memory::Memory), as DeviceMethods::LeaseDomain says. Under alias_guard, as its memory:
+    /// the last one with a yes, and the domain (Nx2Direct::g_lease_domain) it was given in.
+    [[nodiscard]] bool LeasesReach(const void* memory);
+    const void* reached_memory{};
+    u64 reached_domain{};
+    /// A run of pages opened to a reader: where it ended, how long it might be. Only a hint for OpenToReads. Under alias_guard.
+    struct ReadRun {
+        u64 next{~u64{0}};
+        u32 pages{};
+    };
+    std::array<ReadRun, 8> read_runs{}; ///< Of the last ones: the cores read in turn
+    u32 read_run_at{};
+    void EndReports(std::span<const u64> pages, u64 fence);
+    /// Nothing is due there but reports, and all of them came after the last announcement.
+    [[nodiscard]] bool OnlyLaterReportsLocked(u64 page) const;
+    /// Every opening goes this way: takes `Shut` from the page, before any address is opened. False: a promised window write is under way, it stays.
+    bool EndShutLocked(u64 page);
     /// Locked over whole device pages (the counters are per page; UpdatePagesCachedCount/Batch)
     Common::RangeMutex counter_guard;
     std::mutex mapping_guard;
+    /// The lists of memory pages with several device pages (multi_dev_address), and every change of such a page's word
+    /// (compressed_device_addr), which mapping_guard's holder makes. Innermost: nothing is taken under it.
+    std::mutex device_list_guard;
     size_t retiring_mappings{}; // under mapping_guard
 
 

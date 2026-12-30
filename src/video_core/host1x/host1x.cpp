@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "core/core.h"
+#include "core/memory.h"
+#include "video_core/nx2_book_door.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/nvdec.h"
 #include "video_core/host1x/vic.h"
@@ -17,7 +19,18 @@ Host1x::Host1x(Core::System& system_)
     , memory_manager(system.DeviceMemory())
     , gmmu_manager{system, memory_manager, 32, 0, 12}
     , allocator{1 << 12}
-{}
+{
+    syncpoint_manager.SetGuestStore([this](void* host, size_t size,
+                                           const std::function<void()>& store) {
+        if (VideoCommon::BookDoor::decide
+                ? !VideoCommon::BookDoor::Active() || !system.ApplicationProcess()
+                : !memory_manager.HasDevicePage(static_cast<const u8*>(host) - memory_manager.PhysicalBase())) [[likely]] {
+            store();
+            return;
+        }
+        system.ApplicationMemory().StoreBacking(host, size, store);
+    });
+}
 
 Host1x::~Host1x() = default;
 

@@ -5,6 +5,8 @@
 // SPDX-FileCopyrightText: Copyright 2023 merryhime <https://mary.rs>
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <cstring>
 #include <numeric>
 #include "core/arm/nce/interpreter_visitor.h"
 
@@ -825,10 +827,149 @@ bool InterpreterVisitor::ST1_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S,
     return StoreSingleLane(Q, upper_opcode, S, size, Rn, Vt, Rm);
 }
 
+// One store for the caches, not one for each register: nothing gets between its bytes in a page.
+// False leaves the registers as they were, and the instruction can run again as a whole.
+bool InterpreterVisitor::StoreStructure(std::span<const u8> bytes, Reg Rn,
+                                        std::optional<Reg> postindex) {
+    const u64 address = Rn == Reg::SP ? GetSp() : GetReg(Rn);
+    const u64 last = address + bytes.size() - 1;
+    if ((address ^ last) >> Memory::YUZU_PAGEBITS != 0) {
+        // Over a page's end: both pages are asked before the first byte is stored.
+        const auto storable = [this](u64 at) {
+            return m_storable != nullptr ? m_storable(at) : m_memory.IsValidVirtualAddress(at);
+        };
+        if (!storable(address) || !storable(last)) {
+            return false;
+        }
+    }
+    if (!m_memory.WriteBlock(address, bytes.data(), bytes.size())) {
+        return false;
+    }
+    if (postindex) {
+        const u64 offset = *postindex == Reg::ZR ? bytes.size() : GetReg(*postindex);
+        if (Rn == Reg::SP) {
+            SetSp(address + offset);
+        } else {
+            SetReg(Rn, address + offset);
+        }
+    }
+    return true;
+}
+
+bool InterpreterVisitor::StoreWholeRegisters(bool Q, Imm<4> opcode, Imm<2> size, Reg Rn, Vec Vt,
+                                             std::optional<Reg> postindex) {
+    size_t repeats{};  // structures one after the other
+    size_t elements{}; // registers whose elements take turns
+    switch (opcode.ZeroExtend()) {
+    case 0b0000: // ST4
+        repeats = 1;
+        elements = 4;
+        break;
+    case 0b0010: // ST1, four registers
+        repeats = 4;
+        elements = 1;
+        break;
+    case 0b0100: // ST3
+        repeats = 1;
+        elements = 3;
+        break;
+    case 0b0110: // ST1, three registers
+        repeats = 3;
+        elements = 1;
+        break;
+    case 0b0111: // ST1, one register
+        repeats = 1;
+        elements = 1;
+        break;
+    case 0b1000: // ST2
+        repeats = 1;
+        elements = 2;
+        break;
+    case 0b1010: // ST1, two registers
+        repeats = 2;
+        elements = 1;
+        break;
+    default:
+        return false;
+    }
+    const size_t element_size = size_t{1} << size.ZeroExtend();
+    const size_t register_size = Q ? 16 : 8;
+    if (element_size == 8 && !Q && elements != 1) {
+        return false; // reserved
+    }
+    std::array<u8, 64> bytes;
+    size_t count = 0;
+    for (size_t repeat = 0; repeat < repeats; ++repeat) {
+        for (size_t offset = 0; offset < register_size; offset += element_size) {
+            for (size_t element = 0; element < elements; ++element) {
+                const auto& value = m_fpsimd_regs[(static_cast<size_t>(Vt) + repeat + element) % 32];
+                std::memcpy(bytes.data() + count,
+                            reinterpret_cast<const u8*>(value.data()) + offset, element_size);
+                count += element_size;
+            }
+        }
+    }
+    return StoreStructure(std::span{bytes}.first(count), Rn, postindex);
+}
+
+bool InterpreterVisitor::STx_mult_1(bool Q, Imm<4> opcode, Imm<2> size, Reg Rn, Vec Vt) {
+    return StoreWholeRegisters(Q, opcode, size, Rn, Vt, std::nullopt);
+}
+
+bool InterpreterVisitor::STx_mult_2(bool Q, Reg Rm, Imm<4> opcode, Imm<2> size, Reg Rn, Vec Vt) {
+    return StoreWholeRegisters(Q, opcode, size, Rn, Vt, Rm);
+}
+
+bool InterpreterVisitor::StoreLanes(u32 registers, bool Q, Imm<2> opcode, bool S, Imm<2> size,
+                                    Reg Rn, Vec Vt, std::optional<Reg> postindex) {
+    const auto lane = DecodeSimdStoreLane(Q, opcode.ZeroExtend(), S, size.ZeroExtend());
+    if (!lane) {
+        return false;
+    }
+    std::array<u8, 32> bytes;
+    for (size_t i = 0; i < registers; ++i) {
+        const auto& value = m_fpsimd_regs[(static_cast<size_t>(Vt) + i) % 32];
+        std::memcpy(bytes.data() + i * lane->size,
+                    reinterpret_cast<const u8*>(value.data()) + lane->offset, lane->size);
+    }
+    return StoreStructure(std::span{bytes}.first(registers * lane->size), Rn, postindex);
+}
+
+bool InterpreterVisitor::ST2_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
+                                    Vec Vt) {
+    return StoreLanes(2, Q, upper_opcode, S, size, Rn, Vt, std::nullopt);
+}
+
+bool InterpreterVisitor::ST2_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size,
+                                    Reg Rn, Vec Vt) {
+    return StoreLanes(2, Q, upper_opcode, S, size, Rn, Vt, Rm);
+}
+
+bool InterpreterVisitor::ST3_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
+                                    Vec Vt) {
+    return StoreLanes(3, Q, upper_opcode, S, size, Rn, Vt, std::nullopt);
+}
+
+bool InterpreterVisitor::ST3_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size,
+                                    Reg Rn, Vec Vt) {
+    return StoreLanes(3, Q, upper_opcode, S, size, Rn, Vt, Rm);
+}
+
+bool InterpreterVisitor::ST4_sngl_1(bool Q, Imm<2> upper_opcode, bool S, Imm<2> size, Reg Rn,
+                                    Vec Vt) {
+    return StoreLanes(4, Q, upper_opcode, S, size, Rn, Vt, std::nullopt);
+}
+
+bool InterpreterVisitor::ST4_sngl_2(bool Q, Reg Rm, Imm<2> upper_opcode, bool S, Imm<2> size,
+                                    Reg Rn, Vec Vt) {
+    return StoreLanes(4, Q, upper_opcode, S, size, Rn, Vt, Rm);
+}
+
 std::optional<u64> ExecuteMemoryInstruction(Core::Memory::Memory& memory, u32 instruction,
                                           std::span<u64, 31> regs,
-                                          std::span<u128, 32> fpsimd_regs, u64& sp, u64 pc) {
-    InterpreterVisitor visitor(memory, regs, fpsimd_regs, sp, pc);
+                                          std::span<u128, 32> fpsimd_regs, u64& sp, u64 pc,
+                                          StorablePage storable) {
+    InterpreterVisitor visitor(memory, regs, fpsimd_regs, sp, pc, storable);
     bool was_executed = false;
 
     auto decoder = Dynarmic::A64::Decode<VisitorBase, bool>(visitor, instruction);

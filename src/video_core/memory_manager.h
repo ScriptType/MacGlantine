@@ -8,12 +8,15 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <optional>
+#include <utility>
 #include <span>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -25,7 +28,9 @@
 #include "common/scratch_buffer.h"
 #include "common/sparse_large_vector.h"
 #include "core/guest_memory.h"
-#include "video_core/invalidation_accumulator.h"
+#include "video_core/nx2_gate_diag.h"
+#include "video_core/nx2_inval_skip.h"
+#include "video_core/nx2_store_short.h"
 #include "video_core/cache_types.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/pte_kind.h"
@@ -53,7 +58,7 @@ struct GuestPtrMemo {
     DAddr device_page = 0; ///< The page's device address (the direct-write wait's range)
 };
 
-/// How MemoRead served a read (the order of the guest_ptr_memo_* counters): up to MissGen the
+/// How MemoRead served a read: up to MissGen the
 /// bytes were copied, from the Fallback* on the caller reads as before (FallbackPending: the page
 /// tables changed during each of MemoRead's two waits for pending direct GPU writes).
 enum class MemoResult : u8 {
@@ -98,6 +103,14 @@ public:
     bool IsShuttingDown() const;
 
     static constexpr bool HAS_FLUSH_INVALIDATION = true;
+    static bool WritesByPage() noexcept;
+    /// Where the pages of many stores lie, kept by whoever sends them. Found as the page walks see a page (GpuToCpuAddressWalked): no `pointer`, nothing is
+    /// stored there without the full way.
+    using StorePages = std::array<GuestPtrMemo, 64>;
+    /// WriteBlock for each of these stores of the command stream, in their order. The caller holds a Core::Memory::BackingWriteScope.
+    void WriteBlocks(std::span<const VideoCommon::StoreShort::Block> stores, StorePages& pages);
+    /// The device address of the 4 KiB page around `dest`, 0: it has none.
+    [[nodiscard]] DAddr StoreDevicePage(GPUVAddr dest, StorePages& pages) const;
 
     inline size_t GetID() const noexcept {
         return unique_identifier;
@@ -120,11 +133,18 @@ public:
     template <typename T>
     void Write(GPUVAddr addr, T data);
 
-    [[nodiscard]] u8* GetPointer(GPUVAddr addr);
+    /// A semaphore reduction at its fence: the word becomes reduce(old value). The read, the store
+    /// and its publication are one step under the page's store lock (Memory::StoreBacking), so
+    /// tell waiters only after it returns. The value before and after it, or nullopt: nothing was
+    /// written (cancelled GPU wait, or no memory there).
+    std::optional<std::pair<u32, u32>> ReduceWord(GPUVAddr addr,
+                                                  const std::function<u32(u32)>& reduce);
+
+    [[nodiscard]] const u8* GetPointer(GPUVAddr addr);
     [[nodiscard]] const u8* GetPointer(GPUVAddr addr) const;
 
     template <typename T>
-    [[nodiscard]] inline T* GetPointer(GPUVAddr addr) noexcept {
+    [[nodiscard]] inline const T* GetPointer(GPUVAddr addr) noexcept {
         const auto address = GpuToCpuAddress(addr);
         if (!address)
             return {};
@@ -143,8 +163,59 @@ public:
      * Flushes and Invalidations, respectively to each operation.
      */
     void ReadBlock(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size, VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
-    void WriteBlock(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which = VideoCommon::CacheType::All);
+    void WriteBlock(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
+    /// Guest memory's half of a fill the GPU has already done in the buffer cache's copy: the fill
+    /// took the number, so this takes none, and only the other caches are told. Never refused: the
+    /// buffer keeps no mark of the fill, nothing would bring the bytes later.
+    void MirrorFill(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
+
+    /// One store of the emulator over a range of GPU addresses, whoever runs it (the recording
+    /// thread, the video unit's). From its making to its end nothing lands on the bytes; at its end
+    /// the store takes one number and the caches are told, at every device address of the memory
+    /// (formal-v3/f7-store.tla: cut, store, number, tell, release). Everything that waits comes
+    /// first: memory for sparse pages and a read-back of the target before it is made, the wait for
+    /// direct pages in its constructor (a block write's). Keep it to the copy, with no cache lock held. (An image with
+    /// a queued download holds the telling back: the limit named at Coh::StoreCut is here too.)
+    class StoreScope {
+    public:
+        /// `which`: without the buffer cache the store takes no number (MirrorFill). `rows`: pieces of
+        /// `size` bytes, `pitch` apart, that are one store (CopyRows).
+        StoreScope(const MemoryManager& manager, GPUVAddr gpu_addr, std::size_t size,
+                   VideoCommon::CacheType which = VideoCommon::CacheType::All, u32 rows = 1,
+                   std::size_t pitch = 0);
+        /// For a span in place (GuestMemoryScoped): it waits for nothing. GetSpan waited for GPU work
+        /// that writes the memory; work that still reads it is not waited for (counted).
+        struct InPlace {};
+        StoreScope(const MemoryManager& manager, GPUVAddr gpu_addr, std::size_t size, InPlace);
+        ~StoreScope();
+        void CopyPages(GPUVAddr dest, const void* src, size_t size);
+        StoreScope(const StoreScope&) = delete;
+        StoreScope& operator=(const StoreScope&) = delete;
+
+        /// False: the wait for GPU work was cancelled, nothing may be stored.
+        [[nodiscard]] explicit operator bool() const noexcept {
+            return open;
+        }
+
+    private:
+        /// `ranges` hold the target: from here on nothing older lands on it.
+        void Open();
+
+        const MemoryManager& manager;
+        VideoCommon::CacheType which;
+        bool open = false;
+        u64 published{}; // shared by all pages and rows of this store
+        boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> ranges;
+        std::chrono::steady_clock::time_point opened; ///< Diagnosis builds only
+    };
     void CopyBlock(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std::size_t size, VideoCommon::CacheType which = VideoCommon::CacheType::All);
+    /// CopyBlock for `rows` rows of `size` bytes, in their order, each a pitch (it may be negative)
+    /// after the one before. Up to RowsTogether of them, BytesTogether at most, are one store: one
+    /// cut, one number, one release.
+    static constexpr u32 RowsTogether = 16;
+    static constexpr std::size_t BytesTogether = 0x10000;
+    void CopyRows(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std::size_t size, u32 rows,
+                  s64 dest_pitch, s64 src_pitch);
 
     /**
      * ReadBlockUnsafe and WriteBlockUnsafe are special versions of ReadBlock and
@@ -159,10 +230,6 @@ public:
     void ReadBlockUnsafe(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size) const;
     void ReadWordsUnsafe(GPUVAddr gpu_src_addr, u32* dest, u32 count) const;
     void WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
-    /// `in_scope`: the caller holds a Core::Memory::BackingWriteScope.
-    void WriteBlockCached(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size,
-                          bool in_scope = false);
-
     /**
      * Checks if a gpu region can be simply read with a pointer.
      */
@@ -205,6 +272,10 @@ public:
     void FlushRegion(GPUVAddr gpu_addr, size_t size,
                      VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
 
+    /// FlushRegion with one request per run of device addresses, not one per page: inside a
+    /// record window each request with work of the current tick to land submits and waits.
+    void FlushRuns(GPUVAddr gpu_addr, size_t size, VideoCommon::CacheType which) const;
+
     void InvalidateRegion(GPUVAddr gpu_addr, size_t size,
                           VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
 
@@ -212,6 +283,16 @@ public:
                        VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
 
     size_t MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const;
+
+    /// A native decode clipped [pointer, pointer + length) with MaxContinuousRange.
+    /// Alignment may extend it within those same mapped pages, not beyond the last one.
+    [[nodiscard]] bool CoversContinuousRange(size_t owner, u64 generation, GPUVAddr pointer,
+                                             u32 length, GPUVAddr addr, u32 size) const noexcept {
+        return owner == GetID() && generation == MappingGeneration() && length && size &&
+               pointer < address_space_size && length <= address_space_size - pointer &&
+               (addr >> page_bits) == (pointer >> page_bits) &&
+               ((addr + size - 1) >> page_bits) <= ((pointer + length - 1) >> page_bits);
+    }
 
     bool IsWithinGPUAddressRange(GPUVAddr gpu_addr) const {
         return gpu_addr < address_space_size;
@@ -222,22 +303,6 @@ public:
     size_t GetMemoryLayoutSize(GPUVAddr gpu_addr,
                                size_t max_size = (std::numeric_limits<size_t>::max)()) const;
 
-    void FlushCaching();
-
-    /// FlushCaching if guest writes still wait for the caches (Core::Memory::DeferredBackingWrites).
-    void FlushDeferredBackingWrites() {
-        if (deferred_backing_writes) {
-            FlushCaching();
-        }
-    }
-
-    /// Leaves the caches' invalidation of a range already written for the next FlushCaching
-    /// (before every draw, dispatch, clear and copy), merged with neighbouring ranges.
-    void AccumulateInvalidation(GPUVAddr gpu_addr, std::size_t size) {
-        NoteDeferredBackingWrite();
-        accumulator.Add(gpu_addr, size);
-    }
-
     /// The dlpages tripwire (GpuCensus::NoteUnsafeRead, only with the census: GapProbeOn): an
     /// unsafe GpuGuestMemory read in place of [src_addr, src_addr + size) (GetSpan, no flush
     /// first).
@@ -247,7 +312,7 @@ public:
     void NoteUnsafeSpanRead(GPUVAddr src_addr, std::size_t size) const;
 
     const u8* GetSpan(const GPUVAddr src_addr, const std::size_t size) const;
-    u8* GetSpan(const GPUVAddr src_addr, const std::size_t size);
+    const u8* GetSpan(const GPUVAddr src_addr, const std::size_t size);
 
     /// Changes after every change to the page tables (Map, MapSparse, Unmap): results that only
     /// depend on the mapping can be kept while it stays the same.
@@ -376,11 +441,6 @@ private:
         return (gpu_addr & page_mask) + size > page_size;
     }
 
-    /// EDEN_NX2_FLUSH_VERIFY: whether FlushCaching's joined device ranges cover exactly the
-    /// bytes of the ranges before the joins.
-    void VerifyFlushCoverage(std::span<const std::pair<DAddr, std::size_t>> unjoined,
-                             std::span<const std::pair<DAddr, std::size_t>> joined) const;
-
     size_t MaxContinuousRangeUncached(GPUVAddr gpu_addr, size_t size) const;
 
     /// Moves to the next mapping generation for a change to the page tables in [gpu_addr, +size)
@@ -404,7 +464,7 @@ private:
                              const void* caller) const;
 
     /// GetPointer without the tripwire's probe (writes, and reads that probe themselves).
-    u8* GetPointerUnprobed(GPUVAddr gpu_addr) const;
+    const u8* GetPointerUnprobed(GPUVAddr gpu_addr) const;
 
     /// The dlpages tripwire for a MemoRead copy of device [device_addr, device_addr + size).
     void ProbeMemoRead(DAddr device_addr, std::size_t size) const;
@@ -412,8 +472,21 @@ private:
     /// The dlpages tripwire: the device pages of [gpu_addr, gpu_addr + size), translated per
     /// 4 KiB GPU page, to GpuCensus::NoteUnsafeRead.
     void ProbeGapRead(u8 site, GPUVAddr gpu_addr, std::size_t size, const void* caller) const;
-    /// `scoped`: false when the caller holds a Core::Memory::BackingWriteScope.
-    bool WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe, bool scoped = true);
+    /// WriteBlock without its scope (nx2_store_short.h), for the first of `stores` and those behind it that go on in the same page. Asked before:
+    /// WritesByPage and RasterizerInterface::StoreNeeds. Returns how many are over. 0: nothing was done, the first has to go the full way.
+    std::size_t StoreOnePage(std::span<const VideoCommon::StoreShort::Block> stores, StorePages* pages);
+    /// Stores of one page that the book has heard of (numbers from `first` on): the caches hear of them too, at every device address.
+    [[gnu::cold, gnu::noinline]] void TellLate(std::span<const VideoCommon::StoreShort::Block> stores, DAddr page, u64 first);
+    /// The full way.
+    void WriteBlockScoped(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
+    /// Both page tables' numbers in one: each only rises, so the same sum is the same two.
+    [[nodiscard]] u64 StoreTables() const noexcept {
+        return MappingGeneration() + memory.MappingGeneration();
+    }
+    [[nodiscard]] GuestPtrMemo FindStorePage(GPUVAddr dest) const;
+    [[nodiscard]] GuestPtrMemo FindStorePage(GPUVAddr dest, StorePages& pages) const;
+    /// `scoped`: false when the caller holds a StoreScope or a Core::Memory::BackingWriteScope.
+    bool WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, bool scoped = true);
 
     [[nodiscard]] std::size_t PageEntryIndex(GPUVAddr gpu_addr, bool is_big_page) const {
         if (is_big_page) {
@@ -477,7 +550,13 @@ private:
     /// Small-page entries, 2 bits a page: 64 MiB for a 40-bit Switch 2 GMMU. calloc'd, so the
     /// pages nothing maps stay untouched zero pages (a zeroing resize committed all of it).
     std::unique_ptr<u64[], FreeDeleter> entries;
-    Common::ScratchBuffer<u8> ingress_copy; ///< CopyBlock's captured source (Coh::Ingress active)
+    /// CopyRows: every row in one piece of memory, none sparse, and none reads what one before it stores.
+    /// `to`: where the target rows are.
+    using RowSpans = std::array<u8*, RowsTogether>;
+    [[nodiscard]] bool RowsApart(GPUVAddr dest, GPUVAddr src, std::size_t size, u32 rows,
+                                 s64 dest_pitch, s64 src_pitch, RowSpans& to);
+
+    Common::ScratchBuffer<u8> ingress_copy; ///< CopyBlock's captured source (Coh::Ingress active), CopyRows'
     std::vector<u64> big_entries;
 
     GPUVAddr PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr, size_t size, PTEKind kind, EntryType entry_type);
@@ -492,7 +571,6 @@ private:
 
     std::vector<u64> big_page_continuous;
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash{};
-    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
 
     bool native_tiling{};
     bool direct_allowed{};
@@ -501,16 +579,6 @@ private:
     static constexpr size_t continuous_bits = 64;
 
     const size_t unique_identifier;
-    VideoCommon::InvalidationAccumulator accumulator;
-    /// Counted in Core::Memory::DeferredBackingWrites until the next FlushCaching.
-    bool deferred_backing_writes{};
-    void NoteDeferredBackingWrite() {
-        if (!deferred_backing_writes) {
-            deferred_backing_writes = true;
-            Core::Memory::DeferredBackingWrites().fetch_add(1, std::memory_order_acq_rel);
-        }
-    }
-
     static std::atomic<size_t> unique_identifier_generator;
 
     Common::ScratchBuffer<u8> tmp_buffer;

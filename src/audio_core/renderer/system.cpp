@@ -444,6 +444,8 @@ void System::Stop() {
     }
 
     if (execution_mode == ExecutionMode::Auto) {
+        // The renderer may stand at the output for longer than this (Common::SoundHold).
+        audio_renderer.SkipOutputWait();
         // The system manager thread signals this; it may already be gone during shutdown.
         if (!terminate_event.WaitFor(std::chrono::seconds(1))) {
             LOG_WARNING(Service_Audio, "Timed out waiting for the renderer to terminate");

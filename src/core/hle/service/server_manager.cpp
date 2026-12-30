@@ -17,6 +17,7 @@
 #include "core/hle/kernel/k_port.h"
 #include "core/hle/kernel/k_server_port.h"
 #include "core/hle/kernel/k_server_session.h"
+#include "core/hle/kernel/k_session.h"
 #include "core/hle/kernel/k_synchronization_object.h"
 #include "core/hle/kernel/svc_results.h"
 #include "core/hle/service/hle_ipc.h"
@@ -405,22 +406,39 @@ Result ServerManager::CompleteSyncRequest(Session* session) {
     Result res = ResultSuccess;
     Result service_res = ResultSuccess;
 
-    // Mark the request as not deferred.
-    session->GetContext()->SetIsDeferred(false);
-
     // Complete the request. We have exclusive access to this session.
     auto* server_session = static_cast<Kernel::KServerSession*>(session->GetNativeHandle());
-    service_res =
-        session->GetManager()->CompleteSyncRequest(server_session, *session->GetContext());
+    while (true) {
+        const u64 deferral_epoch = m_deferral_epoch.load(std::memory_order_acquire);
 
-    // If we've been deferred, we're done.
-    if (session->GetContext()->GetIsDeferred()) {
-        // Insert into deferred session list.
-        std::scoped_lock ll{m_deferred_list_mutex};
-        m_deferred_sessions.push_back(session);
+        // Mark the request as not deferred.
+        session->GetContext()->SetIsDeferred(false);
 
-        // Finish.
-        R_SUCCEED();
+        service_res =
+            session->GetManager()->CompleteSyncRequest(server_session, *session->GetContext());
+
+        // If we've been deferred, we're done.
+        if (!session->GetContext()->GetIsDeferred()) {
+            break;
+        }
+
+        // Insert into deferred session list. A deferral event handled by another thread since the
+        // request ran took the list without this session: that event may have been the one to
+        // retry it, so it runs again, unless its client is gone (see OnDeferralEvent).
+        bool client_closed;
+        {
+            std::scoped_lock ll{m_deferred_list_mutex};
+            client_closed = server_session->GetParent()->IsClientClosed();
+            if (!client_closed &&
+                m_deferral_epoch.load(std::memory_order_relaxed) == deferral_epoch) {
+                m_deferred_sessions.push_back(session);
+                R_SUCCEED();
+            }
+        }
+        if (client_closed) {
+            this->DestroySession(session);
+            R_SUCCEED();
+        }
     }
 
     // Send the reply.
@@ -449,7 +467,8 @@ Result ServerManager::OnDeferralEvent() {
     // Get and clear list.
     const auto deferrals = [&] {
         std::scoped_lock lk{m_deferred_list_mutex};
-        return std::move(m_deferred_sessions);
+        m_deferral_epoch.fetch_add(1, std::memory_order_release);
+        return std::exchange(m_deferred_sessions, {});
     }();
 
     // Relink deferral event.
@@ -457,6 +476,14 @@ Result ServerManager::OnDeferralEvent() {
 
     // For each session, try again to complete the request.
     for (auto* session : deferrals) {
+        // A client that closed its session, as an exiting process does, may be gone with the memory
+        // of the request.
+        const auto* server_session =
+            static_cast<const Kernel::KServerSession*>(session->GetNativeHandle());
+        if (server_session->GetParent()->IsClientClosed()) {
+            this->DestroySession(session);
+            continue;
+        }
         R_ASSERT(this->CompleteSyncRequest(session));
     }
 

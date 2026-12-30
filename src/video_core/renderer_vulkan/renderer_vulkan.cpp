@@ -15,6 +15,7 @@
 
 #include <fmt/ranges.h>
 
+#include "common/nx2_early_done.h"
 #include "common/display_hdr.h"
 #include "common/logging.h"
 #include <ranges>
@@ -111,12 +112,42 @@ std::string BuildCommaSeparatedExtensions(
     return fmt::format("{}", fmt::join(available_extensions, ","));
 }
 
+// Something the player has switched on that an HDR frame has to leave out (Layer::ConfigureDraw,
+// RendererVulkan::Composite).
+bool WantsSdrEffects() {
+    const auto& values = Settings::values;
+    if (values.anti_aliasing.GetValue() != Settings::AntiAliasing::None ||
+        values.frame_gen.GetValue()) {
+        return true;
+    }
+    switch (values.scaling_filter.GetValue()) {
+    case Settings::ScalingFilter::Fsr:
+    case Settings::ScalingFilter::Fsr3:
+    case Settings::ScalingFilter::Sgsr:
+    case Settings::ScalingFilter::SgsrEdge:
+        return true;
+    default:
+        break;
+    }
+#ifdef HAS_RESHADE
+    return values.post_shader_enabled.GetValue() && VideoCore::FxChain::Instance().Size() != 0;
+#else
+    return false;
+#endif
+}
+
+// Auto stays SDR while such an effect is on; On shows HDR without it.
+Settings::HdrMode EffectiveHdrMode() {
+    const auto mode = Settings::values.hdr_mode.GetValue();
+    return mode == Settings::HdrMode::Auto && WantsSdrEffects() ? Settings::HdrMode::Off : mode;
+}
+
 // The swapchain format and colour space to present in: an HDR pair the surface lists while HDR
 // output is on (Off/On/Auto with the screen's state), else SDR.
 VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurfaceKHR surface) {
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
     const auto output = Common::ResolveHdrOutput(
-        monitor.Current(), Settings::values.hdr_mode.GetValue(),
+        monitor.Current(), EffectiveHdrMode(),
         Settings::values.hdr_peak_luminance.GetValue(),
         Settings::values.hdr_reference_white.GetValue());
     if (output.enabled) {
@@ -221,8 +252,24 @@ try
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
 }
 
+void RendererVulkan::StopBuilds() {
+    rasterizer.StopBuilds();
+}
+
 RendererVulkan::~RendererVulkan() {
     scheduler.RegisterOnSubmit([] {});
+    // Recorded commands use what is destroyed from here on: applet_frame, drawn with every
+    // presented frame, goes before the rasterizer, whose destructor would run them.
+    const bool commands_ran = scheduler.WorkerExecuted(scheduler.RecordedChunkSequence());
+    try {
+        void(scheduler.Finish());
+    } catch (const std::exception& error) {
+        LOG_ERROR(Render_Vulkan, "Finishing the GPU work at shutdown failed: {}", error.what());
+    }
+    // After a host graphics fault Finish returns at once, with commands still queued.
+    scheduler.WaitWorker();
+    LOG_INFO(Render_Vulkan, "Renderer closing: recorded commands were {} at shutdown",
+             commands_ran ? "all run" : "still waiting, run now");
     void(device.GetLogical().WaitIdle());
 }
 
@@ -231,8 +278,17 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     SCOPE_EXIT {
         render_window.OnFrameDisplayed();
     };
+    // Before waiting for a free display frame, also on the hidden-window path.
+    scheduler.HandOverFence();
     scheduler.ReportBreakSites();
 
+    if (Common::EarlyDone::on && RawPictureMoved(framebuffers)) [[unlikely]] {
+        // The window keeps the picture shown last. The rest of the frame's end as usual.
+        scheduler.Flush();
+        gpu.RendererFrameEndNotify();
+        rasterizer.TickFrame();
+        return;
+    }
     RenderAppletCaptureLayer(framebuffers);
 
     if (!render_window.IsShown()) {
@@ -288,10 +344,30 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     rasterizer.TickFrame();
 }
 
+bool RendererVulkan::RawPictureMoved(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    for (const Tegra::FramebufferConfig& framebuffer : framebuffers) {
+        const Tegra::RawSpan now = Tegra::FindRawSpan(framebuffer, device_memory);
+        if (now == framebuffer.raw ||
+            rasterizer.AccelerateDisplay(framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride)) {
+            continue; // the memory that was marked, or an image of ours
+        }
+        [[maybe_unused]] const u64 count = Common::EarlyDone::g_raw_present_moved.fetch_add(1);
+#ifdef NX2_COH_DIAG
+        if (count < 8) {
+            LOG_WARNING(Render_Vulkan, "nx2early raw_present_moved: picture at device {:#x} marked at {:#x}+{:#x}, now {:#x}+{:#x}: "
+                        "not read", framebuffer.address + framebuffer.offset, framebuffer.raw.offset, framebuffer.raw.size,
+                        now.offset, now.size);
+        }
+#endif
+        return true;
+    }
+    return false;
+}
+
 HdrPresent RendererVulkan::UpdateHdrPresent() {
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
-    const u64 key = (monitor.Generation() << 8) |
-                    (u64{static_cast<u8>(Settings::values.hdr_mode.GetValue())} << 4) |
+    const auto mode = EffectiveHdrMode();
+    const u64 key = (monitor.Generation() << 8) | (u64{static_cast<u8>(mode)} << 4) |
                     static_cast<u8>(Settings::values.hdr_swapchain.GetValue());
     const u32 luminance_key = (u32{Settings::values.hdr_peak_luminance.GetValue()} << 16) |
                               Settings::values.hdr_reference_white.GetValue();
@@ -305,6 +381,14 @@ HdrPresent RendererVulkan::UpdateHdrPresent() {
     const auto told = CaptureHdrPresent();
     output_reference_white = told.reference_white;
     output_peak = told.peak;
+    const auto screen = monitor.Current();
+    LOG_INFO(Render_Vulkan, "HDR: setting {}{}, screen {}, picture {}",
+             Settings::CanonicalizeEnum(Settings::values.hdr_mode.GetValue()),
+             mode != Settings::values.hdr_mode.GetValue()
+                 ? " (SDR for anti-aliasing, FSR/SGSR, a post-processing effect or frame generation)"
+                 : "",
+             !screen ? "unknown" : screen->hdr_enabled ? "HDR" : "SDR",
+             output_format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ? "HDR" : "SDR");
     if (previous.format != output_format.format ||
         previous.colorSpace != output_format.colorSpace) {
         if (output_format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {

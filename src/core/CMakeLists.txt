@@ -1086,8 +1086,11 @@ add_library(core STATIC
     hle/service/sm/sm_controller.h
     hle/service/sockets/bsd.cpp
     hle/service/sockets/bsd.h
+    hle/service/sockets/event_fd.h
     hle/service/sockets/nsd.cpp
     hle/service/sockets/nsd.h
+    hle/service/sockets/poll_notifier.cpp
+    hle/service/sockets/poll_notifier.h
     hle/service/sockets/sfdnsres.cpp
     hle/service/sockets/sfdnsres.h
     hle/service/sockets/sockets.cpp
@@ -1180,6 +1183,9 @@ add_library(core STATIC
     loader/xci.h
     memory.cpp
     memory.h
+    nx2_walked_mappings.h
+    nx2_kernel_stores.h
+    nx2_remap.h
     memory/cheat_engine.cpp
     memory/cheat_engine.h
     memory/dmnt_cheat_types.h

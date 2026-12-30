@@ -24,7 +24,15 @@ namespace Kernel {
 
 namespace {
 
+/// Before the scheduler lock is taken: guest memory gets what the GPU holds of the word, as with any
+/// read. Under the lock it is read as it is (PlainReadScope).
+void LandBeforeLock(KernelCore& kernel, KProcessAddress address) {
+    static_cast<void>(GetCurrentMemory(kernel).Read32(GetInteger(address)));
+    GetCurrentMemory(kernel).AskBeforeLock(address, sizeof(u32), true);
+}
+
 bool ReadFromUser(KernelCore& kernel, u32* out, KProcessAddress address) {
+    const Core::Memory::PlainReadScope plain_read; // under the scheduler lock
     *out = GetCurrentMemory(kernel).Read32(GetInteger(address));
     return true;
 }
@@ -36,6 +44,9 @@ bool WriteToUser(KernelCore& kernel, KProcessAddress address, u32 val) {
 
 bool UpdateLockAtomic(KernelCore& kernel, u32* out, KProcessAddress address, u32 if_zero,
                       u32 new_orr_mask) {
+    // Under the scheduler lock. SignalImpl learns the address only there, so nothing brought the
+    // word in before; the kernel wrote it when the thread went to sleep (Wait).
+    const Core::Memory::PlainReadScope plain_read;
     auto& monitor = GetCurrentProcess(kernel).GetExclusiveMonitor();
     const auto current_core = kernel.CurrentPhysicalCoreIndex();
 
@@ -165,12 +176,13 @@ Result KConditionVariable::WaitForAddress(KernelCore& kernel, Handle handle, KPr
     static const u64 lock_spin = Nx2WaitSpin::WindowTicks();
     const u32 wait_tag = handle | Svc::HandleWaitMask;
     R_SUCCEED_IF(Nx2WaitSpin::Spin(kernel, cur_thread, cur_thread->m_nx2_lock_spin, lock_spin,
-                                   VideoCommon::Nx2Perf::Counter::LockSpinHit,
                                    GetInteger(addr), false, [wait_tag](s64 tag) {
                                        return static_cast<u32>(tag) == wait_tag;
                                    }));
 
     ThreadQueueImplForKConditionVariableWaitForAddress wait_queue(kernel);
+
+    LandBeforeLock(kernel, addr);
 
     // Wait for the address.
     KThread* owner_thread{};
@@ -265,6 +277,7 @@ void KConditionVariable::Signal(u64 cv_key, s32 count) {
     // contended wait cannot block under the (nested) scheduler lock.
     boost::container::small_vector<KThread*, 64> to_close;
     s32 num_waiters{};
+    GetCurrentMemory(m_system.Kernel()).AskBeforeLock(cv_key, sizeof(u32), true);
     {
         KScopedSchedulerLock sl(m_system.Kernel());
 
@@ -300,6 +313,9 @@ Result KConditionVariable::Wait(KProcessAddress addr, u64 key, u32 value, s64 ti
     ThreadQueueImplForKConditionVariableWaitConditionVariable wait_queue(m_system.Kernel(),
                                                                          std::addressof(m_tree));
 
+    // Also for the thread that signals this one: it learns the address of the lock only under the scheduler lock.
+    GetCurrentMemory(m_system.Kernel()).AskBeforeLock(addr, sizeof(u32), true);
+    GetCurrentMemory(m_system.Kernel()).AskBeforeLock(key, sizeof(u32), true);
     {
         KScopedSchedulerLockAndSleep slp(m_system.Kernel(), std::addressof(timer), cur_thread, timeout);
 

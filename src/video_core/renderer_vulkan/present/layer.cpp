@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <variant>
+#include "common/nx2_early_done.h"
 #include "video_core/present.h"
 #include "video_core/renderer_vulkan/present/anti_alias_pass.h"
 /* X11 defines */
@@ -28,6 +29,8 @@
 #include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
 #include "video_core/textures/decoders.h"
+#include "common/nx2_direct_hook.h"
+#include "video_core/nx2_coh_book_feed.h"
 #include "video_core/nx2_perf_counters.h"
 
 namespace Vulkan {
@@ -98,6 +101,15 @@ bool Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
                           const Layout::FramebufferLayout& layout, const HdrPresent& output) {
     const auto texture_info = rasterizer.AccelerateDisplay(
         framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride);
+    if (!texture_info && framebuffer.address + framebuffer.offset != 0) {
+        // No image has it: it is shown from memory (UpdateRawImage). What a buffer copy, a save or an image of another shape has newer lands first.
+        const DAddr begin = framebuffer.address + framebuffer.offset;
+        const u64 size = Tegra::RawPictureSize(framebuffer);
+        const bool brings = !VideoCommon::CohBook::Feed::MemoryHas(begin, begin + size);
+        VideoCommon::CohBook::Feed::ScreenFromMemory(brings);
+        if (brings) rasterizer.FlushRegion(begin, size, VideoCommon::CacheType::TextureCache | VideoCommon::CacheType::BufferCache);
+        (void)Common::Nx2Direct::BeforeGuestRead(begin, size);
+    }
     const u32 texture_width = texture_info ? texture_info->width : framebuffer.width;
     const u32 texture_height = texture_info ? texture_info->height : framebuffer.height;
     const u32 scaled_width = texture_info ? texture_info->scaled_width : texture_width;
@@ -221,7 +233,7 @@ void Layer::CreateStagingBuffer(const Device& device, const Tegra::FramebufferCo
         .pQueueFamilyIndices = nullptr,
     };
 
-    buffer = memory_allocator.CreateBuffer(ci, MemoryUsage::Upload);
+    buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Present, memory_allocator.CreateBuffer(ci, MemoryUsage::Upload));
 }
 
 void Layer::CreateRawImages(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
@@ -402,20 +414,17 @@ void Layer::UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t i
     const u64 image_offset = GetRawImageOffset(framebuffer, image_index);
 
     const DAddr framebuffer_addr = framebuffer.address + framebuffer.offset;
-    const u8* const host_ptr = device_memory.GetPointer<u8>(framebuffer_addr);
+    // (EDEN_NX2_EARLY_DONE: the memory marked for this picture, RendererVulkan::RawPictureMoved)
+    const u8* const host_ptr = !Common::EarlyDone::on ? device_memory.GetPointer<u8>(framebuffer_addr)
+                               : framebuffer.raw.size != 0 ? Common::PageGate::g_backing + framebuffer.raw.offset : nullptr;
 
-    // TODO(Rodrigo): Read this from HLE
-    constexpr u32 block_height_log2 = 4;
     const u32 bytes_per_pixel = GetBytesPerPixel(framebuffer);
     const u64 linear_size{GetSizeInBytes(framebuffer)};
-    const u64 tiled_size{Tegra::Texture::CalculateSize(
-        true, bytes_per_pixel, framebuffer.stride, framebuffer.height, 1, block_height_log2, 0)};
+    const u64 tiled_size{Tegra::RawPictureSize(framebuffer)};
     if (host_ptr) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CcPresentRawBytes,
-                                  tiled_size); // copycensus
         Tegra::Texture::UnswizzleTexture(
             mapped_span.subspan(image_offset, linear_size), std::span(host_ptr, tiled_size),
-            bytes_per_pixel, framebuffer.width, framebuffer.height, 1, block_height_log2, 0, 1, framebuffer.native_tiling);
+            bytes_per_pixel, framebuffer.width, framebuffer.height, 1, Tegra::RawBlockHeightLog2, 0, 1, framebuffer.native_tiling);
         buffer.Flush();  // Ensure host writes are visible before the GPU copy.
     }
 

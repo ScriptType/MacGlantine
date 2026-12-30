@@ -10,7 +10,10 @@
 #include <cstdlib>
 #include <thread>
 
+#include "common/awake_wait.h"
+#include "common/nx2_early_done.h"
 #include "common/assert.h"
+#include "common/cpu_features.h"
 #include "common/nx2_host_fault.h"
 #include "common/nx2_direct_hook.h"
 #include "common/nx2_frame_timeline.h"
@@ -32,8 +35,6 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/nx2.h"
-#include "video_core/nx2_profile.h"
-#include "video_core/readback_diagnostics.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/renderer_base.h"
 
@@ -44,13 +45,10 @@ namespace {
 VideoCore::RasterizerDownloadArea ReadMemory(VideoCore::RasterizerInterface& rasterizer,
                                            const ThreadManager& manager, const SynchState& state,
                                            DAddr addr, u64 size, u64 published_work_sequence,
-                                           ReadbackDependencyDiagnostics::Record* diagnostic,
+                                           CpuReadCommand::Timing* timing,
                                            bool defer_wait = false) {
     // back_wait_ordered_read_*: its host GPU waits (downloads, query syncs) count as its own.
     Nx2Perf::HostWaitClassScope wait_class{Nx2Perf::HostWaitClass::OrderedRead};
-    if (diagnostic) {
-        diagnostic->backend_start = ReadbackDependencyDiagnostics::Now();
-    }
     const u64 generation = manager.ReadbackGeneration();
     auto area = rasterizer.GetFlushArea(addr, size);
     if (defer_wait) {
@@ -65,22 +63,14 @@ VideoCore::RasterizerDownloadArea ReadMemory(VideoCore::RasterizerInterface& ras
             return area;
         }
     }
-    if (diagnostic) {
-        diagnostic->backend_generation = generation;
-        diagnostic->area_end = ReadbackDependencyDiagnostics::Now();
-        diagnostic->preemptive_flag = area.preemtive;
-    }
-    Nx2Perf::t_query_host_sync = false;
     rasterizer.FlushRegion(area.start_address, area.end_address - area.start_address);
-    area.preemtive = true;
-    if (diagnostic) {
-        diagnostic->host_sync = Nx2Perf::t_query_host_sync;
-        diagnostic->flush_end = ReadbackDependencyDiagnostics::Now();
-        diagnostic->checked_generation = manager.ReadbackGeneration();
-        diagnostic->checked_sequence = state.published_work_sequence.load(std::memory_order_acquire);
+    if (timing) {
+        timing->flush_end = Nx2Perf::CsNowNs();
+        const u64 checked_generation = manager.ReadbackGeneration();
+        const u64 checked_sequence = state.published_work_sequence.load(std::memory_order_acquire);
         area.completed_generation =
-            generation != 0 && diagnostic->checked_generation == generation &&
-                    diagnostic->checked_sequence == published_work_sequence
+            generation != 0 && checked_generation == generation &&
+                    checked_sequence == published_work_sequence
                 ? generation
                 : 0;
     } else {
@@ -133,6 +123,41 @@ bool GpuHotWaitOn() {
     return Nx2Perf::AbOn(Nx2Perf::gpu_hot_wait.load(std::memory_order_relaxed));
 }
 
+/// One look at `word`; while it holds `idle` the core rests until somebody writes it, or the next event of the timer (about a microsecond). Whether the word has changed.
+template <typename T>
+bool RestOnce(const std::atomic<T>& word, T idle) {
+#if defined(__aarch64__)
+    // LDAXR reads the atomic's bytes: it must be exactly that wide, lock-free.
+    static_assert(sizeof(std::atomic<T>) == sizeof(T) && std::atomic<T>::is_always_lock_free);
+    static_assert(sizeof(T) == 1 || sizeof(T) == 8);
+    u64 value;
+    if constexpr (sizeof(T) == 1) {
+        __asm__ volatile("ldaxrb %w0, %1"
+                         : "=r"(value)
+                         : "Q"(*reinterpret_cast<const volatile u8*>(&word))
+                         : "memory");
+    } else {
+        __asm__ volatile("ldaxr %0, %1"
+                         : "=r"(value)
+                         : "Q"(*reinterpret_cast<const volatile u64*>(&word))
+                         : "memory");
+    }
+    if (value != static_cast<u64>(idle)) {
+        // The wake is there (the load-acquire orders what follows): a hit.
+        __asm__ volatile("clrex" ::: "memory");
+        return true;
+    }
+    __asm__ volatile("wfe" ::: "memory");
+    __asm__ volatile("clrex" ::: "memory");
+#else
+    if (word.load(std::memory_order_acquire) != idle) {
+        return true;
+    }
+    std::this_thread::yield();
+#endif
+    return false;
+}
+
 /// EDEN_NX2_GPU_HOT_WAIT: polls while `word` holds `idle`, for `window` at most or until a stop
 /// request; returns the time it polled. A hit: the exclusive load saw the wake, or the look after
 /// the deadline did.
@@ -149,37 +174,10 @@ std::chrono::nanoseconds HotWait(const std::atomic<T>& word, T idle,
     bool hit = false;
     bool stopped = false;
     while (true) {
-#if defined(__aarch64__)
-        // LDAXR reads the atomic's bytes: it must be exactly that wide, lock-free.
-        static_assert(sizeof(std::atomic<T>) == sizeof(T) && std::atomic<T>::is_always_lock_free);
-        static_assert(sizeof(T) == 1 || sizeof(T) == 8);
-        u64 value;
-        if constexpr (sizeof(T) == 1) {
-            __asm__ volatile("ldaxrb %w0, %1"
-                             : "=r"(value)
-                             : "Q"(*reinterpret_cast<const volatile u8*>(&word))
-                             : "memory");
-        } else {
-            __asm__ volatile("ldaxr %0, %1"
-                             : "=r"(value)
-                             : "Q"(*reinterpret_cast<const volatile u64*>(&word))
-                             : "memory");
-        }
-        if (value != static_cast<u64>(idle)) {
-            // The wake is there (the load-acquire orders what follows): a hit.
-            __asm__ volatile("clrex" ::: "memory");
+        if (RestOnce(word, idle)) {
             hit = true;
             break;
         }
-        __asm__ volatile("wfe" ::: "memory");
-        __asm__ volatile("clrex" ::: "memory");
-#else
-        if (word.load(std::memory_order_acquire) != idle) {
-            hit = true;
-            break;
-        }
-        std::this_thread::yield();
-#endif
         if (stop_token.stop_requested()) {
             stopped = true;
             break;
@@ -222,6 +220,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
     const auto run = [&](std::stop_token stop_token) {
         Common::SetCurrentThreadName("GPU");
         Common::SpinRecursiveMutex::t_wait_class = 2; // EDEN_NX2_GPU_CENSUS: the front's lock waits
+        Common::EarlyDone::t_self.commands = true;
+        const Common::Nx2Direct::CommandThread command_thread;
         // Records GPU work unless the split back thread does (GpuSplit::BackLoop changes it).
         Common::Nx2Direct::t_reader_mode = Common::Nx2Direct::ReaderMode::Recorder;
         Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
@@ -234,31 +234,10 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         CommandDataContainer next;
         // When a pending channel last moved or a command arrived (see the polling below).
         auto last_progress = std::chrono::steady_clock::now();
-        namespace Profile = VideoCommon::Nx2Profile;
         auto& split = VideoCommon::GpuSplit::Get();
         namespace Tl = Common::FrameTimeline;
         bool timeline_pending = false;
         auto& waiters = Tegra::Nx2SemaphoreWaiters::Get();
-        u64 tier_present = 0; // EDEN_NX2_WAKE_STAMPS: CountCpuTierPerPresent
-        // EDEN_NX2_HANDOFF_STATS: the front's stalls (1 only parked channels, 2 no work), for the
-        // back's entries by front state (GpuSplit::hs_front_state) and hs_front_{park,idle}_ns.
-        const bool handoff_stats = Nx2Perf::HandoffStats();
-        const auto stall = [handoff_stats](u8 kind) -> u64 {
-            if (!handoff_stats) [[likely]] {
-                return 0;
-            }
-            VideoCommon::GpuSplit::hs_front_state.store(kind, std::memory_order_relaxed);
-            return Nx2Perf::CsNowNs();
-        };
-        const auto stall_end = [handoff_stats](u8 kind, u64 since) {
-            if (!handoff_stats) [[likely]] {
-                return;
-            }
-            VideoCommon::GpuSplit::hs_front_state.store(0, std::memory_order_relaxed);
-            Nx2Perf::Add(kind == 1 ? Nx2Perf::Counter::HsFrontParkNs
-                                   : Nx2Perf::Counter::HsFrontIdleNs,
-                         Nx2Perf::CsNowNs() - since);
-        };
         while (true) {
             next = {};
             Common::SchedClass::Tick(sched_slot);
@@ -266,7 +245,6 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 timeline_pending = !timeline_pending;
                 Tl::Record(timeline_pending ? Tl::Ev::GpuPendingBegin : Tl::Ev::GpuPendingEnd);
             }
-            Profile::Report();
             if (stop_token.stop_requested()) {
                 if (!state.queue.TryPop(next)) {
                     break;
@@ -276,26 +254,28 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 // Armed before the checks, so a release or push after them wakes the wait below.
                 waiters.ArmWake();
                 {
-                    Profile::Scope scope{Profile::Zone::ResumePending};
                     if (scheduler.ResumePending(system.GPU())) {
                         // A channel moved: keep polling (not the 200 us wait below).
                         last_progress = std::chrono::steady_clock::now();
                     }
                 }
                 if (!state.queue.TryPop(next)) {
-                    const u64 stall_since = stall(1);
-                    SCOPE_EXIT {
-                        stall_end(1, stall_since);
-                    };
                     // The CPU usually releases the semaphore soon after: poll for half a
                     // millisecond, then wait for a wake (a GPU release, a fence batch, a
                     // syncpoint increment, a pushed command). A guest CPU store wakes nothing:
                     // the short timeout (EDEN_NX2_GPU_PARK_US, 200 us) bounds its wait (it was a
                     // 1 ms sleep, on the critical path several times a frame).
-                    Profile::Scope scope{Profile::Zone::PendingSleep};
-                    if (std::chrono::steady_clock::now() - last_progress <
-                        std::chrono::microseconds{500}) {
-                        std::this_thread::yield();
+                    // Of the half millisecond the first part is awake, the rest in short waits: a
+                    // yield can cost this thread 10 ms (AwakeWait).
+                    const auto idle = std::chrono::steady_clock::now() - last_progress;
+                    if (idle < Common::AwakeWait::Limit) {
+                        if (Nx2Perf::WfeEventStreamUsable()) {
+                            (void)RestOnce(waiters.WakeSignaled(), false);
+                        } else {
+                            Common::AwakeWait::Pause();
+                        }
+                    } else if (idle < std::chrono::microseconds{500}) {
+                        waiters.WaitForWake((std::min)(Common::AwakeWait::Nap, gpu_park_bound));
                     } else {
                         // EDEN_NX2_WAKE_STAMPS: begun before the last look and the hot wait
                         // (its poll is part of the wait), kept when no wake is there yet.
@@ -328,11 +308,6 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 }
             } else {
                 waiters.DisarmWake();
-                Profile::Scope scope{Profile::Zone::Idle};
-                const u64 stall_since = stall(2);
-                SCOPE_EXIT {
-                    stall_end(2, stall_since);
-                };
                 // EDEN_NX2_WAKE_STAMPS: begun before the last look and the hot wait (its poll is
                 // part of the wait), kept when the queue is still empty.
                 u64 wait_begin = 0;
@@ -355,22 +330,12 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
             if (std::holds_alternative<std::monostate>(next.data)) {
                 continue;
             }
-            if (Nx2Perf::wake_stamps) [[unlikely]] {
-                Nx2Perf::CountCpuTierPerPresent(
-                    Core::g_nx2_present_count.load(std::memory_order_relaxed), tier_present,
-                    Nx2Perf::Counter::GpuTier0);
-            }
             if (next.block && std::holds_alternative<CpuReadCommand>(next.data)) {
                 // EDEN_NX2_ACQ_FORWARD_HOLDOFF: a guest read its core waits on (synchronous GPU
                 // mode blocks on every command; only reads count).
                 Nx2Perf::acq_forward_reader_stamp.store(
                     Core::g_nx2_present_count.load(std::memory_order_relaxed) + 1,
                     std::memory_order_relaxed);
-            }
-            if (const auto* read = std::get_if<CpuReadCommand>(&next.data);
-                read && read->diagnostic) {
-                read->diagnostic->front_popped = ReadbackDependencyDiagnostics::Now();
-                read->diagnostic->split = split.Active();
             }
             last_progress = std::chrono::steady_clock::now();
             Tl::Record(Tl::Ev::GpuCmdBegin, next.fence, next.data.index());
@@ -379,7 +344,6 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 // in order, and so does the signal that the command ran.
                 auto* const rasterizer_ptr = renderer.ReadRasterizer();
                 if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
-                    Profile::Scope scope{Profile::Zone::Push};
                     // Held-back guest CPU writes first (see the single-thread path below).
                     split.Defer([gpu = &system.GPU()] { gpu->InvalidateGPUCache(); });
                     scheduler.Push(system.GPU(), submit_list->channel, std::move(submit_list->entries));
@@ -392,9 +356,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                         // its place in the stream, the GPU thread their only writer. Over
                         // pages the queued packets may still use (mapped or reserved), once
                         // the back ran them; the caches hear of it in order, on the back.
-                        Nx2Perf::Add(Nx2Perf::Counter::PrepPageTableFront);
                         if (!run->page_table->IsRangeFree(run->page_addr, run->page_size)) {
-                            Nx2Perf::Add(Nx2Perf::Counter::PrepPageTableDrains);
                             split.Drain();
                         }
                         const Tegra::MemoryManager::DeferCacheNotices defer;
@@ -407,7 +369,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                                  sequence = next.published_work_sequence] {
                         *command.result = GPUThread::ReadMemory(
                             *rasterizer_ptr, *this, state, command.addr, command.size, sequence,
-                            command.diagnostic, command.defer_wait);
+                            command.timing, command.defer_wait);
                         if (command.invalidate && command.result->wait_tick == 0) {
                             // EDEN_NX2_COH: as below, a read fault's unprotect
                             VideoCommon::Coh::t_read_fault = command.addr;
@@ -438,7 +400,6 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 continue;
             }
             if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
-                Profile::Scope scope{Profile::Zone::Push};
                 // Guest CPU writes to GPU-written memory are held back until the GPU thread
                 // applies them, by default at the next fence. The guest made them before it
                 // submitted this list, which may read them: apply them first. Pokemon Pokopia
@@ -447,15 +408,13 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 system.GPU().InvalidateGPUCache();
                 scheduler.Push(system.GPU(), submit_list->channel, std::move(submit_list->entries));
             } else if (std::holds_alternative<GPUTickCommand>(next.data)) {
-                Profile::Scope scope{Profile::Zone::Tick};
                 system.GPU().TickWork();
             } else if (auto* run = std::get_if<RunCommand>(&next.data)) {
-                Profile::Scope scope{Profile::Zone::Run};
                 run->func();
             } else if (const auto* read = std::get_if<CpuReadCommand>(&next.data)) {
                 *read->result = GPUThread::ReadMemory(*renderer.ReadRasterizer(), *this, state,
                                                     read->addr, read->size,
-                                                    next.published_work_sequence, read->diagnostic,
+                                                    next.published_work_sequence, read->timing,
                                                     read->defer_wait);
                 if (read->invalidate && read->result->wait_tick == 0) {
                     // EDEN_NX2_COH: a read fault's invalidation is an unprotect, not a write
@@ -464,10 +423,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     renderer.ReadRasterizer()->OnCacheInvalidation(read->addr, read->size);
                 }
             } else if (const auto* flush = std::get_if<FlushRegionCommand>(&next.data)) {
-                Profile::Scope scope{Profile::Zone::FlushInvalidate};
                 renderer.ReadRasterizer()->FlushRegion(flush->addr, flush->size);
             } else if (const auto* invalidate = std::get_if<InvalidateRegionCommand>(&next.data)) {
-                Profile::Scope scope{Profile::Zone::FlushInvalidate};
                 renderer.ReadRasterizer()->OnCacheInvalidation(invalidate->addr, invalidate->size);
             } else {
                 ASSERT(false);
@@ -519,68 +476,29 @@ void ThreadManager::TickGPU(bool is_async) {
 
 VideoCore::RasterizerDownloadArea ThreadManager::ReadMemory(DAddr addr, u64 size, bool is_async,
                                                             bool invalidate) {
-    ReadbackDiagnostics::Scope diagnostic{ReadbackDiagnostics::Event::OrderedRead, size};
     // hv_read_block_*: how long a guest CPU core's read held it.
     const bool timed = Nx2Perf::enabled &&
                        system.GetCurrentHostThreadID() < Core::Hardware::NUM_CPU_CORES;
-    const u64 start = timed ? Nx2Profile::Now() : 0;
+    const u64 start = timed ? static_cast<u64>(Common::g_wall_clock.GetTimeNS().count()) : 0;
     SCOPE_EXIT {
         if (timed) {
-            const u64 ns = Nx2Profile::Now() - start;
-            if (ns > 2'000'000) {
-                Nx2Perf::Add(Nx2Perf::Counter::HvReadBlockOver2ms);
-            }
+            const u64 ns = static_cast<u64>(Common::g_wall_clock.GetTimeNS().count()) - start;
             Nx2Perf::RaiseMax(Nx2Perf::Counter::HvReadBlockMaxUs, ns / 1000);
         }
     };
     VideoCore::RasterizerDownloadArea result{};
-    auto dependency = ReadbackDependencyDiagnostics::Begin();
-    const bool reported = dependency.has_value();
-    // qrw_ordered_*: a read fault's ordered read after a refusal for unsynced query results only
-    // records its times as a sampled one does (not logged unless sampled).
+    // qrw_ordered_idle_ns: time an ordered read after a refusal for unsynced queries only.
+    CpuReadCommand::Timing timing{};
     const bool query_refused = Nx2Perf::enabled && Nx2Perf::t_query_refused_read;
-    if (query_refused && !dependency) {
-        dependency.emplace();
-    }
-    if (reported) {
-        dependency->core = system.GetCurrentHostThreadID();
-        dependency->address = addr;
-        dependency->size = size;
-        dependency->requested_generation = ReadbackGeneration();
-        dependency->docked_mode = static_cast<u32>(Settings::values.use_docked_mode.GetValue());
-        dependency->gpu_accuracy = static_cast<u32>(Settings::values.gpu_accuracy.GetValue());
-        dependency->runtime_gpu_accuracy = static_cast<u32>(Settings::values.current_gpu_accuracy);
-        dependency->dma_accuracy = static_cast<u32>(Settings::values.dma_accuracy.GetValue());
-        dependency->cpu_accuracy = static_cast<u32>(Settings::values.cpu_accuracy.GetValue());
-    }
-    PushCommand(CpuReadCommand{addr, size, &result, dependency ? &*dependency : nullptr,
+    PushCommand(CpuReadCommand{addr, size, &result, query_refused ? &timing : nullptr,
                                invalidate, Nx2Perf::t_read_defer_wait},
                 true, is_async);
     // One command per device alias (Memory::ReadInvalidateNCE): any deferral holds.
     Nx2Perf::t_read_wait_tick = (std::max)(Nx2Perf::t_read_wait_tick, result.wait_tick);
-    if (reported || query_refused) {
-        dependency->cpu_return = ReadbackDependencyDiagnostics::Now();
-    }
-    if (reported) {
-        dependency->return_generation = ReadbackGeneration();
-        ReadbackDependencyDiagnostics::Report(*dependency, result);
-    }
-    if (query_refused && dependency->flush_end != 0) {
-        const auto& times = *dependency;
-        Nx2Perf::Add(Nx2Perf::Counter::QrwOrdered);
-        Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedPopNs, times.front_popped - times.before_lock);
-        Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedBackNs, times.backend_start - times.front_popped);
-        Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedFlushNs, times.flush_end - times.area_end);
-        if (times.host_sync) {
-            Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedHostSync);
-        }
-        const u64 ns = times.cpu_return - times.before_lock;
-        if (times.pipeline_idle) {
-            Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedIdle);
-            Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedIdleNs, ns);
-        } else {
-            Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedBusy);
-            Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedBusyNs, ns);
+    if (query_refused) {
+        const u64 cpu_return = Nx2Perf::CsNowNs();
+        if (timing.flush_end != 0 && timing.pipeline_idle) {
+            Nx2Perf::Add(Nx2Perf::Counter::QrwOrderedIdleNs, cpu_return - timing.before_lock);
         }
     }
     return result;
@@ -632,7 +550,8 @@ bool ThreadManager::TryRun(std::function<void()>&& func) {
         return false;
     }
     // The consumer may already run the callback before the sequence and the readback generation
-    // move here: acceptable for what this carries (scheduler.Flush, no guest data); it must not
+    // move here: acceptable for what this carries (scheduler.Flush; RasterizerVulkan::WaitSaved's
+    // step, which lands saves and may make a whole fence with their tickets); it must not
     // carry callbacks that read guest data or depend on the readback generation. The
     // timeline's push event may likewise land after the consumer's pop of it (ordering of the
     // diagnostic only).
@@ -678,20 +597,19 @@ u64 ThreadManager::PushCommand(CommandData&& command_data, bool block, bool is_a
         block = true;
     }
 
-    ReadbackDependencyDiagnostics::Record* read_diagnostic = nullptr;
-    if (const auto* read = std::get_if<CpuReadCommand>(&command_data);
-        read && read->diagnostic) {
-        read_diagnostic = read->diagnostic;
-        read_diagnostic->before_lock = ReadbackDependencyDiagnostics::Now();
+    const auto* read = std::get_if<CpuReadCommand>(&command_data);
+    auto* const timing = read ? read->timing : nullptr;
+    if (timing) {
+        timing->before_lock = Nx2Perf::CsNowNs();
     }
     std::unique_lock lk(state.write_lock);
     if (state.shutting_down) {
         return 0;
     }
-    if (read_diagnostic) {
-        // qrw_ordered_idle/busy: nothing queued ahead (every command signalled, on the split's
+    if (timing) {
+        // Nothing queued ahead (every command signalled, on the split's
         // back, after its work) and nothing the front sent the back on its own left to run.
-        read_diagnostic->pipeline_idle =
+        timing->pipeline_idle =
             state.signaled_fence.load(std::memory_order_acquire) == state.last_fence &&
             VideoCommon::GpuSplit::Get().BackDrained();
     }

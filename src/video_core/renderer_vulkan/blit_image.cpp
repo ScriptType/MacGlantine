@@ -16,6 +16,7 @@
 #include "video_core/host_shaders/blit_depth_msaa_frag_spv.h"
 #include "video_core/host_shaders/blit_depth_stencil_msaa_frag_spv.h"
 #include "video_core/host_shaders/convert_abgr8_to_d24s8_frag_spv.h"
+#include "video_core/host_shaders/convert_abgr8_to_s8d24_frag_spv.h"
 #include "video_core/host_shaders/convert_abgr8_to_x8d24_frag_spv.h"
 #include "video_core/host_shaders/convert_x8d24_to_abgr8_frag_spv.h"
 #include "video_core/host_shaders/convert_abgr8_to_d32f_frag_spv.h"
@@ -611,6 +612,9 @@ BlitImageHelper::BlitImageHelper(const Device& device_, Scheduler& scheduler_,
       convert_abgr8_to_d24s8_frag(device.IsExtShaderStencilExportSupported()
                                  ? BuildShader(device, CONVERT_ABGR8_TO_D24S8_FRAG_SPV)
                                  : vk::ShaderModule{}),
+      convert_abgr8_to_s8d24_frag(device.IsExtShaderStencilExportSupported()
+                                 ? BuildShader(device, CONVERT_ABGR8_TO_S8D24_FRAG_SPV)
+                                 : vk::ShaderModule{}),
       convert_abgr8_to_x8d24_frag(BuildShader(device, CONVERT_ABGR8_TO_X8D24_FRAG_SPV)),
       convert_x8d24_to_abgr8_frag(BuildShader(device, CONVERT_X8D24_TO_ABGR8_FRAG_SPV)),
       convert_abgr8_to_d32f_frag(BuildShader(device, CONVERT_ABGR8_TO_D32F_FRAG_SPV)),
@@ -852,6 +856,18 @@ void BlitImageHelper::ConvertABGR8ToD24S8(const Framebuffer* dst_framebuffer,
     Convert(*convert_abgr8_to_d24s8_pipeline, dst_framebuffer, src_image_view);
 }
 
+void BlitImageHelper::ConvertABGR8ToS8D24(const Framebuffer* dst_framebuffer,
+                                          const ImageView& src_image_view) {
+    if (!device.IsExtShaderStencilExportSupported()) {
+        // Shader requires VK_EXT_shader_stencil_export which is not available
+        LOG_WARNING(Render_Vulkan, "ConvertABGR8ToS8D24 requires shader_stencil_export, skipping");
+        return;
+    }
+    ConvertPipelineDepthTargetEx(convert_abgr8_to_s8d24_pipeline, dst_framebuffer->RenderPass(),
+                                 convert_abgr8_to_s8d24_frag);
+    Convert(*convert_abgr8_to_s8d24_pipeline, dst_framebuffer, src_image_view);
+}
+
 void BlitImageHelper::ConvertABGR8ToD32F(const Framebuffer* dst_framebuffer,
                                          const ImageView& src_image_view) {
     ConvertPipelineDepthTargetEx(convert_abgr8_to_d32f_pipeline, dst_framebuffer->RenderPass(),
@@ -861,9 +877,10 @@ void BlitImageHelper::ConvertABGR8ToD32F(const Framebuffer* dst_framebuffer,
 
 void BlitImageHelper::ConvertD32FToABGR8(const Framebuffer* dst_framebuffer,
                                          ImageView& src_image_view) {
-    ConvertPipelineColorTargetEx(convert_d32f_to_abgr8_pipeline, dst_framebuffer->RenderPass(),
-                                 convert_d32f_to_abgr8_frag);
-    ConvertDepthStencil(*convert_d32f_to_abgr8_pipeline, dst_framebuffer, src_image_view);
+    // One texture: the source has no stencil to make a view of.
+    ConvertPipelineEx(convert_d32f_to_abgr8_pipeline, dst_framebuffer->RenderPass(),
+                      convert_d32f_to_abgr8_frag, true, false);
+    Convert(*convert_d32f_to_abgr8_pipeline, dst_framebuffer, src_image_view);
 }
 
 void BlitImageHelper::ConvertD24S8ToABGR8(const Framebuffer* dst_framebuffer,

@@ -1,0 +1,122 @@
+# Ways to a writable pointer into guest memory: file, kind, count, reason, code. Checked by guest_writers.py (target nx2_guest_writers_check, part of every build).
+audio_core/adsp/apps/opus/opus_decode_object.cpp	c_cast	1	not guest memory: the decoder behind its own object	decoder = (LibOpusDecoder*)(this + 1);
+audio_core/adsp/apps/opus/opus_multistream_decode_object.cpp	c_cast	1	not guest memory: the decoder behind its own object	decoder = (LibOpusMSDecoder*)(this + 1);
+common/atomic_ops.h	c_cast	1	x86 or MSVC form of an atomic exchange: its caller names the memory	RealU128 result_a = SYNC_VAL_COMPARE_AND_SWAP((RealU128*)pointer, zeros_a, zeros_a);
+common/atomic_ops.h	c_cast	1	x86 or MSVC form of an atomic exchange: its caller names the memory	actual_a = SYNC_VAL_COMPARE_AND_SWAP((RealU128*)pointer, expected_a, value_a);
+common/atomic_ops.h	c_cast	1	x86 or MSVC form of an atomic exchange: its caller names the memory	return SYNC_BOOL_COMPARE_AND_SWAP((RealU128*)pointer, expected_a, value_a);
+common/cpu_features.cpp	c_cast	1	not guest memory: a register	cpuid_count((u_int)function_id, (u_int)subfunction_id, (u_int*)info);
+common/heap_tracker.cpp	base	1	an address: the fault handler's offset	return this->DeferredMapSeparateHeap(fault_address - m_buffer.VirtualBasePointer());
+common/heap_tracker.h	base	1	an address: the fault handler's offset	return m_buffer.VirtualBasePointer();
+common/intrusive_list.h	const_cast	1	not guest memory: a node of the tree or list	return Iterator<false>(const_cast<IntrusiveListImpl::pointer>(m_node));
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	GetNext(const_cast<IntrusiveRedBlackTreeNode*>(node)));
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	GetPrev(const_cast<IntrusiveRedBlackTreeNode*>(node)));
+common/intrusive_red_black_tree.h	const_cast	3	not guest memory: a node of the tree or list	const_cast<IntrusiveRedBlackTreeNode*>(node), CompareImpl);
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_FIND(const_cast<ImplType::RootType&>(m_impl.m_root),
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_FIND_EXISTING(const_cast<ImplType::RootType&>(m_impl.m_root),
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_FIND_EXISTING_KEY(const_cast<ImplType::RootType&>(m_impl.m_root), key,
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_FIND_KEY(const_cast<ImplType::RootType&>(m_impl.m_root), key,
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_MAX(const_cast<RootType&>(m_root));
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_MIN(const_cast<RootType&>(m_root));
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_NFIND(const_cast<ImplType::RootType&>(m_impl.m_root),
+common/intrusive_red_black_tree.h	const_cast	1	not guest memory: a node of the tree or list	return freebsd::RB_NFIND_KEY(const_cast<ImplType::RootType&>(m_impl.m_root), key,
+common/nx2_mem_census.cpp	const_cast	1	reads only: mincore asks which pages are resident	mincore(const_cast<u8*>(base + offset), length, gm.incore.data() + offset / gm.page);
+common/thread.cpp	c_cast	1	not guest memory: a name	pthread_setname_np(pthread_self(), "%s", (void*)name);
+core/arm/dynarmic/arm_dynarmic_32.cpp	base	1	compared as an address	if (reinterpret_cast<u64>(m_system.DeviceMemory().buffer.BackingBasePointer() +
+core/arm/dynarmic/arm_dynarmic_32.cpp	const_cast	1	not guest memory: the page table	const_cast<Common::PageTable::PageEntryData*>(page_table->entries.data()));
+core/arm/dynarmic/arm_dynarmic_64.cpp	base	1	compared as an address	if (reinterpret_cast<u64>(m_system.DeviceMemory().buffer.BackingBasePointer() +
+core/arm/dynarmic/arm_dynarmic_64.cpp	const_cast	1	not guest memory: the page table	const_cast<Common::PageTable::PageEntryData*>(page_table->entries.data()));
+core/arm/hypervisor/arm_hypervisor.cpp	write	1	the transfer check (a switch): puts back what its own download overwrote, the caches are told right after	Common::GuestBytes::Test(guest)[at] = predicted[at];
+core/arm/hypervisor/hv_vm.cpp	const_cast	2	not guest memory: the hypervisor's own page tables	auto* entry = const_cast<Vm*>(this)->TableFor(vaddr, false);
+core/arm/hypervisor/hv_vm.cpp	const_cast	1	not guest memory: the hypervisor's own page tables	u64* entry = const_cast<Vm*>(this)->TableFor(vaddr, false);
+core/device_memory.cpp	base	1	kept as const u8*	Common::PageGate::g_backing = buffer.BackingBasePointer();
+core/device_memory.h	base	1	an address: the offset of a pointer	reinterpret_cast<uintptr_t>(buffer.BackingBasePointer()));
+core/device_memory.h	base	1	an address: the offset of a pointer	return (ptr - reinterpret_cast<uintptr_t>(buffer.BackingBasePointer())) +
+core/device_memory.h	base	2	returned as const	return reinterpret_cast<const T*>(buffer.BackingBasePointer() +
+core/device_memory.h	base	2	returned as const	return reinterpret_cast<const T*>(buffer.BackingBasePointer() + addr);
+core/device_memory_manager.h	const_cast	1	not guest memory: a table entry, loaded atomically	return std::atomic_ref<VAddr>(const_cast<VAddr&>(tracked_entries[page].cpu_backing_address))
+core/device_memory_manager.h	const_cast	1	not guest memory: a table entry, loaded atomically	return std::atomic_ref<u32>(const_cast<u32&>(compressed_device_addr[backing_page]))
+core/device_memory_manager.h	const_cast	1	not guest memory: a table entry, loaded atomically	return std::atomic_ref<u32>(const_cast<u32&>(tracked_entries[page].compressed_physical_ptr))
+core/device_memory_manager.h	const_cast	1	not guest memory: a table entry, loaded atomically	return std::atomic_ref<u32>(const_cast<u32&>(tracked_entries[page].continuity_tracker))
+core/device_memory_manager.inc	base	1	an address: returned as const only	: physical_base{uintptr_t(device_memory_.buffer.BackingBasePointer())}
+core/device_memory_manager.inc	write	1	WriteBlockUnsafe: landings of the old path and the page walk of WriteBlockImpl; the caller tells or must not	std::memcpy(Common::GuestBytes::Landing(dst_ptr), src_pointer, copy_amount);
+core/file_sys/control_metadata.cpp	const_cast	1	not guest memory	stream.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(compressed.data()));
+core/file_sys/fssystem/fssystem_indirect_storage.cpp	const_cast	1	not guest memory	const_cast<IndirectStorage*>(this)->OperatePerEntry<true, true>(
+core/file_sys/fssystem/fssystem_sparse_storage.cpp	const_cast	1	not guest memory	SparseStorage* self = const_cast<SparseStorage*>(this);
+core/file_sys/xts_archive.cpp	c_cast	1	not guest memory: a name	OSSL_PARAM_construct_utf8_string("digest", (char*)"SHA256", 0),
+core/guest_memory.h	write	1	the span; without the Write flag it hands out const, in place GuestMemoryScoped tells	m_data_span = {reinterpret_cast<T*>(Common::GuestBytes::Span(ptr)), this->size()};
+core/hle/kernel/init/init_slab_setup.cpp	write	1	the kernel's slab, before the game starts	KPageBuffer::InitializeSlabHeap(kernel, Common::GuestBytes::KernelSetup(system.DeviceMemory().GetPointer<void>(slab_address)),
+core/hle/kernel/init/init_slab_setup.cpp	write	1	the kernel's slab, before the game starts	void* backing_kernel_memory{Common::GuestBytes::KernelSetup(system.DeviceMemory().GetPointer<void>(
+core/hle/kernel/k_memory_manager.cpp	write	1	the kernel's page statistics in its own pages	auto* optimize_map = Common::GuestBytes::KernelSetup(device_memory.GetPointer<u64>(optimize_pa));
+core/hle/kernel/k_memory_manager.cpp	write	3	the kernel's page statistics in its own pages	auto* optimize_map = Common::GuestBytes::KernelSetup(kernel.System().DeviceMemory().GetPointer<u64>(optimize_pa));
+core/hle/kernel/k_page_buffer.cpp	write	1	a kernel page buffer	return Common::GuestBytes::KernelSetup(system.DeviceMemory().GetPointer<KPageBuffer>(phys_addr));
+core/hle/kernel/k_page_table_base.cpp	write	1	kernel copy between processes: named exception, tells nobody	Common::GuestBytes::KernelCopy(GetHeapVirtualPointer(m_system.Kernel(), end_partial_page));
+core/hle/kernel/k_page_table_base.cpp	write	1	kernel copy between processes: named exception, tells nobody	Common::GuestBytes::KernelCopy(GetHeapVirtualPointer(m_system.Kernel(), start_partial_page));
+core/hle/kernel/k_page_table_base.cpp	write	2	kernel copy between processes: named exception, tells nobody	Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr)),
+core/hle/kernel/k_page_table_base.cpp	write	2	kernel copy between processes: named exception, tells nobody	std::memcpy(Common::GuestBytes::KernelCopy(GetHeapVirtualPointer(m_system.Kernel(), cur_dst_addr)),
+core/hle/kernel/k_page_table_base.cpp	write	1	kernel copy between processes: named exception, tells nobody	std::memcpy(Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr)), buffer, cur_size);
+core/hle/kernel/k_page_table_base.cpp	write	2	kernel copy between processes: named exception, tells nobody	void* copy_dst = Common::GuestBytes::KernelCopy(GetLinearMappedVirtualPointer(m_system.Kernel(), cur_addr));
+core/hle/kernel/k_server_session.cpp	write	1	IPC message buffer: named exception, tells nobody	dst_msg_ptr = Common::GuestBytes::KernelMessage(dst_page_table.GetMemory().GetPointer<u32>(dst_message_buffer));
+core/hle/kernel/k_server_session.cpp	write	2	IPC message buffer: named exception, tells nobody	dst_msg_ptr = Common::GuestBytes::KernelMessage(dst_page_table.GetMemory().GetPointer<u32>(dst_thread.GetTlsAddress()));
+core/hle/kernel/k_server_session.cpp	write	1	IPC message buffer: named exception, tells nobody	dst_msg_ptr = Common::GuestBytes::KernelMessage(kernel.System().DeviceMemory().GetPointer<u32>(dst_message_paddr));
+core/hle/kernel/k_server_session.cpp	write	1	IPC message buffer: named exception, tells nobody	msg_ptr = Common::GuestBytes::KernelMessage(GetCurrentMemory(kernel).GetPointer<u32>(thread.GetTlsAddress()));
+core/hle/kernel/k_server_session.cpp	write	1	IPC message buffer: named exception, tells nobody	msg_ptr = Common::GuestBytes::KernelMessage(kernel.System().DeviceMemory().GetPointer<u32>(message_paddr));
+core/hle/kernel/k_server_session.cpp	write	2	IPC message buffer: named exception, tells nobody	src_msg_ptr = Common::GuestBytes::KernelMessage(src_page_table.GetMemory().GetPointer<u32>(src_message_buffer));
+core/hle/kernel/k_server_session.cpp	write	2	IPC message buffer: named exception, tells nobody	src_msg_ptr = Common::GuestBytes::KernelMessage(src_page_table.GetMemory().GetPointer<u32>(src_thread.GetTlsAddress()));
+core/hle/kernel/k_server_session.cpp	write	1	IPC message buffer: named exception, tells nobody	u32* cmd_buf{reinterpret_cast<u32*>(Common::GuestBytes::KernelMessage(memory.GetPointer(client_message)))};
+core/hle/kernel/k_server_session.cpp	write	1	IPC message buffer: named exception, tells nobody	u32* to_msg = Common::GuestBytes::KernelMessage(to_process->GetMemory().GetPointer<u32>(to_msg_buf));
+core/hle/kernel/k_system_resource.cpp	write	1	page table reference counts in a kernel page	Common::GuestBytes::KernelSetup(kernel.System().DeviceMemory().GetPointer<KPageTableManager::RefCount>(resource_paddr));
+core/hle/service/cmif_serialization.h	c_cast	1	an output buffer: the scratch copy the service writes, stored afterwards by WriteBuffer	ElementType* ptr = (ElementType*) buffer.data();
+core/hle/service/hid/hidbus.cpp	write	2	service memory: named exception	std::memcpy(Common::GuestBytes::ServiceMemory(system.Kernel().GetHidBusSharedMem().GetPointer()), &hidbus_status,
+core/hle/service/hid/hidbus.cpp	write	1	service memory: named exception	u8* shared_memory = Common::GuestBytes::ServiceMemory(system.Kernel().GetHidBusSharedMem().GetPointer());
+core/hle/service/hid/irs.cpp	write	1	service memory: named exception	u8* raw_shared_memory = Common::GuestBytes::ServiceMemory(system.Kernel().GetIrsSharedMem().GetPointer());
+core/hle/service/nfc/common/amiibo_crypto.cpp	c_cast	2	not guest memory: a name	params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char*)"SHA256", 0);
+core/hle/service/ns/platform_service_manager.cpp	write	1	service memory: named exception	std::memcpy(Common::GuestBytes::ServiceMemory(kernel.GetFontSharedMem().GetPointer()), impl->shared_font.data(),
+core/hle/service/ns/platform_service_manager.cpp	write	1	service memory: named exception	u8* const data = Common::GuestBytes::ServiceMemory(memory->GetPointer());
+core/hle/service/nx2_gsv.h	base	1	new memory for the GPU: the mapping change tells, a second telling would be wrong	system.DeviceMemory().buffer.ClearBackingRegion(
+core/hle/service/nx2_gsv.h	write	1	sync point table: SyncpointManager::StoreMirror tells (Host1x)	u8* const values = Common::GuestBytes::Store(memory.GetPointer(values_address));
+core/hle/service/os/process.h	const_cast	1	not guest memory	*const_cast<Kernel::KProcess* volatile*>(&m_process) =
+core/hle/service/psc/time/shared_memory.cpp	write	1	service memory: named exception	Common::GuestBytes::ServiceMemory(m_k_shared_memory.GetPointer()))} {
+core/hle/service/ro/ro.cpp	write	1	service memory, the code page of a module being loaded (NCE only), written after it is mapped: named exception	std::memcpy(Common::GuestBytes::ServiceMemory(patch_memory->GetPointer()), instructions.data(),
+core/hle/service/vi/shared_buffer_manager.cpp	write	1	display pool: page by page through Memory::StoreBacking, which tells	Common::GuestBytes::Store(system.DeviceMemory().GetPointer<u8>(block.GetAddress())) + (chunk_begin - block_begin);
+core/loader/deconstructed_rom_directory.cpp	base	1	an address: where a program is loaded	return reinterpret_cast<u64>(buffer.VirtualBasePointer());
+core/loader/nro.cpp	base	1	an address: where a program is loaded	return reinterpret_cast<u64>(buffer.VirtualBasePointer());
+core/memory.cpp	base	1	an address, read only: the diagnosis asks whether the GPU still reads there	KernelStores::Look(who, buffer.BackingBasePointer() + offset, size);
+core/memory.cpp	base	1	ClearBacking: through StoreBacking, which tells	[&] { buffer.ClearBackingRegion(page, YUZU_PAGESIZE, fill_value); });
+core/memory.cpp	base	1	ClearBacking: through StoreBacking, which tells	buffer.BackingBasePointer() + page, YUZU_PAGESIZE,
+core/memory.cpp	base	1	handed to the hypervisor: the game's own stores	buffer.BackingBasePointer(), buffer.BackingSize());
+core/memory.cpp	base	1	ClearBacking: pages no GPU address reaches	buffer.ClearBackingRegion(plain, until - plain, fill_value);
+core/memory.cpp	base	1	const	const u8* const base = host_buffer->BackingBasePointer();
+core/memory.cpp	base	1	the CPU core's window: the game's own stores	current_page_table->fastmem_arena = system.DeviceMemory().buffer.VirtualBasePointer();
+core/memory.cpp	base	1	an address	reinterpret_cast<u64>(system.DeviceMemory().buffer.BackingBasePointer());
+core/tools/renderdoc.cpp	c_cast	2	not guest memory: a function table	const s32 ret = RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_6_0, (void**)&rdoc_api);
+hid_core/resources/shared_memory_holder.cpp	write	1	service memory: named exception	Common::GuestBytes::ServiceMemory(shared_memory->GetPointer())));
+video_core/buffer_cache/buffer_cache.h	const_cast	1	not guest memory: the cache itself	const bool data_gpu = data_daddr && const_cast<BufferCache<P>*>(this)->IsRegionGpuModified(*data_daddr, size);
+video_core/buffer_cache/buffer_cache.h	const_cast	1	not guest memory: the cache itself	const bool desc_gpu = desc_daddr && const_cast<BufferCache<P>*>(this)->IsRegionGpuModified(*desc_daddr, 16);
+video_core/draw_prep.cpp	const_cast	3	not guest memory: the 3D engine, or a function pointer	auto& engine = const_cast<Maxwell3D&>(maxwell3d);
+video_core/draw_prep.cpp	const_cast	1	not guest memory: the 3D engine, or a function pointer	const size_t as_id = const_cast<Maxwell3D&>(maxwell3d).GetMemoryManager().GetID();
+video_core/draw_prep.cpp	const_cast	1	not guest memory: the 3D engine, or a function pointer	const_cast<void*>(static_cast<const void*>(&func)));
+video_core/engines/maxwell_3d.cpp	const_cast	1	not guest memory: the 3D engine	const_cast<Maxwell3D*>(this)->MaterializeNativeIndirectDraw(method);
+video_core/host1x/ffmpeg.cpp	const_cast	1	not guest memory: a packet copied before	m_packet->data = const_cast<u8*>(data.data());
+video_core/memory_manager.cpp	const_cast	1	not guest memory: a table entry, loaded atomically	const u64 entry_mask = std::atomic_ref<u64>(const_cast<u64&>(big_entries[position / 32]))
+video_core/memory_manager.cpp	const_cast	1	not guest memory: a table entry, loaded atomically	const u64 entry_mask = std::atomic_ref<u64>(const_cast<u64&>(entries[position / 32]))
+video_core/memory_manager.cpp	write	1	WriteBlockImpl: inside the StoreScope, or WriteBlockUnsafe's caller tells	? Common::GuestBytes::Store(memory.GetPointer<u8>(dev_addr_base))
+video_core/memory_manager.cpp	write	1	StoreScope::CopyPages: copy and physical publication under one stripe	u8* const host = Common::GuestBytes::Store(manager.memory.GetPointer<u8>(*device));
+video_core/memory_manager.cpp	write	1	CopyRows: written inside its StoreScope	at[row] = Common::GuestBytes::Store(GetSpan(first + row * pitch, size));
+video_core/memory_manager.cpp	write	1	CopyRows: written inside its StoreScope	if (u8* const base = Common::GuestBytes::Store(GetSpan(first + low, whole))) [[likely]] {
+video_core/memory_manager.cpp	write	1	WriteBlockImpl: inside the StoreScope, or WriteBlockUnsafe's caller tells	if (u8* physical = Common::GuestBytes::Store(memory.GetPointer<u8>(dev_addr_base))) [[likely]] {
+video_core/memory_manager.cpp	write	2	Write<T>: callers tell (ReduceWord), else null and OpenGL only	std::memcpy(Common::GuestBytes::Store(page_pointer), &data, sizeof(T));
+video_core/memory_manager.cpp	write	1	ReduceWord: through StoreBacking or the held word's landing	u8* const host = Common::GuestBytes::Store(place != nullptr ? place : GetPointerUnprobed(addr));
+video_core/memory_manager.cpp	write	1	StoreOnePage: tells the book in the same hold of the page's stripe (PublishRow), and only where no cache has to hear	u8* const host = Common::GuestBytes::Store(at.pointer);
+video_core/nx2_coh_book_decide.inc	write	1	W1b (Feed::OpenPage): an idle buffer copy hands its newest bytes over before the page opens; a landing, it must not tell	std::memcpy(Common::GuestBytes::Landing(backing + h.at.lo), h.bytes, h.at.hi - h.at.lo);
+video_core/nx2_coh_book_landing.inc	write	1	LandBook: frozen physical place and due bytes under the page stripe, not a guest store	auto* host = Common::GuestBytes::Landing(Common::PageGate::g_backing + page);
+video_core/query_cache.h	write	1	OpenGL only: a report	u8* const host_ptr = Common::GuestBytes::Landing(gpu_memory->GetPointer(gpu_addr));
+video_core/query_cache/query_cache.h	write	1	a report or a held "done" lands: the views heard of it at the packet	auto* ptr = Common::GuestBytes::Landing(impl->device_memory.template GetPointer<u8>(query_base->guest_address));
+video_core/query_cache/query_cache.h	write	1	a report or a held "done" lands: the views heard of it at the packet	u8* const pointer = Common::GuestBytes::Landing(accepted != nullptr ? accepted : impl->device_memory.template GetPointer<u8>(cpu_addr));
+video_core/query_cache/query_cache.h	write	1	a report or a held "done" lands: the views heard of it at the packet	u8* pointer = Common::GuestBytes::Landing(impl->device_memory.template GetPointer<u8>(cpu_addr));
+video_core/query_cache/query_cache.h	write	1	a report or a held "done" lands: the views heard of it at the packet	u8* pointer_timestamp = Common::GuestBytes::Landing(impl->device_memory.template GetPointer<u8>(cpu_addr + 8));
+video_core/renderer_vulkan/vk_direct_memory.cpp	write	1	the backing imported as a buffer: the GPU writes, told as a GPU write	backing = Common::GuestBytes::Window(device_memory->PhysicalBase());
+video_core/renderer_vulkan/vk_rasterizer.cpp	write	1	the gate's self-test, diagnosis builds: a store nobody hears, on purpose	*Common::GuestBytes::Test(memory.GetPointerSilent(address + 64)) = 0x22;
+video_core/renderer_vulkan/vk_rasterizer.cpp	write	1	the gate's self-test, diagnosis builds: a store nobody hears, on purpose	u8* const host = Common::GuestBytes::Test(memory.GetPointerSilent(address));
+video_core/renderer_vulkan/vk_rasterizer.cpp	write	1	the gate's self-test, diagnosis builds: a store nobody hears, on purpose	u8* const host = Common::GuestBytes::Test(memory.GetPointerSilent(guest));
+video_core/shader_precache/shader_archives.cpp	const_cast	1	not guest memory: a file's bytes	stream.next_in = const_cast<Bytef*>(payload.data());
+video_core/vulkan_common/vulkan_memory_allocator.cpp	const_cast	1	not guest memory	const_cast<MemoryCommit *>(this)->mapped_ptr = p;

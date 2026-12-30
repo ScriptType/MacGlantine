@@ -54,17 +54,17 @@ struct OverlaysPane: View {
             SettingsSection("Appearance") {
                 if let item = model.item("ui.hud_size") {
                     ChoiceRow(model: model, item: item, title: "Size",
-                              detail: "Size of everything shown over the game.", labels: ["Small", "Medium", "Large"])
+                              detail: "Size of overlays shown on top of the game.", labels: ["Small", "Medium", "Large"])
                         .padSetting(model, item.id, order: 40, title: "Size")
                 }
                 if let item = model.item("ui.game_bar_position") {
                     ChoiceRow(model: model, item: item, title: "Game bar",
-                              detail: "The edge the bar with the game controls appears at when the pointer moves.",
+                              detail: "Edge of the screen where the game bar appears when you move the pointer.",
                               labels: ["Top", "Bottom"])
                         .padSetting(model, item.id, order: 41, title: "Game bar edge")
                 }
             } footer: {
-                Text("Whether the game bar appears at all, and whether it hides again, is in General > Game window.")
+                Text("Game bar visibility and auto-hide can be configured in General > Game window.")
             }
         }
     }

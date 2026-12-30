@@ -22,7 +22,7 @@ vk::Buffer CreateWrappedBuffer(MemoryAllocator& allocator, VkDeviceSize size, Me
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
     };
-    return allocator.CreateBuffer(dst_buffer_info, usage);
+    return VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Present, allocator.CreateBuffer(dst_buffer_info, usage));
 }
 
 vk::Image CreateWrappedImage(MemoryAllocator& allocator, VkExtent2D dimensions, VkFormat format) {
@@ -44,7 +44,7 @@ vk::Image CreateWrappedImage(MemoryAllocator& allocator, VkExtent2D dimensions, 
         .pQueueFamilyIndices = nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
-    return allocator.CreateImage(image_ci);
+    return VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Present, allocator.CreateImage(image_ci));
 }
 
 void TransitionImageLayout(vk::CommandBuffer& cmdbuf, VkImage image, VkImageLayout target_layout,
@@ -86,7 +86,7 @@ void TransitionImageLayout(vk::CommandBuffer& cmdbuf, VkImage image, VkImageLayo
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
     };
-    auto upload_buffer = allocator.CreateBuffer(upload_ci, MemoryUsage::Upload);
+    auto upload_buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Present, allocator.CreateBuffer(upload_ci, MemoryUsage::Upload));
     std::ranges::copy(initial_contents, upload_buffer.Mapped().begin());
     upload_buffer.Flush();
 

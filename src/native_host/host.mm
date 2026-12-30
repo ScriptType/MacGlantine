@@ -131,38 +131,26 @@ namespace {
 
 class ShellGameConfig final : public GameConfig {
 public:
-    explicit ShellGameConfig(const std::string& name)
-        : config{name, Config::ConfigType::PerGameConfig} {}
+    ShellGameConfig(const std::string& name, const NativeHost::App& app_)
+        : config{name, Config::ConfigType::PerGameConfig}, app{app_} {}
 
     bool Save() override {
+        if (app.Opening()) {
+            return false; // The new instance has read it, or is about to
+        }
         config.SaveAllValues();
         return config.LastWriteSucceeded();
     }
 
 private:
     ShellConfig config;
+    const NativeHost::App& app;
 };
-
-/// Ends the app's run loop: main() goes on behind [NSApp run].
-void StopRunLoop() {
-    [NSApp stop:nil];
-    // stop: takes effect after the next event.
-    NSEvent* wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                       location:NSZeroPoint
-                                  modifierFlags:0
-                                      timestamp:0
-                                   windowNumber:0
-                                        context:nil
-                                        subtype:0
-                                          data1:0
-                                          data2:0];
-    [NSApp postEvent:wake atStart:NO];
-}
 
 } // namespace
 
 std::unique_ptr<GameConfig> Host::OpenGameConfig(const std::string& name) {
-    return std::make_unique<ShellGameConfig>(name);
+    return std::make_unique<ShellGameConfig>(name, window);
 }
 
 void Host::Quit() {
@@ -171,25 +159,14 @@ void Host::Quit() {
         if (window.session_orphaned) {
             window.ExitAbandoned();
         }
-        StopRunLoop();
+        NativeHost::LeaveRunLoop();
     } else {
         window.quitting = false;
     }
 }
 
 void Host::Relaunch() {
-    window.quitting = true;
-    Sw::RequestRelaunch();
-    if (window.Quit(true)) {
-        if (window.session_orphaned) {
-            window.ExitAbandoned();
-        }
-        StopRunLoop();
-    } else {
-        // The user is asked first (or declined).
-        Sw::RequestRelaunch(false);
-        window.quitting = false;
-    }
+    window.Relaunch();
 }
 
 void Host::SaveConfig() {
@@ -197,6 +174,9 @@ void Host::SaveConfig() {
 }
 
 bool Host::SaveConfigChecked() {
+    if (window.Opening()) {
+        return false;
+    }
     window.config->ResetWriteStatus();
     window.config->SaveAllValues();
     return window.config->LastWriteSucceeded();
@@ -207,8 +187,25 @@ bool Host::GameRunning() const {
 }
 
 bool Host::Idle() const {
-    return !window.booting && !window.emulation_running && !window.session_orphaned &&
+    return !window.booting && !window.Opening() && !window.emulation_running &&
+           !window.session_orphaned &&
            !stopping && !window.system->IsPoweredOn();
+}
+
+bool Host::OwnSaves() {
+    return window.OwnSaves();
+}
+
+const char* Host::SavesInUse() const {
+    return window.SavesInUse();
+}
+
+void Host::AnswerNext(bool stop) {
+    window.AnswerNext(stop);
+}
+
+bool Host::Opening() const {
+    return window.Opening();
 }
 
 bool Host::Orphaned() const {
@@ -216,7 +213,7 @@ bool Host::Orphaned() const {
 }
 
 bool Host::Busy() const {
-    return window.booting || stopping;
+    return window.booting || window.Opening() || stopping;
 }
 
 int Host::TakeLaunchFullScreen() {
@@ -303,6 +300,16 @@ bool Host::Boot(const std::string& path, bool global_config) {
     if (window.emulation_running || window.booting) {
         return false;
     }
+    BeforeBoot(path);
+    // A failure shows the shell's sheet (App::BootEnded, also for restarts).
+    window.BootGame(path, NativeHost::App::ApplicationAppletParameters(),
+                    global_config ? NativeHost::App::StartGameType::Global
+                                  : NativeHost::App::StartGameType::Normal);
+    UseLibraryTitle(path);
+    return window.emulation_running;
+}
+
+void Host::BeforeBoot(const std::string& path) {
     // First boot of a title: its shader cache folder does not exist yet (the loading view says
     // the cache is being built). Unknown program ids count as not first.
     first_boot = false;
@@ -314,12 +321,6 @@ bool Host::Boot(const std::string& path, bool global_config) {
     }
     window.load_failure.reset();
     window.shaders = 0;
-    // A failure shows the shell's sheet (App::BootEnded, also for restarts).
-    window.BootGame(path, NativeHost::App::ApplicationAppletParameters(),
-                    global_config ? NativeHost::App::StartGameType::Global
-                                  : NativeHost::App::StartGameType::Normal);
-    UseLibraryTitle(path);
-    return window.emulation_running;
 }
 
 void Host::UseLibraryTitle(const std::string& path) {

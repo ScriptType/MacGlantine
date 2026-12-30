@@ -318,7 +318,7 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
                         ci.arrayLayers, static_cast<u32>(ci.format));
             return sparse;
         }
-        // No sparse image for it: past VMA's heap size limit (EDEN_NX2_VRAM_LIMIT_MIB), memory
+        // No sparse image for it: past VMA's budget, memory
         // of its own, as a smaller card's driver would still page it.
         if (vk::Image dense = CreateImageOutsideBudget(ci)) {
             static u32 logged{};

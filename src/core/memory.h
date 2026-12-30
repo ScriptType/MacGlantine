@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "common/typed_address.h"
 #include "core/guest_memory.h"
 #include "core/hle/result.h"
+#include "core/nx2_kernel_stores.h"
 
 namespace Common {
 enum class MemoryPermission : u32;
@@ -70,6 +72,26 @@ std::mutex& CachedWriteLock(const void* host_pointer);
 /// once while there are any, as their holder may be waiting for it.
 std::atomic<u32>& CachedWriteLockWaiters();
 
+/// The kernel's clear of guest memory it hands out, by DRAM offset (page aligned). A guest write:
+/// a page that a device page still maps goes through Memory::StoreBacking. Not under the page
+/// table lock of a process that uses the GPU: a GPU write that needs it gives up after 2 ms.
+void ClearBacking(Core::System& system, u64 offset, u64 size, u32 fill_value, KernelStores::Case who = KernelStores::Case::ClearNew);
+
+/// While one is open on this thread, Memory's reads take guest memory as it is and do not wait for
+/// the GPU to write back what it holds of the page. For the kernel's reads under its scheduler
+/// lock: the GPU thread takes that lock to signal an event, so waiting for it there may never end.
+/// The kernel reads the word once the ordinary way before it takes the lock.
+class PlainReadScope {
+public:
+    PlainReadScope() noexcept;
+    ~PlainReadScope();
+    PlainReadScope(const PlainReadScope&) = delete;
+    PlainReadScope& operator=(const PlainReadScope&) = delete;
+
+private:
+    const bool outer;
+};
+
 /// Central class that handles all memory operations and state.
 class Memory {
 public:
@@ -105,10 +127,13 @@ public:
      * @param target     Buffer with the memory backing the mapping. Must be of length at least
      *                   `size`.
      * @param perms      The permissions to map the memory with.
+     * @param in_flight  Backing the range gives up (it showed other memory) with GPU work in flight: the
+     *                   caller holds it, as after UnmapRegion.
      */
     [[nodiscard]] bool MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base,
                                        u64 size, Common::PhysicalAddress target,
-                                       Common::MemoryPermission perms, bool separate_heap);
+                                       Common::MemoryPermission perms, bool separate_heap,
+                                       Common::Nx2Direct::InFlightList* in_flight);
 
     /**
      * Unmaps a region of the emulated process address space.
@@ -127,6 +152,10 @@ public:
     /// `in_flight` as for UnmapRegion.
     void RetireRegion(const Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
                       Common::Nx2Direct::InFlightList* in_flight = nullptr);
+
+    /// The process's page table ends (KPageTableBase::Finalize; it dies before this object): no page is looked up or
+    /// closed at an address of it any more (Common::PageGate::ForgetProcess).
+    void ForgetAddresses();
 
     /**
      * Protects a region of the emulated process address space with the new permissions.
@@ -161,19 +190,19 @@ public:
     [[nodiscard]] bool IsValidVirtualAddressRange(Common::ProcessAddress base, u64 size) const;
 
     /**
-     * Gets a pointer to the given address.
+     * Gets a pointer to the given address, to read only: a store has to tell the caches (Write*, WriteBlock).
      *
      * @param vaddr Virtual address to retrieve a pointer to.
      *
      * @returns The pointer to the given address, if the address is valid.
      *          If the address is not valid, nullptr will be returned.
      */
-    u8* GetPointer(Common::ProcessAddress vaddr);
-    u8* GetPointerSilent(Common::ProcessAddress vaddr);
+    const u8* GetPointer(Common::ProcessAddress vaddr);
+    const u8* GetPointerSilent(Common::ProcessAddress vaddr);
 
     template <typename T>
-    T* GetPointer(Common::ProcessAddress vaddr) {
-        return reinterpret_cast<T*>(GetPointer(vaddr));
+    const T* GetPointer(Common::ProcessAddress vaddr) {
+        return reinterpret_cast<const T*>(GetPointer(vaddr));
     }
 
     /**
@@ -188,7 +217,7 @@ public:
 
     template <typename T>
     const T* GetPointer(Common::ProcessAddress vaddr) const {
-        return reinterpret_cast<T*>(GetPointer(vaddr));
+        return reinterpret_cast<const T*>(GetPointer(vaddr));
     }
 
     /**
@@ -399,7 +428,7 @@ public:
     bool ReadBlockUnsafe(Common::ProcessAddress src_addr, void* dest_buffer, std::size_t size);
 
     const u8* GetSpan(const VAddr src_addr, const std::size_t size) const;
-    u8* GetSpan(const VAddr src_addr, const std::size_t size);
+    const u8* GetSpan(const VAddr src_addr, const std::size_t size);
 
     /**
      * Writes a range of bytes into the current process' address space at the specified
@@ -421,25 +450,6 @@ public:
      *       graphics backend may be maintaining over the course of execution.
      */
     bool WriteBlock(Common::ProcessAddress dest_addr, const void* src_buffer, std::size_t size);
-
-    /**
-     * Writes a range of bytes into the current process' address space at the specified
-     * virtual address.
-     * This unsafe version does not invalidate GPU Memory.
-     *
-     * @param dest_addr  The destination virtual address to begin writing the data at.
-     * @param src_buffer The data to write into the current process' address space.
-     * @param size       The size of the data to write, in bytes.
-     *
-     * @post The address range [dest_addr, size) in the current process' address space
-     *       contains the data that was within src_buffer.
-     *
-     * @post If an attempt is made to write into an unmapped region of memory, the writes
-     *       will be ignored and an error will be logged.
-     *
-     */
-    bool WriteBlockUnsafe(Common::ProcessAddress dest_addr, const void* src_buffer,
-                          std::size_t size);
 
     /**
      * Copies data within a process' address space to another location within the
@@ -506,6 +516,8 @@ public:
      *               marked as cached or uncached.
      */
     void RasterizerMarkRegionCached(Common::ProcessAddress vaddr, u64 size, bool cached);
+    /// Hv::Vm::MarkShut. Nothing without the hypervisor.
+    void RasterizerMarkRegionShut(Common::ProcessAddress vaddr, u64 size);
 
     /**
      * Makes the next guest read of each rasterizer cached page in the range take the slow path
@@ -522,6 +534,10 @@ public:
     Common::Nx2Direct::LeaseMiss RasterizerMarkRegionLeased(Common::ProcessAddress vaddr,
                                                             u64 size, u8 mode, u64 expected_offset);
     void RasterizerAcknowledgeLeases();
+
+    /// EDEN_NX2_EARLY_DONE (else nothing): the caller reads (`store`: also stores) guest memory under a lock where nobody may
+    /// wait for the GPU, or through a raw pointer. Called before that lock is taken (Common::EarlyDone).
+    void AskBeforeLock(Common::ProcessAddress addr, std::size_t size, bool store) const;
     /// The lease domain (Common::Nx2Direct::g_lease_domain) while the hypervisor runs this page
     /// table, else 0: its leases protect guest memory for that attachment only.
     [[nodiscard]] u64 RasterizerLeaseDomain() const;
@@ -538,6 +554,15 @@ public:
     void MarkRegionDebug(Common::ProcessAddress vaddr, u64 size, bool debug);
 
     void SetGPUDirtyManagers(std::span<Core::GPUDirtyMemoryManager> managers);
+
+    /// A guest write by host pointer into the backing, inside one page that a device page maps
+    /// (DeviceMemoryManager::HasDevicePage): announces it, runs `store` under the page's store
+    /// lock and publishes it there (VideoCommon::Coh::StoreSection), as a host store by guest
+    /// address. It waits for the GPU caches' locks, never for GPU work.
+    /// Not to be called while holding one of those locks or a reservation of direct memory
+    /// (DeviceWriteScope): it takes the store path's guard first, and the GPU thread waits for
+    /// reservations while it holds the buffer cache's lock.
+    void StoreBacking(void* host, std::size_t size, const std::function<void()>& store);
 
     bool InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
 
@@ -563,11 +588,10 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> impl;
+    const u64 gate_process; ///< This address space in Common::PageGate's words
 };
 
 template <typename T, GuestMemoryFlags FLAGS>
 using CpuGuestMemory = GuestMemory<Core::Memory::Memory, T, FLAGS>;
-template <typename T, GuestMemoryFlags FLAGS>
-using CpuGuestMemoryScoped = GuestMemoryScoped<Core::Memory::Memory, T, FLAGS>;
 
 } // namespace Core::Memory

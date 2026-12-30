@@ -4,22 +4,21 @@
 
 #include <algorithm>
 #include <memory>
+#include <span>
+#include <vector>
 #include <unordered_set>
 #include <cstddef>
 #include <utility>
 #include "common/slot_vector.h"
-#include "video_core/nx2_coh_dir.h"
+#include "video_core/nx2_coh_book_landing.h"
+#include "video_core/nx2_coh_book_feed.h"
+#include "video_core/nx2_entry_check.h"
+#include "video_core/nx2_gate_diag.h"
+#include "video_core/texture_cache/download_pages.h"
+#include "video_core/texture_cache/image_pages.h"
 #include "video_core/texture_cache/nx2_preserve.h"
 
 namespace VideoCommon {
-
-struct PreservedDownload {
-    std::shared_ptr<Preserve::Batch> batch;
-    size_t index;
-    bool invalid{};
-    std::vector<CohDir::Ticket> tickets;
-    const Preserve::Image& Key() const { return batch->images[index]; }
-};
 
 template <class Image>
 struct PendingImageDownload {
@@ -27,12 +26,16 @@ struct PendingImageDownload {
     size_t async_buffer_id;
     Common::SlotId object_id;
     std::shared_ptr<Image> retired_image{};
-    CohDir::Ticket ticket{};
-    u64 queued_present{};
-    std::shared_ptr<PreservedDownload> preserve;
-    // Only a *committed*, contiguous ordinary copy may be promoted in place.
-    u64 stamp{}, birth{}, gpu_generation{}, device_generation{};
-    bool replaced{};
+    BookLanding::Ticket ticket{};
+    // An image whose memory is not one device range: the list its copy lands by, whatever is mapped there by then, and
+    // in the place of `ticket` one for each span of the list.
+    std::shared_ptr<const ImagePages> pages;
+    std::vector<BookLanding::Ticket> tickets;
+    size_t staging_offset{};
+
+    std::span<const BookLanding::Ticket> Tickets() const {
+        return pages ? std::span<const BookLanding::Ticket>{tickets} : std::span{&ticket, 1};
+    }
 
     Image& GetImage(Common::SlotVector<Image>& images) const {
         return retired_image ? *retired_image : images[object_id];

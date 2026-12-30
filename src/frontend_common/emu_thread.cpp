@@ -114,6 +114,7 @@ void EmuThread::Run(std::stop_token stop_token) {
     }
 
     // Shutdown the main emulated process
+    system.Renderer().StopBuilds();
     system.DetachDebugger();
     system.ShutdownMainProcess();
 

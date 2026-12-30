@@ -43,7 +43,6 @@ struct Applet {
 
     // Process
     std::unique_ptr<Process> process;
-    std::optional<ProcessHolder> process_holder;
     bool is_process_running{};
 
     // Creation state

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -698,12 +699,20 @@ NetworkInstance::~NetworkInstance() {
     Finalize();
 }
 
+static std::atomic<bool> operations_cancelled{};
+
 void CancelPendingSocketOperations() {
+    operations_cancelled = true;
     InterruptSocketOperations();
 }
 
 void RestartSocketOperations() {
     AcknowledgeInterrupt();
+    operations_cancelled = false;
+}
+
+bool SocketOperationsCancelled() {
+    return operations_cancelled;
 }
 
 std::optional<IPv4Address> GetHostIPv4Address() {
@@ -766,14 +775,22 @@ std::variant<std::vector<AddrInfo>, GetAddrInfoError> GetAddressInfo(
 std::pair<s32, Errno> Poll(std::vector<PollFD>& pollfds, s32 timeout) {
     const size_t num = pollfds.size();
 
-    std::vector<WSAPOLLFD> host_pollfds(pollfds.size());
-    std::transform(pollfds.begin(), pollfds.end(), host_pollfds.begin(), [](PollFD fd) {
-        WSAPOLLFD result;
-        result.fd = fd.socket->GetFD();
-        result.events = TranslatePollEvents(fd.events);
-        result.revents = 0;
-        return result;
-    });
+    // A socket polled more than once is polled for all of its events together: macOS reports an
+    // event to the last entry of a socket at most, and to none if that one did not ask for it.
+    std::vector<WSAPOLLFD> host_pollfds;
+    std::vector<size_t> host_indices(num);
+    for (size_t i = 0; i < num; ++i) {
+        const auto fd = pollfds[i].socket->GetFD();
+        const auto it = std::find_if(host_pollfds.begin(), host_pollfds.end(),
+                                     [fd](const WSAPOLLFD& host) { return host.fd == fd; });
+        host_indices[i] = static_cast<size_t>(it - host_pollfds.begin());
+        const auto events = TranslatePollEvents(pollfds[i].events);
+        if (it != host_pollfds.end()) {
+            it->events |= events;
+        } else {
+            host_pollfds.push_back(WSAPOLLFD{.fd = fd, .events = events, .revents = 0});
+        }
+    }
 
     host_pollfds.push_back(WSAPOLLFD{
         .fd = GetInterruptSocket(),
@@ -790,7 +807,9 @@ std::pair<s32, Errno> Poll(std::vector<PollFD>& pollfds, s32 timeout) {
     }
 
     for (size_t i = 0; i < num; ++i) {
-        pollfds[i].revents = TranslatePollRevents(host_pollfds[i].revents);
+        pollfds[i].revents =
+            TranslatePollRevents(host_pollfds[host_indices[i]].revents) &
+            (pollfds[i].events | PollEvents::Err | PollEvents::Hup | PollEvents::Nval);
     }
 
     if (result > 0) {
@@ -952,12 +971,18 @@ Errno Socket::Shutdown(ShutdownHow how) {
     return GetAndLogLastError();
 }
 
+/// The host's flags for a receive, which can only be asked not to wait.
+static int TranslateRecvFlags(int flags) {
+    ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
+    return (flags & FLAG_MSG_DONTWAIT) != 0 ? MSG_DONTWAIT : 0;
+}
+
 std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
-    ASSERT(flags == 0);
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
 
     const auto result =
-        recv(fd, reinterpret_cast<char*>(message.data()), static_cast<int>(message.size()), 0);
+        recv(fd, reinterpret_cast<char*>(message.data()), static_cast<int>(message.size()),
+             TranslateRecvFlags(flags));
     if (result != SOCKET_ERROR) {
         return {static_cast<s32>(result), Errno::SUCCESS};
     }
@@ -966,7 +991,6 @@ std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
 }
 
 std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAddrIn* addr) {
-    ASSERT(flags == 0);
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
 
     sockaddr_in addr_in{};
@@ -975,7 +999,8 @@ std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAdd
     sockaddr* const p_addr_in = addr ? reinterpret_cast<sockaddr*>(&addr_in) : nullptr;
 
     const auto result = recvfrom(fd, reinterpret_cast<char*>(message.data()),
-                                 static_cast<int>(message.size()), 0, p_addr_in, p_addrlen);
+                                 static_cast<int>(message.size()), TranslateRecvFlags(flags),
+                                 p_addr_in, p_addrlen);
     if (result != SOCKET_ERROR) {
         if (addr) {
             *addr = TranslateToSockAddrIn(addr_in, addrlen);

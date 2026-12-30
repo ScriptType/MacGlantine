@@ -71,13 +71,12 @@ enum GameActions {
         let size = bytes > 0 ? Format.bytes(UInt64(bytes)) + " of " : ""
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Clear the shader cache of \u{201C}\(game.displayTitle)\u{201D}?"
+        alert.messageText = "Clear shader cache for \u{201C}\(game.displayTitle)\u{201D}?"
         alert.informativeText = """
-            This deletes \(size)compiled shaders MacGlantine stored for this game, in \
-            \((path as NSString).abbreviatingWithTildeInPath). The game builds them again while \
-            you play, so it may stutter for a while.
+            Deletes \(size)compiled shaders for this game (\((path as NSString).abbreviatingWithTildeInPath)). \
+            The game will rebuild them while you play, which can cause brief stutters at first.
 
-            Save data, settings, play time and the shader files shared by all games are kept.
+            Saves, settings, play time, and shared shader caches are kept.
             """
         alert.addButton(withTitle: "Clear Shader Cache").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
@@ -92,9 +91,9 @@ enum GameActions {
             do {
                 try FileManager.default.removeItem(atPath: path)
                 shell.library.forgetShaderCache(game.programId)
-                shell.state.message = "Shader cache of \(game.displayTitle) cleared."
+                shell.state.message = "Cleared shader cache for \(game.displayTitle)."
             } catch {
-                shell.state.message = "The shader cache could not be cleared: \(error.localizedDescription)"
+                shell.state.message = "Could not clear shader cache: \(error.localizedDescription)"
                 NSSound.beep()
             }
         }
@@ -104,7 +103,7 @@ enum GameActions {
     private static func shaderCacheInUse(_ shell: Shell, _ game: LibraryGame) -> String? {
         let state = SessionBridge.state()
         if state.orphaned {
-            return "Relaunch MacGlantine before clearing a shader cache: the last game had to be terminated."
+            return "Relaunch MacGlantine before clearing shader caches (the previous game had to be force-stopped)."
         }
         guard state.active, let id = UInt64(game.programId, radix: 16), id != 0 else { return nil }
         // By title ID: the running program may have been started from another file.
@@ -118,8 +117,8 @@ enum GameActions {
         let alert = NSAlert()
         alert.messageText = "Edit Display Name"
         alert.informativeText = """
-            \(game.fileName) has no name of its own. The name you enter is shown in the library; \
-            leave it empty to show \u{201C}\(game.title)\u{201D} again.
+            \(game.fileName) doesn't include a title. Enter a name to display in your library, \
+            or leave it blank to use \u{201C}\(game.title)\u{201D}.
             """
         let field = NSTextField(string: game.userTitle.isEmpty ? game.title : game.userTitle)
         field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
@@ -136,11 +135,11 @@ enum GameActions {
 
     static func remove(_ shell: Shell, _ game: LibraryGame) {
         let alert = NSAlert()
-        alert.messageText = "Remove \u{201C}\(game.displayTitle)\u{201D} from the library?"
+        alert.messageText = "Remove \u{201C}\(game.displayTitle)\u{201D} from Library?"
         alert.informativeText = """
-            Only the library entry is removed. The game stays where it is \
-            (\((game.finderURL.path as NSString).abbreviatingWithTildeInPath)), and its save \
-            data, settings, play time and shader cache are kept. Add it again at any time.
+            Only removes it from the list. Your game file \
+            (\((game.finderURL.path as NSString).abbreviatingWithTildeInPath)), saves, settings, \
+            play time, and shader cache stay on disk.
             """
         alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
@@ -159,7 +158,7 @@ enum GameActions {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.image]
         panel.prompt = "Choose"
-        panel.message = "Choose a picture for \(game.displayTitle). The middle of it is used as a square cover."
+        panel.message = "Choose cover art for \(game.displayTitle) (cropped to a square)."
         let choose = { (response: NSApplication.ModalResponse) in
             if response == .OK, let url = panel.url {
                 setCover(shell, game, from: url)
@@ -190,8 +189,7 @@ enum GameActions {
         }
         LibraryBridge.add(urls.map(\.path))
         let names = urls.map(\.lastPathComponent).joined(separator: ", ")
-        shell.state.message = "Added \(names). An update or DLC for \(game.displayTitle) shows up "
-            + "in its add-ons once it is read."
+        shell.state.message = "Added \(names). Updates and DLC for \(game.displayTitle) will appear under Add-Ons after scanning."
     }
 
     private static func present(_ alert: NSAlert, _ shell: Shell,

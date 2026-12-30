@@ -39,6 +39,63 @@ void AddRegisterIndexedLdc(Info& info) {
 
         // The shader can use any possible access size
         info.constant_buffer_used_sizes[i] = 0x10'000;
+        info.constant_buffer_read_sizes[i] = 0x10'000;
+    }
+}
+
+/// The value, read as unsigned, is never greater. 0xffffffff: nothing is known. A sum or product that could wrap knows
+/// nothing; values that meet at a phi are not followed (one may come around a loop).
+u32 GreatestValue(const IR::Value& value, u32 depth = 0) {
+    constexpr u32 Any = 0xffff'ffff, Positive = 0x7fff'ffff;
+    if (value.IsImmediate()) {
+        return value.Type() == IR::Type::U32 ? value.U32() : Any;
+    }
+    if (depth == 8) {
+        return Any;
+    }
+    const IR::Inst& inst{*value.InstRecursive()};
+    const auto arg = [&](size_t index) { return GreatestValue(inst.Arg(index), depth + 1); };
+    const auto fits = [](u64 result) { return result < Any ? static_cast<u32>(result) : Any; };
+    const auto shift = [&] { return inst.Arg(1).IsImmediate() ? inst.Arg(1).U32() : 32U; };
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::GetCbufU8:
+    case IR::Opcode::LoadGlobalU8:
+    case IR::Opcode::LoadStorageU8:
+        return 0xff;
+    case IR::Opcode::GetCbufU16:
+    case IR::Opcode::LoadGlobalU16:
+    case IR::Opcode::LoadStorageU16:
+        return 0xffff;
+    case IR::Opcode::UMin32:
+    case IR::Opcode::BitwiseAnd32:
+        return (std::min)(arg(0), arg(1));
+    case IR::Opcode::UMax32:
+        return (std::max)(arg(0), arg(1));
+    case IR::Opcode::SMin32: { // (a negative one is a great unsigned one)
+        const u32 a = arg(0), b = arg(1);
+        return a <= Positive && b <= Positive ? (std::min)(a, b) : Any;
+    }
+    case IR::Opcode::SMax32: {
+        const u32 a = arg(0), b = arg(1);
+        return a <= Positive && b <= Positive ? (std::max)(a, b)
+               : a <= Positive || b <= Positive ? Positive
+                                                : Any;
+    }
+    case IR::Opcode::SelectU32:
+        return (std::max)(arg(1), arg(2));
+    case IR::Opcode::IAdd32:
+        return fits(u64{arg(0)} + arg(1));
+    case IR::Opcode::IMul32:
+        return fits(u64{arg(0)} * arg(1));
+    case IR::Opcode::ShiftLeftLogical32:
+        return shift() < 32 ? fits(u64{arg(0)} << shift()) : Any;
+    case IR::Opcode::ShiftRightLogical32:
+        return shift() < 32 ? arg(0) >> shift() : Any;
+    case IR::Opcode::BitFieldUExtract:
+        return inst.Arg(2).IsImmediate() && inst.Arg(2).U32() < 32 ? (1U << inst.Arg(2).U32()) - 1
+                                                                   : Any;
+    default:
+        return Any;
     }
 }
 
@@ -571,6 +628,10 @@ void VisitUsages(Info& info, IR::Inst& inst) {
             } else {
                 size = 0x10'000;
             }
+            u32& read{info.constant_buffer_read_sizes[index.U32()]};
+            read = (std::max)(read, static_cast<u32>((std::min)(
+                                        Common::AlignUp(u64{GreatestValue(offset)} + element_size, 16u),
+                                        u64{0x10'000})));
         } else {
             AddRegisterIndexedLdc(info);
             GetElementSize(info.used_indirect_cbuf_types, inst.GetOpcode());

@@ -9,6 +9,8 @@
 
 #include "mtl_types.h"
 
+#include "util/macros.h"
+
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -138,6 +140,14 @@ bool mtl_compile_interrupted(void);
  * resets this too): no fallback compile of the same pipeline should follow */
 bool mtl_compile_timed_out(void);
 void mtl_compile_interrupted_reset(void);
+/* The stop mark of the pipelines this thread creates (kk_pipeline_stop_info),
+ * NULL: they have none. Once it is set no compile of them starts, a running
+ * one gets MTL_STOP_GRACE_S from then; both report mtl_compile_timed_out, so
+ * nothing is remembered as rejected. */
+void mtl_compile_set_stop_mark(const uint64_t *mark);
+const uint64_t *mtl_compile_stop_mark(void);
+/* Takes over what another thread's compile for this one ran into */
+void mtl_compile_note(bool interrupted, bool timed_out);
 
 /* A mesh render pipeline state specialized from an unspecialized parent
  * (newRenderPipelineStateBySpecialization, macOS 26): the color attachment
@@ -264,16 +274,19 @@ struct mtl_pso_compact_info {
 
 /* Compaction of the archives into one generation, replayed from their
  * recipes, verified and committed before the archives it covers are
- * deleted. Without exiting (after the cache was acquired): starts one on a
- * background thread when more than 8 archives were loaded; with the shared
- * compiler that waits for the exit. With exiting (before ctx goes away):
- * gives a running one of ctx MESA_KK_COMPACT_EXIT_MS (2000) to finish, then
- * stops it, and compacts within that budget when there are more than 8
- * archives and no compaction committed yet. MESA_KK_COMPACT=0: never,
+ * deleted. Without exiting (after the cache was acquired): allows one piece
+ * on a background thread in a quiet period, when there are more than 8 small
+ * or, some minutes after the start, 12 large archives; never with the
+ * shared compiler. With exiting (before ctx goes away): stops a running one
+ * of ctx, or lets it finish when it writes its archive. MESA_KK_COMPACT=0: never,
  * force: always (in the background right away), force-shared: always, and
  * through the shared compiler as on macOS 26, exit: only with exiting
  * (nothing while the application runs). */
 void mtl_pso_cache_compact(const struct mtl_pso_compact_info *info,
                            bool exiting);
+
+/* The application begins to quit (exported, called through dlsym): no
+ * compaction starts any more, one that does not write yet stops */
+PUBLIC void kk_stop_compaction(void);
 
 #endif /* MTL_COMPILER_H */

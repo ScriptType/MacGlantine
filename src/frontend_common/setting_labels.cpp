@@ -29,8 +29,8 @@ const EnumLabelMap& Enumerations() {
     // Intentionally skipping VSyncMode to let the UI fill that one out
     table.insert({Settings::EnumMetadata<Settings::AppletMode>::Index(),
                           {
-                              PAIR(AppletMode, HLE, "Custom frontend"),
-                              PAIR(AppletMode, LLE, "Real applet"),
+                              PAIR(AppletMode, HLE, "Built-in"),
+                              PAIR(AppletMode, LLE, "Console firmware"),
                               PAIR(AppletMode, Disabled, "Disabled"),
                           }});
 
@@ -76,6 +76,12 @@ const EnumLabelMap& Enumerations() {
                       PAIR(HintedTextureLayout, Auto, "Auto"),
                       PAIR(HintedTextureLayout, Native, "Native"),
                   }});
+    table.insert({Settings::EnumMetadata<Settings::OutputImageCompression>::Index(),
+                  {
+                      PAIR(OutputImageCompression, Auto, "Auto"),
+                      PAIR(OutputImageCompression, On, "On"),
+                      PAIR(OutputImageCompression, Off, "Off"),
+                  }});
     table.insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {
                               PAIR(GpuAccuracy, Low, "Fast"),
@@ -84,8 +90,8 @@ const EnumLabelMap& Enumerations() {
     table.insert({Settings::EnumMetadata<Settings::DmaAccuracy>::Index(),
                           {
                               PAIR(DmaAccuracy, Default, "Default"),
-                              PAIR(DmaAccuracy, Unsafe, "Unsafe (fast)"),
-                              PAIR(DmaAccuracy, Safe, "Safe (stable)"),
+                              PAIR(DmaAccuracy, Unsafe, "Fast (less safe)"),
+                              PAIR(DmaAccuracy, Safe, "Safe (more stable)"),
                           }});
     table.insert({Settings::EnumMetadata<Settings::GpuFenceBehavior>::Index(),
                           {
@@ -99,8 +105,8 @@ const EnumLabelMap& Enumerations() {
          {
              PAIR(CpuAccuracy, Auto, "Auto"),
              PAIR(CpuAccuracy, Accurate, "Accurate"),
-             PAIR(CpuAccuracy, Unsafe, "Unsafe"),
-             PAIR(CpuAccuracy, Paranoid, "Paranoid (disables most optimizations)"),
+             PAIR(CpuAccuracy, Unsafe, "Fast (unsafe)"),
+             PAIR(CpuAccuracy, Paranoid, "Paranoid (slowest)"),
              PAIR(CpuAccuracy, Debugging, "Debugging"),
          }});
     table.insert({Settings::EnumMetadata<Settings::CpuBackend>::Index(),
@@ -113,11 +119,17 @@ const EnumLabelMap& Enumerations() {
                               PAIR(FullscreenMode, Borderless, "Borderless Windowed"),
                               PAIR(FullscreenMode, Exclusive, "Exclusive Fullscreen"),
                           }});
+    table.insert({Settings::EnumMetadata<Settings::FeedbackBarriers>::Index(),
+                  {
+                      PAIR(FeedbackBarriers, Off, "Off"),
+                      PAIR(FeedbackBarriers, Automatic, "Automatic (Default)"),
+                      PAIR(FeedbackBarriers, Full, "Full"),
+                  }});
     table.insert({Settings::EnumMetadata<Settings::NvdecEmulation>::Index(),
                           {
-                              PAIR(NvdecEmulation, Off, "No Video Output"),
-                              PAIR(NvdecEmulation, Cpu, "CPU Video Decoding"),
-                              PAIR(NvdecEmulation, Gpu, "GPU Video Decoding (Default)"),
+                              PAIR(NvdecEmulation, Off, "Off (no video)"),
+                              PAIR(NvdecEmulation, Cpu, "CPU"),
+                              PAIR(NvdecEmulation, Gpu, "GPU (Default)"),
                           }});
     table.insert(
         {Settings::EnumMetadata<Settings::ResolutionSetup>::Index(),
@@ -309,7 +321,7 @@ const EnumLabelMap& Enumerations() {
         {Settings::EnumMetadata<Settings::ConfirmStop>::Index(),
          {
              PAIR(ConfirmStop, Ask_Always, "Always ask (Default)"),
-             PAIR(ConfirmStop, Ask_Based_On_Game, "Only if game specifies not to stop"),
+             PAIR(ConfirmStop, Ask_Based_On_Game, "Only when the game requests it"),
              PAIR(ConfirmStop, Ask_Never, "Never ask"),
          }});
     table.insert({Settings::EnumMetadata<Settings::GpuClock>::Index(),

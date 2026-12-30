@@ -34,7 +34,6 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2.h"
-#include "video_core/nx2_page_census.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 
@@ -125,7 +124,6 @@ void ResetAggregates(Profiler& p) {
     }
     p.register_pages.clear();
     p.start_ns = NowNs();
-    VideoCommon::PageCensus::Reset();
 }
 
 void Drain(Profiler& p) {
@@ -409,7 +407,6 @@ void Dump(Profiler& p) {
     std::vector<u64> pages(page_set.begin(), page_set.end());
     std::sort(pages.begin(), pages.end());
     DumpPages(p, pages);
-    VideoCommon::PageCensus::Dump((p.dir / "census.txt").string());
     if (std::FILE* done = Open(p, "dump.done")) {
         fmt::print(done, "{}\n", NowNs() - dump_ns);
         std::fclose(done);

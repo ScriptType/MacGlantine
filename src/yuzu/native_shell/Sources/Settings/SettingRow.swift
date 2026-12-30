@@ -72,8 +72,8 @@ struct SettingRow: View {
                             Image(systemName: "arrow.uturn.backward").font(.system(size: 11, weight: .semibold))
                         }
                         .buttonStyle(.borderless)
-                        .help(item.forGame ? "Same as all games again (\(item.label(of: defaultShown)))"
-                                           : "Back to the default (\(item.label(of: defaultShown)))")
+                        .help(item.forGame ? "Use global setting (\(item.label(of: defaultShown)))"
+                                           : "Reset to default (\(item.label(of: defaultShown)))")
                         .accessibilityLabel(item.forGame ? "Use the value for all games for \(item.info.label)"
                                                          : "Reset \(item.info.label) to the default")
                         .transition(.pop())
@@ -110,24 +110,24 @@ struct SettingRow: View {
         Group {
             // A game's sheet says only where the game differs.
             if item.forGame, item.modified {
-                Text("Only for this game. All games: \(item.label(of: item.inherited)).")
+                Text("Custom for this game (global: \(item.label(of: item.inherited))).")
                     .foregroundStyle(Theme.accent)
             }
             if item.locked, let effective = item.effective {
-                Text(developer ? "Set by the environment: \(item.info.name)=\(effective.value)"
-                               : "Set outside the app (by an environment variable), so it cannot be changed here.")
+                Text(developer ? "Set by environment: \(item.info.name)=\(effective.value)"
+                               : "Locked by an environment variable and cannot be changed here.")
                     .foregroundStyle(Theme.amber)
             }
             if item.gameOverride, let effective = item.effective {
-                Text("The running game uses its own value: \(item.label(of: effective.value)).")
+                Text("Overridden by this game's settings: \(item.label(of: effective.value)).")
                     .foregroundStyle(.secondary)
             }
             if item.pendingStart {
-                Text(gameRunning ? "Saved. It applies when the game starts again." : "Saved. It applies at the next game start.")
+                Text(gameRunning ? "Saved. Applies the next time you start the game." : "Saved. Applies on next game launch.")
                     .foregroundStyle(Theme.accent)
             }
             if item.pendingRelaunch {
-                Text("Saved. Now \(item.label(of: item.effective.flatMap { $0.set ? $0.value : nil })); the new value applies after MacGlantine is opened again.")
+                Text("Saved (currently \(item.label(of: item.effective.flatMap { $0.set ? $0.value : nil }))). Applies after restarting MacGlantine.")
                     .foregroundStyle(Theme.accent)
             }
             if let error = model.errors[item.id] {
@@ -295,11 +295,11 @@ struct CombinedRow: View {
                             Text(combined.automaticNote).foregroundStyle(.secondary)
                         }
                         if let member = members.first(where: \.gameOverride), let effective = member.effective {
-                            Text("The running game uses its own value: \(member.label(of: effective.value)).")
+                            Text("Overridden by this game's settings: \(member.label(of: effective.value)).")
                                 .foregroundStyle(.secondary)
                         }
                         if pending {
-                            Text(gameRunning ? "Saved. It applies when the game starts again." : "Saved. It applies at the next game start.")
+                            Text(gameRunning ? "Saved. Applies the next time you start the game." : "Saved. Applies on next game launch.")
                                 .foregroundStyle(Theme.accent)
                         }
                     }
@@ -328,7 +328,7 @@ struct CombinedRow: View {
             }
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    GuideLine(symbol: "lightbulb", title: "Change it when", text: combined.guide.when)
+                    GuideLine(symbol: "lightbulb", title: "When to change", text: combined.guide.when)
                     GuideLine(symbol: "scalemass", title: "Trade-off", text: combined.guide.tradeoff)
                     GuideLine(symbol: "arrow.uturn.backward.circle", title: "Default",
                               text: combined.choices.first?.label ?? "")
@@ -368,7 +368,7 @@ struct GuideDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let guide {
-                line("lightbulb", "Change it when", guide.when)
+                line("lightbulb", "When to change", guide.when)
                 if !guide.tradeoff.isEmpty {
                     line("scalemass", "Trade-off", guide.tradeoff)
                 }
@@ -486,7 +486,7 @@ struct SettingControl: View {
                 .onSubmit { model.commitDraft(item) }
                 .frame(width: width)
                 .accessibilityLabel(item.info.label)
-                .help("Press Return to apply. Empty goes back to the default.")
+                .help("Press Return to apply. Leave empty to reset to default.")
         }
     }
 

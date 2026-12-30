@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/nx2_entry_check.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/vulkan_common/vma.h"
@@ -177,8 +178,8 @@ constexpr bool IsTooLargeToBack(u64 texels, u64 bytes) {
         /// usage, flags, samples and size), so CreateUnbackedImage can't fail for it.
         bool SupportsUnbackedImage(const VkImageCreateInfo &ci) const;
 
-        /// `ci` bound to its own device memory outside VMA, past its heap size limit
-        /// (EDEN_NX2_VRAM_LIMIT_MIB); null when the driver has none either.
+        /// `ci` bound to its own device memory outside VMA, past its budget; null when the driver
+        /// has none either.
         vk::Image CreateImageOutsideBudget(const VkImageCreateInfo &ci) const;
 
         const Device &device;                              ///< Device handle.

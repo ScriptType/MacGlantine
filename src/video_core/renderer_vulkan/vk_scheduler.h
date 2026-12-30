@@ -24,12 +24,14 @@
 #include <queue>
 #include <vector>
 
+#include "common/awake_wait.h"
 #include "common/alignment.h"
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
 #include "video_core/gpu_split.h"
-#include "video_core/nx2_dep_census.h"
+#include "video_core/nx2_dep_edges.h"
+#include "video_core/nx2_entry_check.h"
 #include "video_core/nx2_gpu_census.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -58,7 +60,23 @@ public:
     ~Scheduler();
 
     /// Sends the current execution context to the GPU.
-    u64 Flush(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {});
+    u64 Flush(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {},
+              std::source_location site = std::source_location::current());
+    bool CanRide(bool save);
+    void EndFenceEpoch();
+    bool MeasuringRide() const { return ride_counts != nullptr; }
+    void FenceQueued(std::chrono::steady_clock::time_point queued);
+    void FenceReleased(std::chrono::steady_clock::time_point queued);
+    bool FenceOwed() const { return submit_owed == Debt::Fence; }
+    void HandOverFence(std::source_location site = std::source_location::current()) {
+        // Never split the resources being bound from their draw or dispatch.
+        if ((FenceOwed() || told_open) && RecordWindowDepth() == 0) Flush({}, {}, site);
+    }
+    /// EDEN_NX2_EARLY_DONE: the open tick has window writes of a "done" that is told. Nobody is owed their submission: who comes to
+    /// their pages asks for it (DirectMemory::RequestSubmit). HandOverFence sends them before the recorder stops where it answers no
+    /// request, and at the end of the picture at the latest.
+    void NoteTold() noexcept { told_open = true; }
+    [[nodiscard]] bool ToldOpen() const noexcept { return told_open; }
 
     /// Ends the command epoch a submit ends (EndPendingOperations: the Z-pass sample counter's
     /// pause, the render pass, the copy batch) without
@@ -68,7 +86,7 @@ public:
 
     /// Whether an epoch ended by EndEpoch still waits for its submit.
     [[nodiscard]] bool SubmitOwed() const noexcept {
-        return submit_owed;
+        return submit_owed != Debt::None;
     }
     /// When the owed submit's debt began (valid while SubmitOwed).
     [[nodiscard]] std::chrono::steady_clock::time_point SubmitOwedSince() const noexcept {
@@ -121,7 +139,7 @@ public:
     /// As a draw on a framebuffer without attachments is recorded: its
     /// bound (the last RequestDrawRenderpass's draw_area, unclamped) must lie inside the active
     /// pass's render area, in each dimension where that is smaller than the framebuffer (beyond
-    /// it no pass draws). Violations count as noatt_outside, the first 8 logged.
+    /// it no pass draws). The first 8 violations are logged.
     void CheckNoattDraw();
 
     /// Defers a full-attachment color clear so it becomes the next render pass.
@@ -150,10 +168,46 @@ public:
     /// BreakReason::Other (`nx2perf break_site` lines).
     void ReportBreakSites();
 
-    /// The active pass's depth/stencil attachment may differ from its memory (a clear load op,
-    /// a depth/stencil writing draw or clear, a helper pass).
-    bool RenderPassDepthStencilWritten() const {
+#ifdef NX2_COH_DIAG
+    /// DIAG builds, with EDEN_NX2_BREAK_SITES=1 (`nx2perf fb_attr` / `nx2perf fragbar` lines next
+    /// to the break_site tables; counters only, nothing changes what is recorded).
+    bool DiagOn() const {
+        return break_site_stats != nullptr;
+    }
+    /// A draw's depth/stencil register bits: the coarse written mark (depth_write_enabled ||
+    /// stencil_enable), WritesDepthStencil, depth writes without zeta/depth test, stencil on
+    /// without a stencil write (WritesStencil false).
+    static constexpr u32 DiagDsCoarse = 1, DiagDsPrecise = 2, DiagDsDepthWriteNoTest = 4,
+                         DiagDsStencilNoWrite = 8;
+    /// A draw was recorded into the active pass; its depth/stencil register bits.
+    void DiagNoteDraw(u32 ds_bits);
+    /// The draw just recorded (right after its record, before any write-back flush can end the
+    /// pass): its pending reads count for the fragment-barrier window of this pass.
+    void DiagDrawRecorded();
+    /// A texture feedback loop ends the active pass; aspect of the sampled depth/stencil view
+    /// (1 depth, 2 stencil, 0 unknown).
+    void DiagFeedbackEnd(u32 aspect);
+    /// A guest fragment barrier ends the active pass: watch the draws after it.
+    void DiagFragmentBarrierEnd();
+    /// The next draw's bound views read the current targets (1 a colour target, 2 the
+    /// depth/stencil); counted when DiagDrawRecorded records the draw in its pass.
+    void DiagDrawReads(u32 reads);
+#endif
+
+    /// Parts of the active pass's depth/stencil attachment that may differ from its memory (a
+    /// clear load op, a draw or clear that may write them, a helper pass): DS_PART bits.
+    static constexpr u32 DS_PART_DEPTH = 1, DS_PART_STENCIL = 2;
+    /// The single mark of the rule before the parts, which FeedbackBarriers::Full keeps: any clear
+    /// load op (colour too), and a draw with depth writes or the stencil test enabled.
+    static constexpr u32 DS_COARSE = 4;
+    u32 RenderPassDepthStencilWritten() const {
         return renderpass_ds_written;
+    }
+
+    /// The colour attachments of the active pass may differ from their memory (a clear load op, a draw or clear that may write one, a helper
+    /// pass). One mark for all of them: it may say yes for one that was only bound, never no for one that was written.
+    bool RenderPassColorWritten() const {
+        return renderpass_color_written;
     }
 
     /// Something was drawn or cleared into the active pass.
@@ -161,11 +215,39 @@ public:
         return renderpass_written;
     }
 
-    /// A draw or clear was recorded into the active pass; `depth_stencil` if it may write them.
-    void MarkRenderPassWritten(bool depth_stencil) {
+    /// A draw or clear was recorded into the active pass; whether it may write depth, stencil.
+    /// `coarse`: a draw that sets DS_COARSE even if it writes neither.
+    /// `color`: whether it may write a colour attachment.
+    void MarkRenderPassWritten(bool depth, bool stencil, bool coarse = false, bool color = true) {
+        const u32 parts = (depth ? DS_PART_DEPTH : 0u) | (stencil ? DS_PART_STENCIL : 0u);
         renderpass_written = true;
-        renderpass_ds_written |= depth_stencil;
+        renderpass_color_written |= color;
+#ifdef NX2_COH_DIAG
+        if (color) diag_tiled_barrier = false;
+#endif
+        renderpass_ds_written |= parts | (parts != 0 || coarse ? DS_COARSE : 0u);
+#ifdef NX2_COH_DIAG
+        if ((parts & diag_ds_read) != 0) [[unlikely]] {
+            DiagReadThenWritten(parts & diag_ds_read);
+        }
+#endif
     }
+
+#ifdef NX2_COH_DIAG
+    /// DIAG, every boot: a draw that samples parts of its own depth/stencil target was recorded
+    /// (after its MarkRenderPassWritten). A later write of such a part in the same pass is one the
+    /// feedback check does not see; `nx2feedback` lines count both (at powers of two).
+    void DiagFeedbackRead(u32 parts);
+    /// The game sent a tiled cache barrier (0xf7c), which ends no pass here (0x110, 0xde0 and 0xf74 do; 0x1288 is not recorded).
+    void DiagTiledBarrier() noexcept {
+        diag_tiled_barrier = true;
+    }
+    /// ... since the last colour write or parked colour clear.
+    [[nodiscard]] bool DiagTiledBarrierSinceWrite() const noexcept {
+        return diag_tiled_barrier;
+    }
+    void DiagReadThenWritten(u32 parts);
+#endif
 
     /// An occlusion query began; counts the active pass once (Nx2Perf rp_with_query).
     void MarkRenderPassQuery() {
@@ -195,6 +277,33 @@ public:
         renderpass_memory_written = true;
     }
 
+    /// Whether `image` is an attachment of the active pass.
+    [[nodiscard]] bool PassHasImage(VkImage image) const {
+        return IsRenderPassActive() &&
+               std::ranges::find(renderpass_images.begin(),
+                                 renderpass_images.begin() + num_renderpass_images,
+                                 image) != renderpass_images.begin() + num_renderpass_images;
+    }
+
+    /// Names the active render pass (0: none).
+    [[nodiscard]] u64 RenderPassSerial() const {
+        return IsRenderPassActive() ? renderpass_serial : 0;
+    }
+
+    /// The active pass has a draw that wrote memory from a shader.
+    [[nodiscard]] bool PassWroteMemory() const {
+        return IsRenderPassActive() && renderpass_memory_written;
+    }
+
+    /// The draw being set up (its record window is open) reads device memory [begin, end) through
+    /// a direct window as a uniform buffer.
+    void NoteWindowRead(u64 begin, u64 end);
+    /// The same for an index list, in a list of its own: a pass has hundreds, each another range, and no other note searches them.
+    void NoteIndexWindowRead(u64 begin, u64 end);
+
+    /// An earlier draw of the active pass reads bytes of [begin, end) that way.
+    [[nodiscard]] bool PassReadsWindow(u64 begin, u64 end) const;
+
     /// A guest dispatch was recorded. Its writes get one barrier before the next render pass or
     /// operation outside one (guest dispatches order themselves with their pre-barrier).
     void MarkComputeWrites() {
@@ -223,6 +332,9 @@ public:
         dispatch_capture.complete = false;
         dispatch_capture.active = true;
     }
+
+    /// The hazard tracking's key for guest memory itself, bound through a direct window (no real buffer handle).
+    static constexpr u64 GuestMemoryKey = 1;
 
     /// The dispatch accesses bytes [offset, offset + size) of `buffer` (a descriptor's range).
     [[gnu::always_inline]] void NoteDispatchBuffer(VkBuffer buffer, VkDeviceSize offset,
@@ -264,12 +376,6 @@ public:
         dispatch_reach = reach.value_or(0);
         dispatch_reach_unproven = !reach;
         dispatch_reach_set = true;
-    }
-
-    /// EDEN_NX2_DEP_CENSUS: the next noted buffer access begins at this device address (a
-    /// guessed size's binding; Capture::devices).
-    void SetDispatchDevice(u64 device_addr) noexcept {
-        dispatch_device = device_addr;
     }
 
     /// The dispatch accesses `image` (any part of it). EDEN_NX2_DEP_CENSUS: the view's mip
@@ -334,7 +440,7 @@ public:
         return dep_recording;
     }
 
-    /// EDEN_NX2_DEP_EDGES (nx2_dep_census.h): the fast capture runs (recording side).
+    /// EDEN_NX2_DEP_EDGES (nx2_dep_edges.h): the fast capture runs (recording side).
     [[nodiscard]] bool DepEdges() const noexcept {
         return dep_fast.on;
     }
@@ -406,11 +512,6 @@ public:
         dispatch_capture.active = false;
         dispatch_capture.complete =
             !dispatch_capture.unknown && dispatch_capture.notes == descriptor_entries;
-        // A descriptor path without a note (abandoned configures pass the maximum)
-        if (!dispatch_capture.complete && !dispatch_capture.unknown &&
-            descriptor_entries != std::numeric_limits<size_t>::max()) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::HzCaptureMismatch);
-        }
     }
 
     /// A guest dispatch is about to be recorded, outside a render pass. Classifies its
@@ -428,26 +529,18 @@ public:
 
     /// A draw that may write memory outside its attachments is recorded.
     void BumpPassWindow() {
-        BumpPassWindowSerial(PASS_WINDOW_DRAW_WRITE);
-    }
-
-    /// The pass-window serial bump after this call notes its cause (PassWindowEnd).
-    void ArmPassWindowEnd() noexcept {
-        pass_window_end = PASS_WINDOW_ARMED;
-    }
-
-    /// The cause of the first serial bump since ArmPassWindowEnd: a BreakReason, or
-    /// BreakReason::Count for a draw that may write memory (BumpPassWindow); none if none came.
-    [[nodiscard]] std::optional<u32> PassWindowEnd() const noexcept {
-        if (pass_window_end >= PASS_WINDOW_ARMED) {
-            return std::nullopt;
-        }
-        return pass_window_end;
+        BumpPassWindowSerial();
     }
 
     /// Returns true when a render pass is currently active in the scheduler state.
     bool IsRenderPassActive() const {
         return state.renderpass != VK_NULL_HANDLE;
+    }
+
+    /// Whether a clear waits to become the load op of the next pass (DeferColorClear): work outside
+    /// a pass makes it a pass of its own.
+    [[nodiscard]] bool IsClearDeferred() const noexcept {
+        return deferred_clear.framebuffer != nullptr;
     }
 
     /// Update the pipeline to the current execution context.
@@ -494,6 +587,11 @@ public:
 
     [[nodiscard]] u32 RecordWindowDepth() const noexcept {
         return record_window_depth;
+    }
+
+    /// Names the open record window (0: none open). Recording thread only.
+    [[nodiscard]] u64 RecordWindowSerial() const noexcept {
+        return record_window_depth != 0 ? record_window_serial : 0;
     }
 
     /// The tick whose completion covers GPU work noted at `tick`: `tick`, or a later one when a
@@ -588,6 +686,12 @@ public:
     /// acknowledges the leases of the work submitted).
     void RegisterBeforeSubmit(std::function<void()>&& func) {
         before_submit = std::move(func);
+    }
+
+    /// Registers a callback that runs as the outermost record window closes after a submit inside
+    /// it: what was noted in the window was recorded in the current tick at the latest.
+    void RegisterOnWindowLifted(std::function<void()>&& func) {
+        on_window_lifted = std::move(func);
     }
 
     /// Records a buffer-to-buffer copy that needs transfer barriers around it. Consecutive copies
@@ -755,8 +859,13 @@ public:
                 if (sleep_time > spin_tail * 2) {
                     std::this_thread::sleep_for(sleep_time - spin_tail);
                 }
-                while (std::chrono::steady_clock::now() < target_time) {
-                    std::this_thread::yield();
+                // Short naps, the end awake: a yield can come back 10 ms too late (AwakeWait).
+                while ((now = std::chrono::steady_clock::now()) < target_time) {
+                    if (target_time - now > Common::AwakeWait::Limit) {
+                        std::this_thread::sleep_for(Common::AwakeWait::Nap);
+                    } else {
+                        Common::AwakeWait::Pause();
+                    }
                 }
             } else if (frame_counter > max_frame_count) {
                 frame_counter = 0;
@@ -885,22 +994,6 @@ private:
     /// Byte ranges the copies of the open copy batch read and wrote, indexed by 256-byte cell.
     class CopyBatchRanges {
     public:
-        /// How a copy relates to the earlier copies of the batch (EDEN_NX2_BATCH_STATS=1).
-        struct Overlap {
-            bool waw = false;    ///< Writes bytes an earlier copy wrote
-            bool war = false;    ///< Writes bytes an earlier copy read
-            bool raw = false;    ///< Reads bytes an earlier copy wrote
-            bool coarse = false; ///< May touch something the ranges don't describe exactly
-            /// Shares a cell with an earlier access it would conflict with byte-exactly
-            bool same_cell = false;
-            /// Written bytes it overlaps reach beyond what it writes (not a dead overwrite)
-            bool partial = false;
-
-            bool Conflict() const {
-                return waw || war || raw || coarse;
-            }
-        };
-
         void SetUntrackedSource(VkBuffer buffer) {
             untracked_src = buffer;
         }
@@ -908,9 +1001,6 @@ private:
         /// Adds the copy unless it conflicts with an earlier copy of the batch. A conflicting copy
         /// may be partly added: Reset, then Add it.
         bool ConflictsOrAdd(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies);
-
-        /// How the copy relates to the batch; doesn't add it.
-        Overlap Classify(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies);
 
         /// Adds the copy without checking it.
         void Add(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies);
@@ -920,12 +1010,9 @@ private:
     private:
         static constexpr u8 READ = 1;
         static constexpr u8 WRITE = 2;
-        /// The access continues in the previous / next cell (only tracked for Classify).
-        static constexpr u8 CONTINUES_DOWN = 4;
-        static constexpr u8 CONTINUES_UP = 8;
         static constexpr size_t MAX_INTERVALS = 4;
 
-        /// Bytes [first, last] of the cell, with READ or WRITE and CONTINUES_* flags.
+        /// Bytes [first, last] of the cell, with READ or WRITE.
         struct Interval {
             u8 first;
             u8 last;
@@ -945,7 +1032,7 @@ private:
         /// The cell of `index` in `buffer`, or the free slot it would take.
         Cell& Find(VkBuffer buffer, u32 index);
 
-        /// Adds `flags` (access and continuation) on bytes [first, last] of a live cell.
+        /// Adds `flags` (the access) on bytes [first, last] of a live cell.
         static void MarkCell(Cell& cell, u32 first, u32 last, u8 flags);
 
         /// Adds the access of the range to its cells; false when the table is full.
@@ -953,10 +1040,6 @@ private:
 
         /// Whether accessing the range with `access` conflicts with the batch.
         bool RangeConflicts(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, u8 access);
-
-        /// Adds to `overlap` how accessing the range with `access` relates to the batch.
-        void ClassifyRange(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, u8 access,
-                           Overlap& overlap);
 
         std::vector<Cell> cells;
         VkBuffer untracked_src{};
@@ -971,6 +1054,7 @@ private:
         if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
             VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
         }
+        VideoCommon::EntryCheck::Recorded();
         if (chunk->Record(command)) {
             return;
         }
@@ -1021,6 +1105,29 @@ private:
         }
     };
 
+    /// The dispatches since the last pre-barrier. Accesses under different keys never overlap: most
+    /// writes are guest memory's, most reads uniform slices and textures, so the two are
+    /// kept apart and a full window costs less than half the comparisons.
+    struct BarrierWindow {
+        std::array<HazardSet, 2> sets;
+
+        static size_t Of(const HazardAccess& access) {
+            return access.handle != GuestMemoryKey;
+        }
+        void Append(const HazardSet& other) {
+            for (const HazardAccess& read : other.reads) sets[Of(read)].Add(read, false);
+            for (const HazardAccess& write : other.writes) sets[Of(write)].Add(write, true);
+        }
+        void Assign(const HazardSet& other) {
+            for (HazardSet& set : sets) set.clear();
+            Append(other);
+        }
+        size_t size() const {
+            return sets[0].size() + sets[1].size();
+        }
+        bool Conflicts(const HazardSet& later) const;
+    };
+
     struct DispatchCapture {
         HazardSet accesses;
         size_t notes = 0;
@@ -1029,24 +1136,6 @@ private:
         /// Every descriptor of the dispatch noted its access.
         bool complete = false;
     };
-
-    /// How a dispatch's accesses relate to earlier ones (hazards the later one would cause).
-    struct HazardConflict {
-        bool raw = false;
-        bool war = false;
-        bool waw = false;
-        bool image = false;
-
-        bool Any() const {
-            return raw || war || waw || image;
-        }
-    };
-
-    /// Whether `later` writes what `earlier` accesses or reads what it writes.
-    static bool Conflicts(const HazardSet& later, const HazardSet& earlier);
-
-    /// The same, by kind (EDEN_NX2_HAZARD_STATS=1).
-    static HazardConflict ClassifyConflict(const HazardSet& later, const HazardSet& earlier);
 
     /// Census: whether the conflicts remain with the accesses cut to their provable reach.
     static VideoCommon::GpuCensus::Barrier ReachConflict(const HazardSet& later,
@@ -1064,6 +1153,7 @@ private:
         VkBuffer src;
         VkBuffer dst;
         VkBufferCopy region;
+        [[no_unique_address]] VideoCommon::EntryCheck::Asked asked{};
     };
 
     /// Records the deferred post-copy barrier of the open copy batch and ends the batch.
@@ -1098,11 +1188,6 @@ private:
     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
                              const VkClearValue* clear_values, u32 clear_value_count,
                              std::source_location site, VkExtent2D area = {});
-
-    /// EDEN_NX2_RP_KEEP_CLEAR: an operation outside a pass for `reason` leaves the pending
-    /// deferred clear deferred: query work, or a guest dispatch whose accesses are known and touch
-    /// none of the clear's attachments.
-    bool KeepsDeferredClear(VideoCommon::Nx2Perf::BreakReason reason);
 
     /// If a deferred clear is pending.
     void RealizeDeferredClear(VideoCommon::Nx2Perf::BreakReason reason,
@@ -1153,22 +1238,41 @@ private:
         bool pending{};
     } census_pass_end;
     u64 pass_window_serial = 0; ///< PassWindowSerial
-    static constexpr u32 PASS_WINDOW_DRAW_WRITE =
-        static_cast<u32>(VideoCommon::Nx2Perf::BreakReason::Count);
-    static constexpr u32 PASS_WINDOW_ARMED = ~0U - 1;
-    u32 pass_window_end = ~0U; ///< PassWindowEnd (~0U: not armed)
-    void BumpPassWindowSerial(u32 cause) noexcept {
+    void BumpPassWindowSerial() noexcept {
         ++pass_window_serial;
-        if (pass_window_end == PASS_WINDOW_ARMED) [[unlikely]] {
-            pass_window_end = cause;
-        }
     }
     bool indirect_read_barrier_needed = true;
     bool hoist_indirect_read_barrier = false;
     bool renderpass_written = false;
-    bool renderpass_ds_written = false;
+    bool renderpass_color_written = false; ///< RenderPassColorWritten
+    u32 renderpass_ds_written = 0; ///< DS_PART bits, DS_COARSE
+#ifdef NX2_COH_DIAG
+    bool diag_tiled_barrier = false; ///< DiagTiledBarrierSinceWrite
+    u32 diag_ds_read = 0; ///< DS_PART bits sampled by draws of the active pass
+    u64 diag_feedback_reads = 0, diag_read_then_written = 0;
+#endif
     bool renderpass_query = false;
     bool renderpass_memory_written = false;
+    u64 renderpass_serial = 0; ///< RenderPassSerial
+    /// NoteWindowRead's ranges with the first and last record window (draw) that read them. The
+    /// end of a pass keeps those of the draw being set up: it goes into the next pass.
+    struct WindowRead {
+        u64 begin;
+        u64 end;
+        u64 first;
+        u64 last;
+    };
+    std::vector<WindowRead> window_reads;
+    /// NoteIndexWindowRead's ranges with the draw that read them, in the order of the draws, and what they all lie in: a write that does not meet that
+    /// meets none of them. The end of a pass keeps those of the draw being set up, as with window_reads.
+    struct IndexRead {
+        u64 begin;
+        u64 end;
+        u64 draw;
+    };
+    std::vector<IndexRead> index_reads;
+    u64 index_reads_begin{~u64{0}}, index_reads_end{};
+    [[nodiscard]] bool PassReadsIndices(u64 begin, u64 end, u64 draw) const;
     bool compute_writes_pending = false;
     bool skip_next_compute_flush = false;
 
@@ -1188,10 +1292,8 @@ private:
     u64 dispatch_reach = 0;
     bool dispatch_reach_set = false;
     bool dispatch_reach_unproven = false;
-    /// SetDispatchDevice for the next noted buffer access (0: none)
-    u64 dispatch_device = 0;
     /// EDEN_NX2_DEP_CENSUS: the window is open (recording thread), and the draw's or dispatch's
-    /// descriptor capture (nx2_dep_census.h).
+    /// descriptor capture (nx2_dep_edges.h).
     bool dep_recording = false;
     struct DepCapture {
         std::shared_ptr<VideoCommon::DepCensus::Capture> capture;
@@ -1238,7 +1340,14 @@ private:
     u8 census_marked = 0;
     /// Accesses of the direct guest dispatches since the last dispatch pre-barrier, with only
     /// RecordNoAccess commands between them.
-    HazardSet barrier_window;
+    BarrierWindow barrier_window;
+#ifdef NX2_COH_DIAG
+    bool DiagPair(bool free);
+    std::vector<std::pair<HazardAccess, bool>> diag_pairs; ///< Every access since the last pre-barrier; written
+    HazardSet barrier_window_64;                           ///< The window as it was with 64 accesses, replayed
+    u32 diag_plants = 0;
+    u32 diag_missed = 0;
+#endif
     u64 barrier_window_seq = 0;
     /// record_seq right after the last copy batch closed: its copies are the slot later copies
     /// could join. slot_window holds the accesses of the direct dispatches recorded since.
@@ -1269,12 +1378,19 @@ private:
     std::function<void()> on_submit;
     std::function<void()> before_submit;
     std::function<void()> on_render_pass_end;
+    std::function<void()> on_window_lifted;
 
     /// Start tick of the open record window, 0 when none is open (ticks start at 1).
     std::atomic<u64> record_window_begin{};
     u32 record_window_depth{};
+    u64 record_window_serial{};
     bool early_submit_requested{};
-    bool submit_owed{};           ///< EndEpoch without a submit since (SubmitExecution clears it)
+    enum class Debt : u8 { None, Park, Fence };
+    Debt submit_owed{}; ///< EndEpoch without a submit since (SubmitExecution clears it)
+    bool told_open{};   ///< NoteTold without a submit since. The recorder only
+    struct RideCounts;
+    std::unique_ptr<RideCounts> ride_counts;
+    bool ride_enabled{};
     std::chrono::steady_clock::time_point submit_owed_since{}; ///< ... the first such EndEpoch
     bool record_window_submitted{};
     /// Latest recording tick of the spans in late_ticks.

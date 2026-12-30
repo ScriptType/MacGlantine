@@ -18,6 +18,7 @@
 #include "audio_core/sink/sink.h"
 #include "audio_core/sink/sink_stream.h"
 #include "common/polyfill_thread.h"
+#include "common/sound_hold.h"
 #include "common/thread.h"
 
 namespace Core {
@@ -37,7 +38,7 @@ public:
     bool TryAppendOutputBlock(SinkBuffer& buffer, std::span<s16> samples) override {
         return type == StreamType::Sysmix && buffer.frames == TargetSampleCount &&
                buffer.frames_played == 0 &&
-               !buffer.consumed &&
+               !buffer.consumed && !Common::SoundHold::Held() &&
                (samples.size() == TargetSampleCount * 2 || samples.size() == TargetSampleCount * 6);
     }
     /// Preserve guest PCM pacing without host callbacks: one block per 5 ms pump.

@@ -31,14 +31,14 @@ struct OverviewPane: View {
 
             SettingsSection("Ready to play") {
                 StatusRow(level: status.keys ? .ok : .attention, title: "Keys",
-                          detail: status.keys ? "Installed." : "Needed to read encrypted games (NSP, XCI).",
+                          detail: status.keys ? "Installed." : "Required for encrypted games (NSP, XCI).",
                           action: status.keys ? "" : "Install…") { model.pane = .firmware }
                     .padAction(model, "ov.keys", order: 10, title: "Keys: go to Firmware", enabled: !status.keys) {
                         model.pane = .firmware
                     }
                 StatusRow(level: status.firmware ? .ok : .attention, title: "Firmware",
                           detail: status.firmware ? "Version \(status.firmwareVersion.isEmpty ? "unknown" : status.firmwareVersion)."
-                                                  : "Some games and system features need it.",
+                                                  : "Needed by some games and system features.",
                           action: status.firmware ? "" : "Install…") { model.pane = .firmware }
                     .padAction(model, "ov.firmware", order: 11, title: "Firmware: go to Firmware",
                                enabled: !status.firmware) { model.pane = .firmware }
@@ -47,7 +47,7 @@ struct OverviewPane: View {
                           action: "Add Games…") { shell.addGames() }
                     .padAction(model, "ov.games", order: 12, title: "Add games") { shell.addGames() }
                 StatusRow(level: players.isEmpty ? .off : .ok, title: "Controller",
-                          detail: players.isEmpty ? "None set up. The keyboard works too."
+                          detail: players.isEmpty ? "None assigned (keyboard active)."
                               : players.map { "\($0.name): \($0.devices.first ?? $0.type)" }.joined(separator: " · "),
                           action: "Input…") { model.pane = .input }
                     .padAction(model, "ov.input", order: 13, title: "Controller: go to Input") { model.pane = .input }
@@ -65,8 +65,8 @@ struct OverviewPane: View {
                 HStack(spacing: 12) {
                     GlyphTile(SettingsPane.help.symbol, side: 30)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Something not right?").font(.system(size: 13.5, weight: .medium))
-                        Text("Stutter, a blurry picture, no sound, a controller that does nothing: start with what you see and get the settings that matter.")
+                        Text("Need help?").font(.system(size: 13.5, weight: .medium))
+                        Text("Troubleshooting for stutters, blurry visuals, audio, controllers, and games that won't start.")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -97,7 +97,7 @@ private struct UpdatesSection: View {
                 GlyphTile("arrow.down.circle", side: 30)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Check for updates automatically").font(.system(size: 13.5, weight: .medium))
-                    Text("Once a day. A new version is installed only when you say so.")
+                    Text("Checks daily and asks before installing anything.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -130,20 +130,20 @@ private struct MoveInSection: View {
             HStack(spacing: 12) {
                 GlyphTile("square.and.arrow.down.on.square", side: 30)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Move in from another emulator").font(.system(size: 13.5, weight: .medium))
+                    Text("Import from another emulator").font(.system(size: 13.5, weight: .medium))
                     Text(detail).font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 12)
                 if moveIn.state.undoable {
-                    Button("Undo Last Move-In") { moveIn.undo() }
+                    Button("Undo Last Import") { moveIn.undo() }
                         .disabled(moveIn.busy)
-                        .padAction(settings, "ov.moveinundo", order: 20, title: "Undo the last move-in",
+                        .padAction(settings, "ov.moveinundo", order: 20, title: "Undo the last import",
                                    enabled: !moveIn.busy) { moveIn.undo() }
                 }
-                Button("Move In\u{2026}") { shell.showMoveIn() }
+                Button("Import\u{2026}") { shell.showMoveIn() }
                     .disabled(moveIn.busy || !moveIn.found || shell.tasks.running)
-                    .padAction(settings, "ov.movein", order: 21, title: "Move in from another emulator",
+                    .padAction(settings, "ov.movein", order: 21, title: "Import from another emulator",
                                enabled: !moveIn.busy && moveIn.found && !shell.tasks.running) { shell.showMoveIn() }
             }
         }
@@ -153,13 +153,13 @@ private struct MoveInSection: View {
 
     private var detail: String {
         if !moveIn.found {
-            return moveIn.scanned ? "No Ryujinx, yuzu, Citron, Sudachi, Suyu or Eden data on this Mac." : ""
+            return moveIn.scanned ? "No Ryujinx, yuzu, Citron, Sudachi, Suyu, or Eden data found on this Mac." : ""
         }
         let names = moveIn.sources.map(\.name).joined(separator: ", ")
         // The newest manifest is the one Undo takes unless it is undone already.
         let last = moveIn.state.undoable && moveIn.state.state != "undone" && !moveIn.state.name.isEmpty
-            ? " Last move-in: from \(moveIn.state.name)." : ""
-        return "Found: \(names). Copies keys, firmware, saves, play time and game folders.\(last)"
+            ? " Last imported from \(moveIn.state.name)." : ""
+        return "Found: \(names). Copies keys, firmware, saves, play time, and game folders.\(last)"
     }
 }
 
@@ -207,11 +207,11 @@ private struct PresetSection: View {
             }
             Group {
                 if current == nil {
-                    Text("Custom: picture settings were changed one by one in Graphics. Choosing a preset replaces resolution, scaling filter, anti-aliasing and texture filtering.")
+                    Text("Custom: graphics settings were adjusted individually. Picking a preset resets resolution, scaling filter, anti-aliasing, and texture filtering.")
                 } else if session.state.active {
-                    Text("A preset applies to all games. The resolution changes when the running game starts again.")
+                    Text("Presets apply to all games. Resolution changes take effect on the next game launch.")
                 } else {
-                    Text("A preset applies to all games and sets resolution, scaling filter, anti-aliasing and texture filtering. Fine-tune them in Graphics.")
+                    Text("Presets apply to all games and configure resolution, scaling filter, anti-aliasing, and texture filtering. Fine-tune them in Graphics.")
                 }
             }
             .font(.system(size: 11.5))

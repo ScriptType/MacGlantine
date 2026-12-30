@@ -10,6 +10,7 @@
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <Metal/Metal.h>
 
 void
@@ -181,10 +182,15 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
        * dropped; the application sends its own after creating the swapchain. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      const bool edr_changed = metal_layer.wantsExtendedDynamicRangeContent != wants_edr;
       metal_layer.wantsExtendedDynamicRangeContent = wants_edr;
 #pragma clang diagnostic pop
       metal_layer.preferredDynamicRange = wants_edr ? CADynamicRangeHigh : CADynamicRangeStandard;
       metal_layer.EDRMetadata = nil;
+      /* Layer changes made on a thread without a run loop are not committed by themselves: a layer
+       * already on screen kept clipping at SDR white after a switch from SDR to HDR. */
+      if (edr_changed)
+         [CATransaction flush];
       /* Needs release: https://github.com/KhronosGroup/MoltenVK/issues/940 */
       CGColorSpaceRelease(cg_color_space);
    }

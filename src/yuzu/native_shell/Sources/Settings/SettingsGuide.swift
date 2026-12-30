@@ -120,14 +120,16 @@ enum SettingsGuide {
         "EDEN_NX2_KEEP_ASTC": ConsoleRule(only: .switch2),
         "EDEN_NX2_PACE_SLEEP": ConsoleRule(only: .switch2),
         "use_video_framerate": ConsoleRule(only: .switch1),
+        // nx2_gsv.h, PresentClientBuffer: only Switch 2 games report their pictures.
+        "pause_sound_for_shaders": ConsoleRule(only: .switch2),
         // core/core.cpp:398: the 12 GiB layout is forced for Switch 2 programs (it is the console's).
         "memory_layout_mode": ConsoleRule(fixed: [.switch2: (
-            "12 GB", "Switch 2 games always get the console's 12 GB.")]),
+            "12 GB", "Switch 2 games always use 12 GB of memory.")]),
         // core/core_timing.cpp:237: Boost and Overclock do not scale the Switch 2 counter.
         "cpu_clock": ConsoleRule(fixed: [.switch2: (
-            "Normal", "Switch 2 games always run on the console's own clock.")]),
+            "Normal", "Switch 2 games always use the console's standard clock.")]),
         // core/hle/service/service.cpp:72
-        "use_auto_stub": ConsoleRule(fixed: [.switch2: ("On", "Always on for Switch 2 games.")]),
+        "use_auto_stub": ConsoleRule(fixed: [.switch2: ("On", "Always enabled for Switch 2 games.")]),
         // nx2_gsv.h:2120: the Switch 2 picture is scaled from what the game renders.
         "resolution_setup": ConsoleRule(plainValues: .switch2),
     ]
@@ -140,7 +142,7 @@ enum SettingsGuide {
     static let combined: [CombinedSetting] = [
         CombinedSetting(
             id: "shaders_in_background", label: "Build shaders in the background",
-            description: "While a new shader is built the game keeps running and the object it belongs to appears a moment later, instead of the whole game waiting.",
+            description: "Compiles new shaders without pausing the game. New effects may briefly pop in the first time they appear.",
             pane: .graphics, section: "Shaders", console: .switch2,
             members: ["async_shader_building"],
             // The one place where the user's choice becomes switch values. Kept thin on purpose: the
@@ -155,12 +157,12 @@ enum SettingsGuide {
             ],
             automaticNote: "",
             guide: SettingGuide(
-                when: "Choose Off when objects that appear a moment late bother you more than a short freeze.",
-                tradeoff: "With it on, an object can pop in a moment late the first time it is drawn. The second time it is there at once.",
+                when: "Turn off if brief pop-in bothers you more than short freezes.",
+                tradeoff: "Objects can appear a moment late the first time they are drawn, then load instantly after that.",
                 impacts: [.smoother, .lessAccurate])),
         CombinedSetting(
             id: "shaders_in_background_switch1", label: "Build shaders in the background",
-            description: "While a new shader is built the game keeps running and the object it belongs to appears a moment later, instead of the whole game waiting.",
+            description: "Compiles new shaders without pausing the game. New effects may briefly pop in the first time they appear.",
             pane: .graphics, section: "Shaders", console: .switch1,
             members: ["use_asynchronous_shaders"],
             // The Switch 1 path's switch (draw skipping). The shader translation threads of Switch 2
@@ -172,8 +174,8 @@ enum SettingsGuide {
             ],
             automaticNote: "",
             guide: SettingGuide(
-                when: "Choose On when a game freezes for a moment each time something new appears.",
-                tradeoff: "With it on, an object can pop in a moment late the first time it is drawn. The second time it is there at once.",
+                when: "Turn on if a Switch 1 game freezes briefly whenever new effects appear.",
+                tradeoff: "Objects can appear a moment late the first time they are drawn, then load instantly after that.",
                 impacts: [.smoother, .lessAccurate])),
     ]
 
@@ -184,134 +186,137 @@ enum SettingsGuide {
     private static let table: [String: SettingGuide] = [
         // Graphics
         "resolution_setup": SettingGuide(
-            when: "Raise it when the picture looks soft on a large or 4K display and the game holds its frame rate. Lower it when the frame rate drops.",
-            tradeoff: "2X draws four times the pixels of 1X; it is the most expensive setting here.",
+            when: "Raise it if the image looks soft on a large or 4K display and performance has headroom. Lower it if frame rates drop.",
+            tradeoff: "2X renders four times as many pixels as 1X, so it has the biggest impact on speed.",
             impacts: [.sharper, .slower]),
         "scaling_filter": SettingGuide(
-            when: "Change it when the picture looks blocky or soft after it is fitted to your window or screen.",
-            tradeoff: "Nearest and Bilinear cost nothing. FSR and SGSR rebuild detail when the game renders below your screen's resolution, for a little GPU time.",
+            when: "Change it if the image looks blocky or soft when scaled up to your screen.",
+            tradeoff: "Nearest and Bilinear are practically free. FSR and SGSR sharpen upscaled images for a small GPU cost.",
             impacts: [.sharper]),
         "fsr_sharpening_slider": SettingGuide(
-            when: "Raise it when an FSR or SGSR picture looks soft; lower it when edges get bright outlines.",
+            when: "Raise it if FSR or SGSR looks soft; lower it if edges look overly sharp or haloed.",
             impacts: [.sharper]),
         "anti_aliasing": SettingGuide(
-            when: "Turn it on when edges look like staircases, mostly at 1X resolution.",
-            tradeoff: "FXAA softens fine detail slightly. SMAA keeps more detail for a bit more GPU time.",
+            when: "Turn on if diagonal edges look jagged, especially at 1X resolution.",
+            tradeoff: "FXAA slightly softens fine detail. SMAA keeps edges sharper for a bit more GPU work.",
             impacts: [.smoother, .slower]),
         "aspect_ratio": SettingGuide(
-            when: "Leave it at Default unless a mod makes the game render for another screen shape.",
-            tradeoff: "Without such a mod every other value stretches the picture."),
+            when: "Keep at Default unless you installed a widescreen or ultrawide mod.",
+            tradeoff: "Without a matching mod, other options stretch the image."),
         "max_anisotropy": SettingGuide(
-            when: "Raise it when ground and wall textures blur in the distance.",
-            tradeoff: "16x costs little on Apple Silicon. Automatic lets the game decide.",
+            when: "Raise it if floors and walls look blurry in the distance.",
+            tradeoff: "16x has almost no speed cost on Apple Silicon. Automatic lets the game decide.",
             impacts: [.sharper]),
         "vsync_mode": SettingGuide(
-            when: "Keep Smooth for a steady picture. Try Newest frame or Fastest when the controls feel delayed; Relaxed when a game that cannot hold its frame rate judders.",
-            tradeoff: "Smooth waits for your display, which adds a little delay. Fastest can tear (a visible horizontal break) while the picture moves.",
+            when: "Keep Smooth for a steady image. Try Newest frame or Fastest if controls feel sluggish, or Relaxed if a slow game stutters.",
+            tradeoff: "Smooth adds slight input delay. Fastest can cause screen tearing during camera movement.",
             impacts: [.responsive]),
         "gpu_accuracy": SettingGuide(
-            when: "Switch to Accurate when a game shows flicker, missing effects or wrong colours.",
-            tradeoff: "Accurate is slower in every game; go back to Fast when it changes nothing.",
+            when: "Switch to Accurate if a game has flicker, missing effects, or wrong colors.",
+            tradeoff: "Accurate lowers performance in every game, so switch back to Fast if it doesn't help.",
             impacts: [.accurate, .slower]),
         "use_asynchronous_shaders": SettingGuide(
-            when: "Turn it on when a Switch 1 game freezes for a moment each time something new appears.",
-            tradeoff: "In Switch 1 games an object can appear a moment late the first time it is drawn.",
+            when: "Turn on if a Switch 1 game freezes briefly whenever new effects appear.",
+            tradeoff: "Objects may appear a moment late the first time they are drawn.",
             impacts: [.smoother, .lessAccurate]),
         "async_shader_building": SettingGuide(
-            when: "Change it here only to set it apart from \u{201C}Build shaders in the background\u{201D}, which sets it for you.",
-            tradeoff: "An object can pop in a moment late the first time it is drawn. The second time it is instant.",
+            when: "Normally managed by \u{201C}Build shaders in the background\u{201D}. Change here only to override it directly.",
+            tradeoff: "Objects can pop in a moment late the first time they appear, then load instantly after that.",
             impacts: [.smoother, .lessAccurate]),
         "frame_gen": SettingGuide(
-            when: "Try it with games that run at 30 frames per second when you want smoother motion.",
-            tradeoff: "Generated frames add a little delay to your input and can smear fast, small objects.",
+            when: "Try it on 30 FPS games if you want smoother motion.",
+            tradeoff: "Adds slight input delay and can blur fast-moving small details.",
             impacts: [.smoother, .lessResponsive]),
         "frame_gen_multiplier": SettingGuide(
-            when: "2x suits most games. Raise it only on a display that refreshes fast enough to show the extra frames.",
+            when: "2x works best for most games. Higher values only help on high-refresh displays.",
             impacts: [.smoother]),
         "frame_gen_type": SettingGuide(
-            when: "Change it when the other method shows fewer artefacts in your game."),
+            when: "Switch methods if one produces cleaner motion with fewer artifacts in your game."),
         "post_shader_enabled": SettingGuide(
-            when: "Turn it off when you want the game's picture untouched, or to rule the effects out as the cause of a problem.",
+            when: "Turn off to see the game's original visuals or to check if an effect is causing a glitch.",
             impacts: [.slower]),
         // System
         "use_docked_mode": SettingGuide(
-            when: "Docked is what most games look best in. Choose Handheld when a game runs too slowly, or to see its handheld layout.",
-            tradeoff: "Handheld makes games render at a lower resolution.",
+            when: "Docked looks sharpest in most games. Try Handheld if a game runs too slowly or you want portable UI scaling.",
+            tradeoff: "Handheld runs games at a lower resolution.",
             impacts: [.sharper, .slower]),
         "language_index": SettingGuide(
-            when: "Change it when a game shows text or plays voices in the wrong language."),
+            when: "Change it if games show text or play voices in the wrong language."),
         "region_index": SettingGuide(
-            when: "Change it when a game does not offer your language, or expects another region."),
+            when: "Change it if a game doesn't offer your language or expects a different region."),
         "time_zone_index": SettingGuide(
-            when: "Change it when the clock inside a game is wrong."),
+            when: "Change it if in-game clocks show the wrong time."),
         "airplane_mode": SettingGuide(
-            when: "Turn it on when a game waits for a network connection that it cannot get."),
+            when: "Keep on so games don't stall waiting for an internet connection."),
         // Audio
         "volume": SettingGuide(
-            when: "Change it when games are louder or quieter than the rest of your Mac."),
-        "audio_muted": SettingGuide(when: "Turn it on to play without sound."),
+            when: "Adjust if games are louder or quieter than other apps on your Mac."),
+        "audio_muted": SettingGuide(when: "Turn on to mute all game audio."),
+        "pause_sound_for_shaders": SettingGuide(
+            when: "Turn off if brief audio pauses bother you during your first playthrough.",
+            tradeoff: "When off, audio and video can fall out of sync, and some cutscenes may hang."),
         "audio_output_device_id": SettingGuide(
-            when: "Change it when sound comes out of the wrong speakers or headphones."),
+            when: "Change it if audio plays through the wrong speakers or headphones."),
         "audio_input_device_id": SettingGuide(
-            when: "Change it when a game that listens does not hear you."),
+            when: "Change it if a game can't hear your microphone."),
         "sink_id": SettingGuide(
-            when: "Leave it on Auto. Try another engine only when sound crackles or is missing.",
-            tradeoff: "Null plays nothing at all."),
+            when: "Leave on Auto. Try another backend only if sound crackles or is missing.",
+            tradeoff: "Null disables all audio output."),
         // Input
         "ui.auto_seat": SettingGuide(
-            when: "Turn it off when you want to choose each controller's player yourself."),
+            when: "Turn off if you want to manually assign each controller to a player."),
         "motion_enabled": SettingGuide(
-            when: "Turn it off when the camera or pointer drifts in a game that aims with motion."),
-        "vibration_enabled": SettingGuide(when: "Turn it off when you do not want the controller to rumble."),
+            when: "Turn off if the camera or pointer drifts in games with motion aiming."),
+        "vibration_enabled": SettingGuide(when: "Turn off to disable controller rumble."),
         "keyboard_enabled": SettingGuide(
-            when: "Turn it on for games that accept typing on a USB keyboard."),
-        "mouse_enabled": SettingGuide(when: "Turn it on for games that accept a USB mouse."),
+            when: "Turn on for games that support typing on a USB keyboard."),
+        "mouse_enabled": SettingGuide(when: "Turn on for games that support a USB mouse."),
         // General
         "ui.confirm_before_stopping": SettingGuide(
-            when: "Turn it off when the question gets in your way and you save often."),
+            when: "Turn off if you save often and don't want a prompt when closing games."),
         "ui.keep_library_open": SettingGuide(
-            when: "Turn it on when you want to browse your games while one runs."),
-        "ui.fullscreen": SettingGuide(when: "Turn it on when you always play in full screen."),
+            when: "Turn on if you want to browse your library while a game is running."),
+        "ui.fullscreen": SettingGuide(when: "Turn on to launch every game in full screen."),
         "ui.show_game_bar": SettingGuide(
-            when: "Turn it off when the bar appears while you only meant to move the pointer away."),
+            when: "Turn off if moving the mouse accidentally brings up the game bar."),
         "ui.auto_hide_interface": SettingGuide(
-            when: "Turn it off to keep the bar in view, for example while you try settings.",
-            tradeoff: "A bar that stays is drawn over the game the whole time."),
-        "ui.hide_mouse": SettingGuide(when: "Turn it off when a game is played with the pointer."),
+            when: "Turn off to keep the game bar visible while testing settings.",
+            tradeoff: "Stays on top of the game image."),
+        "ui.hide_mouse": SettingGuide(when: "Turn off for games played with the mouse pointer."),
         "ui.pause_when_in_background": SettingGuide(
-            when: "Turn it on when you switch to other apps often and do not want the game to run on."),
+            when: "Turn on if you want games to pause automatically when you switch apps."),
         "ui.mute_when_in_background": SettingGuide(
-            when: "Turn it on when game sound should stop as soon as you use another app."),
+            when: "Turn on to silence game audio when you switch to another app."),
         "ui.pause_on_sleep": SettingGuide(
-            when: "Turn it off when a game should keep running while the screen is locked or asleep."),
+            when: "Turn off if you want games to keep running when your screen locks."),
         "ui.pause_on_controller_loss": SettingGuide(
-            when: "Turn it off when a controller often drops out for a moment and the game should run on."),
+            when: "Turn off if a flaky controller disconnects briefly and you don't want the game paused."),
         "ui.enable_screenshot_save_as": SettingGuide(
-            when: "Turn it on when you want to name each screenshot yourself."),
+            when: "Turn on to choose a filename and location for each screenshot."),
         // Overlays
         "ui.hud_performance": SettingGuide(
-            when: "Turn it on to see how a setting changes the frame rate, then off again to keep the picture clean.",
-            tradeoff: "Anything shown over the game is composited with every frame; Off costs nothing."),
+            when: "Turn on to check how settings affect FPS, then turn off when you're done.",
+            tradeoff: "Overlays are drawn on top of every frame; Off has zero overhead."),
         "ui.hud_shaders": SettingGuide(
-            when: "Choose Dot or Off when the pill is in your way. Choose Detailed to see how much is being built.",
-            tradeoff: "It only appears while shaders are built."),
-        "ui.hud_notices": SettingGuide(when: "Turn it off when you record or stream the game."),
+            when: "Switch to Dot or Off if the pill distracts you, or Detailed to see peak shader bursts.",
+            tradeoff: "Only appears while shaders are compiling."),
+        "ui.hud_notices": SettingGuide(when: "Turn off when recording or streaming."),
         // Profiles, library, advanced
-        "current_user": SettingGuide(when: "Change it to play with another user's save data."),
+        "current_user": SettingGuide(when: "Switch profiles to use a different player's save data."),
         "ui.select_user_on_boot": SettingGuide(
-            when: "Turn it on when several people play on this Mac."),
+            when: "Turn on if multiple people play on this Mac."),
         "ext_content_from_game_dirs": SettingGuide(
-            when: "Turn it off when an update or DLC lying in a game folder should not be used."),
+            when: "Turn off to ignore updates and DLC stored in your game folders."),
         "ui.save_history": SettingGuide(
-            when: "Turn it off when a game's saves are very large and disk space is short.",
-            tradeoff: "Without it, a save you overwrote cannot be brought back."),
+            when: "Turn off if save files are very large and disk space is tight.",
+            tradeoff: "Without backups, you won't be able to restore an overwritten save."),
         "ui.save_history_pictures": SettingGuide(
-            when: "Turn it off when you do not want pictures of your games kept on this Mac."),
+            when: "Turn off if you don't want gameplay snapshots saved on your Mac."),
         "ui.spotlight": SettingGuide(
-            when: "Turn it off when your games should not appear in Spotlight search."),
-        "censor_username": SettingGuide(when: "Leave it on when you share logs with others."),
+            when: "Turn off to hide your games from Spotlight search."),
+        "censor_username": SettingGuide(when: "Keep on when sharing logs with others."),
         "ui.show_developer_features": SettingGuide(
-            when: "Turn it on only to work on MacGlantine itself.",
-            tradeoff: "Developer switches can make games slow, wrong or unstable."),
+            when: "Intended for MacGlantine development and debugging.",
+            tradeoff: "Developer switches can hurt performance, visuals, or stability."),
     ]
 }

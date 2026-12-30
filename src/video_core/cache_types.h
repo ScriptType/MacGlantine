@@ -21,6 +21,8 @@ enum class CacheType : u32 {
     /// With the caches to invalidate: the range is being unmapped (EDEN_NX2_COH: a retire,
     /// nothing is written; no cache looks at this bit).
     Retire = 1 << 4,
+    /// A CPU read of a render condition. All caches still participate.
+    Condition = 1 << 5,
 };
 DECLARE_ENUM_FLAG_OPERATORS(CacheType)
 

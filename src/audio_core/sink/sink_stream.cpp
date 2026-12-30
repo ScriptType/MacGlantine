@@ -20,6 +20,7 @@
 #include "common/fixed_point.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/sound_hold.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 
@@ -229,6 +230,22 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
         return;
     }
 
+    if (Common::SoundHold::Held()) {
+        // The picture waits for pipeline builds: fade the last frame out, then silence. The queue
+        // and the played samples stand still.
+        for (size_t i = 0; i < num_frames; ++i) {
+            for (size_t channel = 0; channel < frame_size; ++channel) {
+                output_buffer[i * frame_size + channel] =
+                    static_cast<s16>(last_frame[channel] * s32(hold_gain) / s32(HoldFade));
+            }
+            hold_gain -= hold_gain != 0;
+        }
+#ifdef NX2_COH_DIAG
+        hold_frames += num_frames;
+#endif
+        return;
+    }
+
     if (type == StreamType::Sysmix && num_frames > largest_request_frames.load()) {
         largest_request_frames.store(num_frames);
         LOG_INFO(Audio, "sysmix {}: host asks for {} frames per callback, queue limit {} blocks",
@@ -271,6 +288,10 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
 
     std::memcpy(last_frame.data(), &output_buffer[(frames_written - 1) * frame_size], frame_size_bytes);
 
+    if (hold_gain < HoldFade) {
+        EndHold(output_buffer, num_frames);
+    }
+
     // EDEN_NX2_AUDIO_LEVEL: log the output peak about every two seconds (is a game audible?).
     if (static const bool meter = std::getenv("EDEN_NX2_AUDIO_LEVEL") != nullptr;
         meter || type == StreamType::Sysmix) {
@@ -312,6 +333,28 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     }
 }
 
+/// After a hold: fades the sound in over HoldFade frames.
+void SinkStream::EndHold(std::span<s16> output_buffer, std::size_t num_frames) {
+#ifdef NX2_COH_DIAG
+    if (hold_frames != 0) {
+        static std::atomic<u64> holds{}, longest{}, sum{};
+        const u64 ms = hold_frames * 1000 / TargetSampleRate;
+        hold_frames = 0;
+        longest = (std::max)(longest.load(), ms);
+        LOG_INFO(Audio, "sound hold: stream {} stood {} ms until picture {}; holds={} longest_ms={} sum_ms={}",
+                 name, ms, Core::g_nx2_present_count.load(std::memory_order_relaxed), ++holds,
+                 longest.load(), sum += ms);
+    }
+#endif
+    for (std::size_t i = 0; i < num_frames && hold_gain < HoldFade; ++i) {
+        ++hold_gain;
+        for (u32 channel = 0; channel < GetDeviceChannels(); ++channel) {
+            s16& sample = output_buffer[i * GetDeviceChannels() + channel];
+            sample = static_cast<s16>(sample * s32(hold_gain) / s32(HoldFade));
+        }
+    }
+}
+
 u64 SinkStream::GetExpectedPlayedSampleCount() {
     std::scoped_lock lk{sample_count_lock};
     auto cur_time{system.CoreTiming().GetGlobalTimeNs()};
@@ -326,14 +369,24 @@ void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
     std::unique_lock lk{release_mutex};
 
     auto can_continue = [this]() {
-        return paused || queued_buffers < max_queue_size;
+        return paused || skip_wait || queued_buffers < max_queue_size;
     };
 
     release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);
 
-    if (queued_buffers > max_queue_size + 3) {
+    // Through a hold the renderer does not run ahead of the output: a game counts what it rendered.
+    if (queued_buffers > max_queue_size + 3 || Common::SoundHold::Held()) {
         release_cv.wait(lk, stop_token, can_continue);
     }
+    skip_wait = false;
+}
+
+void SinkStream::SkipWait() {
+    {
+        std::scoped_lock lk{release_mutex};
+        skip_wait = true;
+    }
+    release_cv.notify_one();
 }
 
 void SinkStream::SignalPause() {

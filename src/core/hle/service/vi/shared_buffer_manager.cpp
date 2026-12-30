@@ -8,11 +8,12 @@
 #include <array>
 #include <random>
 
+#include "common/nx2_early_done.h"
 #include "common/assert.h"
 #include "common/logging.h"
-#include "common/scratch_buffer.h"
 #include "core/core.h"
 #include "core/guest_memory.h"
+#include "video_core/nx2_book_door.h"
 #include "core/hle/kernel/k_page_group.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_system_resource.h"
@@ -24,9 +25,9 @@
 #include "core/hle/service/vi/container.h"
 #include "core/hle/service/vi/shared_buffer_manager.h"
 #include "core/hle/service/vi/vi_results.h"
+#include "core/memory.h"
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
-#include "video_core/nx2_coh.h"
 
 namespace Service::VI {
 
@@ -51,12 +52,9 @@ Result AllocateSharedBufferMemory(std::unique_ptr<Kernel::KPageGroup>* out_page_
 
     // Initialize to fully transparent black to avoid covering content before first present.
     for (auto& block : *pg) {
-        u32* start = system.DeviceMemory().GetPointer<u32>(block.GetAddress());
-        u32* end = system.DeviceMemory().GetPointer<u32>(block.GetAddress() + block.GetSize());
-
-        for (; start < end; start++) {
-            *start = 0x00000000;
-        }
+        Core::Memory::ClearBacking(system,
+                                   GetInteger(block.GetAddress()) - Core::DramMemoryMap::Base,
+                                   block.GetSize(), 0);
     }
 
     // Return the mapped page group.
@@ -222,7 +220,8 @@ constexpr u32 ColorOpaqueBlackRgba32 = 0xFF000000;
 template <typename F>
 void ForEachPoolChunk(Core::System& system, Kernel::KPageGroup& page_group, u64 offset, u64 size,
                       F&& writer) {
-    Common::ScratchBuffer<u32> scratch;
+    const auto& device = system.Host1x().MemoryManager();
+    const bool gpu_maps = system.ApplicationProcess() != nullptr; // (as ClearBacking)
     const u64 range_end = offset + size;
     u64 pool_pos = 0;
 
@@ -243,17 +242,27 @@ void ForEachPoolChunk(Core::System& system, Kernel::KPageGroup& page_group, u64 
         const u64 chunk_size = chunk_end - chunk_begin;
 
         u8* const dst =
-            system.DeviceMemory().GetPointer<u8>(block.GetAddress()) + (chunk_begin - block_begin);
+            Common::GuestBytes::Store(system.DeviceMemory().GetPointer<u8>(block.GetAddress())) + (chunk_begin - block_begin);
 
-        // The raw pool copy bypasses rasterizer stores. OnCacheInvalidation only announces
-        // it, so publish each device alias after the copy and before leaving exclusion.
-        const Core::Memory::BackingWriteScope backing_write;
-        writer(dst, chunk_begin - offset, chunk_size);
-        system.GPU().Host1x().MemoryManager().ApplyOpOnPointer(dst, scratch, [&](DAddr addr) {
-            system.GPU().InvalidateRegion(addr, chunk_size);
-            namespace Coh = VideoCommon::Coh;
-            Coh::EmitRange(Coh::ViewRam, Coh::KindCpu, true, addr, chunk_size);
-        });
+        // Page by page, as every store through the backing (Memory::StoreBacking).
+        for (u64 done = 0; done < chunk_size;) {
+            u8* const at = dst + done;
+            const u64 backing = static_cast<u64>(at - device.PhysicalBase());
+            const u64 length = (std::min<u64>)(
+                chunk_size - done,
+                Core::Memory::YUZU_PAGESIZE - (backing & Core::Memory::YUZU_PAGEMASK));
+            // (its pictures are written and read by raw pointers)
+            Common::EarlyDone::AskRound(at, length, Common::EarlyDone::Who::Shared, [] { return true; });
+            const Common::EarlyDone::StoreScope early{at, length, [] { return true; }};
+            const auto store = [&] { writer(at, chunk_begin - offset + done, length); };
+            if (gpu_maps && (VideoCommon::BookDoor::decide ? VideoCommon::BookDoor::Active() : device.HasDevicePage(backing))) {
+                system.ApplicationMemory().StoreBacking(at, length, store);
+            } else {
+                const Core::Memory::BackingWriteScope backing_write;
+                store();
+            }
+            done += length;
+        }
     }
 }
 

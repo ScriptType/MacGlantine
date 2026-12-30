@@ -134,6 +134,9 @@ enum kk_stat {
    KK_STAT_DEP_COMPUTE_ENCODERS,
    KK_STAT_DEP_FENCE_WAITS,
    KK_STAT_DEP_SYNC_WAITS,
+   KK_STAT_DEP_ALIAS_COMPUTE,
+   KK_STAT_DEP_ALIAS_RENDER,
+   KK_STAT_DEP_ALIAS_WRITERS,
    KK_STAT_DEP_OWN_WAITS,
    KK_STAT_DEP_CB_DRAINS,
    KK_STAT_DEP_FULL_UNKNOWN,
@@ -148,6 +151,16 @@ enum kk_stat {
    KK_STAT_RESIDENCY_COMMITS,
    KK_STAT_RESIDENCY_IMPORT_COMMITS,
    KK_STAT_RESIDENCY_COMMIT_NS,
+   /* Pipelines without a Metal pipeline state, by reason (kk_compile_failure) */
+   KK_STAT_PIPE_FAIL_REJECTED,
+   KK_STAT_PIPE_FAIL_GIVEN_UP,
+   /* Compiles whose worker was lent the waiting thread's priority */
+   KK_STAT_PIPE_LENT,
+   KK_STAT_PIPE_FAIL_SERVICE_LOST,
+   /* Tessellated draws, and those of them with an indirect draw command (a
+    * guest indirect draw or any GPU predicate) */
+   KK_STAT_TESS_DRAWS,
+   KK_STAT_TESS_DRAWS_INDIRECT,
    /* Metal libraries compiled from MSL source, their summed wall time and
     * source size; libraries found in the cache, and the subset of those that
     * waited for another thread compiling the same source */

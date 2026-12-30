@@ -27,6 +27,7 @@ extern "C" {
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/logging.h"
+#include "common/nx2_early_done.h"
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
 
@@ -692,6 +693,7 @@ void Vic::Blend(const ConfigStruct& config, const SlotStruct& slot, VideoPixelFo
 }
 
 void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) noexcept {
+    const Common::EarlyDone::CountScope stores;
     constexpr u32 BytesPerPixel = 1;
 
     auto surface_width{output_surface_config.out_surface_width + 1};
@@ -886,14 +888,14 @@ void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) n
         chroma_scratch.resize_destructive(out_chroma_size);
         Decode(luma_scratch.data(), chroma_scratch.data());
 
-        Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_luma(host1x.gmmu_manager, regs.output_surface.luma.Address(), out_luma_swizzle_size, &swizzle_scratch);
-        Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_chroma(host1x.gmmu_manager, regs.output_surface.chroma_u.Address(), out_chroma_swizzle_size, &swizzle_scratch);
-        if (block_height == 1) {
-            SwizzleSurface(out_luma, out_luma_stride, luma_scratch, out_luma_stride, out_luma_height);
-            SwizzleSurface(out_chroma, out_chroma_stride, chroma_scratch, out_chroma_stride, out_chroma_height);
-        } else {
-            Texture::SwizzleTexture(out_luma, luma_scratch, BytesPerPixel, out_luma_width, out_luma_height, 1, block_height, 0, 1);
-            Texture::SwizzleTexture(out_chroma, chroma_scratch, BytesPerPixel, out_chroma_width, out_chroma_height, 1, block_height, 0, 1);
+        // One after the other: both spans take swizzle_scratch, and each writes it back at its end. Rows are padded to 16 bytes: in units of those.
+        {
+            Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_luma(host1x.gmmu_manager, regs.output_surface.luma.Address(), out_luma_swizzle_size, &swizzle_scratch);
+            Texture::SwizzleSubrect(out_luma, luma_scratch, 16, out_luma_stride / 16, out_luma_height, 1, 0, 0, out_luma_stride / 16, out_luma_height, block_height, 0, out_luma_stride);
+        }
+        {
+            Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_chroma(host1x.gmmu_manager, regs.output_surface.chroma_u.Address(), out_chroma_swizzle_size, &swizzle_scratch);
+            Texture::SwizzleSubrect(out_chroma, chroma_scratch, 16, out_chroma_stride / 16, out_chroma_height, 1, 0, 0, out_chroma_stride / 16, out_chroma_height, block_height, 0, out_chroma_stride);
         }
     } break;
     case BlkKind::Pitch: {
@@ -925,6 +927,7 @@ void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) n
 }
 
 void Vic::WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixelFormat format) noexcept {
+    const Common::EarlyDone::CountScope stores;
     constexpr u32 BytesPerPixel = 4;
 
     auto surface_width = output_surface_config.out_surface_width + 1;

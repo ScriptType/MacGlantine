@@ -83,7 +83,7 @@ public:
     void Refresh();
 
     /// True only for actual GPU completion. False cancels the caller, not the resource.
-    [[nodiscard]] bool Wait(u64 tick);
+    [[nodiscard]] bool Wait(u64 tick, std::stop_token stop = {});
 
     /// Waits for the GPU to reach `tick` on the timeline semaphore itself, not counted as a
     /// semaphore wait, until `deadline` (false). MME DMA reads of report values (diagnostics

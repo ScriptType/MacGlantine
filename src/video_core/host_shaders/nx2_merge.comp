@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// One operation wrote one place through several outputs (RULES-BOOK.md, W4). One dispatch for each output, in the order of writing: where a
+// whole texel of it is another one than before the operation, its bytes are the newest so far (renderer_vulkan/vk_book_merge.h).
+
+#version 450
+
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(push_constant) uniform PushConstants {
+    uint before;  // of the first byte. All three start at the same place of 16
+    uint after;
+    uint result;
+    uint size;
+    uint element; // bytes of a texel, or of a compressed block: a power of two, 16 at most
+};
+
+layout(binding = 0, std430) readonly buffer Source { uint8_t src[]; };
+layout(binding = 1, std430) buffer Target { uint8_t dst[]; };
+
+layout(local_size_x = 256) in;
+
+void main() {
+    const uint lead = before & 15;
+    const uint first = gl_GlobalInvocationID.x * 16;
+    for (uint at = first; at < first + 16; at += element) {
+        const uint lo = max(at, lead);
+        const uint hi = min(at + element, lead + size);
+        bool hit = false;
+        for (uint k = lo; k < hi; ++k) {
+            hit = hit || uint(src[before - lead + k]) != uint(src[after - lead + k]);
+        }
+        for (uint k = lo; hit && k < hi; ++k) {
+            dst[result - lead + k] = src[after - lead + k];
+        }
+    }
+}

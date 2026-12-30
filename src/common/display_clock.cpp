@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreVideo/CoreVideo.h>
 #include <mach/mach_time.h>
+#include <sys/event.h>
 #include <unistd.h>
 #endif
 
@@ -193,12 +195,45 @@ u64 NowNs() {
 #endif
 }
 
+#ifdef __APPLE__
+namespace {
+/// The calling thread's kqueue for SleepUntil, closed when the thread ends.
+struct TimerQueue {
+    const int fd{kqueue()};
+    ~TimerQueue() {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+};
+} // namespace
+#endif
+
 void SleepUntil(u64 deadline_ns) {
 #ifdef __APPLE__
-    // mach_wait_until wakes within tens of microseconds; sleep_until rounds to the scheduler tick.
-    if (deadline_ns > NowNs()) {
-        mach_wait_until(NsToTicks(deadline_ns));
+    // The kernel may fire a mach_wait_until timer late by a share of the sleep: at frame length
+    // up to 1 ms, 2 ms while it counts the user as idle, enough to miss a vblank. NOTE_CRITICAL
+    // timers are not held back.
+    if (deadline_ns <= NowNs()) {
+        return;
     }
+    static thread_local const TimerQueue queue;
+    const u64 deadline = NsToTicks(deadline_ns);
+    do {
+        const struct kevent64_s timer{
+            .ident = 1,
+            .filter = EVFILT_TIMER,
+            .flags = EV_ADD | EV_ONESHOT,
+            .fflags = NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_CRITICAL,
+            .data = static_cast<s64>(deadline),
+        };
+        struct kevent64_s event{};
+        const int count = kevent64(queue.fd, &timer, 1, &event, 1, 0, nullptr);
+        if (count < 0 ? errno != EINTR : (event.flags & EV_ERROR) != 0) {
+            mach_wait_until(deadline);
+            return;
+        }
+    } while (mach_absolute_time() < deadline); // interrupted by a signal: arm it again
 #else
     const u64 now = NowNs();
     if (deadline_ns > now) {

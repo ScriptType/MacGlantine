@@ -6,32 +6,38 @@
 
 #pragma once
 
+#include <memory>
+
 #include "core/hle/service/os/multi_wait_holder.h"
 
-namespace Service {
-class Process;
-}
+namespace Kernel {
+class KernelCore;
+class KProcess;
+} // namespace Kernel
 
 namespace Service::AM {
 
 struct Applet;
 
+/// Waits for the end of an applet's process. Owns a reference to both: the window system may drop the
+/// applet, and a relaunch may replace its process, while the holder is still being waited on.
 class ProcessHolder : public MultiWaitHolder, public Common::IntrusiveListBaseNode<ProcessHolder> {
 public:
-    explicit ProcessHolder(Applet& applet, Process& process);
+    explicit ProcessHolder(Kernel::KernelCore& kernel, std::shared_ptr<Applet> applet);
     ~ProcessHolder();
 
-    Applet& GetApplet() const {
+    const std::shared_ptr<Applet>& GetApplet() const {
         return m_applet;
     }
 
-    Process& GetProcess() const {
-        return m_process;
+    Kernel::KProcess& GetProcess() const {
+        return *m_process;
     }
 
 private:
-    Applet& m_applet;
-    Process& m_process;
+    Kernel::KernelCore& m_kernel;
+    std::shared_ptr<Applet> m_applet;
+    Kernel::KProcess* m_process;
 };
 
 } // namespace Service::AM

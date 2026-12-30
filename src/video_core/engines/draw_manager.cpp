@@ -6,6 +6,7 @@
 
 #include "core/core.h"
 #include <cstring>
+#include <utility>
 
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -13,6 +14,14 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/rasterizer_interface.h"
+
+// Counts of instance loops, in diagnostic builds only.
+#ifdef NX2_COH_DIAG
+#define NX2_INST_COUNT(name)                                                                       \
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::name)
+#else
+#define NX2_INST_COUNT(name) static_cast<void>(0)
+#endif
 
 namespace Tegra::Engines {
 
@@ -55,7 +64,6 @@ void Maxwell3D::DrawManager::ProcessMethodCall(Maxwell3D& maxwell3d, u32 method,
     case MAXWELL3D_REG_INDEX(index_buffer16_subsequent):
     case MAXWELL3D_REG_INDEX(index_buffer8_subsequent):
         instance_index++;
-        draw_state.instance_count++;
         return DrawIndexSmall(maxwell3d, argument);
     case MAXWELL3D_REG_INDEX(index_buffer32_first):
     case MAXWELL3D_REG_INDEX(index_buffer16_first):
@@ -97,22 +105,64 @@ void Maxwell3D::DrawManager::Clear(Maxwell3D& maxwell3d, u32 layer_count) {
     }
 }
 
-void Maxwell3D::DrawManager::DrawDeferred(Maxwell3D& maxwell3d, bool loop_continues) {
-    if (draw_state.draw_mode != DrawMode::Instance || draw_state.instance_count == 0) {
-        if (!loop_continues && draw_state.drawn_instances != 0) {
-            maxwell3d.prep_draw_touched = true;
-            draw_state.drawn_instances = 0;
-        }
+void Maxwell3D::DrawManager::DrawDeferred(Maxwell3D& maxwell3d) {
+    if (draw_state.instance_count == 0) {
         return;
     }
     maxwell3d.prep_draw_touched = true;
-    // The first draw of a batch also covers the loop's first instance; a batch that continues a
-    // loop split by a register write draws only the instances after the ones already drawn.
-    const bool continued = draw_state.drawn_instances != 0;
-    DrawEnd(maxwell3d, draw_state.instance_count + (continued ? 0 : 1), true);
-    draw_state.drawn_instances =
-        loop_continues ? draw_state.drawn_instances + draw_state.instance_count : 0;
-    draw_state.instance_count = 0;
+    ProcessDraw(maxwell3d, deferred_indexed, std::exchange(draw_state.instance_count, 0));
+    // The draw took the dirty flag; the registers may hold the next draw's indices already.
+    const auto& next = maxwell3d.regs.index_buffer;
+    if (deferred_indexed && (next.first != draw_state.index_buffer.first ||
+                             next.count != draw_state.index_buffer.count)) {
+        maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+    }
+}
+
+void Maxwell3D::DrawManager::DeferInstance(Maxwell3D& maxwell3d) {
+    const auto& regs = maxwell3d.regs;
+    const bool indexed = std::exchange(draw_state.draw_indexed, false);
+    const bool subsequent = draw_state.draw_mode == DrawMode::Instance;
+    const u32 instance = regs.global_base_instance_index + (subsequent ? instance_index : 0);
+    if (draw_state.instance_count != 0) {
+        // Every other register is the waiting draw's: a write that changes one draws it first.
+        const bool same_range =
+            indexed ? regs.index_buffer.first == draw_state.index_buffer.first &&
+                          regs.index_buffer.count == draw_state.index_buffer.count
+                    : regs.vertex_buffer.first == draw_state.vertex_buffer.first &&
+                          regs.vertex_buffer.count == draw_state.vertex_buffer.count;
+        if (indexed == deferred_indexed && same_range &&
+            instance == draw_state.base_instance + draw_state.instance_count) {
+            ++draw_state.instance_count;
+            if (instance_index == 1) {
+                NX2_INST_COUNT(InstLoops);
+            }
+            return;
+        }
+        NX2_INST_COUNT(InstSplitParams);
+        DrawDeferred(maxwell3d);
+    }
+    draw_state.base_instance = instance;
+    draw_state.base_index = regs.global_base_vertex_index;
+    if (indexed) {
+        draw_state.index_buffer = regs.index_buffer;
+    } else {
+        draw_state.vertex_buffer = regs.vertex_buffer;
+    }
+    deferred_indexed = indexed;
+    draw_state.instance_count = 1;
+    if (!subsequent) {
+        return;
+    }
+    if (!hold_first && instance_index == 1) {
+        // A loop outside a macro call: END drew the first instance at once. It is drawn again
+        // here, because a shader's instance ID counts from the start of the batch.
+        --draw_state.base_instance;
+        draw_state.instance_count = 2;
+        NX2_INST_COUNT(InstLoopsDirect);
+    } else {
+        NX2_INST_COUNT(InstSplits);
+    }
 }
 
 bool Maxwell3D::DrawManager::IsInstanceLoopMethod(u32 method) noexcept {
@@ -153,7 +203,6 @@ void Maxwell3D::DrawManager::DrawArray(Maxwell3D& maxwell3d, Maxwell3D::Regs::Pr
 
 void Maxwell3D::DrawManager::DrawArrayInstanced(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 vertex_first, u32 vertex_count, bool subsequent) {
     DrawDeferred(maxwell3d);
-    draw_state.instance_count = 0;
     instance_index = subsequent ? instance_index + 1 : 0;
     draw_state.topology = topology;
     draw_state.vertex_buffer.first = vertex_first;
@@ -196,6 +245,7 @@ void Maxwell3D::DrawManager::DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D
 
 void Maxwell3D::DrawManager::SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index) {
     maxwell3d.PrepareNativeInstanceContinuation();
+    DrawDeferred(maxwell3d);
     maxwell3d.prep_draw_touched = true;
     draw_state.inline_index_draw_indexes.push_back(u8(index & 0x000000ff));
     draw_state.inline_index_draw_indexes.push_back(u8((index & 0x0000ff00) >> 8));
@@ -207,6 +257,7 @@ void Maxwell3D::DrawManager::SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 inde
 void Maxwell3D::DrawManager::SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method,
                                                   const u32* base_start, u32 amount) {
     maxwell3d.PrepareNativeInstanceContinuation();
+    DrawDeferred(maxwell3d);
     maxwell3d.prep_draw_touched = true;
     auto& index_buffer = draw_state.inline_index_draw_indexes;
     switch (method) {
@@ -248,39 +299,38 @@ void Maxwell3D::DrawManager::DrawBegin(Maxwell3D& maxwell3d) {
     auto reset_instance_count = maxwell3d.regs.draw.instance_id == Maxwell3D::Regs::Draw::InstanceId::First;
     maxwell3d.PrepareNativeDrawBegin(reset_instance_count);
     auto increment_instance_count = maxwell3d.regs.draw.instance_id == Maxwell3D::Regs::Draw::InstanceId::Subsequent;
-    if (reset_instance_count) {
+    if (reset_instance_count || draw_state.topology != maxwell3d.regs.draw.topology) {
         DrawDeferred(maxwell3d);
+    }
+    if (reset_instance_count) {
         instance_index = 0;
-        draw_state.instance_count = 0;
         draw_state.draw_mode = DrawMode::General;
     } else if (increment_instance_count) {
         instance_index++;
-        draw_state.instance_count++;
         draw_state.draw_mode = DrawMode::Instance;
     }
     draw_state.topology = maxwell3d.regs.draw.topology;
 }
 
-void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, bool force_draw) {
+void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d) {
     maxwell3d.PrepareNativeDrawEnd();
     switch (draw_state.draw_mode) {
     case DrawMode::Instance:
-        if (!force_draw) {
+        DeferInstance(maxwell3d);
+        break;
+    case DrawMode::General:
+        if (hold_first) {
+            DeferInstance(maxwell3d);
             break;
         }
-        [[fallthrough]];
-    case DrawMode::General:
         draw_state.base_instance = maxwell3d.regs.global_base_instance_index;
-        if (draw_state.draw_mode == DrawMode::Instance && draw_state.drawn_instances != 0) {
-            draw_state.base_instance += draw_state.drawn_instances + 1;
-        }
         draw_state.base_index = maxwell3d.regs.global_base_vertex_index;
         if (draw_state.draw_indexed) {
             draw_state.index_buffer = maxwell3d.regs.index_buffer;
-            ProcessDraw(maxwell3d, true, instance_count);
+            ProcessDraw(maxwell3d, true, 1);
         } else {
             draw_state.vertex_buffer = maxwell3d.regs.vertex_buffer;
-            ProcessDraw(maxwell3d, false, instance_count);
+            ProcessDraw(maxwell3d, false, 1);
         }
         draw_state.draw_indexed = false;
         break;
@@ -291,13 +341,14 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
         draw_state.index_buffer.count = u32(draw_state.inline_index_draw_indexes.size() / 4);
         draw_state.index_buffer.format = Maxwell3D::Regs::IndexFormat::UnsignedInt;
         maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
-        ProcessDraw(maxwell3d, true, instance_count);
+        ProcessDraw(maxwell3d, true, 1);
         draw_state.inline_index_draw_indexes.clear();
         break;
     }
 }
 
 void Maxwell3D::DrawManager::DrawIndexSmall(Maxwell3D& maxwell3d, u32 argument) {
+    DrawDeferred(maxwell3d);
     Maxwell3D::Regs::IndexBufferSmall index_small_params{argument};
     draw_state.base_instance = maxwell3d.regs.global_base_instance_index;
     draw_state.base_index = maxwell3d.regs.global_base_vertex_index;

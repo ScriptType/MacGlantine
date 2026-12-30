@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <sstream>
@@ -13,6 +15,7 @@
 
 #include <fmt/format.h>
 
+#include "common/data_lock.h"
 #include "common/fs/fs.h"
 #include "common/nx2_host_fault.h"
 #include "common/fs/path_util.h"
@@ -73,6 +76,7 @@
 #include "input_common/main.h"
 #include "native_host/app.h"
 #include "native_host/game_window.h"
+#include "native_host/open_instance.h"
 #include "native_host/path_watcher.h"
 #include "network/network.h"
 #include "video_core/gpu.h"
@@ -113,6 +117,28 @@ constexpr const char* graphics_driver_broken =
 
 constexpr std::size_t max_recent_files = 10;
 
+/// While one instance goes on for another: macOS slows the timers of an app whose windows are
+/// covered (0.1 to 0.4 s late after half a minute, seen with a test app; 5 ms with this).
+void HoldActivity(bool hold) {
+    static id<NSObject> activity = nil;
+    if (hold && activity == nil) {
+        activity = [NSProcessInfo.processInfo
+            beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                              reason:@"Opening the next game"];
+    } else if (!hold && activity != nil) {
+        [NSProcessInfo.processInfo endActivity:activity];
+        activity = nil;
+    }
+}
+
+constexpr const char* out_of_date =
+    "The game wasn't started because its launch was canceled or another one started first.";
+constexpr const char* unreadable =
+    "Could not start game because MacGlantine's data folder couldn't be read. Check folder permissions and try again.";
+constexpr const char* no_room =
+    "Could not start game because MacGlantine's data folder is full or read-only. Free up some space and try again.";
+constexpr const char* update_first =
+    "A MacGlantine update is ready. Install it first, or quit and reopen MacGlantine.";
 dispatch_source_t MakeTimer(int milliseconds, std::function<void()> tick) {
     dispatch_source_t timer =
         dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -163,6 +189,10 @@ std::string StatsText(double fps, double frame_ms) {
     return stats;
 }
 
+std::filesystem::path DataFolder() {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
+}
+
 /// The save history vault at the current data and NAND folders.
 SH::Vault HistoryVault() {
     return SH::Vault{Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "sessions",
@@ -203,6 +233,21 @@ void OnMain(std::function<void()> work) {
     });
 }
 
+void LeaveRunLoop() {
+    [NSApp stop:nil];
+    // stop: takes effect after the next event.
+    NSEvent* wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                       location:NSZeroPoint
+                                  modifierFlags:0
+                                      timestamp:0
+                                   windowNumber:0
+                                        context:nil
+                                        subtype:0
+                                          data1:0
+                                          data2:0];
+    [NSApp postEvent:wake atStart:NO];
+}
+
 struct App::Timers {
     dispatch_source_t input = nil;
     dispatch_source_t mouse = nil;
@@ -217,7 +262,7 @@ struct App::Timers {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 };
 
-App::App(bool has_broken_vulkan_, const std::string& vulkan_report)
+App::App(bool has_broken_vulkan_, const std::string& vulkan_report, bool continued)
     : input_subsystem{std::make_shared<InputCommon::InputSubsystem>()},
       timers{std::make_unique<Timers>()}, has_broken_vulkan{has_broken_vulkan_} {
     system = std::make_unique<Core::System>();
@@ -226,7 +271,7 @@ App::App(bool has_broken_vulkan_, const std::string& vulkan_report)
 
     Common::FS::CreateEdenPaths();
     system->Initialize();
-    Common::Log::Initialize();
+    Common::Log::Initialize(continued);
     Common::Log::Start();
     Network::Init();
 
@@ -325,6 +370,10 @@ App::App(bool has_broken_vulkan_, const std::string& vulkan_report)
                 // device was lost for another reason.
                 NativeShell::GraphicsFault(out_of_memory ? 2 : 1);
             }
+            graphics_fault = out_of_memory ? 2 : 1;
+            SCOPE_EXIT {
+                graphics_fault = 0;
+            };
             if (emu_thread != nullptr) {
                 emu_thread->ForceStop();
             }
@@ -478,12 +527,201 @@ App::~App() {
     input_subsystem->Shutdown();
 }
 
-void App::Start(int argc, char** argv) {
-    // Before the shell and any boot: an interrupted save restore is rolled back.
+std::string App::RecoverHistory() {
     SH::Vault::Recovery recovery;
     if (!HistorySync([&recovery] { recovery = HistoryVault().RecoverAtStart(); })) {
         recovery.failed = true;
-        recovery.program_id = ~u64{0};
+    }
+    if (recovery.finished) {
+        recovery_level = 0;
+        return "A previously interrupted save restore has now finished.";
+    }
+    if (recovery.rolled_back) {
+        recovery_level = 1;
+        return "A save restore was interrupted, so your original save was kept.";
+    }
+    if (recovery.failed) {
+        recovery_level = 2;
+        return "A save restore was interrupted and couldn't be undone. Open Save History for that "
+               "game to choose which save to keep.";
+    }
+    return {};
+}
+
+bool App::OwnSaves(std::chrono::milliseconds wait) {
+    if (saves == Common::DataLock::Ours) {
+        return true;
+    }
+    const Common::DataLock before = saves;
+    saves = Common::TakeDataLock(DataFolder(), wait);
+    if (saves == Common::DataLock::Unsupported) {
+        // A volume without file locks: only the process that asked for this one is waited for.
+        saves = opened_by && !Common::StarterIsGone(*opened_by) ? Common::DataLock::Ending
+                                                                : Common::DataLock::Ours;
+    }
+    if (saves != Common::DataLock::Ours) {
+        if (!following || saves != before) {
+            LOG_WARNING(Frontend, "Another process has the data folder: no save is written here");
+        }
+        return false;
+    }
+    if (NativeShell::Started()) {
+        // Not at the start: another instance was open then.
+        if (const std::string message = RecoverHistory(); !message.empty()) {
+            NativeShell::Message(recovery_level, message);
+        }
+        NativeShell::Bridge::MoveInRecover();
+    }
+    return true;
+}
+
+const char* App::SavesInUse() const {
+    switch (saves) {
+    case Common::DataLock::Ending:
+        return "The previous game is still closing. Try again in a moment, or restart your Mac if "
+               "this persists.";
+    case Common::DataLock::Failed:
+        return "Could not lock MacGlantine's data folder to protect your saves. Check folder "
+               "permissions (see the log for details).";
+    default:
+        return "Another copy of MacGlantine is already open. Quit it first to avoid overwriting "
+               "saves.";
+    }
+}
+
+void App::BootRequested(const Common::StartRequest& request) {
+    const auto number = Common::ReadStartNumber(DataFolder());
+    if (request.number == 0 || number != request.number) {
+        // It came late or twice: another game has been started or asked for since.
+        LOG_WARNING(Frontend, "This request is out of date; {} is not started", request.path);
+        NativeShell::Message(1, number ? out_of_date : unreadable);
+        return;
+    }
+    launch_full_screen = request.full_screen;
+    const auto applet = static_cast<Service::AM::AppletId>(request.applet_id);
+    if (applet != Service::AM::AppletId::Application) {
+        system->GetFrontendAppletHolder().SetCurrentAppletId(applet);
+        system->GetFrontendAppletHolder().SetCabinetMode(
+            static_cast<Service::NFP::CabinetMode>(request.cabinet_mode));
+    }
+    system->GetUserChannel() = request.user_channel;
+    NativeShell::GetHost().BeforeBoot(request.path);
+    BootGame(request.path,
+             Service::AM::FrontendAppletParameters{
+                 .program_id = request.program_id,
+                 .applet_id = applet,
+                 .applet_type = static_cast<Service::AM::AppletType>(request.applet_type),
+                 .launch_type = static_cast<Service::AM::LaunchType>(request.launch_type),
+                 .program_index = request.program_index,
+                 .previous_program_index = request.previous_program_index,
+             },
+             static_cast<StartGameType>(request.start_type));
+    NativeShell::GetHost().UseLibraryTitle(request.path);
+    if (emulation_running && !NSApp.active) {
+        AutoMute(false); // As in the instance before, until the app comes to the front
+    }
+}
+
+void App::Follow() {
+    if (closing || !following) {
+        return;
+    }
+    const auto done = [this] {
+        following = false;
+        if (!Opening()) { // Else this instance is opening one itself by now (Relaunch)
+            HoldActivity(false);
+        }
+    };
+    const auto now = std::chrono::steady_clock::now();
+    const auto number = Common::ReadStartNumber(DataFolder());
+    if (number && *number != opened_by->number) {
+        // The other one has given up or was quit, or a game was started since. This Library stays:
+        // it may be the only one left.
+        LOG_WARNING(Frontend, "This request is out of date; nothing is started for it");
+        done();
+        if (!opened_by->path.empty()) {
+            NativeShell::Message(1, out_of_date);
+        }
+        return;
+    }
+    if (number) {
+        unread_since.reset();
+    } else if (!unread_since) {
+        unread_since = now;
+    } else if (now - *unread_since > std::chrono::seconds{5}) {
+        LOG_ERROR(Frontend, "The data folder cannot be read; nothing is started for the request");
+        done();
+        NativeShell::Message(1, unreadable);
+        return;
+    }
+    const auto record = number ? Common::ReadStartRecord(DataFolder()) : std::nullopt;
+    if (record) { // Else it cannot be read or is being written: looked at again
+        const bool same = record->number == opened_by->number;
+        const bool mine = same && record->process == getpid();
+        if (same && !mine && Common::ProcessRuns(record->process, record->began)) {
+            LOG_WARNING(Frontend, "Process {} goes on with this request", record->process);
+            done();
+            return;
+        }
+        // Again if a late write of an older instance has covered it.
+        if (!mine || record->word != Common::StartWord::Stands) {
+            if (Common::WriteStartRecord(DataFolder(), opened_by->number,
+                                         Common::StartWord::Stands)) {
+                LOG_INFO(Frontend, "This instance stands; process {} can end", opened_by->starter);
+                stands_since = stands_since.value_or(now);
+            }
+        }
+    }
+    if (opened_by->path.empty()) {
+        // The other one can hang while ending for as long as it likes: nothing here depends on it.
+        if (Common::StarterIsGone(*opened_by) ||
+            (stands_since && now - *stands_since > std::chrono::seconds{60})) {
+            done();
+            return;
+        }
+    } else if (stands_since) {
+        if (NativeShell::TaskRunning()) {
+            stands_since = now; // The game would start inside it
+        } else if (OwnSaves() || now - *stands_since > std::chrono::seconds{60}) {
+            done();
+            BootRequested(*opened_by); // Without the lock it says why it does not
+            return;
+        } else if (!said_waiting && now - *stands_since > std::chrono::seconds{1}) {
+            said_waiting = true; // Usually it takes a few milliseconds
+            const std::string title = library->Title(opened_by->path);
+            NativeShell::Message(0, (title.empty() ? "The game" : title) +
+                                        " starts when the last game has closed.");
+        }
+    }
+    const std::weak_ptr<bool> token{alive};
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(),
+                   ^{
+                     if (const auto here = token.lock(); here && *here) {
+                         Follow();
+                     }
+                   });
+}
+
+void App::Start(int argc, char** argv, const Common::TakenRequest& taken) {
+    const auto& request = taken.request;
+    if (Sw::LateValues()) {
+        LOG_WARNING(Frontend, "A switch file has changed since this instance was asked for: what is "
+                              "read before main() follows at the next ordinary start");
+    }
+    if (request) {
+        opened_by = request;
+        HoldActivity(true);
+        LOG_INFO(Frontend, "Opened by process {} for {}", request->starter,
+                 request->path.empty() ? "the Library" : request->path);
+        HarnessHooks::Resume({.key_live_offset = request->key_live_offset,
+                              .key_script_next = request->key_script_next});
+        NativeShell::SetUiScriptNext(request->ui_script_next); // Read as the shell starts
+    }
+    // Before the shell and any boot: an interrupted save restore is rolled back. The process before
+    // this one still has the lock, until this one stands (Follow): what needs it asks later.
+    std::string recovered;
+    if (OwnSaves()) {
+        recovered = RecoverHistory();
     }
     // The Library's last pictures and sessions, read in the background.
     dispatch_async(timers->history, ^{
@@ -495,21 +733,53 @@ void App::Start(int argc, char** argv) {
           LOG_ERROR(Frontend, "Save history: cannot read the vault ({})", e.what());
       }
     });
-    NativeShell::Start(*this);
+    if (taken.number != 0 && !taken.unreadable) {
+        // The last look before a window shows: later this instance may be the only one left, and
+        // keeps its Library.
+        const Common::StartLook look = Common::LookAtStart(DataFolder(), taken.number);
+        if (look == Common::StartLook::Void || look == Common::StartLook::Taken) {
+            LOG_INFO(Frontend, "Not wanted any more; this instance ends");
+            Common::Log::Stop();
+            _exit(0);
+        }
+    }
+    NativeShell::Start(*this, saves == Common::DataLock::Ours);
     WatchSystemAway();
     if (has_broken_vulkan) {
         NativeShell::Message(2, graphics_driver_broken);
     }
-    if (recovery.finished) {
-        NativeShell::Message(0, "Restoring a saved game was interrupted at its very end; it was "
-                                "finished now.");
-    } else if (recovery.rolled_back) {
-        NativeShell::Message(1, "Restoring a saved game was interrupted. Your save is as it was "
-                                "before.");
-    } else if (recovery.failed) {
-        NativeShell::Message(2, "Restoring a saved game was interrupted and could not be undone. "
-                                "Everything was left as it is on disk, and the game does not "
-                                "start until you decide in its Save History.");
+    if (!recovered.empty()) {
+        NativeShell::Message(recovery_level, recovered);
+    }
+    if (taken.refused) {
+        LOG_ERROR(Frontend, "The request of the instance before this one cannot be used");
+        NativeShell::Message(1, "The game was not started: MacGlantine was changed or updated while "
+                                "it was open. Start the game again.");
+        return;
+    }
+    if (taken.unreadable) {
+        LOG_ERROR(Frontend, "The data folder cannot be read; nothing is started for the request");
+        HoldActivity(false);
+        NativeShell::Message(1, unreadable);
+        return;
+    }
+    if (request) {
+        // Not the command line: this instance has none of its own.
+        if (!request->notice.empty()) {
+            NativeShell::Message(1, request->notice);
+        }
+        if (request->graphics_fault != 0) {
+            NativeShell::GraphicsFault(static_cast<int>(request->graphics_fault));
+        }
+        // Runs in the main loop's first turn: the Library is there and can be used.
+        following = true;
+        const std::weak_ptr<bool> token{alive};
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (const auto here = token.lock(); here && *here) {
+              Follow();
+          }
+        });
+        return;
     }
     if (argc < 2) {
         return;
@@ -571,6 +841,10 @@ Service::AM::FrontendAppletParameters App::LibraryAppletParameters(
 }
 
 void App::SaveConfig() {
+    if (Opening()) {
+        LOG_WARNING(Frontend, "Settings not written: another instance goes on");
+        return; // They stay in memory, for the case that it does not
+    }
     config->SaveAllValues();
 }
 
@@ -694,7 +968,7 @@ bool App::LoadROM(const std::string& filename, Service::AM::FrontendAppletParame
         switch (result) {
         case Core::SystemResultStatus::ErrorGetLoader:
             LOG_CRITICAL(Frontend, "Failed to obtain loader for {}!", filename);
-            load_failure = {"MacGlantine cannot read this file: it is not a game format it knows.",
+            load_failure = {"MacGlantine doesn't recognize this file format.",
                             "ErrorGetLoader", "", "format"};
             break;
         case Core::SystemResultStatus::ErrorVideoCore:
@@ -713,8 +987,8 @@ bool App::LoadROM(const std::string& filename, Service::AM::FrontendAppletParame
                 // Not a bad dump: the emulator process needs a restart (direct storage buffers
                 // were latched on by an earlier session).
                 case Loader::ResultStatus::ErrorDirectMemoryNeedsRestart:
-                    reason = "Relaunch MacGlantine to start this game: the previous game still "
-                             "holds memory this one needs.";
+                    reason = "Relaunch MacGlantine before starting this game (the previous session "
+                             "used an incompatible memory mode).";
                     kind = "relaunch";
                     break;
                 case Loader::ResultStatus::ErrorMissingProductionKeyFile:
@@ -725,8 +999,8 @@ bool App::LoadROM(const std::string& filename, Service::AM::FrontendAppletParame
                 case Loader::ResultStatus::ErrorMissingKeyAreaKey:
                 case Loader::ResultStatus::ErrorIncorrectKeyAreaKey:
                 case Loader::ResultStatus::ErrorIncorrectTitlekeyOrTitlekek:
-                    reason = "The keys needed to read this game are missing or too old. Install "
-                             "current keys (File > Install Keys).";
+                    reason = "Console keys are missing or outdated. Install current keys in File > "
+                             "Install Keys.";
                     kind = "keys";
                     break;
                 // A package without a program of its own (often an update or DLC opened by
@@ -734,19 +1008,18 @@ bool App::LoadROM(const std::string& filename, Service::AM::FrontendAppletParame
                 case Loader::ResultStatus::ErrorNSPMissingProgramNCA:
                 case Loader::ResultStatus::ErrorXCIMissingProgramNCA:
                 case Loader::ResultStatus::ErrorNCANotProgram:
-                    reason = "This file holds no program to start. It may be an update or add-on "
-                             "content for a game.";
+                    reason = "This file doesn't contain a launchable game—it may be an update or "
+                             "DLC package.";
                     kind = "addon";
                     break;
                 default:
-                    reason = "The game files could not be loaded. They may be incomplete or "
-                             "damaged.";
+                    reason = "Could not load the game files. They may be incomplete or corrupted.";
                     break;
                 }
                 load_failure = {reason, fmt::format("{:04X}-{:04X}", loader_id, error_id),
                                 Loader::GetResultStatusString(status), kind};
             } else {
-                load_failure = {"An unknown error occurred. The log has the details.",
+                load_failure = {"An unexpected error occurred. Check the log for details.",
                                 fmt::format("SystemResultStatus {}", static_cast<u32>(result)), "",
                                 ""};
             }
@@ -756,12 +1029,6 @@ bool App::LoadROM(const std::string& filename, Service::AM::FrontendAppletParame
     }
     current_game_path = filename;
     return true;
-}
-
-void App::OfferRelaunch() {
-    LOG_WARNING(Frontend, "The emulation thread was abandoned earlier; no game is started");
-    NativeShell::RelaunchNeeded("Emulation had to be stopped forcibly, so no other game can "
-                                "start safely until MacGlantine is relaunched.");
 }
 
 bool App::CanBootGame(const std::string& filename) {
@@ -775,21 +1042,52 @@ bool App::CanBootGame(const std::string& filename) {
         LOG_WARNING(Frontend, "A game is already being started; not starting {}", filename);
         return false;
     }
+    if (Opening()) {
+        LOG_WARNING(Frontend, "Another instance goes on; not starting {}", filename);
+        return false;
+    }
     // Installing keys or firmware recreates the file system factories a game would read.
     if (library->ScansSuspended()) {
         LOG_WARNING(Frontend, "Keys or firmware are being installed; not starting {}", filename);
         load_failure = NativeShell::LoadFailure{
-            "Keys or firmware are being installed. Start the game again once the "
-            "installation has finished.",
+            "Keys or firmware are currently being installed. Try again once installation finishes.",
             "", "", "busy"};
         return false;
     }
-    // An abandoned emulation thread leaves the core powered on with the old session's content.
-    if (session_orphaned) {
-        OfferRelaunch();
+    if (!OwnSaves()) {
+        load_failure = NativeShell::LoadFailure{SavesInUse(), "", "", "later"};
+        return false;
+    }
+    // A new instance would leave a task half done, or start the version an update replaces.
+    if (used && (NativeShell::TaskRunning() || Sw::RelaunchSuppressed())) {
+        LOG_WARNING(Frontend, "A task or an update is under way; not starting {}", filename);
+        load_failure = NativeShell::LoadFailure{
+            Sw::RelaunchSuppressed()
+                ? update_first
+                : "Another task is still running. Try again once it finishes.",
+            "", "", "later"};
+        return false;
+    }
+    if (used && !Common::WriteStartNumber(DataFolder(), 0)) {
+        load_failure = NativeShell::LoadFailure{no_room, "", "", "later"};
+        return false;
+    }
+    if (const std::string why =
+            used ? WhyNotOpen({.path = filename, .user_channel = system->GetUserChannel()})
+                 : std::string{};
+        !why.empty()) {
+        LOG_WARNING(Frontend, "No other instance can be opened; not starting {}", filename);
+        load_failure = NativeShell::LoadFailure{why, "", "", "later"};
         return false;
     }
     return true;
+}
+
+void App::SayWhyNot() {
+    if (load_failure && NativeShell::Started()) {
+        NativeShell::Message(1, load_failure->reason);
+    }
+    load_failure.reset();
 }
 
 void App::BootKeptSession(const std::string& filename,
@@ -868,6 +1166,13 @@ void ConfigureFilesystemProvider(Core::System& system, FileSys::RealVfsFilesyste
 
 void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParameters params,
                    StartGameType type) {
+    if (following) { // Another start by hand: the requested game is not wanted any more
+        following = false;
+        HoldActivity(false);
+        if (Common::ReadStartNumber(DataFolder()) == opened_by->number) { // Not a newer one's
+            Common::WriteStartNumber(DataFolder(), 0);
+        }
+    }
     // A refused attempt never touches the fence: it belongs to the attempt or session that
     // raised it (a restart that stopped its session releases it itself, see OnRestartGame).
     if (!CanBootGame(filename)) {
@@ -884,7 +1189,7 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
     // unless an abandoned emulation thread left the core on.
     SCOPE_EXIT {
         booting = false;
-        if (!session_started && !closing && !session_orphaned) {
+        if (!session_started && !closing && !session_orphaned && !Opening()) {
             library->OnBootEnded();
         }
         BootEnded(filename, session_started);
@@ -898,10 +1203,34 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
     if (emu_thread != nullptr) {
         ShutdownGame();
         if (session_orphaned) {
-            OfferRelaunch(); // Its thread had to be abandoned.
-            return;
+            return; // An instance without a game is on its way (OnEmulationStopped).
         }
     }
+
+    if (used) {
+        OpenNext({
+            .path = filename,
+            .start_type = static_cast<u32>(type),
+            .program_id = params.program_id,
+            .applet_id = static_cast<u32>(params.applet_id),
+            .applet_type = static_cast<u32>(params.applet_type),
+            .launch_type = static_cast<u32>(params.launch_type),
+            .program_index = params.program_index,
+            .previous_program_index = params.previous_program_index,
+            .cabinet_mode =
+                static_cast<u32>(system->GetFrontendAppletHolder().GetCabinetMode()),
+            .user_channel = system->GetUserChannel(),
+            // A restart and a program change stay in full screen.
+            .full_screen = keep_session_content ? s32{game_window->IsFullScreen()}
+                                                : launch_full_screen,
+        });
+        return;
+    }
+    if (!Common::ClearStartNumber(DataFolder())) { // Else a request on its way could start a second
+        load_failure = NativeShell::LoadFailure{no_room, "", "", "later"};
+        return;
+    }
+    used = true;
 
     // Boot fence: until emulation has stopped, the content provider and the file system
     // factories stay as the game boots with them and no library scan runs. A restart or
@@ -946,7 +1275,7 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
         load_failure = NativeShell::LoadFailure{
             "Restoring this game's save was interrupted and could not be undone. Open its Save "
             "History to decide what to keep.",
-            "", "", "busy"};
+            "", "", "later"};
         return;
     }
 
@@ -1039,13 +1368,26 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
         });
     });
 
-    system->RegisterExitCallback([this, token, of_session, thread] {
-        thread->ForceStop();
+    // The game has ended by itself, or during a stop. Called by AM's observer with its window
+    // system locked, or by a guest thread: only queued here. The thread is asked to stop after
+    // stop_begun is set, never before: its `finished` call ends the session only then.
+    system->RegisterExitCallback([this, token, of_session] {
         OnMain([this, token, of_session] {
             const auto here = token.lock();
-            if (here && *here && of_session == session) {
-                ShutdownGame();
+            if (!here || !*here || of_session != session || !emulation_running ||
+                emu_thread == nullptr) {
+                return;
             }
+            if (stop_begun) {
+                OnEmulationStopTimeExpired(); // Nothing is left that needs the grace time
+                return;
+            }
+            play_time_manager->Stop();
+            if (!OnShutdownBegin()) {
+                OnEmulationStopped();
+                return;
+            }
+            OnEmulationStopTimeExpired();
         });
     });
 
@@ -1214,6 +1556,7 @@ void App::OnRestartGame() {
     }
 
     if (!CanBootGame(current_game_path)) {
+        SayWhyNot();
         return; // Checked before the session is stopped, so its fence stays with it.
     }
     if (Confirm(NativeShell::ConfirmRestart)) {
@@ -1241,6 +1584,7 @@ void App::OnExecuteProgram(std::size_t program_index) {
              program_index, previous_program_id);
 
     if (!CanBootGame(current_path)) {
+        SayWhyNot();
         return; // Checked before the session is stopped, so its fence stays with it.
     }
     // The next program keeps the content provider and the boot fence of this session.
@@ -1390,9 +1734,10 @@ void App::OnEmulationStopped() {
                 LOG_WARNING(Frontend, "Still waiting for the loading step to end ({} s)",
                             (waited + 1) / 10);
             }
-            // Quitting: after 30 s the process ends without tearing the session down (a
-            // driver call that never returns); it is not cancelled.
-            if (closing && waited >= 300) {
+            // A driver call that never returns: the process ends without tearing the session
+            // down; it is not cancelled. Sooner when the player quits; a restart or another game
+            // leaves a slow Mac more time.
+            if (waited >= (closing ? 300 : 600)) {
                 LOG_ERROR(Frontend, "The loading step did not end; the session is abandoned");
                 abandon = true;
                 break;
@@ -1430,6 +1775,12 @@ void App::OnEmulationStopped() {
             }
         }
         emu_thread.reset();
+    }
+
+    if (auto_muted) {
+        // Ours, not the player's: it must not be saved, nor stay when no game is left to unmute.
+        Settings::values.audio_muted = false;
+        auto_muted = false;
     }
 
     if (clean_stop) {
@@ -1475,27 +1826,15 @@ void App::OnEmulationStopped() {
     // deferred while the game ran (also refreshes play times). Not while a boot replaces this
     // session, while quitting, or when the thread had to be abandoned (the system may still be
     // using the content then).
-    if (clean_stop && system->RestartRequired()) {
+    if (!clean_stop) {
+        // The core stays powered on and its threads may run: nothing goes on in this process. (A
+        // quit ends it itself.)
         session_orphaned = true;
-        LOG_CRITICAL(Frontend, "The stopped session left the emulator unusable: no further game "
-                               "is started until MacGlantine is restarted");
         if (!closing) {
-            library->OnBootOrphaned(true);
-            NativeShell::RelaunchNeeded("The game stopped while it was starting. Relaunch "
-                                        "MacGlantine before you start another game.");
-        }
-    } else if (!clean_stop) {
-        // The core stays powered on with the old session's content: the fence stays up for good
-        // (released only if the core is found off), and no further game is started.
-        session_orphaned = true;
-        LOG_WARNING(Frontend, "Emulation thread was abandoned: no further game is started and "
-                              "the game list is not reloaded until MacGlantine is restarted");
-        if (!closing) {
-            // The fence comes down only if the thread is known to be gone and the core is
-            // then found off.
             library->OnBootOrphaned(thread_gone);
-            NativeShell::RelaunchNeeded("The game did not stop and had to be terminated. "
-                                        "Relaunch MacGlantine before you start another game.");
+            OpenNext({.notice = "The game did not stop and had to be ended. It can take a moment "
+                                "until the next game can start.",
+                      .graphics_fault = graphics_fault});
         }
     } else if (!booting && !keep_session_content && !closing) {
         library->OnBootEnded();
@@ -1583,32 +1922,16 @@ void App::ShowGameWindow() {
 }
 
 void App::HideGameWindow() {
-    // macOS full screen: hide only once the window has left it (the shell leaves it when the
-    // stop begins); hiding during the exit animation would strand its Space.
-    if (game_window->IsFullScreen() && !quitting) {
-        NativeShell::LeaveFullScreen();
-        const std::weak_ptr<bool> token{alive};
-        __block int ticks = 0;
-        dispatch_source_t wait = MakeTimer(50, [] {});
-        dispatch_source_set_event_handler(wait, ^{
-          const auto here = token.lock();
-          if (here && *here && game_window->IsFullScreen() && ++ticks < 60) {
-              return;
-          }
-          dispatch_source_cancel(wait);
-          if (here && *here && !emulation_running) {
-              HideGameWindow();
-          }
-        });
-        dispatch_resume(wait);
-        return;
-    }
-    game_window->Hide();
-    // The bar goes with the game window: the pads are the game's again for the next start.
-    if (NativeShell::Started()) {
-        NativeShell::GetHost().TakePads(false);
-    }
-    NativeShell::GameWindow(nullptr);
+    game_window->PutAway([this] {
+        if (quitting || closing) {
+            return; // The process ends: no Library any more
+        }
+        // The bar goes with the game window: the pads are the game's again for the next start.
+        if (NativeShell::Started()) {
+            NativeShell::GetHost().TakePads(false);
+        }
+        NativeShell::GameWindow(nullptr);
+    });
 }
 
 void App::StatsTick() {
@@ -1867,6 +2190,17 @@ bool App::Quit(bool relaunch) {
     if (!Confirm(relaunch ? NativeShell::ConfirmRelaunch : NativeShell::ConfirmQuit)) {
         return false;
     }
+    // Only from here on: a quit that was refused leaves the hand-over as it is.
+    if (Opening()) {
+        LOG_INFO(Frontend, "Quit: no other instance goes on");
+        if (opening == NextInstance::Asked) { // It may come up: the player has quit, no game there
+            Common::WriteStartNumber(DataFolder(), 0);
+        }
+        opening = NextInstance::None;
+        next.reset();
+        NativeShell::NextQuestion(NativeShell::NextNone);
+        HoldActivity(false);
+    }
     // Shutting a game down below must not start a library scan.
     closing = true;
 
@@ -1887,16 +2221,249 @@ bool App::Quit(bool relaunch) {
     return true;
 }
 
+void App::Relaunch() {
+    if (Sw::RelaunchSuppressed()) {
+        NativeShell::Message(1, update_first);
+        return;
+    }
+    if (booting || Opening() || NativeShell::TaskRunning()) {
+        LOG_WARNING(Frontend, "Relaunch refused: a game, a task or another instance is "
+                              "under way");
+        return;
+    }
+    if (const std::string why = WhyNotOpen({}); !why.empty()) {
+        NativeShell::Message(1, why);
+        return;
+    }
+    if (!Confirm(NativeShell::ConfirmRelaunch)) {
+        return;
+    }
+    if (emu_thread != nullptr) {
+        ShutdownGame();
+    }
+    if (!Opening()) { // An abandoned stop has asked for one already.
+        OpenNext({});
+    }
+}
+
+void App::OpenNext(Common::StartRequest request) {
+    LOG_INFO(Frontend, "Another instance goes on: {}",
+             request.path.empty() ? "the Library" : request.path);
+    const HarnessHooks::Position position = HarnessHooks::CurrentPosition();
+    request.key_live_offset = position.key_live_offset;
+    request.key_script_next = position.key_script_next;
+    request.ui_script_next = NativeShell::UiScriptNext();
+    if (!request.path.empty()) {
+        std::string title = library->Title(request.path);
+        NativeShell::Message(0, title.empty() ? "Starting the game…" : "Starting " + title + "…");
+    }
+    next = std::move(request);
+    opening = NextInstance::Soon;
+    NativeShell::ModalChanged(true); // Until this process ends or NotOpened
+    NativeShell::SessionChanged();
+    // Not at once: a Quit the player pressed while the game was stopping is still in the queue and
+    // counts (Quit).
+    const std::weak_ptr<bool> token{alive};
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+                     if (const auto here = token.lock(); here && *here) {
+                         OpenNow();
+                     }
+                   });
+}
+
+void App::OpenNow() {
+    if (opening != NextInstance::Soon || closing) {
+        return;
+    }
+    next->number = Common::MakeStartNumber();
+    if (!Common::AskStart(DataFolder(), next->number)) {
+        opening = NextInstance::None;
+        NotOpened(no_room);
+        return;
+    }
+    // From here on this process writes nothing the new one reads.
+    config->SaveAllValues();
+    HistorySync([] {}); // The session's save copy
+    [NSUserDefaults.standardUserDefaults synchronize]; // The windows' frames
+    Common::MarkDataLockEnding(true);
+    Common::Log::Stop();
+    opening = NextInstance::Asked;
+    next_facts = {};
+    next_missed = false;
+    next_question = false;
+    next_asked = std::chrono::steady_clock::now();
+    next_ask_at = next_asked + std::chrono::seconds{10};
+    HoldActivity(true);
+    const u64 number = next->number;
+    const std::weak_ptr<bool> token{alive};
+    OpenInstance(*next, NSApp.active && !NativeShell::Host::Quiet(),
+                 [this, token, number](const std::string& error, int process) {
+                     const auto here = token.lock();
+                     if (!here || !*here) {
+                         return;
+                     }
+                     // The process id is for the log only: -1 for an instance that lives, seen.
+                     LOG_INFO(Frontend, "macOS answers after {} ms: process {}, {}", NextMs(), process,
+                              error.empty() ? "no error" : error);
+                     if (opening == NextInstance::Asked && next->number == number &&
+                         !error.empty()) {
+                         next_facts.system_error = true;
+                         next_error = error;
+                     }
+                 });
+    WatchNext(number);
+}
+
+long long App::NextMs() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 next_asked)
+        .count();
+}
+
+void App::WatchNext(u64 number) {
+    const std::weak_ptr<bool> token{alive};
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(),
+                   ^{
+                     const auto here = token.lock();
+                     if (!here || !*here || opening != NextInstance::Asked ||
+                         next->number != number || closing) {
+                         return;
+                     }
+                     StepNext();
+                     if (opening == NextInstance::Asked) {
+                         WatchNext(number);
+                     }
+                   });
+}
+
+void App::StepNext() {
+    const Common::StartWord before = next_facts.record.word;
+    Common::KeepRecord(next_facts.record, Common::ReadStartRecord(DataFolder()), next->number);
+    const Common::StartRecord& record = next_facts.record;
+    if (record.word != before) {
+        LOG_INFO(Frontend, "The other instance, process {}: {} after {} ms", record.process,
+                 record.word == Common::StartWord::Arrived  ? "arrived"
+                 : record.word == Common::StartWord::Stands ? "stands"
+                                                            : "refuses",
+                 NextMs());
+    }
+    if (record.word != Common::StartWord::None) {
+        int why = 0;
+        const bool runs = Common::ProcessRuns(record.process, record.began, &why);
+        if (!runs) {
+            LOG_WARNING(Frontend, "Process {} of the other instance does not run ({}, error {})",
+                        record.process, next_missed ? "again" : "first look",
+                        why);
+        }
+        next_facts.gone = !runs && next_missed;
+        next_missed = !runs;
+        next_facts.runs = runs;
+    }
+    next_facts.waited_long = std::chrono::steady_clock::now() >= next_ask_at;
+    switch (Common::DecideNext(next_facts)) {
+    case Common::NextStep::Wait:
+        return;
+    case Common::NextStep::Ask:
+        if (!next_question) {
+            next_question = true;
+            LOG_INFO(Frontend, "Still opening after {} ms; the player is asked", NextMs());
+            NativeShell::NextQuestion(next->path.empty() ? NativeShell::NextLibrary
+                                                         : NativeShell::NextGame);
+        }
+        return;
+    case Common::NextStep::End:
+        GoneOn();
+    case Common::NextStep::Stopped: {
+        const std::string title = next->path.empty() ? std::string{} : library->Title(next->path);
+        GiveUp((next->path.empty() ? "MacGlantine was not relaunched."
+                : title.empty()    ? "The game was not started."
+                                   : title + " was not started.") +
+               std::string{record.word == Common::StartWord::Arrived
+                               ? " If a second MacGlantine does not respond, force it to quit with "
+                                 "Option-Command-Escape."
+                               : ""});
+        return;
+    }
+    case Common::NextStep::Ended:
+        GiveUp("MacGlantine opened for the next game but closed unexpectedly. Please try again.");
+        return;
+    case Common::NextStep::Refused:
+        GiveUp(Common::RefusalText(record.reason));
+        return;
+    case Common::NextStep::SystemError:
+        GiveUp("macOS could not open MacGlantine: " + next_error);
+        return;
+    }
+}
+
+void App::AnswerNext(bool stop) {
+    if (opening != NextInstance::Asked) {
+        return;
+    }
+    LOG_INFO(Frontend, "The player {} after {} ms", stop ? "stops waiting" : "goes on waiting",
+             NextMs());
+    next_question = false;
+    if (stop) {
+        next_facts.stop = true;
+        StepNext();
+    } else {
+        next_ask_at = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    }
+}
+
+void App::GiveUp(const std::string& why) {
+    // First: should it still come up, no game there. As long as that cannot be written, no other
+    // game can be started here either (WatchNext tries again).
+    if (!Common::WriteStartNumber(DataFolder(), 0)) {
+        if (!next_unwritten) {
+            next_unwritten = true;
+            NativeShell::Message(1, no_room);
+        }
+        return;
+    }
+    next_unwritten = false;
+    opening = NextInstance::None;
+    NotOpened(why);
+}
+
+void App::GoneOn() {
+    NativeShell::AppQuitting();
+    LOG_INFO(Frontend, "The other instance stands; this process ends");
+    Common::Log::Stop();
+    // It can stay for as long as a thread is stuck in the driver: nothing of it is seen.
+    for (NSWindow* window in NSApp.windows) {
+        [window orderOut:nil];
+    }
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    [CATransaction flush];
+    _exit(0);
+}
+
+void App::NotOpened(const std::string& why) {
+    LOG_ERROR(Frontend, "No other instance: {}", why);
+    Common::MarkDataLockEnding(false);
+    next.reset();
+    NativeShell::NextQuestion(NativeShell::NextNone);
+    HoldActivity(false);
+    if (session_orphaned) {
+        NativeShell::RelaunchNeeded("The game did not stop and had to be ended. " + why);
+    } else {
+        library->OnBootEnded();
+        NativeShell::Message(1, why);
+    }
+    NativeShell::ModalChanged(false); // Kept while opening (Bridge::Queue)
+    NativeShell::SessionChanged();
+}
+
 void App::ExitAbandoned() {
     LOG_WARNING(Frontend, "Quitting with an abandoned session: the process ends without "
                           "tearing the emulator down");
     library->StopScan(true);
     config->SaveAllValues();
     NativeShell::AppQuitting();
+    Common::MarkDataLockEnding(true);
     Common::Log::Stop();
-    if (Sw::ConsumeRelaunchRequest()) {
-        Sw::RelaunchNow();
-    }
     _exit(0);
 }
 
@@ -1926,6 +2493,10 @@ void App::ActiveChanged(bool active) {
             OnStartGame();
         }
     }
+    AutoMute(active);
+}
+
+void App::AutoMute(bool active) {
     if (ShellSettings::values.mute_when_in_background.GetValue()) {
         if (!Settings::values.audio_muted && !active) {
             Settings::values.audio_muted = true;
@@ -2307,6 +2878,9 @@ std::string App::HistoryRestoreEntry(u64 for_program_id, const std::string& want
     if (!NativeShell::GetHost().Idle()) {
         return "Stop the game to restore a save.";
     }
+    if (!OwnSaves()) {
+        return SavesInUse();
+    }
     for_program_id = HistoryStorageId(*system, *library, for_program_id);
     // The copy (empty `wanted`: the undo), read first: its user decides where it goes.
     std::optional<SH::Entry> entry;
@@ -2352,6 +2926,9 @@ std::string App::HistoryRestoreEntry(u64 for_program_id, const std::string& want
 }
 
 std::string App::HistoryKeepAsIs() {
+    if (!OwnSaves()) {
+        return SavesInUse();
+    }
     std::string reason = "The save history could not be read.";
     HistorySync([&, vault = HistoryVault()]() mutable { reason = vault.KeepAsIs(); });
     if (NativeShell::Started()) {
@@ -2368,6 +2945,9 @@ bool App::HistoryPending(u64 for_program_id) {
 }
 
 std::string App::HistoryClear(u64 for_program_id) {
+    if (!OwnSaves()) {
+        return SavesInUse();
+    }
     for_program_id = HistoryStorageId(*system, *library, for_program_id);
     std::string reason = "The save history could not be read.";
     HistorySync([&, vault = HistoryVault()]() mutable {
@@ -2472,7 +3052,7 @@ std::string App::InstallKeys(const std::string& path) {
     }
     // FirmwareManager::InstallKeys takes any *.keys file as prod.keys.
     if (std::filesystem::path{Common::FS::ToU8String(file)}.filename() != "prod.keys") {
-        return "Choose the file named prod.keys (title.keys next to it is installed too).";
+        return "Select the file named prod.keys (title.keys in the same folder is installed automatically).";
     }
     const FrontendCommon::LibraryService::Suspension suspension{*library};
     FirmwareManager::KeyInstallResult result;
@@ -2480,7 +3060,7 @@ std::string App::InstallKeys(const std::string& path) {
         result = FirmwareManager::InstallKeys(file, "keys");
     } catch (const std::exception& error) {
         LOG_ERROR(Frontend, "Installing keys from {} failed: {}", file, error.what());
-        return "The key files could not be copied.";
+        return "Could not copy key files.";
     }
     system->GetFileSystemController().CreateFactories(*vfs);
     library->Store()->Invalidate();
@@ -2493,31 +3073,31 @@ std::string App::InstallKeys(const std::string& path) {
     case FirmwareManager::KeyInstallResult::Success:
         return {};
     case FirmwareManager::KeyInstallResult::ErrorWrongFilename:
-        return "Choose a file named prod.keys (title.keys next to it is copied too).";
+        return "Select the file named prod.keys (title.keys in the same folder is installed automatically).";
     case FirmwareManager::KeyInstallResult::InvalidDir:
-        return "The folder of the key file cannot be read.";
+        return "Could not read the folder containing prod.keys.";
     case FirmwareManager::KeyInstallResult::ErrorFailedCopy:
-        return "The key files could not be copied.";
+        return "Could not copy key files.";
     case FirmwareManager::KeyInstallResult::ErrorFailedInit:
-        return "The keys were copied but could not be loaded. They may be damaged or outdated.";
+        return "Keys were copied but couldn't be loaded. They may be corrupted or outdated.";
     }
-    return "The keys could not be installed.";
+    return "Could not install keys.";
 }
 
 void App::InstallFirmware(const std::string& path) {
     using namespace NativeShell;
     const char* const kind = "firmware";
     const auto refuse = [kind](std::string_view reason) {
-        TaskEvent(kind, "failed", -1.0, "Firmware was not installed", reason);
+        TaskEvent(kind, "failed", -1.0, "Firmware installation failed", reason);
     };
     if (!ContentManager::AreKeysPresent()) {
-        return refuse("Install the keys first: firmware is encrypted with them.");
+        return refuse("Install console keys first—firmware files are encrypted with them.");
     }
     const std::filesystem::path location{Common::FS::ToU8String(path)};
     std::error_code ec;
     const bool zip = Common::ToLower(location.extension().string()) == ".zip";
     if (!zip && !std::filesystem::is_directory(location, ec)) {
-        return refuse("Choose a folder of firmware files (.nca) or a .zip of one.");
+        return refuse("Select a firmware folder (.nca files) or a .zip archive.");
     }
     // Same order as the earlier installer: scans held off, the files installed (the factories
     // are recreated inside), then the library invalidated and reread.
@@ -2529,10 +3109,10 @@ void App::InstallFirmware(const std::string& path) {
     const char* const title = "Installing firmware";
     std::filesystem::path source = location;
     if (zip) {
-        TaskEvent(kind, "running", -1.0, title, "Unpacking the archive…");
+        TaskEvent(kind, "running", -1.0, title, "Extracting archive…");
         source = FirmwareInstall::Unpack(location, [] { Bridge::PumpEvents(); });
         if (source.empty()) {
-            return refuse("The ZIP file could not be unpacked.");
+            return refuse("Could not extract the ZIP file.");
         }
     }
     double shown = -1.0;
@@ -2541,8 +3121,8 @@ void App::InstallFirmware(const std::string& path) {
             if (fraction - shown >= 0.01 || fraction >= 1.0) {
                 shown = fraction;
                 TaskEvent(kind, "running", fraction, title,
-                          fraction < 0.9 ? "Copying the firmware files…"
-                                         : "Checking the installed files…");
+                          fraction < 0.9 ? "Copying firmware files…"
+                                         : "Verifying installed files…");
             }
             Bridge::PumpEvents();
             return TaskCancelled();
@@ -2555,14 +3135,14 @@ void App::InstallFirmware(const std::string& path) {
     SettingsChanged();
     const bool installed = outcome.result == FirmwareInstall::Result::Success;
     TaskEvent(kind, installed ? "done" : "failed", 1.0,
-              installed ? "Firmware installed" : "Firmware was not installed",
+              installed ? "Firmware installed" : "Firmware installation failed",
               FirmwareInstall::Describe(outcome, location.filename().string()));
 }
 
 std::string App::InstallFirmwareFolder(const std::string& folder,
                                        const std::function<bool(double fraction)>& progress) {
     if (!ContentManager::AreKeysPresent()) {
-        return "Install the keys first: firmware is encrypted with them.";
+        return "Install console keys first—firmware files are encrypted with them.";
     }
     const std::filesystem::path source{Common::FS::ToU8String(folder)};
     // As InstallFirmware: scans held off, the files installed, the library reread.

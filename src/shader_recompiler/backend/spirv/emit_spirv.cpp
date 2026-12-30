@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <bitset>
+#include <optional>
+#include <unordered_map>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -17,6 +20,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
+#include "shader_recompiler/pointer_words.h"
 #include "shader_recompiler/frontend/ir/program.h"
 
 namespace Shader::Backend::SPIRV {
@@ -760,7 +764,9 @@ void PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
 }
 } // Anonymous namespace
 
-std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings) {
+#include "shader_recompiler/backend/spirv/pointer_words.inc"
+
+std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings, PointerWords* words) {
     const u32 outer_degraded{std::exchange(degraded_notes, 0U)};
     SCOPE_EXIT {
         program.info.degraded |= std::exchange(degraded_notes, outer_degraded);
@@ -792,6 +798,7 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
         program.info.atomic_subgroup_variants += IR::NameOf(opcode);
     }
     PatchMeshInstructions(code, ctx);
+    if (words && program.stage == Stage::Compute) *words = PointerAnalysis{ctx}.Build(program, code, main.value);
     return code;
 }
 

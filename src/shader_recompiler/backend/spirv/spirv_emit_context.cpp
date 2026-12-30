@@ -20,7 +20,6 @@
 #include "shader_recompiler/backend/nvn_storage_descriptor.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
-#include "shader_recompiler/coh_witness.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
 namespace Shader::Backend::SPIRV {
@@ -1001,7 +1000,6 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     }
     DefineMeshTrace(program.info, storage_binding);
     DefineWriteBoundCheck(program.info, storage_binding);
-    DefineCohWitnessRow(program.info);
     DefineAttributeMemAccess(program.info);
     DefineWriteStorageCasLoopFunction(program.info);
     // The push constant block first: the global memory functions read storage buffer bases.
@@ -1575,8 +1573,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     const Id zero{u32_zero_value};
     const std::vector<RouteRun> route{
         storage_arrays && info.native_global_bounds ? PlanRoute(profile, info) : std::vector<RouteRun>{}};
-    // EDEN_NX2_COH_WITNESS: the body being defined stores or does an atomic (else it loads)
-    bool routed_write{};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,
                                auto&& callback) {
         AddLabel();
@@ -1633,8 +1629,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                     : OpUConvert(U32[1], OpISub(U64, addr, ssbo_addr))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
             const Id ssbo_pointer{OpAccessChain(element_pointer, ssbo_id, zero, ssbo_index)};
-            // EDEN_NX2_COH_WITNESS: the routed access, in the buffer it picked
-            WitnessRouted(static_cast<u32>(index), Id{}, ssbo_offset, 1U << shift, routed_write);
             callback(ssbo_pointer, ssbo_id, ssbo_index);
             AddLabel(else_label);
         }};
@@ -1802,7 +1796,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
             const Id pointer{OpAccessChain(element_pointer, ssbo_id, zero, ssbo_index)};
             Decorate(pointer, spv::Decoration::NonUniform);
-            WitnessRouted(0, index, ssbo_offset, 1U << shift, routed_write); // EDEN_NX2_COH_WITNESS
             callback(pointer, ssbo_id, ssbo_index);
             AddLabel(else_label);
             return;
@@ -1865,7 +1858,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             OpFunctionEnd();
             return func_id;
         }
-        routed_write = false;
         define_body(ssbo_member, addr, element_pointer, shift,
                     [&](Id ssbo_pointer, Id, Id) { OpReturnValue(OpLoad(type, ssbo_pointer)); });
         OpReturnValue(ConstantNull(type));
@@ -1889,7 +1881,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             OpFunctionEnd();
             return func_id;
         }
-        routed_write = true;
         define_body(ssbo_member, addr, element_pointer, shift, [&](Id ssbo_pointer, Id, Id) {
             OpStore(ssbo_pointer, data);
             OpReturn();
@@ -1974,7 +1965,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const Id address{OpFunctionParameter(U64)};
         const Id value{OpFunctionParameter(type)};
         const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
-        routed_write = true;
         define_body(native_add ? &StorageDefinitions::F32 : &StorageDefinitions::U32, address,
                     native_add ? storage_types.F32.element : storage_types.U32.element, 2,
                     [&](Id pointer, Id ssbo, Id word) {
@@ -2050,7 +2040,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const Id comparator{OpFunctionParameter(U32[1])};
         const Id value{OpFunctionParameter(U32[1])};
         const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
-        routed_write = true;
         define_body(&StorageDefinitions::U32, address, storage_types.U32.element, 2,
                     [&](Id pointer, Id, Id) {
                         OpReturnValue(OpAtomicCompareExchange(U32[1], pointer, scope,
@@ -2907,128 +2896,9 @@ void EmitContext::DefineWriteBoundCheck(const Info& info, u32& binding) {
     Decorate(write_bound_check_buffer, spv::Decoration::Binding, binding++);
     Decorate(write_bound_check_buffer, spv::Decoration::DescriptorSet, 0U);
     Name(write_bound_check_buffer, "write_bound_check");
-    // (a store in this block: the function's shape is the profile's)
-    coh_witness = CohWitness::row.load(std::memory_order_relaxed);
     if (profile.supported_spirv >= 0x00010400) {
         interfaces.push_back(write_bound_check_buffer);
     }
-}
-
-void EmitContext::DefineCohWitnessRow(const Info& info) noexcept {
-    witness_header = CohWitness::BINDINGS; // (a compute program's row)
-    witness_bindings = (std::min)(NumDescriptors(info.storage_buffers_descriptors),
-                                  static_cast<u32>(Info::MAX_SSBOS));
-    if (!CohWitness::graphics.load(std::memory_order_relaxed) ||
-        static_cast<u32>(stage) >= CohWitness::GSTAGES || info.storage_buffers_descriptors.empty() ||
-        Sirit::ValidId(write_bound_check_buffer)) {
-        return;
-    }
-    // As DefineWriteBoundCheck's buffer, in a descriptor set of its own: the stage's storage
-    // loads, stores and atomics mark it through the same two hooks
-    AddExtension("SPV_KHR_storage_buffer_storage_class");
-    Id buffer_type{storage_types.U32.array};
-    if (!Sirit::ValidId(buffer_type)) {
-        const Id array_type{TypeRuntimeArray(U32[1])};
-        const Id struct_type{TypeStruct(array_type)};
-        if (struct_type.value != shared_spill_type.value) {
-            Decorate(array_type, spv::Decoration::ArrayStride, 4U);
-            Decorate(struct_type, spv::Decoration::Block);
-            MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
-        }
-        buffer_type = TypePointer(spv::StorageClass::StorageBuffer, struct_type);
-    }
-    write_bound_check_u32 = TypePointer(spv::StorageClass::StorageBuffer, U32[1]);
-    write_bound_check_buffer = AddGlobalVariable(buffer_type, spv::StorageClass::StorageBuffer);
-    Decorate(write_bound_check_buffer, spv::Decoration::Binding, 0U);
-    Decorate(write_bound_check_buffer, spv::Decoration::DescriptorSet, 1U);
-    Name(write_bound_check_buffer, "coh_witness_row");
-    if (profile.supported_spirv >= 0x00010400) {
-        interfaces.push_back(write_bound_check_buffer);
-    }
-    coh_witness = true;
-    witness_header = CohWitness::GBINDINGS;
-    witness_first = static_cast<u32>(stage) * CohWitness::BINDINGS;
-}
-
-void EmitContext::WitnessAccess(u32 binding, Id start, Id end, bool write) {
-    const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
-    const auto word = [&](u32 index) {
-        return OpAccessChain(write_bound_check_u32, write_bound_check_buffer, u32_zero_value,
-                             Const(CohWitness::RowBase(witness_header, witness_first + binding) +
-                                   index));
-    };
-    // Bit i: [start, end) overlaps interval i (an empty interval overlaps nothing); the bounds
-    // were loaded at the program's start (a binding without a descriptor has none: only the
-    // access itself is marked)
-    static_assert(std::tuple_size_v<decltype(witness_bounds)> ==
-                  Info::MAX_SSBOS * 2 * CohWitness::SLOTS);
-    Id mask{Const(CohWitness::USED)};
-    const u32* const bounds{witness_bounds.data() + size_t{binding} * 2 * CohWitness::SLOTS};
-    for (u32 i = 0; i < CohWitness::SLOTS && binding < witness_bindings; ++i) {
-        const Id hit{OpLogicalAnd(U1, OpULessThan(U1, start, Id{bounds[CohWitness::SLOTS + i]}),
-                                  OpULessThan(U1, Id{bounds[i]}, end))};
-        mask = OpBitwiseOr(U32[1], mask, OpSelect(U32[1], hit, Const(1U << i), u32_zero_value));
-    }
-    // (at the access, not at the shader's end: a store before a discard counts. One atomic:
-    // the driver bounds each with a branch)
-    OpAtomicOr(U32[1], word(2 * CohWitness::SLOTS + (write ? 1U : 0U)), scope, u32_zero_value,
-               mask);
-}
-
-void EmitContext::WitnessRouted(u32 fixed, Id index, Id offset, u32 bytes, bool write) noexcept {
-    if (!coh_witness) {
-        return;
-    }
-    const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
-    const Id end{OpIAdd(U32[1], offset, Const(bytes))};
-    // (an end that wraps past 2^32 is past any binding: the largest value)
-    const Id last{OpSelect(U32[1], OpULessThan(U1, end, offset), Const(~0U), end)};
-    const u32 first_word{witness_header + (write ? CohWitness::ROUTED_WRITE
-                                                 : CohWitness::ROUTED_READ)};
-    // The envelope's first word in the picked binding's block
-    const Id block{Sirit::ValidId(index)
-                       ? OpIAdd(U32[1],
-                                OpIMul(U32[1], OpIAdd(U32[1], index, Const(witness_first)),
-                                       Const(CohWitness::STRIDE)),
-                                Const(first_word))
-                       : Const(first_word + (witness_first + fixed) * CohWitness::STRIDE)};
-    const auto word = [&](u32 k) {
-        return OpAccessChain(write_bound_check_u32, write_bound_check_buffer, u32_zero_value,
-                             OpIAdd(U32[1], block, Const(k)));
-    };
-    // (the smallest start as the largest complement: a row starts as zeros)
-    OpAtomicUMax(U32[1], word(0), scope, u32_zero_value, OpNot(U32[1], offset));
-    OpAtomicUMax(U32[1], word(1), scope, u32_zero_value, last);
-}
-
-void EmitContext::WitnessPrologue() noexcept {
-    if (!coh_witness) {
-        return;
-    }
-    for (u32 binding = 0; binding < witness_bindings; ++binding) {
-        for (u32 i = 0; i < 2 * CohWitness::SLOTS; ++i) {
-            witness_bounds[size_t{binding} * 2 * CohWitness::SLOTS + i] =
-                OpLoad(U32[1],
-                       OpAccessChain(write_bound_check_u32, write_bound_check_buffer,
-                                     u32_zero_value,
-                                     Const(CohWitness::RowBase(witness_header,
-                                                               witness_first + binding) +
-                                           i)))
-                    .value;
-        }
-    }
-}
-
-void EmitContext::NoteStorageRead(const IR::Value& binding, const IR::Value& offset,
-                                  u32 bytes) noexcept {
-    if (!coh_witness || !binding.IsImmediate()) {
-        return;
-    }
-    const Id start{Def(offset)};
-    const Id end{OpIAdd(U32[1], start, Const(bytes))};
-    // (an end that wraps past 2^32 is past any binding: the largest value)
-    WitnessAccess(binding.U32(), start,
-                  OpSelect(U32[1], OpULessThan(U1, end, start), Const(~0U), end), false);
 }
 
 void EmitContext::NoteStorageWrite(const IR::Value& binding, const IR::Value& offset, u32 bytes) {
@@ -3036,14 +2906,10 @@ void EmitContext::NoteStorageWrite(const IR::Value& binding, const IR::Value& of
     const Id end{OpIAdd(U32[1], start, Const(bytes))};
     // An end that wraps past 2^32 is past any binding: the largest value.
     const Id value{OpSelect(U32[1], OpULessThan(U1, end, start), Const(~0U), end)};
-    // (the witness's row of a graphics stage: the stage's own bindings; else witness_first 0)
     const Id pointer{OpAccessChain(write_bound_check_u32, write_bound_check_buffer, u32_zero_value,
-                                   Const(witness_first + binding.U32()))};
+                                   Const(binding.U32()))};
     OpAtomicUMax(U32[1], pointer, Const(static_cast<u32>(spv::Scope::Device)), u32_zero_value,
                  value);
-    if (coh_witness) {
-        WitnessAccess(binding.U32(), start, value, true);
-    }
 }
 
 void EmitContext::DefineMesh(const IR::Program& program) {

@@ -67,6 +67,8 @@ enum class Ev : u16 {
     XferRetryEnd,   ///< a=outcome (0 transferred, 1 query refusal, 2 image refusal, 3 locks not
                     ///< got, 4 buffer cache refusal: xfer_retry_* order), b=ns spent retrying
                     ///< the locks (from the begin record), recorded at the outcome
+    // Only with NX2_TIMELINE_WAITS, right after a record that begins or ends something.
+    CpuStamp,       ///< a=CPU ns of this host thread so far
     Count,
 };
 
@@ -74,6 +76,8 @@ enum class HostBlock : u64 {
     GpuThreadSync, ///< PushCommand blocking until the GPU thread ran the command
     VkWait,        ///< MasterSemaphore::Wait blocked on the host GPU
     FrameFence,    ///< vi2 present waiting for the frame fence
+    ReadTick,      ///< RasterizerVulkan::WaitReadTick, b=tick (NX2_TIMELINE_WAITS)
+    QueryFence,    ///< RasterizerVulkan::EarlyQueryRead, b=fence seq (NX2_TIMELINE_WAITS)
 };
 
 /// Set once from the environment before main (getenv at static init).

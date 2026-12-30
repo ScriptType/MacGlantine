@@ -11,6 +11,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
@@ -40,8 +41,7 @@ struct LoweredNativeCode;
 ///
 /// Frontends: progress arrives through the disk load callback as
 /// VideoCore::LoadCallbackStage::Precache (done, total); RequestSkip() ends the step early (the
-/// next start goes on with the rest); the load's stop token cancels it; LastResult() says what
-/// it did.
+/// next start goes on with the rest); the load's stop token cancels it.
 namespace VideoCommon::ShaderPrecache {
 
 /// On by default; EDEN_NX2_PRECACHE=0 switches it off.
@@ -50,8 +50,10 @@ namespace VideoCommon::ShaderPrecache {
 /// The running title's game files as the precache reads them.
 struct GameFiles {
     FileSys::VirtualFile romfs; ///< RomFS image as the game opens it (update and mods applied)
+    std::vector<std::pair<u64, FileSys::VirtualFile>> add_ons; ///< RomFS images of its add-on
+                                                               ///< packages, by add-on ID
     u64 program_id{};           ///< The title the RomFS belongs to
-    u64 mods{};                 ///< Identity of the title's mod folders and disabled add-ons
+    u64 mods{};                 ///< Identity of its mod folders, add-ons and disabled add-ons
 };
 /// Set by core when a title has been loaded (opened when asked), with an empty function when
 /// there is none.
@@ -76,19 +78,18 @@ struct Result {
     u32 left{};       ///< Not reached (skip or stop)
     double seconds{}; ///< The whole step
 };
-[[nodiscard]] Result LastResult();
-/// Starts a step: clears the skip request and the last result.
+/// Starts a step: clears the skip request.
 void BeginStep();
-void EndStep(const Result& result);
 
 /// A shader container of the game.
 struct GameFile {
-    std::string path; ///< In the RomFS, '/' separated
+    std::string path; ///< In the RomFS, '/' separated; add-ons: after the add-on ID
     FileSys::VirtualFile file;
     bool dictionaries{}; ///< The zstd dictionary pack, read before the others
     bool effect{};       ///< An effect set, read after the shader archives
 };
-[[nodiscard]] std::vector<GameFile> ListShaderFiles(const FileSys::VirtualDir& root);
+/// Of the game's RomFS and its add-ons, without the Switch 1 variants of native files.
+[[nodiscard]] std::vector<GameFile> ListShaderFiles(const GameFiles& game);
 
 /// A native compute program as the game files hold it.
 struct ComputeProgram {
@@ -128,7 +129,8 @@ struct GamePrograms {
     std::vector<GraphicsProgram> graphics;  ///< The distinct programs of `mesh`
     std::vector<MeshVariation> mesh;        ///< Every distinct task/mesh variation
 };
-/// The programs of the files. `errors`: archives or members not read. Ends early (also inside
+/// The programs of the files. `errors`: archives or members that hold or may hold shaders and
+/// were not read (the distinct reasons are logged). Ends early (also inside
 /// a file) on `stop` or a skip request.
 [[nodiscard]] GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token stop,
                                            u32& errors);

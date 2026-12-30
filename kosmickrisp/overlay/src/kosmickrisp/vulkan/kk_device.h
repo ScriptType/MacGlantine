@@ -127,6 +127,13 @@ struct kk_library_cache {
 /* Upper bound of Metal compilers a device uses for pipeline compilation */
 #define KK_MAX_COMPILERS 4
 
+/* When a program that can fold gets its folded pipeline */
+enum kk_fold_mode {
+   KK_FOLD_MODE_COUNT = 0, /* in the background, by kk_fold_note_cut */
+   KK_FOLD_MODE_NOW,       /* at its first draw, which waits */
+   KK_FOLD_MODE_NEVER,
+};
+
 struct kk_device {
    struct vk_device vk;
 
@@ -163,6 +170,10 @@ struct kk_device {
    /* GPU address of KK_NULL_BUFFER_SIZE zero bytes after the null textures:
     * the base of null buffer descriptors (kk_buffer_addr_range) */
    uint64_t null_buffer_addr;
+#ifdef KK_DIAG
+   /* MESA_KK_DIAG_FLAT_CHECK counters, behind the null buffer */
+   uint64_t diag_flat_counters;
+#endif
    struct kk_query_table occlusion_queries;
 
    /* Track all heaps the user allocated so we can set them all as resident when
@@ -192,6 +203,18 @@ struct kk_device {
    util_once_flag heap_init_once;
 
    bool gpu_capture_active;
+
+   /* Presents so far (kk_fold_note_cut); atomic */
+   uint32_t pictures;
+   /* No folded pipeline is built while this is pictures + 1
+    * (kk_fold_builds_held); atomic */
+   uint32_t fold_held;
+
+   /* Not counting: only while kk_fold_probe_init has the device, and in
+    * diagnosis builds (MESA_KK_DIAG_FOLD_NOW) */
+   enum kk_fold_mode fold_mode;
+   /* A draw folded in KK_FOLD_MODE_NOW */
+   bool fold_probe_folded;
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -251,6 +274,10 @@ mtl_library *kk_device_get_air_library(struct kk_device *dev, const void *data,
 /* <shader cache dir>/kk_metal/<binary id of this OS, Metal, GPU>_abiN/<name>
  * (ralloc'ed, NULL when there is none) */
 char *kk_metal_cache_file(mtl_device *mtl, const char *name);
+
+/* kk_fold_probe.c: the self-test of MESA_KK_GS_FOLD, at the end of the
+ * device's creation; turns it off when the test does not pass */
+void kk_fold_probe_init(struct kk_device *dev);
 
 /* Whether Metal rejected this AIR before (this or an earlier process) */
 bool kk_device_air_is_rejected(struct kk_device *dev, const void *data,

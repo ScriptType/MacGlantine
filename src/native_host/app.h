@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/data_lock.h"
+#include "common/start_request.h"
 #include "core/hle/service/am/am_types.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "frontend_common/save_history.h"
@@ -56,15 +58,20 @@ class GameWindow;
 /// Runs work on the main thread in a later pass of the run loop.
 void OnMain(std::function<void()> work);
 
+/// Ends the app's run loop (or a dialog's, when one is open): main() goes on behind [NSApp run].
+void LeaveRunLoop();
+
 class App {
 public:
     enum class StartGameType { Normal, Global };
 
-    App(bool has_broken_vulkan, const std::string& vulkan_report);
+    /// `continued`: another instance asked for this one (one log for both).
+    App(bool has_broken_vulkan, const std::string& vulkan_report, bool continued);
     ~App();
 
-    /// Starts the shell, then boots what the command line asks for.
-    void Start(int argc, char** argv);
+    /// Starts the shell, then boots what the instance before this one or else the command line
+    /// asks for.
+    void Start(int argc, char** argv, const Common::TakenRequest& taken);
 
     // ---- Sessions ----
     void BootGame(const std::string& filename, Service::AM::FrontendAppletParameters params,
@@ -97,6 +104,20 @@ public:
     /// After Quit, when a session's thread was abandoned: the process ends here, with nothing
     /// of the session torn down under it.
     [[noreturn]] void ExitAbandoned();
+    /// A new instance opens the Library, for edited switch files or after an abandoned session.
+    void Relaunch();
+    /// The question of StepNext.
+    void AnswerNext(bool stop);
+    /// Another instance is about to go on: nothing starts here and nothing is saved any more.
+    bool Opening() const {
+        return opening != NextInstance::None;
+    }
+    /// Every game start and every other write to saves asks first: true once this process has the
+    /// data folder's lock, which it then keeps. The first time, an interrupted restore or move-in
+    /// is rolled back before it returns.
+    bool OwnSaves(std::chrono::milliseconds wait = {});
+    /// Why not, for the player.
+    const char* SavesInUse() const;
     /// A stop has begun for the session (or none runs): nothing pauses it any more.
     bool StopBegun() const {
         return stop_begun;
@@ -160,6 +181,8 @@ public:
     std::unique_ptr<FrontendCommon::EmuThread> emu_thread;
     std::unique_ptr<FrontendCommon::ControllerHotkeys> hotkeys;
 
+    Common::DataLock saves = Common::DataLock::Open; ///< What OwnSaves got last
+
     bool emulation_running = false;
     bool booting = false;          ///< A boot attempt is under way
     bool closing = false;          ///< The app quits: nothing starts a library scan
@@ -192,7 +215,29 @@ private:
     void OnApplicationChanged(u64 changed_program_id);
     void OnLoadComplete();
     void RequestGameExit();
-    void OfferRelaunch();
+    /// One game per process: opens another instance with `request`; once that one stands, this
+    /// process ends. No game runs any more (its thread is gone or abandoned). When it does not come
+    /// up, this one stays open and says so.
+    void OpenNext(Common::StartRequest request);
+    void OpenNow();
+    /// Every 20 ms: reads what the other instance says about itself; Common::DecideNext decides.
+    void WatchNext(u64 number);
+    void StepNext();
+    /// The other instance starts nothing any more, and this one stays.
+    void GiveUp(const std::string& why);
+    long long NextMs() const; ///< Since macOS was asked
+    [[noreturn]] void GoneOn();
+    void NotOpened(const std::string& why);
+    /// Boots what this instance was opened for.
+    void BootRequested(const Common::StartRequest& request);
+    /// Every 20 ms from the main loop's first turn, for an instance another one opened: says that
+    /// it stands, waits for the lock, then boots.
+    void Follow();
+    /// A restart or program change that CanBootGame refused: the game goes on, the player is told.
+    void SayWhyNot();
+    /// "Mute in background": mutes a game that runs while the app is not in front.
+    void AutoMute(bool active);
+    std::string RecoverHistory();
     bool Confirm(NativeShell::ConfirmAction action);
     void StoreRecentFile(const std::string& filename);
     void StatsTick();
@@ -224,6 +269,28 @@ private:
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 
     bool has_broken_vulkan = false;
+    /// A game was prepared here (its settings, its content, the core), also one that then did not
+    /// start: the next one gets a new instance.
+    bool used = false;
+    enum class NextInstance {
+        None,
+        Soon,       ///< A quit still counts
+        Asked,      ///< macOS is opening it, or it is coming up
+    };
+    NextInstance opening = NextInstance::None;
+    std::optional<Common::StartRequest> next;      ///< What `opening` is about
+    Common::NextFacts next_facts;                  ///< And what is known about its instance
+    std::string next_error;                        ///< macOS's, for the player
+    std::chrono::steady_clock::time_point next_asked, next_ask_at;
+    bool next_missed = false;    ///< Its process did not run at the last look
+    bool next_question = false;  ///< The player is being asked
+    bool next_unwritten = false; ///< GiveUp: the 0 could not be written yet
+    std::optional<Common::StartRequest> opened_by; ///< What this instance was opened with
+    bool following = false; ///< Follow runs
+    std::optional<std::chrono::steady_clock::time_point> stands_since, unread_since;
+    bool said_waiting = false;
+    u32 graphics_fault = 0; ///< While the game it hit is being stopped
+    int recovery_level = 0; ///< Of RecoverHistory's message
     bool keep_session_content = false; ///< A restart keeps the session's provider and fence
     bool stop_pending = false;         ///< The session has not been cleaned up yet
     bool stop_begun = false;           ///< OnShutdownBegin ran for the session

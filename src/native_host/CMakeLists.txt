@@ -16,6 +16,7 @@ add_executable(glantine_native MACOSX_BUNDLE
     game_window.mm
     host.mm
     main.mm
+    open_instance.mm
     path_watcher.h
     path_watcher.mm
     vma.cpp
@@ -42,7 +43,7 @@ add_executable(glantine_native MACOSX_BUNDLE
     ${_resources})
 
 # The host's own Objective-C++ uses ARC (the bridge files manage their objects by hand).
-set_source_files_properties(app.mm game_window.mm host.mm main.mm path_watcher.mm
+set_source_files_properties(app.mm game_window.mm host.mm main.mm open_instance.mm path_watcher.mm
     PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 set_source_files_properties(${_resources} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 

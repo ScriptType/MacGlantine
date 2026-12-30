@@ -303,7 +303,6 @@ struct MacroEngine {
     /// and the totals of EDEN_NX2_MACRO_JIT_VERIFY.
     struct JitCounters {
         u64 calls{}, writes{}, skipped{}, verified{}, mismatches{};
-        u64 compiles{}, compile_us{}, memo_hits{}, memo_misses{}; ///< Totals already added
         u64 verify_countdown{};
         u64 total_verified{}, total_unverifiable{}, total_mismatches{};
     } jit_counters;
@@ -312,18 +311,10 @@ struct MacroEngine {
     /// nx2_switches.txt set them): Execute runs ~1,000,000 times a second.
     struct Options {
         Options();
-        bool frame_capture;     ///< EDEN_NATIVE_FRAME_CAPTURE
-        bool log_calls;         ///< EDEN_NX2_MME_LOG
         bool record;            ///< EDEN_NX2_MME_RECORD
-        bool memo_stats;        ///< EDEN_NX2_MME_MEMO_STATS
-        bool render_enable_log; ///< EDEN_NX2_RENDER_ENABLE_LOG
         bool skip_verify;       ///< EDEN_NX2_SKIP_VERIFY
         bool diagnostics;       ///< EDEN_NATIVE_DRAW_DIAGNOSTICS
         u32 jit_verify;         ///< EDEN_NX2_MACRO_JIT_VERIFY=<n>: check every n-th JIT call
-        bool debug_calls;       ///< frame_capture, log_calls or record
-        /// JIT state register writes without CallMethod: not while the GPU profile counts method
-        /// writes (EDEN_NX2_GPU_PROFILE) or render enable writes are logged.
-        bool state_writes;
         bool perf_counters;     ///< Nx2Perf::enabled (EDEN_NX2_PERF_TRIGGER)
     } options;
     /// OoT's occlusion test macro (render_enable from an MME DMA read of a report slot) run as

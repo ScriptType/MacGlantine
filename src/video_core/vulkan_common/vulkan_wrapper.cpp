@@ -12,6 +12,7 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "video_core/nx2_entry_check.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -79,6 +80,10 @@ template <typename T>
 void Proc(T& result, const DeviceDispatch& dld, const char* proc_name, VkDevice device) noexcept {
     result = reinterpret_cast<T>(dld.vkGetDeviceProcAddr(device, proc_name));
 }
+
+#ifdef NX2_COH_DIAG
+#include "video_core/nx2_entry_spy.inc"
+#endif
 
 void Load(VkDevice device, DeviceDispatch& dld) noexcept {
 #define X(name) Proc(dld.name, dld, #name, device)
@@ -285,6 +290,9 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
         Proc(dld.vkCreateRenderPass2, dld, "vkCreateRenderPass2KHR", device);
     }
 #undef X
+#ifdef NX2_COH_DIAG
+    Spy(dld);
+#endif
 }
 
 template <typename T>

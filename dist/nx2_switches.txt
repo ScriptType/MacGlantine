@@ -18,11 +18,6 @@
 # the emulator process: after a first session without the hypervisor (Dynarmic, or a firmware
 # applet such as the home menu booted first) they stay off until a restart; after one with them
 # on, a title that can't run on the hypervisor needs a restart.
-# Shadow writers, default off: a written storage binding over CPU-hot direct memory binds a
-# shadow copy whose written bytes are copied back into guest memory after the draw
-# (writer_route_writeback). Off, it binds the legacy copy (writer_route_hot_legacy), because
-# nothing checks the guest-to-GPU mapping again between the bind and the draw:
-#EDEN_NX2_DIRECT_SHADOW_WRITERS=1
 # Check for the guest pointer memo (handle words, TIC/TSC reads): verify also reads plainly,
 # uses that and compares (guest_ptr_memo_mismatch), default off:
 #EDEN_NX2_GUEST_PTR_MEMO=verify
@@ -55,11 +50,9 @@
 # array beside the table): verify keeps the per-channel hash map, uses it and compares the
 # array's ID, desc_id_cache_mismatch; default off:
 #EDEN_NX2_DESC_ID_CACHE=verify
-# Test switch: framebuffers get the fewest layers of their attachments instead of the most (a
-# 1-layer target next to a layered one is otherwise written past its memory), and clears are
-# clipped to the framebuffer's layers, default off (fb_layer_mismatch counts the framebuffers it
-# changes, with it off too):
-#EDEN_NX2_FB_MIN_LAYERS=1
+# Framebuffers get the fewest layers of their attachments (a 1-layer target next to a layered one
+# is otherwise written past its memory), and clears are clipped to them; default on:
+#EDEN_NX2_FB_MIN_LAYERS=0
 # Diagnostic: front reads look only at the queued records over them (an address index of the
 # draw prep ledger); verify works out the full scan too and latches a prep failure on a difference:
 #EDEN_NX2_FRONT_DESC_INDEX=verify
@@ -128,20 +121,13 @@
 # legacy and the pages it missed are demoted; direct_refused_lease counts them, the image stays
 # right); noleaseall:<n> every n-th such lease request, also ones the memos would admit;
 # noleasebind:<n> every n-th compute storage admission (the dispatch's buffers are bound again
-# with that slot legacy: direct_bind_rerouted, direct_reroute_passes). remapcheck:<n> makes
-# every n-th shadow writer mapping-generation check read as changed (the bind retries, then goes
-# legacy: writer_route_remap_retries, writer_route_remap_raced; the write-back walks its range:
-# writer_writeback_walks); wbsubmit:<n> makes every n-th shadow writer write-back
-# submit and wait inside its record window before its copy. remapcheck, wbsubmit and the
-# writer_route_remap_*, writer_writeback_* counters need EDEN_NX2_DIRECT_SHADOW_WRITERS=1 (no
-# shadow writer runs otherwise; they read 0). Without these direct_refused_lease,
-# direct_bind_rerouted, direct_reroute_passes, lease_miss_pa_kib and lease_rearm_missed_kib read
-# 0 too. writer_writeback_remapped, writer_route_remap_raced, direct_lease_raced and
-# direct_reroute_demoted are about 0: each may count rarely during loading (a device remap
-# racing a shadow writer or a storage lease; a uniform sync demoting a compute slot's pages).
-# Tripwires, 0 always: direct_bind_none, direct_admission_stale,
-# writer_writeback_outside_window, mapping_generation_wait_timeouts; own_fast_voided (an
-# admission an orphaned re-arm sent to the locked path) is about 0 too:
+# with that slot legacy: direct_bind_rerouted, direct_reroute_passes). Without these
+# direct_refused_lease, direct_bind_rerouted, direct_reroute_passes, lease_miss_pa_kib and
+# lease_rearm_missed_kib read 0 too. direct_lease_raced and direct_reroute_demoted are about 0:
+# each may count rarely during loading (a device remap racing a storage lease; a uniform sync
+# demoting a compute slot's pages). Tripwires, 0 always: direct_bind_none,
+# direct_admission_stale; own_fast_voided (an admission an orphaned re-arm sent to the locked
+# path) is about 0 too:
 #EDEN_NX2_DIRECT_TEST=foreign:0x100000000+0x100000,stale
 # Kernel quit-race test tokens (test runs only, comma separated, read once; default off):
 # unregsleep:<us> sleeps that long in KProcess::UnregisterThread with the process list lock held
@@ -171,6 +157,5 @@
 
 # --- limits / tuning ---
 #EDEN_NX2_VRAM_LIMIT_MIB=8192
-#EDEN_NX2_GPU_PROFILE=0
 #EDEN_NX2_TC_EXPECTED_MIB=21322
 #EDEN_NX2_TC_CRITICAL_MIB=22346

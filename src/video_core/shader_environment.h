@@ -84,6 +84,15 @@ inline constexpr size_t NativeGraphicsHeaderBytes = 128;
 /// while a task program is bound, 0 for a mesh program without one.
 [[nodiscard]] u32 MeshInitRegister(const Tegra::Engines::Maxwell3D::Regs& regs) noexcept;
 
+/// The lowering refused a native program for what its own bytes say: the same bytes, address and slot are refused again (ShaderCache::Refused).
+class NativeProgramRefused : public Shader::RuntimeError {
+public:
+    template <typename... Args>
+    explicit NativeProgramRefused(size_t source_size_, const char* message, Args&&... args)
+        : Shader::RuntimeError{message, std::forward<Args>(args)...}, source_size{source_size_} {}
+    size_t source_size; ///< Bytes read from its first one. 0: they do not say it alone (the capture met the end of a mapping)
+};
+
 class GenericEnvironment : public Shader::Environment {
 public:
     explicit GenericEnvironment() = default;
@@ -119,6 +128,11 @@ public:
     [[nodiscard]] std::vector<Shader::StoragePointerSlot> UnboundStoragePointerSlots() const override;
 
     [[nodiscard]] std::vector<u64> MappedStoragePointerKeys() const override;
+
+    /// Whether no mapping change since `generation` reached a storage pointer translation
+    /// classified: its answers are then those of that moment, whenever a worker asked. False
+    /// with a pointer table entry, or when the changes are not known any more. GPU thread.
+    [[nodiscard]] bool StoragePointersUnchangedSince(u64 generation) const;
 
     /// Answers the classification of these keys (see MappedStoragePointerKeys) as storage buffer
     /// pointers, whatever the slots hold now; called before the program is translated
@@ -230,11 +244,25 @@ public:
 
     std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32 bank, u32 offset) override;
 
+    using TexturePool = std::vector<Tegra::Texture::TICEntry>;
+
     /// Copies what translation reads from the 3D engine and stops using the engine, so the
-    /// program can be translated on a worker thread while the GPU thread moves on. Returns
+    /// program can be translated on a worker thread while the GPU thread waits. Returns
     /// false, leaving the environment unchanged, when the texture pool is larger than the copy
     /// bound or not fully mapped.
-    [[nodiscard]] bool Detach();
+    /// `late_pool`: the GPU thread will not wait. The pipeline's stages share one copy of the
+    /// pool (made for the first, null before), which may be larger. Neither the pool nor
+    /// a constant buffer may have GPU writes pending (the copy never flushes or waits), and a pointer table, whose entries are in guest
+    /// memory, throws.
+    [[nodiscard]] bool Detach(std::shared_ptr<const TexturePool>* late_pool = nullptr);
+
+    /// Frees the copies Detach made: the translation is over, only Serialize may follow.
+    void ReleaseSnapshot() noexcept {
+        snapshot.reset();
+    }
+
+    [[nodiscard]] bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset,
+                                                          u32 indirect) override;
 
     /// Bytes of constant buffer and texture descriptor contents copied by Detach (0 if not
     /// detached).
@@ -254,7 +282,9 @@ private:
 
         /// Texture descriptors (TIC entries 0 to the pool limit) when the environment was
         /// detached.
-        std::vector<Tegra::Texture::TICEntry> texture_pool;
+        std::shared_ptr<const TexturePool> texture_pool;
+        bool late{};
+        bool native_tiling{};
         bool via_header_index{};
 
         u32 viewport_scale_offset_enabled{};
@@ -393,12 +423,24 @@ private:
 
 void SerializePipeline(std::span<const char> key, std::span<const GenericEnvironment* const> envs,
                        const std::filesystem::path& filename, u32 cache_version);
+/// `file` stays open for the next record (opened here when it is not): opening it for every
+/// record took a loaded machine about a minute at shutdown. Every record is flushed.
+void SerializePipeline(std::ofstream& file, std::span<const char> key,
+                       std::span<const GenericEnvironment* const> envs,
+                       const std::filesystem::path& filename, u32 cache_version);
 
 template <typename Key, typename Envs>
     requires std::is_trivially_copyable_v<Key>
         && std::has_unique_object_representations_v<Key>
 void SerializePipeline(const Key& key, const Envs& envs, const std::filesystem::path& filename, u32 cache_version) {
     SerializePipeline(std::span(reinterpret_cast<const char*>(&key), sizeof(key)), std::span(envs.data(), envs.size()), filename, cache_version);
+}
+
+template <typename Key, typename Envs>
+    requires std::is_trivially_copyable_v<Key>
+        && std::has_unique_object_representations_v<Key>
+void SerializePipeline(std::ofstream& file, const Key& key, const Envs& envs, const std::filesystem::path& filename, u32 cache_version) {
+    SerializePipeline(file, std::span(reinterpret_cast<const char*>(&key), sizeof(key)), std::span(envs.data(), envs.size()), filename, cache_version);
 }
 
 /// A pipeline cache file is kept when its version lies in [oldest, current]: `oldest` is the

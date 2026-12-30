@@ -23,6 +23,15 @@ void ConstantPropagationPass(Environment& env, IR::Program& program);
 void DeadCodeEliminationPass(IR::Program& program);
 /// Compute only, after CollectShaderInfoPass: sets Info::first_wg_*.
 void FirstWorkgroupInitPass(IR::Program& program);
+/// After GeometryCompactionPass gave every primitive a slot of its own: write bounds
+/// (StorageBufferDescriptor::written_bound) for the buffers whose stores go to those slots.
+/// `dead_args`: phi arguments (phi, argument) no invocation takes with a subgroup of its own.
+void BoundCompactedWrites(IR::Program& program,
+                          std::span<const std::pair<const IR::Inst*, size_t>> dead_args);
+/// Clears StorageBufferDescriptor::is_read of the buffers the finished program never reads.
+void ProveStorageUnread(IR::Program& program);
+/// Sets StorageBufferDescriptor::never_loaded. Stricter than the above: every atomic counts as a load, and any access left global, a store too, ends the proof.
+void ProveStorageNeverLoaded(IR::Program& program, const HostTranslateInfo& host_info);
 void GeometryCompactionPass(IR::Program& program, const HostTranslateInfo& host_info);
 void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                                      const HostTranslateInfo& host_info);
@@ -48,6 +57,10 @@ void LayerPass(IR::Program& program, const HostTranslateInfo& host_info);
 void VendorWorkaroundPass(IR::Program& program);
 void VerificationPass(const IR::Program& program);
 void WarpSharedOrderPass(IR::Program& program);
+/// Compute programs: Info::write_reach, from the storage writes GlobalMemoryToStorageBufferPass made.
+/// `alignment`: of a storage buffer's start on the host.
+void BuildWriteReachPass(IR::Program& program, u32 alignment);
+void BuildImageReachPass(IR::Program& program);
 bool HasBrokenPattern(const IR::Program& program);
 
 // Dual Vertex

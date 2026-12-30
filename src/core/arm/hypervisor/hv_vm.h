@@ -87,19 +87,9 @@ public:
     /// Pages the GPU caches track: writes (and reads, with reactive flushing) fault so the
     /// caches see them, as fastmem's protections do.
     void MarkCached(u64 vaddr, u64 size, bool cached, bool block_reads);
-    // A held page can become readable, not writable, after an ordered read flush. A cache
-    // acquisition during the flush invalidates its token even if the PTE did not change.
-    u64 BeginHeldRead(u64 page) noexcept;
-    void FinishHeldRead(u64 page, u64 physical, u64 token) noexcept;
-    // Always perform the slow read, even without a hold. A deferred command has not yet
-    // supplied its bytes: only an ordered completion can grant access.
-    template <typename Flush, typename Grant>
-    static void ReadAfterRefusal(u64 token, Flush&& flush, Grant&& grant) {
-        if (flush() && token) {
-            grant(token);
-        }
-    }
-    static void HeldReadSelfTest();
+    /// Works out anew whether the pages are closed to reads: shut in the gate (Common::PageGate::Word::Shut), or tracked with `block_reads`.
+    /// Stores stay as they are.
+    void MarkShut(u64 vaddr, u64 size, bool block_reads);
 
     /// Provenance read census (EDEN_NX2_PROV): the next EL0 access of an armed page faults once
     /// (Readable/Writable exclude it), independent of the kernel permissions and the cache
@@ -140,7 +130,12 @@ public:
         u64 paddr;
     };
     PageState Query(u64 vaddr) const;
+    /// The end of a fault that met lease bits nobody holds (any more): lifts them, unless the address shows another page by now than the one
+    /// the fault began with (`backing_offset`): that page's lease is not this fault's.
+    void LiftStaleLease(u64 vaddr, u64 backing_offset);
     [[nodiscard]] bool WriteProtected(u64 vaddr) const;
+    /// The kernel lets the guest write the page, whatever the caches or a lease hold back now.
+    [[nodiscard]] bool GuestWritable(u64 vaddr) const;
     /// Query after any mapping change in progress (a break-before-make in Map) finished.
     PageState QuerySettled(u64 vaddr) const;
 
@@ -254,12 +249,13 @@ private:
     u64 AllocateTable();
     u64* HostPointer(u64 ipa) const;
     static void StoreEntry(u64* entry, u64 value);
-    static void GrantHeldRead(u64* entry, u64 physical, u64 token, u64 current);
     static u64 Descriptor(u64 paddr, u64 software);
     void Rebuild(u64* entry);
-    /// Why vCPUs are kicked (the hv_kicks_* counters, in this order).
+    /// Why vCPUs are kicked.
     enum class KickSource : u8 { Map, Unmap, Protect, Cached, Trace };
-    void KickRunning(KickSource source);
+    enum class Marks : u8 { Open, Closed, Shut };
+    void Mark(u64 vaddr, u64 size, Marks what, bool block_reads);
+    void KickRunning();
 
     // The api path. Invalidate: hv_vcpu_invalidate_tlb on the calling thread's vCPU for
     // [begin, end) (page aligned; one last-level VA or range op, or all of it past 2^21 pages),
@@ -267,15 +263,12 @@ private:
     // done (API turned off after a failed self-test, no vCPU, an error), the caller takes the kick path.
     /// `raw` (the self-test): also when the API was turned off, not counted as a revocation.
     bool Invalidate(u64 begin, u64 end, bool raw = false);
-    bool InvalidateAll() {
-        return Invalidate(0, ~u64{0xFFF});
-    }
     /// Under `mutex`, right after the stores of a permission loss on [begin, end) (so no other
     /// caller sees the new entries before the TLB matches them): Invalidate in api mode. True if
     /// done; if it failed, the generation is bumped here already; RevokeFinish kicks.
     bool RevokeLocked(u64 begin, u64 end, KickSource source);
     /// After the lock: `done` counts and verifies, else the generation bump and kick.
-    void RevokeFinish(bool done, u64 begin, u64 end, KickSource source);
+    void RevokeFinish(bool done, u64 begin, u64 end);
     /// MarkLeased's api-mode revocations since the last AcknowledgeRevocation, invalidated by it
     /// (one flusher at a time, so a published count covers every revocation up to it).
     void FlushLeaseRevocations();
@@ -308,16 +301,15 @@ private:
     u64 trace_hi{};
 
     mutable std::mutex mutex;
-    [[gnu::noinline]] void NoteReadArm(u64 begin, u64 end, bool cached, bool block) noexcept;
-    std::array<u64, 4096> read_arms{}; // under mutex; collisions only retry an ordered read
     std::atomic<bool> ready{};
     bool vm_created{};
     std::atomic<Common::PageTable*> attached_table{};
     /// Attachments made (Common::Nx2Direct::g_lease_domain of the current one), under `mutex`.
     u64 attach_incarnation{};
-    /// Publishes g_lease_domain as a seqlock write of the device mapping generation
-    /// (Common::Nx2Direct::SetLeaseDomain). Under `mutex`.
-    void SetLeaseDomain(u64 domain);
+    /// Held over a whole Attach or Detach, and by nobody else: they publish g_lease_domain (Common::Nx2Direct::
+    /// SetLeaseDomain) outside `mutex`, and no other attachment comes in between.
+    std::mutex attach_mutex;
+    bool AttachLocked(Common::PageTable& table, size_t address_space_bits, u8* backing, size_t backing_size, u64& domain);
     size_t as_bits{};
     u32 ipa_bits{36};
 

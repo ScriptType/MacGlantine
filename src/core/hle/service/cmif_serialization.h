@@ -326,7 +326,7 @@ void ReadInArgument(bool is_domain, CallArguments& args, const u8* raw_data, HLE
                 }
             }
 
-            ElementType* ptr = (ElementType*) buffer.data();
+            ElementType* ptr = reinterpret_cast<ElementType*>(buffer.data()); // (const: it can be the game's own memory)
             size_t size = buffer.size() / sizeof(ElementType);
 
             std::get<ArgIndex>(args) = std::span(ptr, size);

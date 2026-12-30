@@ -147,8 +147,14 @@ public:
         return state_tracker;
     }
 
-    void BarrierFeedbackLoop() const noexcept {
+    void BarrierFeedbackLoop(u32) const noexcept {
         // OpenGL does not require a barrier for attachment feedback loops.
+    }
+    static constexpr bool FeedbackNeedsParts() noexcept {
+        return false;
+    }
+    static constexpr u32 FeedbackPart(const ImageView&) noexcept {
+        return ~0u;
     }
 
 private:

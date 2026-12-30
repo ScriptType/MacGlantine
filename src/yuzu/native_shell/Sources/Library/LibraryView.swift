@@ -114,7 +114,7 @@ struct LibraryView: View {
         .overlay(alignment: .bottomLeading) {
             // What the controller's buttons do here, once it is used here.
             if model.padShown, welcome == nil, setup == nil, launching == nil {
-                PadHint(title: "", keys: [(.accept, "Play"), (.other, "Details"), (.top, "Favourite"),
+                PadHint(title: "", keys: [(.accept, "Play"), (.other, "Details"), (.top, "Favorite"),
                                           (.menu, "Settings")])
                     .fixedSize()
                     .padding(.horizontal, 14)
@@ -154,7 +154,7 @@ struct LibraryView: View {
         if !shell.setup.status.keys && model.setupTask(shell.setup.status) == nil &&
             model.games.contains(where: { $0.state == .needsKeys }) {
             Banner(symbol: "key.fill", tint: Theme.amber,
-                   text: "Keys are not installed, so some games cannot be read.") {
+                   text: "Some games need console keys before they can be opened.") {
                 Button("Install Keys…") { model.requestedSetup = .keys }
             }
         }
@@ -166,19 +166,19 @@ struct LibraryView: View {
         let top: CGFloat = hasBanner(focus) ? 0 : LibraryLayout.topBar
         if model.games.isEmpty {
             if !model.loaded || model.scanning {
-                Placeholder(symbol: nil, title: "Looking for Games…",
-                            text: "Your game folders and added games are being read.")
+                Placeholder(symbol: nil, title: "Scanning for Games…",
+                            text: "Reading your game folders and added files.")
             } else {
                 Placeholder(symbol: "rose", title: "Your Library is Empty",
-                            text: "Drag games onto this window, or choose Add Games. Game files (.nup, .nsp, .xci, …), loose dumps and whole folders of games all work.") {
+                            text: "Drag games onto this window or click Add Games. Supports .nup, .nsp, .xci, extracted folders, and game folders.") {
                     Button { shell.addGames() } label: { Label("Add Games…", systemImage: "plus") }
                         .buttonStyle(ProminentButtonStyle())
                 }
             }
         } else if games.isEmpty {
             Placeholder(symbol: "magnifyingglass", title: "No Results",
-                        text: model.searchText.isEmpty ? "No game matches the filter."
-                                                       : "No game matches \u{201C}\(model.searchText)\u{201D}.") {
+                        text: model.searchText.isEmpty ? "No games match your filters."
+                                                       : "No games match \u{201C}\(model.searchText)\u{201D}.") {
                 Button(model.filtersActive ? "Show All Games" : "Clear Search") {
                     model.clearFilters()
                     model.searchText = ""
@@ -548,7 +548,7 @@ private struct DropHint: View {
                 VStack(spacing: 10) {
                     Image(systemName: "arrow.down.to.line.compact").font(.system(size: 34, weight: .medium))
                     Text("Drop to Add Games").font(.display(20))
-                    Text("Files, loose dumps or whole folders").font(.callout).foregroundStyle(.secondary)
+                    Text("Game files, extracted folders, or folders of games").font(.callout).foregroundStyle(.secondary)
                 }
                 .foregroundStyle(Theme.accent)
             }

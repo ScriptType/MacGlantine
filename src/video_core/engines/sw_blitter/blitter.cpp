@@ -18,6 +18,7 @@
 #include "video_core/engines/sw_blitter/converter.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_store_rect.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/surface.h"
 #include "video_core/textures/decoders.h"
@@ -128,9 +129,7 @@ void ProcessPitchLinear(std::span<const u8> input, std::span<u8> output, size_t 
     for (size_t y = 0; y < extent_y; y++) {
         const size_t first_offset = (y + y0) * pitch + base_offset;
         const size_t second_offset = y * extent_x * bpp;
-        u8* write_to = unpack ? &output[first_offset] : &output[second_offset];
-        const u8* read_from = unpack ? &input[second_offset] : &input[first_offset];
-        std::memcpy(write_to, read_from, copy_size);
+        Tegra::Texture::CopyInside(output, unpack ? first_offset : second_offset, input, unpack ? second_offset : first_offset, copy_size);
     }
 }
 
@@ -286,7 +285,7 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     impl->dst_buffer.resize_destructive(dst_copy_size);
     if (src.linear == Fermi2D::MemoryLayout::BlockLinear) {
         // Coh::Ingress: a Maxwell source only if every live image over it is and, its bytes read,
-        // no evidence lies on them (read, fence, walk).
+        // the verdict of a load says so (read, fence, walk).
         bool src_maxwell =
             VideoCommon::Coh::Ingress::active && rasterizer &&
             VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
@@ -295,12 +294,9 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
         if (src_maxwell) [[unlikely]] { // the span may be live memory: copy, then walk
             impl->order_buffer.assign(source.begin(), source.end());
             source = impl->order_buffer;
-            if (VideoCommon::Coh::Ingress::Evidence(memory_manager, src.Address(), src_size)) {
-                // Evidence: the captured bytes decide by content.
-                src_maxwell = VideoCommon::Coh::Ingress::ContentMaxwell(
-                    src_bytes_per_pixel, src.width, src.height, src.depth, src.block_height,
-                    src.block_depth, impl->order_buffer);
-            }
+            src_maxwell = VideoCommon::Coh::Ingress::ContentMaxwell(
+                memory_manager, src.Address(), src_size, src_bytes_per_pixel, src.width, src.height,
+                src.depth, src.block_height, src.block_depth, impl->order_buffer);
         }
         UnswizzleSubrect(impl->src_buffer, source, src_bytes_per_pixel, src.width, src.height,
                          src.depth, config.src_x0, config.src_y0, src_extent_x, src_extent_y,
@@ -335,20 +331,33 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
         maxwell = rasterizer && VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
                   rasterizer->AccessAccelerateDMA().MaxwellOrderAt(dst.Address(), dst_size);
         if (!maxwell) late = VideoCommon::Coh::Ingress::MarkGpu(memory_manager, dst.Address(), dst_size);
+#ifdef NX2_COH_DIAG
+        if (maxwell) VideoCommon::Coh::Ingress::NoteMaxwellWrite(memory_manager, dst.Address(), dst_size);
+#endif
     }
-    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadWrite>
-        tmp_buffer2(memory_manager, dst.Address(), dst_size, &impl->tmp_buffer);
-
-    if (dst.linear == Fermi2D::MemoryLayout::BlockLinear) {
-        SwizzleSubrect(tmp_buffer2, impl->dst_buffer, dst_bytes_per_pixel, dst.width, dst.height,
-                       dst.depth, config.dst_x0, config.dst_y0, dst_extent_x, dst_extent_y,
-                       dst.block_height, dst.block_depth, dst_extent_x * dst_bytes_per_pixel,
-                       memory_manager.UsesNativeTiling() && !maxwell);
-    } else {
-        ProcessPitchLinear<true>(impl->dst_buffer, tmp_buffer2, dst_extent_x, dst_extent_y,
-                                 dst.pitch, config.dst_x0, config.dst_y0,
-                                 static_cast<size_t>(dst_bytes_per_pixel));
-    }
+    const bool tiled = dst.linear == Fermi2D::MemoryLayout::BlockLinear;
+    const bool native = memory_manager.UsesNativeTiling() && !maxwell;
+    VideoCommon::StoreRect::Store<Tegra::Memory::GuestMemoryFlags::SafeReadWrite>(
+        memory_manager, dst.Address(), dst_size, tiled ? HasRuns(dst_bytes_per_pixel, dst.width, config.dst_x0, dst_extent_x) : std::has_single_bit(dst_bytes_per_pixel), impl->tmp_buffer,
+        [&](VideoCommon::StoreRect::Runs& runs) {
+            if (tiled) {
+                SwizzledRuns(runs, dst_bytes_per_pixel, dst.width, dst.height, dst.depth, config.dst_x0, config.dst_y0, dst_extent_x,
+                             dst_extent_y, dst.block_height, dst.block_depth, native);
+            } else {
+                VideoCommon::StoreRect::Rows(runs, u64{dst.pitch} * config.dst_y0 + u64{dst_bytes_per_pixel} * config.dst_x0, dst.pitch,
+                                             u64{dst_extent_x} * dst_bytes_per_pixel, dst_extent_y, dst_size);
+            }
+        },
+        [&](std::span<u8> surface) {
+            if (tiled) {
+                SwizzleSubrect(surface, impl->dst_buffer, dst_bytes_per_pixel, dst.width, dst.height, dst.depth, config.dst_x0,
+                               config.dst_y0, dst_extent_x, dst_extent_y, dst.block_height, dst.block_depth,
+                               dst_extent_x * dst_bytes_per_pixel, native);
+            } else {
+                ProcessPitchLinear<true>(impl->dst_buffer, surface, dst_extent_x, dst_extent_y, dst.pitch, config.dst_x0, config.dst_y0,
+                                         static_cast<size_t>(dst_bytes_per_pixel));
+            }
+        });
     return true;
 }
 

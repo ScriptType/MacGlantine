@@ -93,10 +93,6 @@ public:
         return Result::Continue;
     }
 
-    u32 LastForwardTarget() const { return last_forward_target; }
-    u32 LastCallTarget() const { return last_call_target; }
-    bool ComputedBranch() const { return computed_branch; }
-
 private:
     std::array<Instruction, 5> exit_setup{};
     u32 last_call_target{};

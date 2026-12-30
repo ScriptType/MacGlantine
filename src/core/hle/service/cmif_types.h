@@ -224,7 +224,7 @@ template <int A>
 using InBuffer = Buffer<const u8, BufferAttr_In | A>;
 
 template <typename T, int A>
-using InArray = Buffer<T, BufferAttr_In | A>;
+using InArray = Buffer<const T, BufferAttr_In | A>;
 
 template <int A>
 using OutBuffer = Buffer<u8, BufferAttr_Out | A>;

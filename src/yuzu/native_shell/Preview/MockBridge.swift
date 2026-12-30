@@ -277,8 +277,11 @@ private func str(_ pointer: UnsafePointer<CChar>?) -> String { pointer.map { Str
 private func world<T: Sendable>(_ body: @MainActor () -> T) -> T { MainActor.assumeIsolated(body) }
 
 @_cdecl("eg_free") func mock_free(_ pointer: UnsafeMutableRawPointer?) { free(pointer) }
+@_cdecl("eg_settings_ui_script_next") func mock_ui_script_next() -> UInt64 { 0 }
+@_cdecl("eg_settings_set_ui_script_next") func mock_set_ui_script_next(_ step: UInt64) {}
 @_cdecl("eg_app_quit") func mock_app_quit() {}
 @_cdecl("eg_app_relaunch") func mock_app_relaunch() {}
+@_cdecl("eg_app_next_answer") func mock_app_next_answer(_: Bool) {}
 @_cdecl("eg_app_modal_active") func mock_app_modal_active() -> Bool { false }
 @_cdecl("eg_app_glass_at_start") func mock_app_glass_at_start() -> Bool { false }
 @_cdecl("eg_app_bar_forced") func mock_app_bar_forced() -> Bool { false }

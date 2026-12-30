@@ -15,9 +15,12 @@
 #include "common/common_types.h"
 #include "common/literals.h"
 #include "common/logging.h"
+#include "common/memory_detect.h"
 #include "common/nx2_direct_hook.h"
+#include "video_core/nx2_book_door.h"
 #include "video_core/nx2_env.h"
 #include "video_core/nx2_perf_counters.h"
+#include "video_core/nx2_range_summary.h"
 
 // Direct guest memory, phase D1: storage buffers bind host-imported windows
 // over the guest DRAM backing (VK_EXT_external_memory_host) instead of buffer cache copies, so
@@ -34,13 +37,9 @@
 // EDEN_NX2_DIRECT_RO_ONLY=1   only read-only storage bindings go direct (written ones stay legacy)
 // EDEN_NX2_DIRECT_WINDOW=N    window granularity in bytes (K/M suffix), default 2M; a multiple of
 //                             the host page (16 KiB)
-// EDEN_NX2_DIRECT_MAX_MB=N    live window bytes before least recently used ones retire (2048):
-//                             a window's pages are wired once it is resident
-// EDEN_NX2_DIRECT_SHADOW_WRITERS=1  CPU-hot written storage bindings may bind a shadow copy whose
-//                             written bytes are copied back into guest memory after the draw
-//                             (writer_route_writeback). Default off: they route legacy
-//                             (writer_route_hot_legacy); the device mapping generation is not
-//                             checked again between the bind and the emit
+// EDEN_NX2_DIRECT_MAX_MB=N    live window bytes before least recently used ones retire (default an
+//                             eighth of the host's memory, 2048 to 6144): a window's pages are
+//                             wired once it is resident
 namespace VideoCommon::Nx2Direct {
 
 struct Config {
@@ -48,7 +47,6 @@ struct Config {
     bool ro_only{};
     u64 window_size{};
     u64 max_live_bytes{};
-    bool shadow_writers{};
 };
 
 inline const Config& Get() {
@@ -70,8 +68,6 @@ inline const Config& Get() {
         Common::Nx2Direct::g_direct_latched.store(c.enabled);
         const char* ro_only = std::getenv("EDEN_NX2_DIRECT_RO_ONLY");
         c.ro_only = ro_only != nullptr && ro_only[0] == '1';
-        const char* shadow_writers = std::getenv("EDEN_NX2_DIRECT_SHADOW_WRITERS");
-        c.shadow_writers = shadow_writers != nullptr && shadow_writers[0] == '1';
         c.window_size = 2_MiB;
         if (const char* window = std::getenv("EDEN_NX2_DIRECT_WINDOW")) {
             char* end = nullptr;
@@ -85,9 +81,12 @@ inline const Config& Get() {
                 c.window_size = std::bit_ceil(Common::AlignUp(value, u64{16_KiB}));
             }
         }
-        // Generous, only against unbounded growth (D3-0: live windows union 340 MiB in OoT,
-        // 284 MiB in MKW; their sum reached 500 MiB, near the old 512 MiB cap).
-        c.max_live_bytes = 2048_MiB;
+        // Against unbounded growth, and against wiring too much of a small host's memory. Past it
+        // windows retire and are imported again, which costs time: Ocarina and Mario Kart stay near
+        // 500 MiB, but Donkey Kong passes 2 GiB (0.65 imports a picture there, none with 6 GiB).
+        // Windows are guest memory, so the process does not grow with them; Metal's count of
+        // allocated memory, and with it the texture collector's, does.
+        c.max_live_bytes = std::clamp<u64>(Common::GetMemInfo().TotalPhysicalMemory / 8, 2048_MiB, 6144_MiB);
         if (const char* max_mb = std::getenv("EDEN_NX2_DIRECT_MAX_MB")) {
             const u64 value = std::strtoull(max_mb, nullptr, 0);
             if (value != 0) {
@@ -132,11 +131,46 @@ public:
         if (!Any() || size == 0) [[likely]] {
             return false;
         }
+        if (size < (u64{2} << BLOCK_BITS) || !RangeSummary::On()) [[likely]] {
+            return WalkAny(addr, size);
+        }
+        return AnyInLong(addr, size);
+    }
+
+    [[nodiscard]] static bool WalkAny(u64 addr, u64 size) noexcept {
         bool found = false;
         ForEachWord(addr, size, [&](u64 index, u64 mask) {
             found |= (words[index].load(std::memory_order_relaxed) & mask) != 0;
             return found;
         });
+        return found;
+    }
+
+    /// AnyIn of a long range: only the 2 MiB blocks that ever had a direct page are walked, as in
+    /// DemotedIn. Not inlined: AnyIn is, at many places.
+    [[nodiscard, gnu::noinline]] static bool AnyInLong(u64 addr, u64 size) noexcept {
+        const auto blocks = [&] {
+            const u64 end = addr + size;
+            const u64 last = (std::min)((end - 1) >> BLOCK_BITS, NUM_BLOCK_WORDS * 64 - 1);
+            for (u64 at = addr >> BLOCK_BITS; at <= last;) {
+                const u64 stop = (std::min)(last, at | 63);
+                u64 look = direct_blocks[at >> 6].load(std::memory_order_relaxed) &
+                           (~u64{0} << (at & 63)) & (~u64{0} >> (63 - (stop & 63)));
+                for (; look != 0; look &= look - 1) {
+                    const u64 block = (at & ~u64{63}) + static_cast<u64>(std::countr_zero(look));
+                    const u64 begin = (std::max)(addr, block << BLOCK_BITS);
+                    if (WalkAny(begin, (std::min)(end, (block + 1) << BLOCK_BITS) - begin)) {
+                        return true;
+                    }
+                }
+                at = stop + 1;
+            }
+            return false;
+        };
+        const bool found = blocks();
+        if (RangeSummary::Verify()) {
+            return RangeSummary::Compare("direct", addr, size, found, WalkAny(addr, size));
+        }
         return found;
     }
 
@@ -193,51 +227,6 @@ public:
         return pages << PAGE_BITS;
     }
 
-    /// Bytes of the pages of [addr, addr + size) that are direct (whole pages).
-    [[nodiscard]] static u64 DirectBytes(u64 addr, u64 size) noexcept {
-        if (!Any() || size == 0) {
-            return 0;
-        }
-        u64 pages = 0;
-        ForEachWord(addr, size, [&](u64 index, u64 mask) {
-            pages += static_cast<u64>(
-                std::popcount(words[index].load(std::memory_order_relaxed) & mask));
-            return false;
-        });
-        return pages << PAGE_BITS;
-    }
-
-    /// Bytes from addr (page aligned) to the first page of [addr, addr + size) whose demoted
-    /// state differs from the first page's (`is_demoted`), size if none; 64 pages a word.
-    [[nodiscard]] static u64 ClassRun(u64 addr, u64 size, bool& is_demoted) noexcept {
-        const u64 first = addr >> PAGE_BITS;
-        const u64 last = (addr + size - 1) >> PAGE_BITS;
-        const auto bit = [](u64 page) {
-            return page >> 6 < NUM_WORDS &&
-                   ((demoted[page >> 6].load(std::memory_order_relaxed) >> (page & 63)) & 1) != 0;
-        };
-        if (!demoted_any.load(std::memory_order_acquire) || size == 0) {
-            is_demoted = false;
-            return size;
-        }
-        is_demoted = bit(first);
-        u64 page = first + 1;
-        while (page <= last) {
-            if ((page & 63) == 0 && page + 63 <= last && page >> 6 < NUM_WORDS) {
-                const u64 word = demoted[page >> 6].load(std::memory_order_relaxed);
-                if (word == (is_demoted ? ~u64{0} : u64{0})) {
-                    page += 64;
-                    continue;
-                }
-            }
-            if (bit(page) != is_demoted) {
-                break;
-            }
-            ++page;
-        }
-        return (std::min)(size, (page << PAGE_BITS) - addr);
-    }
-
     /// Bytes from addr before the first demoted page of [addr, addr + size) (size if none).
     [[nodiscard]] static u64 UndemotedPrefix(u64 addr, u64 size) noexcept {
         if (!demoted_any.load(std::memory_order_acquire) || size == 0) {
@@ -263,77 +252,11 @@ public:
         RFault,      ///< A guest write fault into class R with a pending read
         HostR,       ///< A kernel/HLE write into class R with a pending read
         Lease,       ///< A lease that could not be installed on the resolved backing
-        R1,          ///< EDEN_NX2_COH_R1: a recorded constant clear (guest memory is stale)
     };
-
-    /// EDEN_NX2_DRAWPREP_STATS (ssbo_demoted_rule_*, SsboDemotedRuleUnknown order): the rule
-    /// that demoted a page, finer than Source for read-only syncs (SynchronizeBuffer's step A:
-    /// why the copy could not be a shadow).
-    enum class DemoteRule : u8 {
-        Unknown,     ///< None recorded
-        RoReader,    ///< RoSync: read off the recording thread (or a site 3 read)
-        RoCap,       ///< ... the binding over EDEN_NX2_RO_SHADOW_CAP_KIB
-        RoPending,   ///< ... a direct write pending in the range
-        RoRepeat,    ///< ... copied and changed this frame already
-        RoCount,     ///< ... over the frame's shadow count
-        RoBudget,    ///< ... over the frame's shadow budget
-        RoOther,     ///< ... shadows off (cap 0), any other
-        WriterSync,
-        LegacyWrite,
-        Alias,
-        MarkWritten,
-        RFault,
-        HostR,
-        Lease,
-        Count,
-    };
-    static constexpr DemoteRule RuleOf(Source source) {
-        switch (source) {
-        case Source::RoSync:
-            return DemoteRule::RoOther;
-        case Source::WriterSync:
-            return DemoteRule::WriterSync;
-        case Source::LegacyWrite:
-            return DemoteRule::LegacyWrite;
-        case Source::Alias:
-            return DemoteRule::Alias;
-        case Source::MarkWritten:
-            return DemoteRule::MarkWritten;
-        case Source::RFault:
-            return DemoteRule::RFault;
-        case Source::HostR:
-            return DemoteRule::HostR;
-        case Source::Lease:
-            return DemoteRule::Lease;
-        }
-        return DemoteRule::Unknown;
-    }
-    /// ... one per 4 KiB page (16 MiB, allocated at the first use; measurement only: nothing
-    /// else reads it). Written once, by the demote that set the page's demoted bit.
-    static std::atomic<u8>* DemoteRules() {
-        static const std::unique_ptr<std::atomic<u8>[]> rules =
-            std::make_unique<std::atomic<u8>[]>(NUM_WORDS * 64);
-        return rules.get();
-    }
-    /// The rule that demoted the first class S page of [addr, addr + size) (Unknown: none).
-    [[nodiscard]] static DemoteRule FirstDemoteRule(u64 addr, u64 size) {
-        const u64 prefix = UndemotedPrefix(addr, size);
-        if (prefix >= size) {
-            return DemoteRule::Unknown;
-        }
-        const u64 page = (addr + prefix) >> PAGE_BITS;
-        if (page >= NUM_WORDS * 64) {
-            return DemoteRule::Unknown;
-        }
-        const u8 rule = DemoteRules()[page].load(std::memory_order_relaxed);
-        return rule < static_cast<u8>(DemoteRule::Count) ? static_cast<DemoteRule>(rule)
-                                                         : DemoteRule::Unknown;
-    }
 
     /// Demotes the pages of [addr, addr + size) to class S: no longer direct (sticky; D3.3 makes
-    /// the sources expire instead). Any thread (the guest's fault path). `rule` (stats only;
-    /// Unknown: RuleOf(source)) is recorded for the pages it demotes.
-    static void Demote(u64 addr, u64 size, Source source, DemoteRule rule = DemoteRule::Unknown) {
+    /// the sources expire instead). Any thread (the guest's fault path).
+    static void Demote(u64 addr, u64 size, Source source) {
         if (size == 0 || !words) {
             return;
         }
@@ -364,20 +287,9 @@ public:
         }
         // Demoted before cleared, the clear a release: a Mark whose acquiring fetch_or reads
         // this clear (or a later RMW) sees the demoted bit and takes the page back out.
-        const bool rule_stats = Nx2Perf::DrawPrepStats();
-        const u8 rule_value =
-            static_cast<u8>(rule != DemoteRule::Unknown ? rule : RuleOf(source));
         ForEachWord(addr, size, [&](u64 index, u64 mask) {
-            const u64 old = demoted[index].fetch_or(mask, std::memory_order_relaxed);
+            demoted[index].fetch_or(mask, std::memory_order_relaxed);
             words[index].fetch_and(~mask, std::memory_order_release);
-            if (rule_stats) [[unlikely]] {
-                // ssbo_demoted_rule_*: the first demote of each page names it.
-                std::atomic<u8>* const rules = DemoteRules();
-                for (u64 newly = mask & ~old; newly != 0; newly &= newly - 1) {
-                    rules[index * 64 + static_cast<u64>(std::countr_zero(newly))].store(
-                        rule_value, std::memory_order_relaxed);
-                }
-            }
             return false;
         });
         demoted_any.store(true, std::memory_order_release);
@@ -387,7 +299,7 @@ public:
     /// Takes the pages of [addr, addr + size) out of direct (plain again, convertible later):
     /// their device mapping no longer reaches memory a lease protects (a device Map to another
     /// owner, a stale bit HostRange or EnsureDirect found). Demoted bits stay. Any thread.
-    /// Returns how many pages were direct (direct_retired_pages); only those bump
+    /// Returns how many pages were direct; only those bump
     /// direct_state_gen.
     static u64 Retire(u64 addr, u64 size) {
         if (size == 0 || !words) {
@@ -403,7 +315,6 @@ public:
             return false;
         });
         if (cleared != 0) {
-            Nx2Perf::Add(Nx2Perf::Counter::DirectRetiredPages, cleared);
             Nx2Perf::BumpDirectStateGen();
         }
         return cleared;
@@ -423,6 +334,7 @@ public:
             }
             for (u64 i = 0; i < NUM_BLOCK_WORDS; ++i) {
                 demoted_blocks[i].store(0, std::memory_order_relaxed);
+                direct_blocks[i].store(0, std::memory_order_relaxed);
             }
             for (u64 i = 0; i < NUM_BLOCK_WORDS * 64; ++i) {
                 first_source[i].store(0, std::memory_order_relaxed);
@@ -434,77 +346,10 @@ public:
     }
 
     /// Demote with a reason for the log (the first 48 of a run): which cache copy displaced it.
-    static void DemoteFor(u64 addr, u64 size, const char* why, u64 detail, Source source,
-                          DemoteRule rule = DemoteRule::Unknown);
+    static void DemoteFor(u64 addr, u64 size, const char* why, u64 detail, Source source);
 
     /// Frames (DirectMemory::TickFrame).
     static inline std::atomic<u64> frame{};
-
-    /// EDEN_NX2_DRAWPREP_STATS (ssbo_demoted_age_*): per 64 KiB granule, 1 + the frame of the
-    /// newest guest write into it while GPU reads of it were in flight (DirectMemory::NoteCpuHot:
-    /// class R write faults, kernel/HLE writes), 0 for none. Measurement only: nothing else reads
-    /// it. Allocated (4 MiB) at the first use.
-    static constexpr u64 CONFLICT_GRANULE_BITS = 16;
-    static constexpr u64 CONFLICT_GRANULES = u64{1} << (ADDRESS_BITS - CONFLICT_GRANULE_BITS);
-    static std::atomic<u32>* ConflictStamps() {
-        static const std::unique_ptr<std::atomic<u32>[]> stamps =
-            std::make_unique<std::atomic<u32>[]>(CONFLICT_GRANULES);
-        return stamps.get();
-    }
-    static void StampConflict(u64 addr, u64 size) {
-        if (size == 0) {
-            return;
-        }
-        std::atomic<u32>* const stamps = ConflictStamps();
-        const u32 stamp = static_cast<u32>(frame.load(std::memory_order_relaxed) + 1);
-        const u64 last = (std::min)((addr + size - 1) >> CONFLICT_GRANULE_BITS, CONFLICT_GRANULES - 1);
-        for (u64 granule = addr >> CONFLICT_GRANULE_BITS; granule <= last; ++granule) {
-            stamps[granule].store(stamp, std::memory_order_relaxed);
-        }
-    }
-    /// Frames since the newest StampConflict over [addr, addr + size), ~0 for none.
-    [[nodiscard]] static u64 ConflictAge(u64 addr, u64 size) {
-        if (size == 0) {
-            return ~u64{0};
-        }
-        const std::atomic<u32>* const stamps = ConflictStamps();
-        u32 newest = 0;
-        const u64 last = (std::min)((addr + size - 1) >> CONFLICT_GRANULE_BITS, CONFLICT_GRANULES - 1);
-        for (u64 granule = addr >> CONFLICT_GRANULE_BITS; granule <= last; ++granule) {
-            newest = (std::max)(newest, stamps[granule].load(std::memory_order_relaxed));
-        }
-        if (newest == 0) {
-            return ~u64{0};
-        }
-        const u64 now = frame.load(std::memory_order_relaxed);
-        return now + 1 >= newest ? now + 1 - newest : 0;
-    }
-
-    /// EDEN_NX2_DRAWPREP_STATS (g_read_fault_mark_*): per 64 KiB granule, 1 + the
-    /// Binding::SizeSource of the newest compute direct write mark over it, 0 for none.
-    /// Measurement only. Allocated (1 MiB) at the first use.
-    static std::atomic<u8>* MarkSources() {
-        static const std::unique_ptr<std::atomic<u8>[]> sources =
-            std::make_unique<std::atomic<u8>[]>(CONFLICT_GRANULES);
-        return sources.get();
-    }
-    static void StampMarkSource(u64 addr, u64 size, u8 source) {
-        if (size == 0) {
-            return;
-        }
-        std::atomic<u8>* const sources = MarkSources();
-        const u64 last =
-            (std::min)((addr + size - 1) >> CONFLICT_GRANULE_BITS, CONFLICT_GRANULES - 1);
-        for (u64 granule = addr >> CONFLICT_GRANULE_BITS; granule <= last; ++granule) {
-            sources[granule].store(static_cast<u8>(source + 1), std::memory_order_relaxed);
-        }
-    }
-    /// The newest StampMarkSource's source + 1 over addr's granule, 0 for none.
-    [[nodiscard]] static u8 MarkSourceAt(u64 addr) {
-        return (addr >> CONFLICT_GRANULE_BITS) < CONFLICT_GRANULES
-                   ? MarkSources()[addr >> CONFLICT_GRANULE_BITS].load(std::memory_order_relaxed)
-                   : u8{0};
-    }
 
     /// Marks the pages of [addr, addr + size) direct; `on_new(begin, end)` gets each run of pages
     /// that was not direct before (page-aligned byte addresses), before it is marked.
@@ -536,6 +381,16 @@ public:
         if (in_run) {
             on_new(run_begin << PAGE_BITS, (last + 1) << PAGE_BITS);
         }
+        // Blocks before pages, as in Demote: a reader synchronized with this mark sees both.
+        if (!RangeSummary::Planted(RangeSummary::Place::Direct)) {
+            for (u64 block = addr >> BLOCK_BITS;
+                 block <= (addr + size - 1) >> BLOCK_BITS && (block >> 6) < NUM_BLOCK_WORDS;
+                 ++block) {
+                direct_blocks[block >> 6].fetch_or(u64{1} << (block & 63),
+                                                   std::memory_order_acquire);
+            }
+        }
+        RangeSummary::NotePlace(RangeSummary::Place::Direct);
         // A Demote racing this mark (after the caller's DemotedIn check) must not leave a page
         // direct and demoted: either its clear comes after this fetch_or in the word's order and
         // wins, or this acquiring fetch_or reads it, so the demoted bit (set before the clear) is
@@ -559,6 +414,7 @@ private:
     static void AllocateArrays() {
         demoted = std::make_unique<std::atomic<u64>[]>(NUM_WORDS);
         demoted_blocks = std::make_unique<std::atomic<u64>[]>(NUM_BLOCK_WORDS);
+        direct_blocks = std::make_unique<std::atomic<u64>[]>(NUM_BLOCK_WORDS);
         first_source = std::make_unique<std::atomic<u8>[]>(NUM_BLOCK_WORDS * 64);
         words = std::make_unique<std::atomic<u64>[]>(NUM_WORDS);
     }
@@ -585,13 +441,15 @@ private:
     static constexpr u64 BLOCK_BITS = 21;
     static constexpr u64 NUM_BLOCK_WORDS = (u64{1} << (ADDRESS_BITS - BLOCK_BITS)) / 64;
     static inline std::unique_ptr<std::atomic<u64>[]> demoted_blocks;
+    /// One bit per 2 MiB block that ever had a direct page (AnyIn's summary).
+    static inline std::unique_ptr<std::atomic<u64>[]> direct_blocks;
     /// Census: each 2 MiB block's first demote Source (0: never demoted).
     static inline std::unique_ptr<std::atomic<u8>[]> first_source;
 };
 
-inline void Pages::DemoteFor(u64 addr, u64 size, const char* why, u64 detail, Source source,
-                             DemoteRule rule) {
-    if (!AnyIn(addr, size)) {
+inline void Pages::DemoteFor(u64 addr, u64 size, const char* why, u64 detail, Source source) {
+    // Book windows never mark a page direct. A fault on their R lease still demotes it.
+    if (!AnyIn(addr, size) && !(BookDoor::decide && (source == Source::RFault || source == Source::HostR))) {
         return;
     }
     static std::atomic<u32> logged{};
@@ -599,7 +457,7 @@ inline void Pages::DemoteFor(u64 addr, u64 size, const char* why, u64 detail, So
         LOG_INFO(HW_GPU, "nx2direct: demote {:#x}+{:#x} to class S: {} {}", addr, size, why,
                  detail);
     }
-    Demote(addr, size, source, rule);
+    Demote(addr, size, source);
 }
 
 } // namespace VideoCommon::Nx2Direct

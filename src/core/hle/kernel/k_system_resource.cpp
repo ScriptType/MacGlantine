@@ -43,7 +43,7 @@ Result KSecureSystemResource::Initialize(KernelCore& kernel, size_t size, KResou
     KPhysicalAddress resource_paddr =
         KPageTable::GetHeapPhysicalAddress(kernel, m_resource_address);
     auto* resource =
-        kernel.System().DeviceMemory().GetPointer<KPageTableManager::RefCount>(resource_paddr);
+        Common::GuestBytes::KernelSetup(kernel.System().DeviceMemory().GetPointer<KPageTableManager::RefCount>(resource_paddr));
 
     // Initialize slab heaps.
     R_TRY(m_dynamic_page_manager.Initialize(m_resource_address + rc_size,

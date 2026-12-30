@@ -9,9 +9,11 @@
 #define KK_SHADER_H 1
 
 #include "kk_device_memory.h"
+#include "kk_nir_fold_gs.h"
 #include "kk_private.h"
 
 #include "kosmickrisp/bridge/mtl_format.h"
+#include "kosmickrisp/compiler/nir_to_msl.h"
 
 #include "poly/nir/poly_nir.h"
 
@@ -36,6 +38,19 @@ struct kk_cmd_buffer;
  * application cache would keep the warm-up's pipeline states). Without
  * MESA_KK_PSO_RECORDER every pipeline is recorded, warm-ups too. */
 #define KK_STRUCTURE_TYPE_PIPELINE_WARM_UP_INFO ((VkStructureType)0x4B4B5701)
+
+/* pNext of a pipeline create info: a mark the application sets once, to the
+ * time (CLOCK_MONOTONIC_RAW, ns) at which it stops needing the pipeline. A
+ * create still running then ends at the next border between two steps
+ * (kk_stop_look), a Metal compile after a short grace, with VK_ERROR_UNKNOWN;
+ * nothing half made is cached. The mark must live until the create returns.
+ * Pipelines without one, the driver's own among them, are always built. */
+#define KK_STRUCTURE_TYPE_PIPELINE_STOP_INFO ((VkStructureType)0x4B4B5702)
+struct kk_pipeline_stop_info {
+   VkStructureType sType;
+   const void *pNext;
+   const uint64_t *stopped_ns;
+};
 
 struct kk_tess_info {
    enum tess_primitive_mode mode : 8;
@@ -76,15 +91,32 @@ enum kk_flat_last {
    KK_FLAT_LAST_VARIANT,
 };
 
+/* Whether the flat inputs of a pipeline's fragment shader can differ between
+ * the vertices of a primitive (msl_nir_flat_vary.c). If not, the first vertex
+ * is as good as the last. */
+enum kk_flat_vary {
+   /* Not proven (the zero state): they may */
+   KK_FLAT_VARY_UNKNOWN = 0,
+   /* They may in any draw */
+   KK_FLAT_VARY_VERTEX,
+   /* Only if an attribute of vs.flat_attribs steps per vertex */
+   KK_FLAT_VARY_ATTRIBS,
+};
+
 struct kk_shader_info {
    mesa_shader_stage stage;
    bool uses_per_draw_data;
+   /* It stores to buffers, images or global memory */
+   bool writes_memory;
 
    /* Required for fragment shader cull distance discards. */
    uint8_t num_cull_distances;
 
    /* Outputs a VS, or a TES followed by a GS, writes for the next stage */
    uint64_t outputs_written;
+
+   /* Of the VS holding a pipeline with a GS */
+   struct kk_fold_info fold;
 
    /* Task and mesh shaders. The shader holding a mesh pipeline has those of
     * the whole pipeline. */
@@ -136,6 +168,10 @@ struct kk_shader_info {
          bool has_depth_write;
          bool has_stencil_test;
          uint8_t flat_last; /* enum kk_flat_last */
+         uint8_t flat_vary; /* enum kk_flat_vary */
+         /* KK_FLAT_VARY_ATTRIBS: the attribute slots (kk_root_descriptor_table
+          * draw.attrib_fetch) */
+         uint32_t flat_attribs;
       } vs;
 
       struct {
@@ -151,6 +187,9 @@ struct kk_shader_info {
 
       struct {
          bool uses_flat_varyings;
+         /* It reads a flat varying flat_vars (bit n: VARn) cannot name */
+         bool flat_unknown;
+         uint32_t flat_vars;
          uint8_t flat_last; /* enum kk_flat_last */
       } fs;
 
@@ -202,6 +241,10 @@ struct kk_pipeline_handles {
          /* Bound instead of render when the last vertex provokes, for
           * KK_FLAT_LAST_VARIANT */
          mtl_render_pipeline_state *render_flat_last;
+         /* The VS and GS as one hardware vertex shader (kk_nir_fold_gs.h),
+          * bound for the draws that allow it; NULL until kk_fold_note_cut had
+          * it built. Atomic */
+         mtl_render_pipeline_state *render_fold;
          /* VS, TCS, TES and the GS compute pass at most run before the render
           * pipeline. */
          mtl_compute_pipeline_state *pre_render[4];
@@ -234,7 +277,22 @@ struct msl_compile_data {
     * is rejected and the MSL is emitted from it then. code is NULL until
     * then, and stays NULL for a shader that came from a cache with AIR only. */
    struct kk_msl_lazy *lazy;
+#ifdef KK_DIAG
+   /* KK_DIAG: the shader's cache-key hash and stage + 1 (0: unknown, e.g.
+    * deserialized), set before compilation, for AIR rejection lines */
+   uint64_t diag_hash;
+   uint32_t diag_stage;
+#endif
 };
+
+/* Draws that ended the render pass for their GS, in one picture, before the
+ * shader's folded pipeline is built: below that it saves less than Metal's
+ * compile costs. */
+#define KK_FOLD_MIN_CUTS 64u
+/* Builds of it, when the compiler service is lost or too slow */
+#define KK_FOLD_TRIES 3u
+
+struct kk_fold_job;
 
 struct kk_shader {
    struct vk_shader vk;
@@ -248,12 +306,27 @@ struct kk_shader {
    /* Fragment shader of render_flat_last, for KK_FLAT_LAST_VARIANT. Lives in
     * the FS until the VS holding the pipeline copies it. */
    struct msl_compile_data fs_flat_last;
+   /* Vertex shader of render_fold. It and the FS stay for the build */
+   struct msl_compile_data fold_vs;
+   /* kk_fold_note_cut: the cuts of a picture (approximate), whether a build
+    * was started and how many were, and the last one. Atomic */
+   struct {
+      uint32_t picture, cuts;
+      uint32_t started, tries;
+      struct kk_fold_job *job;
+   } fold_build;
+   /* Of a VS, from its compilation until the pipeline is linked */
+   struct msl_flat_vary flat_vary;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
                                VK_OBJECT_TYPE_SHADER_EXT);
 
 extern const struct vk_device_shader_ops kk_device_shader_ops;
+
+/* A draw that could fold ended the render pass, as shader (its VS) has no
+ * folded pipeline: starts the background build once that happens often. */
+void kk_fold_note_cut(struct kk_device *dev, struct kk_shader *shader);
 
 /* MESA_KK_UBO_BOUNDS: bounds checks of robust uniform buffer loads
  * clamp (default): no check and no scalarisation; the offset is clamped

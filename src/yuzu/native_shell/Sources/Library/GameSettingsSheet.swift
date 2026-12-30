@@ -36,7 +36,7 @@ struct GameSettingsSheet: View {
                 }
                 Spacer()
                 if !own.isEmpty {
-                    Text(own.count == 1 ? "1 of its own" : "\(own.count) of its own")
+                    Text(own.count == 1 ? "1 custom" : "\(own.count) custom")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Theme.accent)
                         .padding(.horizontal, 8)
@@ -50,13 +50,13 @@ struct GameSettingsSheet: View {
             if model.gameBusy {
                 VStack(spacing: 10) {
                     Image(systemName: "pause.circle").font(.system(size: 30, weight: .light)).foregroundStyle(.tertiary)
-                    Text("A game's own settings can be changed while no game runs and the library is not being read.")
+                    Text("Close any running game and wait for library scanning to finish before editing per-game settings.")
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 SettingsPage(target: model.scrollTarget) {
-                    Text("This game uses the settings for all games. A row you change here applies to this game only.")
+                    Text("Overrides global settings for this game only.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -97,13 +97,13 @@ struct GameSettingsSheet: View {
             HStack(spacing: 10) {
                 Spacer()
                 if !own.isEmpty {
-                    Button("Same as All Games") {
+                    Button("Use Global Settings") {
                         taken.wrappedValue = own.compactMap { item in
                             item.effective.map { (id: item.id, value: $0.value) }
                         }
                         own.forEach { model.reset($0) }
                     }
-                    .help("Gives every row back to the settings for all games")
+                    .help("Reset all overrides back to global settings")
                 } else if !taken.wrappedValue.isEmpty {
                     // The reset is forgiven until the sheet closes or a row is changed.
                     Button("Undo") {
@@ -112,7 +112,7 @@ struct GameSettingsSheet: View {
                         }
                         taken.wrappedValue = []
                     }
-                    .help("Gives the game its own values back")
+                    .help("Restore this game's custom settings")
                 }
                 Button("Done") { shell.endGameSettings() }
                     .buttonStyle(ProminentButtonStyle(compact: true))

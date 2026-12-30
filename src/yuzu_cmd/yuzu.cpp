@@ -18,9 +18,14 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <stop_token>
 #include <string>
+#include <thread>
+#include "common/data_lock.h"
+#include "common/fs/path_util.h"
 #include "common/nx2_host_fault.h"
 #include "common/settings_enums.h"
+#include "common/start_request.h"
 #include "core/launch_params.h"
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -51,7 +56,6 @@
 #include "network/network.h"
 #include "sdl_config.h"
 #include "video_core/gpu.h"
-#include "video_core/nx2_page_census.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "yuzu_cmd/emu_window/emu_window_sdl3.h"
@@ -186,19 +190,26 @@ struct SdlState {
     InputCommon::InputSubsystem input_subsystem{};
     std::unique_ptr<EmuWindow_SDL3> emu_window;
     bool network_initialized{};
-    /// EDEN_NX2_BOOT_SEQUENCE: a later game was to boot and none did.
-    bool sequence_failed{};
 };
 
-/// Loads and starts one game on the initialized system (the first one, and each later one of
-/// EDEN_NX2_BOOT_SEQUENCE). The first one joins the multiplayer room of `lp` once it is loaded.
+/// Loads and starts the one game of this process and joins the multiplayer room of `lp`.
 static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
-                              const Core::LaunchParams* lp = nullptr) {
-    // A game stopped before this one (boot sequence) left the system marked as shutting down.
-    state->system.SetShuttingDown(false);
+                              const Core::LaunchParams& lp) {
     Service::AM::FrontendAppletParameters load_parameters{
         .applet_id = Service::AM::AppletId::Application,
     };
+    // Never two processes that write the same saves: one that was left behind may still end.
+    if (const auto lock = Common::TakeDataLock(
+            Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir), std::chrono::seconds{10});
+        lock != Common::DataLock::Ours && lock != Common::DataLock::Unsupported) {
+        LOG_CRITICAL(Frontend, "MacGlantine is already open, or its last game is still ending, "
+                               "and only one may write the saves; {} is not booted", filepath);
+        return SDL_APP_FAILURE;
+    }
+    if (!Common::ClearStartNumber(Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir))) {
+        LOG_CRITICAL(Frontend, "The data folder cannot be written; {} is not booted", filepath);
+        return SDL_APP_FAILURE;
+    }
     const Core::SystemResultStatus load_result = state->system.Load(*state->emu_window, filepath, load_parameters);
     switch (load_result) {
     case Core::SystemResultStatus::Success:
@@ -230,14 +241,14 @@ static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
             fmt::format("Vulkan: {}", state->system.Renderer().GetDeviceVendor()));
     }
 
-    if (lp != nullptr && lp->use_multiplayer) {
+    if (lp.use_multiplayer) {
         if (auto member = Network::GetRoomMember().lock()) {
             member->BindOnChatMessageReceived(OnMessageReceived);
             member->BindOnStatusMessageReceived(OnStatusMessageReceived);
             member->BindOnStateChanged(OnStateChanged);
             member->BindOnError(OnNetworkError);
-            LOG_DEBUG(Network, "Start connection to {}:{} with nickname {}", lp->address, lp->port, lp->nickname);
-            member->Join(lp->nickname, lp->address.c_str(), lp->port, 0, Network::NoPreferredIP, lp->password);
+            LOG_DEBUG(Network, "Start connection to {}:{} with nickname {}", lp.address, lp.port, lp.nickname);
+            member->Join(lp.nickname, lp.address.c_str(), lp.port, 0, Network::NoPreferredIP, lp.password);
         } else {
             LOG_ERROR(Network, "Could not access RoomMember");
             return SDL_APP_FAILURE;
@@ -257,9 +268,20 @@ static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
     state->system.GetCpuManager().OnGpuReady();
 
     if (Settings::values.use_disk_shader_cache.GetValue()) {
+        // This thread loads: the quit trigger is read beside it and stops the load, then
+        // SDL_AppIterate finds it again and quits.
+        std::stop_source stop_loading;
+        const std::jthread quit_watch{[&stop_loading](std::stop_token stop) {
+            while (!stop.stop_requested() && !stop_loading.stop_requested()) {
+                if (HarnessHooks::QuitTriggerFound()) {
+                    stop_loading.request_stop();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            }
+        }};
         state->system.Renderer().ReadRasterizer()->LoadDiskResources(
             state->system.GetShaderRecordId(state->system.GetApplicationProcessProgramID()),
-            std::stop_token{},
+            stop_loading.get_token(),
             [](VideoCore::LoadCallbackStage, size_t value, size_t total) {});
     }
 
@@ -389,43 +411,16 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     state->system.GetFileSystemController().CreateFactories(*state->system.GetFilesystem());
     state->system.GetUserChannel().clear();
 
-    // EDEN_NX2_BOOT_SEQUENCE (test): a game that fails to load is followed by the next one.
-    SDL_AppResult boot = BootGame(state, lp.filepath, &lp);
-    while (boot != SDL_APP_CONTINUE) {
-        const auto next = HarnessHooks::TakeNextBoot();
-        if (!next) {
-            return boot;
-        }
-        LOG_INFO(Frontend, "Boot sequence: {} did not load, next {}", lp.filepath, *next);
-        boot = BootGame(state, *next, &lp);
-    }
-
-    return SDL_APP_CONTINUE;
+    return BootGame(state, lp.filepath, lp);
 }
 double Nx2KeyClockSeconds(); // emu_window_sdl3.cpp
 
 // EDEN_NX2_QUIT_TRIGGER (frontend_common/harness_hooks.h): quit as if the window were closed.
-// With EDEN_NX2_BOOT_SEQUENCE (test) the trigger stops the game and boots the sequence's next
-// one in this process instead, until the sequence is used up.
 static void PollQuitTrigger(SdlState* state) {
     static bool sent = false;
     if (sent || !HarnessHooks::QuitTriggerFound()) {
         return;
     }
-    bool tried = false;
-    while (const auto next = HarnessHooks::TakeNextBoot()) {
-        LOG_INFO(Frontend, "Boot sequence: stopping, next {}", *next);
-        if (state->system.IsPoweredOn()) {
-            void(state->system.Pause());
-            state->system.ShutdownMainProcess();
-        }
-        if (BootGame(state, *next) == SDL_APP_CONTINUE) {
-            return;
-        }
-        tried = true;
-    }
-    // No later game of the sequence booted: the run ends as a failure, not as a clean quit.
-    state->sequence_failed = tried;
     SDL_Event event{};
     event.type = SDL_EVENT_QUIT;
     sent = SDL_PushEvent(&event);
@@ -438,9 +433,6 @@ extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
     HarnessHooks::PollPauseTrigger(state->system);
     if (state->emu_window) {
         state->emu_window->ApplyPendingTitle();
-    }
-    if (state->sequence_failed) {
-        return SDL_APP_FAILURE;
     }
     return state->emu_window && state->emu_window->IsOpen() ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;
 }
@@ -461,11 +453,11 @@ extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
         return;
     }
     state->system.DetachDebugger();
-    VideoCommon::PageCensus::DumpAtExit();
     // SDL calls this even when SDL_AppInit never powered the system on (no ROM given, --help or
     // --version): the kernel is uninitialised then, and Pause()/ShutdownMainProcess() would
     // dereference it.
     if (state->system.IsPoweredOn()) {
+        state->system.Renderer().StopBuilds();
         void(state->system.Pause());
         state->system.ShutdownMainProcess();
     }

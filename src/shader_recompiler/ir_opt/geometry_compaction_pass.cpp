@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <iterator>
+#include <utility>
+#include <vector>
+
 #include <boost/container/small_vector.hpp>
 
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
@@ -96,6 +101,53 @@ void RewriteAtomic(IR::Block& block, IR::Inst& atomic, u32 invocations) {
     atomic.ReplaceUsesWith(slot);
 }
 
+/// The atomic's block runs under `if (highest voting lane == own lane)`. With one lane in the
+/// subgroup every invocation that gets there takes it: the merge's argument from the other path is
+/// never used.
+bool RunsInFirstLane(const IR::Program& program, const IR::Block& block) {
+    const auto& list{program.syntax_list};
+    const auto it{std::ranges::find_if(list, [&block](const auto& node) {
+        return node.type == IR::AbstractSyntaxNode::Type::Block && node.data.block == &block;
+    })};
+    if (it == list.end() || it == list.begin() ||
+        std::prev(it)->type != IR::AbstractSyntaxNode::Type::If) {
+        return false;
+    }
+    IR::Value cond{std::prev(it)->data.if_node.cond.Resolve()};
+    while (!cond.IsImmediate() && cond.InstRecursive()->GetOpcode() == IR::Opcode::ConditionRef) {
+        cond = cond.InstRecursive()->Arg(0).Resolve();
+    }
+    if (cond.IsImmediate() || cond.InstRecursive()->GetOpcode() != IR::Opcode::IEqual) {
+        return false;
+    }
+    const auto opcode_of{[&cond](size_t arg) {
+        const IR::Value value{cond.InstRecursive()->Arg(arg).Resolve()};
+        return value.IsImmediate() ? IR::Opcode::Void : value.InstRecursive()->GetOpcode();
+    }};
+    for (size_t arg = 0; arg < 2; ++arg) {
+        if (opcode_of(arg) == IR::Opcode::FindUMsb32 && opcode_of(arg ^ 1) == IR::Opcode::LaneId) {
+            const IR::Value vote{cond.InstRecursive()->Arg(arg).Resolve()};
+            const IR::Value ballot{vote.InstRecursive()->Arg(0).Resolve()};
+            return !ballot.IsImmediate() &&
+                   ballot.InstRecursive()->GetOpcode() == IR::Opcode::SubgroupBallot;
+        }
+    }
+    return false;
+}
+
+void CollectDeadArgs(const IR::Block& block, const IR::Inst& atomic,
+                     std::vector<std::pair<const IR::Inst*, size_t>>& dead_args) {
+    for (IR::Block* const successor : block.ImmSuccessors()) {
+        for (const IR::Inst& phi : successor->Instructions()) {
+            if (phi.GetOpcode() != IR::Opcode::Phi || phi.NumArgs() != 2 ||
+                !MergesAtomic(phi, block, atomic)) {
+                continue;
+            }
+            dead_args.emplace_back(&phi, phi.PhiBlock(0) == &block ? 1 : 0);
+        }
+    }
+}
+
 void NeutralizePredicate(IR::Inst& ballot) {
     const IR::Value pred{ballot.Arg(0)};
     if (!pred.IsImmediate()) {
@@ -119,10 +171,17 @@ void GeometryCompactionPass(IR::Program& program, const HostTranslateInfo& host_
             }
         }
     }
+    std::vector<std::pair<const IR::Inst*, size_t>> dead_args;
     for (const SlotAtomic& slot_atomic : slot_atomics) {
+        if (RunsInFirstLane(program, *slot_atomic.block)) {
+            CollectDeadArgs(*slot_atomic.block, *slot_atomic.atomic, dead_args);
+        }
         RewriteMergedSlots(*slot_atomic.block, *slot_atomic.atomic, program.invocations);
         RewriteAtomic(*slot_atomic.block, *slot_atomic.atomic, program.invocations);
         NeutralizePredicate(*slot_atomic.ballot);
+    }
+    if (!slot_atomics.empty()) {
+        BoundCompactedWrites(program, dead_args);
     }
 }
 

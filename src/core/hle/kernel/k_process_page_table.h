@@ -457,7 +457,7 @@ public:
         return m_page_table.GetHeapPhysicalAddress(address);
     }
 
-    u8* GetHeapVirtualPointer(KPhysicalAddress address) {
+    const u8* GetHeapVirtualPointer(KPhysicalAddress address) {
         return m_page_table.GetHeapVirtualPointer(address);
     }
 

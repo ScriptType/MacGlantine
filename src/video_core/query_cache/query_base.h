@@ -23,6 +23,8 @@ enum class QueryFlagBits : u32 {
     IsDirectWritten = 1 << 9,    ///< Its value (and timestamp) went into direct guest memory on
                                  ///< the GPU timeline (direct storage buffers): the CPU writes
                                  ///< none.
+    IsNoHostCopy = 1 << 10,      ///< The caches are told of its store (TellWord): no copy on the GPU, which
+                                 ///< would come after a newer one's.
 };
 DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
 
@@ -33,6 +35,8 @@ static_assert(std::atomic_ref<QueryFlagBits>::is_always_lock_free &&
 class QueryBase {
 public:
     DAddr guest_address{};
+    u64 book_report{}; ///< Full report name for this use of the query, not the slot number.
+    u64 book_place{~u64{0}}; ///< ... and where in memory it was accepted (NamedReport)
     QueryFlagBits flags{};
     u64 value{};
     /// The host GPU copied the value its fence writes into the cache buffer (SamplesStreamer
@@ -42,16 +46,15 @@ public:
     /// accessed with std::atomic_ref only (QueryCacheBase::ClassifyReportOperand).
     static constexpr u8 ValueNotInStream = 0, ValueInStream = 1, ValueInvalidated = 2;
     u8 value_in_stream{ValueNotInStream};
-    /// Why value_in_stream was not set (the cond_nis_* counters; the recording thread only).
-    /// MissNoHost: no host query behind the report (no draw was counted for it) and nothing its
-    /// fence adds; with a carried count or phantom samples it is MissAmend / MissPhantom.
-    static constexpr u8 MissNone = 0, MissSlots = 1, MissAccumulated = 2, MissAmend = 3,
-                        MissPhantom = 4, MissNoHost = 5;
-    u8 stream_miss{MissNone};
     /// Phantom samples the written report adds to `value` (async shader building: draws it
     /// dropped since the guest's reset; set by the samples streamer's WriteCounter). Such a
     /// report is written by the CPU (WriteReport), never compared or copied raw on the GPU.
     u32 phantom{};
+    /// The reports to the same guest slot before and after this one that wait for their fence too
+    /// (QueryLocation::raw, under cache_mutex): the cache names only the newest (InvalidateOlder).
+    static constexpr u32 NoReport = ~u32{0};
+    u32 older{NoReport};
+    u32 newer{NoReport};
 
     /// Sets IsFinalValueSynced once `value` holds the final value, by a release RMW: the
     /// fencing thread does it (PopUnsyncedQueries) without the cache's locks.

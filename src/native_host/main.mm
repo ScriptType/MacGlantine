@@ -20,6 +20,7 @@
 
 #include "common/fs/path_util.h"
 #include "common/nx2_switches.h"
+#include "common/start_request.h"
 #include "common/settings.h"
 #include "frontend_common/shell_settings.h"
 #include "native_host/app.h"
@@ -37,6 +38,23 @@ void QueueQuit() {
             NativeShell::GetHost().Quit();
         }
     });
+}
+
+/// A bundle made for tests names its sandbox home in its Info.plist. Started with another home (a
+/// second instance that macOS did not hand the environment to) it would play on the live saves.
+/// The shipped Info.plist has no such key.
+bool OutsideTestHome() {
+    NSString* const wanted = [NSBundle.mainBundle objectForInfoDictionaryKey:@"GlantineTestHome"];
+    if (wanted == nil) {
+        return false;
+    }
+    for (const char* name : {"HOME", "CFFIXED_USER_HOME"}) {
+        const char* const value = std::getenv(name);
+        if (value == nullptr || std::strcmp(value, wanted.UTF8String) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -127,8 +145,31 @@ void QueueQuit() {
 @end
 
 int main(int argc, char* argv[]) {
+    // Before anything reads or opens a file of the user.
+    if (OutsideTestHome()) {
+        _exit(78);
+    }
     Common::Nx2Switches::LoadAtStartup(argv);
     Common::Nx2Switches::RegisterUiLinkage(ShellSettings::values.linkage);
+    // Before the first thread and any child process: they do not see it. After LoadAtStartup.
+    Common::TakenRequest taken = Common::TakeStartRequest();
+    if (taken.number != 0) {
+        // Before anything that can take time or fail: the instance before this one watches for it.
+        const auto folder = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
+        switch (Common::LookAtStart(folder, taken.number)) {
+        case Common::StartLook::Void: // The other one has given up or was quit, or a game started
+        case Common::StartLook::Taken:
+            _exit(0);
+        case Common::StartLook::Unreadable:
+            taken.unreadable = true;
+            break;
+        case Common::StartLook::Go:
+            Common::WriteStartRecord(
+                folder, taken.number,
+                taken.refused ? Common::StartWord::Refused : Common::StartWord::Arrived,
+                taken.refused ? Common::RefusedVersion : u8{0});
+        }
+    }
 
     bool has_broken_vulkan = false;
     std::string vulkan_report;
@@ -136,8 +177,11 @@ int main(int argc, char* argv[]) {
     if (CheckEnvVars(&is_child)) {
         return 0;
     }
-    if (StartupChecks(argv[0], &has_broken_vulkan, &vulkan_report,
-                      Settings::values.perform_vulkan_check.GetValue())) {
+    // Not for an instance that goes on for another one: that one waits for it to stand, and the
+    // check has no limit when the graphics hang.
+    const bool perform_vulkan_check =
+        Settings::values.perform_vulkan_check.GetValue() && !taken.request;
+    if (StartupChecks(argv[0], &has_broken_vulkan, &vulkan_report, perform_vulkan_check)) {
         return 0;
     }
 
@@ -182,19 +226,16 @@ int main(int argc, char* argv[]) {
         dispatch_resume(terminate);
 
         {
-            NativeHost::App app{has_broken_vulkan, vulkan_report};
+            NativeHost::App app{has_broken_vulkan, vulkan_report,
+                                taken.request.has_value() || taken.refused};
             delegate.app = &app;
-            app.Start(argc, argv);
+            app.Start(argc, argv, taken);
             [NSApp run];
             // The run loop was left by Host::Quit: a normal end.
             NativeShell::AppQuitting();
             delegate.app = nullptr;
         }
         dispatch_source_cancel(terminate);
-    }
-    // A relaunch for edited switch files runs after the normal shutdown (settings saved).
-    if (Common::Nx2Switches::ConsumeRelaunchRequest()) {
-        Common::Nx2Switches::RelaunchNow();
     }
     return 0;
 }

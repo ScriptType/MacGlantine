@@ -949,3 +949,27 @@ extern "C" char* eg_settings_ui_script(void) {
     const char* path = std::getenv("EDEN_NX2_UI_SCRIPT");
     return NativeShell::Bridge::Dup(path != nullptr ? path : "");
 }
+
+extern "C" uint64_t eg_settings_ui_script_next(void) {
+    return NativeShell::UiScriptNext();
+}
+
+extern "C" void eg_settings_set_ui_script_next(uint64_t step) {
+    NativeShell::SetUiScriptNext(step);
+}
+
+namespace NativeShell {
+
+namespace {
+u64 g_ui_script_next{};
+}
+
+u64 UiScriptNext() {
+    return g_ui_script_next;
+}
+
+void SetUiScriptNext(u64 step) {
+    g_ui_script_next = step;
+}
+
+} // namespace NativeShell

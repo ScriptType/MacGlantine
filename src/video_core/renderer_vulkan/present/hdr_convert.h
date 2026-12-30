@@ -37,7 +37,6 @@ struct HdrConvertParams {
     HdrEncoding input{};
     HdrEncoding output{};
     f32 reference_white{};
-    f32 peak{};
     f32 nits_per_unit{};
     bool premultiplied{}; ///< colour is premultiplied by alpha (kept so across the conversion)
 };

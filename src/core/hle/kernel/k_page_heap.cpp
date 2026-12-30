@@ -3,6 +3,9 @@
 
 #include "core/core.h"
 #include "core/hle/kernel/k_page_heap.h"
+#include "common/nx2_early_done.h"
+#include "core/device_memory.h"
+#include "video_core/nx2_coh_book_feed.h"
 
 namespace Kernel {
 
@@ -152,6 +155,8 @@ void KPageHeap::Free(KPhysicalAddress addr, size_t num_pages) {
     if (num_pages == 0) {
         return;
     }
+    Common::EarlyDone::GivenAway(GetInteger(addr) - Core::DramMemoryMap::Base, num_pages * PageSize); // (before it can be had anew)
+    VideoCommon::CohBook::Feed::GivenAway(GetInteger(addr) - Core::DramMemoryMap::Base, num_pages * PageSize);
 
     // Find the largest block size that we can free, and free as many as possible.
     s32 big_index = static_cast<s32>(m_num_blocks) - 1;

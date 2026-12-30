@@ -19,8 +19,15 @@
 #include "util/u_call_once.h"
 #include "util/u_debug.h"
 
+/* Free command buffer BOs a pool keeps by default. Donkey Kong returns up to
+ * 218 to one pool at once; with 128 it destroyed and made about 14 a picture.
+ * Here and not in kk_cmd_pool.h (whose KK_CMD_POOL_BO_MAX is unused now):
+ * every vulkan/ header goes into kk_codegen_hash.py, and a new hash empties
+ * the shader cache of every player. */
+#define KK_CMD_POOL_FREE_BOS 256
+
 /* MESA_KK_CMD_POOL_BO_MAX: free command buffer BOs a pool keeps for reuse
- * (default KK_CMD_POOL_BO_MAX); a BO returned to a pool holding that many is
+ * (default KK_CMD_POOL_FREE_BOS); a BO returned to a pool holding that many is
  * destroyed. Read once (pools on any thread). */
 static uint32_t kk_cmd_pool_bo_max_value;
 
@@ -28,7 +35,7 @@ static void
 kk_cmd_pool_bo_max_init(void)
 {
    kk_cmd_pool_bo_max_value = MAX2(
-      debug_get_num_option("MESA_KK_CMD_POOL_BO_MAX", KK_CMD_POOL_BO_MAX), 0);
+      debug_get_num_option("MESA_KK_CMD_POOL_BO_MAX", KK_CMD_POOL_FREE_BOS), 0);
 }
 
 static uint32_t

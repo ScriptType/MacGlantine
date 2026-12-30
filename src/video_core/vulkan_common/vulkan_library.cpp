@@ -19,7 +19,8 @@
 #include "common/dynamic_library.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "video_core/nx2_dep_census.h"
+#include "common/settings.h"
+#include "video_core/nx2_dep_edges.h"
 #include "video_core/vulkan_common/vulkan_library.h"
 
 namespace Vulkan {
@@ -173,6 +174,19 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
         static constexpr const char* dep_modes[] = {"off", "safe", "full"};
         setenv("MESA_KK_DEP_FENCES", dep_modes[VideoCommon::DepCensus::EdgeLevel() % 3], 1);
     }
+    // MESA_KK_GS_FOLD likewise from the fold_geometry setting of this game, always 0 or 1:
+    // BufferCacheRuntime orders the draws the driver folds and reads the same variable.
+    static const bool fold_by_hand = [] {
+        const char* const kk_fold = std::getenv("MESA_KK_GS_FOLD");
+        return kk_fold != nullptr && kk_fold[0] != '\0';
+    }();
+    if (!fold_by_hand) {
+        setenv("MESA_KK_GS_FOLD", Settings::values.fold_geometry.GetValue() ? "1" : "0", 1);
+    }
+    DriverNote(Common::Log::Level::Info,
+               fmt::format("Geometry programs in the vertex stage: MESA_KK_GS_FOLD={} ({})",
+                           std::getenv("MESA_KK_GS_FOLD"),
+                           fold_by_hand ? "set by hand" : "fold_geometry setting"));
     // The driver's caches (its shader disk caches and Metal pipeline archives) live with the
     // app's other caches unless a folder is named by hand. The driver makes only the last folder
     // of the path itself.

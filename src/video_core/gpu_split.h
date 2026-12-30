@@ -79,11 +79,6 @@ public:
     [[nodiscard]] u64 WritePosition() const {
         return write_position;
     }
-    /// The ring words written and not yet consumed by the back (front).
-    [[nodiscard]] u64 FrontLead() {
-        consumed_cache = consumed.load(std::memory_order_acquire);
-        return write_position - consumed_cache;
-    }
     /// Whether the back ran everything up to `position` (front).
     [[nodiscard]] bool Consumed(u64 position) {
         if (consumed_cache >= position) {
@@ -93,7 +88,7 @@ public:
         return consumed_cache >= position;
     }
     /// Whether the back ran everything published to it (any thread; true without a back
-    /// thread). The qrw_ordered_idle/busy split.
+    /// thread).
     [[nodiscard]] bool BackDrained() const {
         return consumed.load(std::memory_order_acquire) >=
                published.load(std::memory_order_acquire);
@@ -184,12 +179,6 @@ public:
     /// 50 us after it counts as sem_resume_back_idle_ns (overlapping windows merged).
     void StatsResume();
 
-    /// EDEN_NX2_HANDOFF_STATS: the GPU thread's state (0 running, 1 only parked channels, 2 no
-    /// work), and the kind of the ring entry the back runs (draw prep's packet kind; 7: not a
-    /// draw prep packet), for the back's entry time by both (hs_back_*).
-    static inline std::atomic<u8> hs_front_state{};
-    static inline thread_local u8 hs_entry_kind = 7;
-
     /// ... front: a packet sent (draw prep's Emit); the 65th since the arm counts
     /// park_drain_none.
     void CensusPacket() {
@@ -207,7 +196,7 @@ private:
     /// back_waiting: busy; idle without a kernel sleep (its spin and hot wait: a `wake` bump is
     /// enough, no syscall); in or entering the kernel sleep. Eager publish: while the back has
     /// nothing to run, the front's Commit publishes each packet at once (from BackPolling on)
-    /// instead of every PublishEvery words. Counter: split_wake_syscalls_skipped.
+    /// instead of every PublishEvery words.
     enum BackWait : u32 { BackBusy, BackPolling, BackSleepingEager };
 
     static constexpr size_t RingWords = size_t{1} << 20; // 8 MiB
@@ -277,7 +266,6 @@ private:
     bool active{};
     bool queued{};
     bool inline_mode{};
-    bool handoff_stats{}; ///< EDEN_NX2_HANDOFF_STATS with the back thread: RunEntries times entries
     std::unique_ptr<u64[]> ring;
     void (*service_fn)(void*){};
     void* service_user{};

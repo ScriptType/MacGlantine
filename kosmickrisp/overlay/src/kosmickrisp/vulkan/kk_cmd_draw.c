@@ -11,6 +11,7 @@
 
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
+#include "kk_diag.h"
 #include "kk_format.h"
 #include "kk_image_view.h"
 #include "kk_instance.h"
@@ -1129,6 +1130,7 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       gfx->mesh_child_missing = parent && pso == NULL;
       if (pso)
          mtl_render_set_pipeline_state(enc, pso);
+      gfx->fold_bound = false;
       if (gfx->depth_stencil_state)
          kk_enc_set_depth_stencil_state(cmd, gfx->depth_stencil_state);
    }
@@ -1404,9 +1406,9 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
       args.out_draws = addr + draw_offs;
       args.counts = addr + count_offs;
    } else {
-      /* Allocate 3x indirect global+local grids for VS/TCS/tess */
-      uint32_t grid_stride = sizeof(uint32_t) * 3;
-      gfx->tess.indirect_ptr = kk_pool_alloc(cmd, grid_stride * 3, 4);
+      /* Allocate the indirect grids: threads and threadgroup size for the VS,
+       * threadgroups for TCS and tess */
+      gfx->tess.indirect_ptr = kk_pool_alloc(cmd, sizeof(uint32_t) * 12, 4);
 
       struct kk_ptr ptr = kk_pool_alloc(cmd, draw_stride_B, 4);
       gfx->tess.out_draws_addr = ptr.gpu;
@@ -1478,6 +1480,31 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
       uint32_t size_B = max_indices * sizeof(uint16_t);
       gfx->gs.index.addr = kk_pool_upload(cmd, indices, size_B, 4).gpu;
       gfx->gs.index.range = size_B;
+   }
+
+   return kk_pool_upload(cmd, &params, sizeof(params), 8).gpu;
+}
+
+static struct kk_addr_range kk_sanitize_index_range(struct kk_cmd_buffer *cmd,
+                                                    struct kk_addr_range range);
+
+/* What the folded vertex shader reads in place of the poly parameters */
+static uint64_t
+kk_upload_fold_params(struct kk_cmd_buffer *cmd,
+                      const struct kk_draw_data *draw)
+{
+   struct kk_fold_params params = {.base_vertex = draw->vertex_offset};
+
+   if (draw->index.el_size_B) {
+      struct kk_addr_range range = draw->index.gpu;
+      /* Not one index in the binding: all read 0 */
+      if (range.addr == 0u || range.range < draw->index.el_size_B)
+         range = kk_sanitize_index_range(cmd, (struct kk_addr_range){0});
+
+      params.index_buffer = range.addr;
+      params.index_count =
+         MIN2(range.range / draw->index.el_size_B, UINT32_MAX);
+      params.index_size = draw->index.el_size_B;
    }
 
    return kk_pool_upload(cmd, &params, sizeof(params), 8).gpu;
@@ -1708,6 +1735,16 @@ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
 
    kk_flush_dynamic_state(cmd);
 
+   if (unlikely(cmd->dep.mode)) {
+      if (cmd->state.dirty_shaders) {
+         cmd->dep.shaders_write = false;
+         for (uint32_t i = 0; i < ARRAY_SIZE(cmd->state.shaders); i++)
+            cmd->dep.shaders_write |= i != MESA_SHADER_COMPUTE &&
+                                      cmd->state.shaders[i] &&
+                                      cmd->state.shaders[i]->info.writes_memory;
+      }
+      cmd->dep.enc_wrote |= cmd->dep.shaders_write;
+   }
    cmd->state.dirty_shaders = 0u;
    cmd->state.gfx.dirty = 0u;
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -2192,6 +2229,31 @@ requires_unroll_restart(struct kk_cmd_buffer *cmd,
    return data->restart_index != default_idx;
 }
 
+/* All vertices of an instance give the fragment shader the same flat values,
+ * so it does not matter which one provokes: instance, base vertex, draw ID
+ * and constants never tell the vertices of a primitive apart, neither do
+ * attributes that step per instance, whatever their divisor. The vertex
+ * shader takes the same bit of the same words for its fetch. */
+static bool
+kk_flat_same(struct kk_cmd_buffer *cmd)
+{
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+#ifdef KK_DIAG
+   if (vs && kk_diag_flat_all())
+      return true;
+#endif
+   if (!vs || vs->info.vs.flat_vary != KK_FLAT_VARY_ATTRIBS)
+      return false;
+
+   const uint32_t *fetch =
+      cmd->state.gfx.descriptors.root.draw.attrib_fetch;
+   u_foreach_bit(slot, vs->info.vs.flat_attribs) {
+      if (!(fetch[slot] & KK_VBO_FETCH_INSTANCED))
+         return false;
+   }
+   return true;
+}
+
 static bool
 requires_unroll_flatshade(struct kk_cmd_buffer *cmd,
                           struct kk_draw_command *data)
@@ -2207,8 +2269,9 @@ requires_unroll_flatshade(struct kk_cmd_buffer *cmd,
 
    /* A last-vertex pipeline reads the right vertex of lists and line strips,
     * not of odd strip triangles: Metal orders those (i, i + 2, i + 1). */
-   return !kk_flat_native_last(cmd, data) ||
-          data->prim == MESA_PRIM_TRIANGLE_STRIP;
+   return (!kk_flat_native_last(cmd, data) ||
+           data->prim == MESA_PRIM_TRIANGLE_STRIP) &&
+          !kk_flat_same(cmd);
 }
 
 static bool
@@ -2267,13 +2330,63 @@ upload_base_instance(struct kk_cmd_buffer *cmd, const struct kk_draw_data *data)
    }
 }
 
+/* Why a draw with a GS keeps the compute path, KK_FOLD_OK if it does not */
+static enum kk_fold_why
+kk_fold_draw_why(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data)
+{
+   if (cmd->state.shaders[MESA_SHADER_TESS_EVAL])
+      return KK_FOLD_STAGES;
+
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   if (vs->info.fold.why != KK_FOLD_OK)
+      return vs->info.fold.why;
+   if (unlikely(kk_cmd_buffer_device(cmd)->fold_mode == KK_FOLD_MODE_NEVER))
+      return KK_FOLD_OFF;
+
+   if (data->indirect)
+      return KK_FOLD_INDIRECT;
+   if (data->restart && data->indexed)
+      return KK_FOLD_RESTART;
+   if (data->prim != u_decomposed_prim(data->prim) ||
+       mesa_vertices_per_prim(data->prim) != vs->info.fold.vertices_in)
+      return KK_FOLD_TOPOLOGY;
+
+   for (uint32_t i = 0; i < data->draw_count; i++) {
+      const uint32_t count = data->indexed ? data->indexed_draws[i].indexCount
+                                           : data->draws[i].vertexCount;
+      if ((uint64_t)(count / vs->info.fold.vertices_in) *
+             vs->info.fold.indices > UINT32_MAX)
+         return KK_FOLD_COST;
+   }
+#ifdef KK_DIAG
+   if (!kk_diag_fold_flip_on())
+      return KK_FOLD_OFF;
+#endif
+   return p_atomic_read(&vs->pipeline.gfx.render_fold) ? KK_FOLD_OK
+                                                       : KK_FOLD_UNBUILT;
+}
+
+/* The draw of render_fold: the output indices of every input primitive */
+static struct kk_draw_data
+kk_fold_draw_data(struct kk_cmd_buffer *cmd, const struct kk_draw_data *draw)
+{
+   const struct kk_fold_info *fold =
+      &cmd->state.shaders[MESA_SHADER_VERTEX]->info.fold;
+
+   return (struct kk_draw_data){
+      .primitive_type = mesa_prim_to_mtl_primitive_type(fold->prim),
+      .grid = kk_grid_3d(draw->grid.size.x / fold->vertices_in * fold->indices,
+                         draw->grid.size.y, draw->grid.size.z),
+   };
+}
+
 /* Prepares emulation data for stages like tessellation. It also upload system
  * values not present in Metal such as drawID. gs_restart is set when a GS draw
- * unrolls primitive restart. */
+ * unrolls primitive restart, fold when it runs in render_fold. */
 static void
 kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
                         uint32_t draw_id, const struct kk_draw_data *draw,
-                        bool gs_restart)
+                        bool gs_restart, bool fold)
 {
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    gfx->per_draw_data.draw_id = draw_id;
@@ -2281,7 +2394,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
    /* Prepare emulation data for tessellation and GS. */
    bool tess = upload_mask & BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
    bool geom = upload_mask & BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-   if (tess || geom) {
+   if ((tess || geom) && !fold) {
       gfx->per_draw_data.index_size = draw->index.el_size_B;
       gfx->per_draw_data.base_vertex_addr = upload_base_vertex(cmd, draw);
       gfx->per_draw_data.base_instance_addr = upload_base_instance(cmd, draw);
@@ -2299,7 +2412,8 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
 
    if (geom) {
       gfx->per_draw_data.geometry_params =
-         kk_upload_geometry_params(cmd, draw, gs_restart);
+         fold ? kk_upload_fold_params(cmd, draw)
+              : kk_upload_geometry_params(cmd, draw, gs_restart);
 
       const struct vk_dynamic_graphics_state *dyn =
          &cmd->vk.dynamic_graphics_state;
@@ -2331,6 +2445,8 @@ kk_dispatch_compute(mtl_compute_encoder *enc, struct kk_grid grid,
 static struct kk_draw_data
 kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
 {
+   struct kk_physical_device *pdev =
+      kk_device_physical(kk_cmd_buffer_device(cmd));
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct kk_grid grid_vs, grid_tcs, grid_tess;
 
@@ -2344,8 +2460,11 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
 
    mtl_compute_encoder *enc = cs_get_compute(cmd, KK_ORIGIN_DRAW_UNROLL);
 
+   kk_stat_inc(KK_STAT_TESS_DRAWS);
+
    /* Setup grids */
    if (kk_grid_is_indirect(draw.grid)) {
+      kk_stat_inc(KK_STAT_TESS_DRAWS_INDIRECT);
       struct libkk_tess_setup_indirect_args args = {
          .p = state,
          .grids = gfx->tess.indirect_ptr.gpu,
@@ -2353,6 +2472,7 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
          .vp = gfx->per_draw_data.vertex_params,
          .vertex_outputs = vs->info.outputs_written,
          .tcs_statistic = 0,
+         .vs_wg_size = KK_POLY_WG_SIZE,
       };
 
       if (draw.index.el_size_B) {
@@ -2368,12 +2488,10 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
                                        MTL_STAGE_DISPATCH,
                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
-      uint32_t grid_stride = sizeof(uint32_t) * 3;
-      grid_vs = kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 0u * grid_stride);
-      grid_tcs =
-         kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 1u * grid_stride);
-      grid_tess =
-         kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 2u * grid_stride);
+      uint64_t grids = gfx->tess.indirect_ptr.gpu;
+      grid_vs = kk_grid_indirect_local(grids);
+      grid_tcs = kk_grid_indirect(grids + 6u * sizeof(uint32_t));
+      grid_tess = kk_grid_indirect(grids + 9u * sizeof(uint32_t));
    } else {
       uint32_t patches = draw.grid.size.x / input_patch_size;
       grid_vs = grid_tcs = kk_grid_2d(draw.grid.size.x, draw.grid.size.y);
@@ -2381,6 +2499,10 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
       grid_tcs.size.x = patches * tcs->info.tess.tcs_output_patch_size;
       grid_tess = kk_grid_1d(patches * draw.grid.size.y);
    }
+
+   /* KK_WORKAROUND_19 */
+   if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19)))
+      mtl_set_threadgroup_memory_length(enc, 16u, 0u);
 
    /* First launch the VS and TCS */
    {
@@ -2742,6 +2864,46 @@ kk_rotate_flat_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    return true;
 }
 
+#ifdef KK_DIAG
+/* Counts a last-vertex draw with flat inputs and tells its fragment shader
+ * whether to check them (MESA_KK_DIAG_FLAT_CHECK) */
+static void
+kk_diag_flat(struct kk_cmd_buffer *cmd, const struct kk_draw_command *data)
+{
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   const struct kk_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   uint64_t check = 0, indices = 0, instances = 0;
+   for (uint32_t i = 0; !data->indirect && i < data->draw_count; i++) {
+      indices += data->indexed ? data->indexed_draws[i].indexCount
+                               : data->draws[i].vertexCount;
+      instances += data->indexed ? data->indexed_draws[i].instanceCount
+                                 : data->draws[i].instanceCount;
+   }
+   kk_diag_draw_instances(instances);
+   if (vs && fs && fs->info.fs.uses_flat_varyings && !data->flatshade_first &&
+       data->prim != MESA_PRIM_POINTS &&
+       !cmd->state.shaders[MESA_SHADER_TESS_EVAL] &&
+       !cmd->state.shaders[MESA_SHADER_GEOMETRY]) {
+      const bool same = kk_flat_same(cmd);
+      kk_diag_flat_draw(
+         same                                                ? KK_DIAG_FLAT_SAME
+         : vs->info.vs.flat_vary == KK_FLAT_VARY_ATTRIBS ? KK_DIAG_FLAT_STEP
+         : vs->info.vs.flat_vary == KK_FLAT_VARY_VERTEX  ? KK_DIAG_FLAT_VERTEX
+                                                         : KK_DIAG_FLAT_UNKNOWN,
+         data->indexed, data->indirect, data->prim == MESA_PRIM_TRIANGLE_STRIP,
+         indices);
+      if (same && kk_diag_flat_check())
+         check = kk_cmd_buffer_device(cmd)->diag_flat_counters;
+   }
+   struct kk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
+   if (root->diag_flat_check != check) {
+      root->diag_flat_check = check;
+      kk_cmd_bind_root_to_argument_table(
+         cmd, kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+   }
+}
+#endif
+
 static void
 kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
@@ -2749,12 +2911,21 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    kk_stat_inc(KK_STAT_DRAWS);
+#ifdef KK_DIAG
+   /* Before anything of this draw can end the render encoder (predicates,
+    * state flush): splits from here on are this draw's */
+   struct kk_shader *diag_gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   kk_diag_draw(diag_gs ? kk_gputime_shader_hash(diag_gs) : 0);
+#endif
    kk_flush_gfx_state(cmd);
 
    data->restart = dyn->ia.primitive_restart_enable;
    data->restart_index = dyn->ia.primitive_restart_index;
    data->flatshade_first =
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+#ifdef KK_DIAG
+   kk_diag_flat(cmd, data);
+#endif
 
    /* Convert to indirect and process predicates. Skip draw if we fail. */
    bool draw_was_predicated = data->predicate_count > 0;
@@ -2779,9 +2950,28 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
    bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
 
+   /* A GS that runs in the vertex stage of the draw itself */
+   enum kk_fold_why fold_why =
+      geom ? kk_fold_draw_why(cmd, data) : KK_FOLD_OFF;
+   if (fold_why == KK_FOLD_UNBUILT) {
+      kk_fold_note_cut(dev, cmd->state.shaders[MESA_SHADER_VERTEX]);
+      if (unlikely(dev->fold_mode == KK_FOLD_MODE_NOW)) {
+         fold_why = kk_fold_draw_why(cmd, data);
+         dev->fold_probe_folded |= fold_why == KK_FOLD_OK;
+      }
+   }
+#ifdef KK_DIAG
+   if (geom)
+      kk_diag_fold_draw(fold_why);
+#endif
+   const bool fold = fold_why == KK_FOLD_OK;
+
    bool draw_requires_unroll = requires_unroll(cmd, data);
+#ifdef KK_DIAG
+   kk_diag_draw_flat(draw_requires_unroll && requires_unroll_flatshade(cmd, data));
+#endif
    if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
-       geom) {
+       (geom && !fold)) {
       /* MESA_KK_DEP_FENCES: compute work on memory nobody names */
       kk_dep_mark_unknown(cmd);
 
@@ -2856,14 +3046,16 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 
       if (data->upload_mask)
          kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data,
-                                 gs_restart);
+                                 gs_restart, fold);
 
       if (tess)
          draw_data = kk_launch_tess(cmd, draw_data);
-      if (geom)
+      if (fold)
+         draw_data = kk_fold_draw_data(cmd, &draw_data);
+      else if (geom)
          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
 
-      if (tess || geom) {
+      if (tess || (geom && !fold)) {
          mtl_compute_encoder *enc = cs_get_compute(cmd, KK_ORIGIN_DRAW_UNROLL);
          kk_cmd_producer_barrier(cmd, enc, MTL_STAGE_DISPATCH,
                                  kk_enabled_stages(dev));
@@ -2873,6 +3065,17 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
        * split render pass */
       if (cmd->state.gfx.need_to_start_render_pass)
          kk_flush_gfx_state(cmd);
+
+      if (geom && cmd->state.gfx.fold_bound != fold) {
+         const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+         mtl_render_set_pipeline_state(cs_get_render(cmd),
+                                       fold ? vs->pipeline.gfx.render_fold
+                                            : vs->pipeline.gfx.render);
+         cmd->state.gfx.fold_bound = fold;
+      }
+      /* MESA_KK_DEP_FENCES: the GS may write memory nobody names */
+      if (fold)
+         kk_dep_unknown_work(cmd);
 
       kk_dispatch_draw(cmd, draw_data);
    }
@@ -3295,7 +3498,8 @@ kk_draw_mesh_tasks(struct kk_cmd_buffer *cmd, const uint32_t *group_count,
    for (uint32_t i = 0; i < draw_count; i++) {
       if (upload_mask) {
          struct kk_draw_data draw_data = {0};
-         kk_upload_per_draw_data(cmd, upload_mask, i, &draw_data, false);
+         kk_upload_per_draw_data(cmd, upload_mask, i, &draw_data, false,
+                                 false);
       }
 
       /* The predication above ran compute */

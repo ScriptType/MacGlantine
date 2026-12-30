@@ -14,7 +14,7 @@ namespace Common {
 
 /// What the host reports for the screen showing the game window.
 struct DisplayHdrInfo {
-    bool hdr_enabled{};      ///< The screen has EDR headroom (macOS: HDR on for the display).
+    bool hdr_enabled{};      ///< An HDR screen with HDR on (macOS: enough potential EDR headroom).
     float max_luminance{};   ///< Peak in nits: sdr_white_level x the screen's potential headroom.
     float sdr_white_level{}; ///< Nits the guest's paper white is placed at (EDR 1.0).
     bool operator==(const DisplayHdrInfo&) const = default;

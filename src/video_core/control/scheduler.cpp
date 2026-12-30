@@ -86,7 +86,6 @@ bool Scheduler::ResumePending(GPU& gpu) {
             // forwarding (the GPU thread's loop resumes the rest right after them).
             const auto& commands_queued = VideoCommon::Nx2Perf::acq_forward_commands_queued;
             if (forwarded && commands_queued && commands_queued()) {
-                VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::AcqFwdYields);
                 progress = false;
                 break;
             }

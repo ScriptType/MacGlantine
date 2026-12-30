@@ -54,7 +54,7 @@ DescriptorBufferRing::DescriptorBufferRing(const Device& device_,
     chunk_addresses.reserve(total_chunks);
     chunk_hosts.reserve(total_chunks);
     for (size_t index = 0; index < total_chunks; ++index) {
-        vk::Buffer buffer{memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::Upload)};
+        vk::Buffer buffer{VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Tables, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::Upload))};
         if (!buffer.IsHostVisible()) {
             LOG_DEBUG(Render_Vulkan, "Descriptor buffer is not host visible, disabling");
             chunks.clear();

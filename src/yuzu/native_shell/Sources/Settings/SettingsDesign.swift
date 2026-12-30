@@ -162,8 +162,8 @@ struct ApplyChip: View {
             .foregroundStyle(pending ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.tertiary))
             .fixedSize()
             .help(apply == "next_game_start"
-                ? "A change is saved now and used the next time a game starts."
-                : "A change is saved now and used after MacGlantine is opened again.")
+                ? "Saved now and applied the next time you launch a game."
+                : "Saved now and applied after restarting MacGlantine.")
         }
     }
 }

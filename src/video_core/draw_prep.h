@@ -118,8 +118,6 @@ void PrepPublishGraphics(const Tegra::Engines::Maxwell3D& maxwell3d,
                          std::span<const Shader::Info> infos, bool wildcard,
                          u8 configured_stages, u8 replaced_stages, const PrepProgramDeps& deps,
                          u64 mapping_gen, bool stable_infos = false);
-/// Back thread, before reclaiming a retired compute pipeline's Info address.
-void PrepForgetCompute(const Shader::Info& info);
 void PrepPublishCompute(const Tegra::Engines::KeplerCompute& kepler_compute,
                         const Tegra::MemoryManager& memory, const Shader::Info& info,
                         const PrepProgramDeps& deps, u64 mapping_gen);
@@ -265,7 +263,7 @@ public:
     bool FrontRead(PrepRead kind, GPUVAddr addr, u64 size, bool forward = false,
                    bool parks = false, bool* native_dims = nullptr);
     /// EDEN_NX2_FRONT_TRIMS_CHECK: the launch descriptor at `addr` that FrontRead's `native_dims`
-    /// read gave as `descriptor`, read again drained and compared (front_trim_qmd_check, ...).
+    /// read gave as `descriptor`, read again drained and compared.
     void CheckNativeDims(GPUVAddr addr, std::span<const u32, 64> descriptor);
     /// The last parking read's newest fence-path reduction it did not drain to: the end of its
     /// packet in the ring (GpuSplit::Consumed), else 0.
@@ -274,10 +272,6 @@ public:
     }
     /// The queued stores and releases over [addr, addr + size), copied over `out` (read there).
     void Overlay(GPUVAddr addr, void* out, u64 size);
-    /// EDEN_NX2_DRAWPREP_STATS (sem_park_already_known): whether a live ledger record over the
-    /// u32 at `addr` (a queued store's or release's value) or a queued max reduction there meets
-    /// an acquire of `value` (`operation`: Tegra::Nx2SemaphoreWaiters' values).
-    bool StatsKnownMeets(GPUVAddr addr, u32 value, u32 operation);
     /// FrontRead with forwarding, a buffer cache flush where the GPU wrote, and the read.
     void FrontReadFlushed(PrepRead kind, GPUVAddr addr, void* out, u64 size);
     /// A read-modify-write semaphore release (reduction `op`, as SET_REPORT_SEMAPHORE's), made
@@ -350,7 +344,6 @@ public:
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override;
     u32 GuestProfCacheOwner(DAddr addr, u64 size) override;
     void InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) override;
-    void InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) override;
     void OnCacheInvalidation(PAddr addr, u64 size) override;
     void OnCachedWrite(DAddr addr, u64 size) override;
     std::optional<u32> PendingSemaphoreRelease(DAddr addr) override;
@@ -360,7 +353,6 @@ public:
     bool TryTransferGpuOwnership(DAddr addr, u64 size, const std::function<bool(u64&)>& cpu_chunks,
                                  u8* predicted, bool cpu_read) override;
     std::string DescribeGpuOwnership(DAddr addr, u64 size) override;
-    void ApplyDeferredCpuWrites() override;
     void AcknowledgeDirectLeases() override;
     void InvalidateGPUCache() override;
     void UnmapMemory(DAddr addr, u64 size) override;

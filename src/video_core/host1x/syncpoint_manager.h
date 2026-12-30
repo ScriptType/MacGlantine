@@ -106,6 +106,13 @@ public:
     /// Raises values[0, count) to the completed guest values; true if any changed.
     bool RefreshGuestMirror(u64* values, u32 count) const;
 
+    /// How a store into guest memory by host pointer is made (Host1x: published for the GPU
+    /// caches where a device page maps it): runs the store. Set once, before any mirror.
+    using GuestStore = std::function<void(void* host, size_t size, const std::function<void()>&)>;
+    void SetGuestStore(GuestStore store) {
+        guest_store = std::move(store);
+    }
+
 private:
     /// False (logged) for an id past the table.
     static bool InTable(u32 syncpoint_id, const char* what);
@@ -134,6 +141,10 @@ private:
     void RunInOrder(ReadyBatch& batch, std::unique_lock<std::mutex>& lk,
                     std::deque<ReadyBatch*>& queue);
 
+    /// Raises a mirrored value (RaiseMirror) through guest_store; true if it changed.
+    bool StoreMirror(u64& slot, u32 value) const;
+
+    GuestStore guest_store = [](void*, size_t, const std::function<void()>& store) { store(); };
     static constexpr size_t MaxGuestMirrors = 4;
     struct GuestMirror {
         std::atomic<u64*> values{};

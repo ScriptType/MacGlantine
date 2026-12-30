@@ -17,6 +17,7 @@
 #include <boost/container/small_vector.hpp>
 #include <fmt/ranges.h>
 #include "common/assert.h"
+#include "video_core/nx2_held_done.h"
 #include "common/bit_util.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -29,13 +30,15 @@
 #include "video_core/native_indirect_dimensions.h"
 #include "video_core/nx2_upcensus.h"
 #include "video_core/native_indirect_draw.h"
+#include "video_core/nx2_book_door.h"
+#include "video_core/nx2_book_dropped.h"
+#include "video_core/nx2_coh_book_feed.h"
 #include "shader_recompiler/exception.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/nx2_perf_counters.h"
-#include "video_core/nx2_profile.h"
 #include "video_core/nx2_prov.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/textures/texture.h"
@@ -178,7 +181,7 @@ void Maxwell3D::InitializeRegisterDefaults() {
     shadow_state = regs;
 }
 
-bool Maxwell3D::IsMethodExecutable(u32 method) {
+constexpr bool Maxwell3D::IsMethodExecutable(u32 method) {
     if (method >= MacroRegistersStart) {
         return true;
     }
@@ -285,28 +288,6 @@ std::string_view ProvMacroMode(const MacroEngine& engine) {
 #endif
 }
 } // Anonymous namespace
-
-namespace {
-/// Whether environment variable `Name` is set, read at the first call (after nx2_switches.txt set
-/// the environment; a namespace-scope initializer runs before main). A relaxed load afterwards,
-/// not a function-local static's guard: CallMethod and ProcessMacro check these on every write.
-template <const char* Name>
-bool EnvFlag() {
-    static std::atomic<s8> value{-1};
-    s8 set = value.load(std::memory_order_relaxed);
-    if (set < 0) [[unlikely]] {
-        set = std::getenv(Name) != nullptr ? 1 : 0;
-        value.store(set, std::memory_order_relaxed);
-    }
-    return set != 0;
-}
-constexpr char MethodsEnv[] = "EDEN_NX2_3D_METHODS";
-} // Anonymous namespace
-
-// EDEN_NX2_3D_METHODS: log the first write to each 3D register (finds methods Eden doesn't model).
-static bool TraceFirstMethodWrites() {
-    return EnvFlag<MethodsEnv>();
-}
 
 void Maxwell3D::ProcessMacro(Core::System& system, u32 method, const u32* base_start, u32 amount, bool is_last_call) {
     if (executing_macro == 0) {
@@ -430,10 +411,8 @@ void Maxwell3D::NoteReplayOcclWrite(u32 method) const {
     // Whether a replay can show the occlusion test HLE's register state (its macro's 0x154/0x155
     // writes, and render_enable.mode, which holds 1 where the host GPU decided).
     if (method != MAXWELL3D_REG_INDEX(render_enable.mode)) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::ShadowReplayOcclAddr);
         return;
     }
-    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::ShadowReplayRenderEnable);
     static std::atomic<bool> warned{};
     if (hle_condition_on_host_seen && !warned.exchange(true, std::memory_order_relaxed)) {
         LOG_WARNING(HW_GPU,
@@ -475,6 +454,13 @@ void Maxwell3D::ConsumeSinkImpl(Core::System& system) {
 }
 
 void Maxwell3D::ProcessMethodCall(u32 method, u32 argument, u32 nonshadow_argument, bool is_last_call) {
+    // Waiting instances (DrawManager::HasDeferredDraw) are drawn before these take effect only
+    // because executable methods are never dropped as same-value writes.
+    static_assert(IsMethodExecutable(MAXWELL3D_REG_INDEX(wait_for_idle)) &&
+                  IsMethodExecutable(MAXWELL3D_REG_INDEX(fragment_barrier)) &&
+                  IsMethodExecutable(MAXWELL3D_REG_INDEX(tiled_cache_barrier)) &&
+                  IsMethodExecutable(MAXWELL3D_REG_INDEX(invalidate_texture_data_cache)) &&
+                  IsMethodExecutable(MAXWELL3D_REG_INDEX(sync_info)));
     if (GetNativeMacroEngine().native_turing && method == MAXWELL3D_REG_INDEX(clear_surface)) {
         LOG_DEBUG(HW_GPU, "Native GPU surface clear: value={:#x}", argument);
     }
@@ -489,9 +475,6 @@ void Maxwell3D::ProcessMethodCall(u32 method, u32 argument, u32 nonshadow_argume
         return rasterizer->WaitForIdle();
     case MAXWELL3D_REG_INDEX(shadow_ram_control):
         shadow_state.shadow_ram_control = static_cast<Regs::ShadowRamControl>(nonshadow_argument);
-        if (shadow_state.shadow_ram_control == Regs::ShadowRamControl::Replay) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::ShadowReplaySets);
-        }
         return;
     case MAXWELL3D_REG_INDEX(load_mme.instruction_ptr):
         return GetNativeMacroEngine().ClearCode(regs.load_mme.instruction_ptr);
@@ -689,8 +672,6 @@ void Maxwell3D::MaterializeNativeIndirectDraw(u32 observer, bool wait) {
                 // VkDrawIndirectCommand: the vertex count and first vertex.
                 write(0x35e, array_words[0]);
                 write(0x35d, array_words[2]);
-                if (wait)
-                    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::NativeArrayMaterialized);
                 return;
             }
             write(0x5f7, result.first_index);
@@ -711,7 +692,6 @@ void Maxwell3D::MaterializeNativeIndirectDraw(u32 observer, bool wait) {
                 state.base_instance = record[4];
                 state.draw_indexed = false;
                 state.instance_count = 0;
-                state.drawn_instances = 0;
                 state.draw_mode = record[1] > 1 ? DrawManager::DrawMode::Instance
                                                 : DrawManager::DrawMode::General;
                 draw_manager.instance_index = record[1] - 1;
@@ -725,6 +705,89 @@ void Maxwell3D::MaterializeNativeIndirectDraw(u32 observer, bool wait) {
         native_draw_manager_pending |= pending.manager_pending;
     }
 }
+
+#ifdef NX2_COH_DIAG
+void Maxwell3D::NoteIndirectRead(u32 method, GPUVAddr source, u32 count) {
+    namespace Feed = VideoCommon::CohBook::Feed;
+    auto& check = VideoCommon::BookDropped::check;
+    const auto under_way = check.under_way.load(std::memory_order_acquire);
+    if (!under_way || !GetNativeMacroEngine().native_turing) return;
+    const auto positions = GetNativeMacroPositions();
+    const u32 macro = executing_macro ? executing_macro : method;
+    const u32 start = positions[((macro - MacroRegistersStart) >> 1) % positions.size()];
+    const auto& code = GetNativeMacroEngine().native_code;
+    // Words of a record: {index count, instances, first index, base vertex, base instance}, or {vertex count, first}.
+    u32 words = 0;
+    if (executing_macro && method == executing_macro + 1) {
+        if (count == 5 && macro_params.size() == 1 && IsNativeIndexedDraw(code, start)) words = 5;
+        else if (NativeMultiDrawCount(macro_params, count) && IsNativeMultiDraw(code, start)) words = 5;
+    } else if (!executing_macro && count == 2 && method % 2 == 0 && IsNativeArrayDraw(code, start)) {
+        words = 2;
+    }
+    if (words == 0) return;
+    void* const scheduler = check.scheduler.load(std::memory_order_relaxed);
+    const auto open = [&](u64 tick) { return under_way(scheduler, tick); };
+    static u64 records{};
+    for (u32 at = 0; at < count; at += words) {
+        const u64 nr = records++;
+        const bool timed = nr % 64 == 1;
+        const auto begun = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const GPUVAddr record = source + at * sizeof(u32);
+        const u64 bytes = words * sizeof(u32);
+        // First the questions, then the words: a write that ends in between must not look finished.
+        bool listed = true;
+        u64 who = 0, device_at = 0;
+        VideoCommon::BookDropped::Check::Found writing;
+        bool mapped = true;
+        for (GPUVAddr piece = record; piece < record + bytes;) {
+            const GPUVAddr stop = (std::min<GPUVAddr>)(record + bytes, (piece & ~GPUVAddr{0xfff}) + 0x1000);
+            const auto device = memory_manager.GpuToCpuAddress(piece);
+            if (!device) {
+                mapped = false;
+                break;
+            }
+            if (device_at == 0) device_at = *device;
+            listed &= Feed::MemoryListed(*device, *device + (stop - piece), &who);
+            if (!writing.pending) writing = check.Look(*device, *device + (stop - piece), open);
+            if (piece == record && nr % VideoCommon::BookDropped::Check::PlantEvery == 0)
+                check.Plant(*device, *device + (stop - piece), open);
+            piece = stop;
+        }
+        if (!mapped) continue;
+        std::array<u32, 5> value{};
+        if (const u8* const span = memory_manager.GetSpan(record, bytes)) {
+            std::memcpy(value.data(), span, bytes);
+        } else {
+            memory_manager.ReadBlockUnsafe(record, value.data(), bytes);
+        }
+        check.clean.fetch_add(1, std::memory_order_relaxed);
+        const bool draws = value[0] != 0 && (words == 2 || value[1] != 0);
+        if (!draws) {
+            check.dropped.fetch_add(1, std::memory_order_relaxed);
+            check.asked.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (timed) {
+            check.timed.fetch_add(1, std::memory_order_relaxed);
+            check.timed_ns.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begun).count()),
+                                     std::memory_order_relaxed);
+        }
+        if (listed && !writing.pending) continue;
+        (draws ? check.drawn_not_newest : check.not_newest).fetch_add(1, std::memory_order_relaxed);
+        if (!draws) {
+            if (!listed) check.by_book.fetch_add(1, std::memory_order_relaxed);
+            if (writing.pending) check.by_chip.fetch_add(1, std::memory_order_relaxed);
+        }
+        static u32 printed{};
+        if (printed++ < 16) {
+            LOG_WARNING(HW_GPU,
+                        "coh_op dropped NOT NEWEST: picture {} record {:#x} device {:#x} macro {:#x} words {:#x},{:#x},{:#x} {}; memory a holder={} (else {:#x}); "
+                        "the chip still writes={} {:#x}..{:#x} tick {} program {:016x}",
+                        VideoCommon::BookDoor::TracePicture(), record, device_at, start, value[0], value[1], value[2], draws ? "drawn" : "dropped", listed, who,
+                        writing.pending, writing.begin, writing.end, writing.tick, writing.program);
+        }
+    }
+}
+#endif
 
 bool Maxwell3D::TryNativeGpuMacroParameters(Core::System& system, u32 method, GPUVAddr source,
                                             u32 count) {
@@ -1047,17 +1110,13 @@ bool Maxwell3D::TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr so
                            positions[((method - MacroRegistersStart) >> 1) % positions.size()]))
         return false;
     ConsumeSink(system);
-    const auto reject = [](Perf::Counter counter) {
-        Perf::Add(counter);
-        return false;
-    };
     if (shadow_state.shadow_ram_control == Regs::ShadowRamControl::Replay)
-        return reject(Perf::Counter::NativeArrayRejectReplay);
+        return false;
     if (regs.transform_feedback_enabled)
-        return reject(Perf::Counter::NativeArrayRejectXfb);
+        return false;
     // After an index count write the macro's END draws indexed (DrawEnd).
     if (draw_manager.draw_state.draw_indexed)
-        return reject(Perf::Counter::NativeArrayRejectDrawState);
+        return false;
     // Its BEGIN word 0 is points, unless the separate topology state overrides it.
     auto& draw = draw_manager.draw_state;
     const auto saved_topology = draw.topology;
@@ -1073,11 +1132,11 @@ bool Maxwell3D::TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr so
     case Regs::PrimitiveTopology::TriangleStrip:
         break;
     default:
-        return reject(Perf::Counter::NativeArrayRejectTopology);
+        return false;
     }
     if ((source & 0xfff) > 0x1000 - 2 * sizeof(u32) ||
         !memory_manager.IsFullyMappedRange(source, 2 * sizeof(u32)))
-        return reject(Perf::Counter::NativeArrayRejectMapping);
+        return false;
     // pre/direct/verify: the macro's own wait first (the parameter flush), then its words.
     std::optional<std::array<u32, 4>> host_words;
     if (config.pre) {
@@ -1085,8 +1144,6 @@ bool Maxwell3D::TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr so
         memory_manager.FlushRegion(source, sizeof(guest), VideoCommon::CacheType::BufferCache);
         memory_manager.ReadBlockUnsafe(source, guest.data(), sizeof(guest));
         host_words = std::array<u32, 4>{guest[0], 1, guest[1], regs.global_base_instance_index};
-        if (guest[0] == 0)
-            Perf::Add(Perf::Counter::NativeArrayZeroCounts);
     }
     if (config.verify)
         PollNativeArrayVerify();
@@ -1095,7 +1152,7 @@ bool Maxwell3D::TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr so
     const auto snapshot =
         rasterizer->CaptureNativeArrayDraw(source, 1, regs.global_base_instance_index);
     if (!snapshot)
-        return reject(Perf::Counter::NativeArrayRejectCapture);
+        return false;
     CallMethod(system, MAXWELL3D_REG_INDEX(draw.begin), 0, true);
     const bool tracking = shadow_state.shadow_ram_control == Regs::ShadowRamControl::Track ||
                           shadow_state.shadow_ram_control == Regs::ShadowRamControl::TrackWithFilter;
@@ -1130,7 +1187,6 @@ bool Maxwell3D::TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr so
     draw_manager.DrawArrayIndirect(*this, draw.topology);
     draw_manager.indirect_state.host_command.reset();
     draw_manager.indirect_state.host_words.reset();
-    Perf::Add(Perf::Counter::NativeArrayDraws);
     static u32 logs{};
     if (logs++ < 8) {
         LOG_INFO(HW_GPU, "Native array draw source={:#x} topology={}", source,
@@ -1141,7 +1197,6 @@ bool Maxwell3D::TryNativeArrayDraw(Core::System& system, u32 method, GPUVAddr so
         static constexpr size_t MaxPending = 4096;
         if (native_array_verifies.size() >= MaxPending) {
             native_array_verifies.erase(native_array_verifies.begin());
-            Perf::Add(Perf::Counter::NativeArrayVerifyDropped);
         }
         native_array_verifies.push_back({snapshot, *host_words, source});
     }
@@ -1159,20 +1214,11 @@ void Maxwell3D::PollNativeArrayVerify() {
         std::array<u32, 8> command{};
         if (!rasterizer->TryReadNativeIndirectParameters(pending.snapshot, command))
             break;
-        Perf::Add(Perf::Counter::NativeArrayVerified);
         const auto& expected = pending.expected;
         const bool count_first = command[0] != expected[0] || command[2] != expected[2];
         const bool mesh = command[4] != expected[0];
         const bool ones = command[1] != 1 || command[5] != 1 || command[6] != 1;
         const bool other = command[3] != expected[3] || command[7] != 0;
-        if (count_first)
-            Perf::Add(Perf::Counter::NativeArrayMismatch);
-        if (mesh)
-            Perf::Add(Perf::Counter::NativeArrayMismatchMesh);
-        if (ones)
-            Perf::Add(Perf::Counter::NativeArrayMismatchOnes);
-        if (other)
-            Perf::Add(Perf::Counter::NativeArrayMismatchOther);
         static u32 mismatches{};
         if ((count_first || mesh || ones || other) && mismatches++ < 32) {
             LOG_ERROR(HW_GPU,
@@ -1213,7 +1259,13 @@ void Maxwell3D::CallMacroMethod(Core::System& system, u32 method, std::span<cons
         prep_regs->full = prep_regs->hold = true;
     }
     // Execute the current macro.
-    GetNativeMacroEngine().Execute(system, *this, GetNativeMacroPositions()[entry], parameters);
+    {
+        draw_manager.hold_first = true;
+        SCOPE_EXIT {
+            draw_manager.hold_first = false;
+        };
+        GetNativeMacroEngine().Execute(system, *this, GetNativeMacroPositions()[entry], parameters);
+    }
     if (prep_legacy) [[unlikely]] {
         prep_regs->hold = false;
         prep_regs->full = true;
@@ -1229,7 +1281,7 @@ Maxwell3D::MacroSkip Maxwell3D::MacroWriteSkipMode() const {
         return MacroSkip::None;
     }
 #endif
-    if (executing_macro != 0 || TraceFirstMethodWrites()) {
+    if (executing_macro != 0) {
         return MacroSkip::None;
     }
     switch (shadow_state.shadow_ram_control) {
@@ -1252,7 +1304,6 @@ size_t Maxwell3D::NextChangingMacroWrite(std::span<const u32> writes, size_t ind
     // draw shadow bit (OverwriteNativeDrawRegister), replay substitutes the shadow value (and
     // materializes a native draw shadow register). Nothing changes when the register (and when
     // tracking, the shadow RAM) holds the value already and no native draw bit is involved.
-    const size_t first = index;
     const auto& shadow = shadow_state.reg_array;
     const u32 draw_mask = mode == MacroSkip::Plain
                               ? native_draw_register_mask
@@ -1291,11 +1342,6 @@ size_t Maxwell3D::NextChangingMacroWrite(std::span<const u32> writes, size_t ind
             NoteReplayWrite(method);
         }
         break;
-    }
-    if (VideoCommon::Nx2Profile::Enabled() && index != first) [[unlikely]] {
-        const u64 skipped = (index - first) / 2;
-        VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::MethodWrites, skipped);
-        VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::SameValueWrites, skipped);
     }
     return index;
 }
@@ -1379,20 +1425,11 @@ Maxwell3D::MacroWrite Maxwell3D::VerifyMacroStateWrite(Core::System& system, u32
     return result;
 }
 
-void Maxwell3D::TraceFirstMethodWrite(u32 method, u32 argument) {
-    static std::array<bool, Regs::NUM_REGS> seen{};
-    if (method < seen.size() && !seen[method]) {
-        seen[method] = true;
-        LOG_INFO(HW_GPU, "3D method first write: {:#x} (byte {:#x}) = {:#x}", method, method * 4, argument);
-    }
-}
-
 void Maxwell3D::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
     // Most 3D writes are state registers (not in execution_mask, not the MME DMA reads, no
     // native draw register: macro_state_methods): written in one inlined call. Everything else,
-    // a macro collecting parameters, and the first-write trace and profile go the way below.
-    if (executing_macro == 0 && method < Regs::NUM_REGS && macro_state_methods[method] &&
-        !TraceFirstMethodWrites() && !VideoCommon::Nx2Profile::Enabled()
+    // including a macro collecting parameters, goes the way below.
+    if (executing_macro == 0 && method < Regs::NUM_REGS && macro_state_methods[method]
 #ifdef ARCHITECTURE_x86_64
         && !TuringMacroJit::RtAnomaly::Configured()
 #endif
@@ -1421,17 +1458,8 @@ void Maxwell3D::CallMethod(Core::System& system, u32 method, u32 method_argument
         ProcessMacro(system, method, &method_argument, 1, is_last_call);
         return;
     }
-    if (TraceFirstMethodWrites()) [[unlikely]] {
-        TraceFirstMethodWrite(method, method_argument);
-    }
 
     ASSERT(method < Regs::NUM_REGS && "Invalid Maxwell3D register, increase the size of the Regs structure");
-    if (VideoCommon::Nx2Profile::Enabled()) [[unlikely]] {
-        VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::MethodWrites, 1);
-        if (regs.reg_array[method] == method_argument) {
-            VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::SameValueWrites, 1);
-        }
-    }
     const u32 argument = ProcessShadowRam(method, method_argument);
 #ifdef ARCHITECTURE_x86_64
     if (TuringMacroJit::RtAnomaly::Configured()) {
@@ -1485,7 +1513,7 @@ void Maxwell3D::CallMultiMethod(Core::System& system, u32 method, const u32* bas
     }
     // As in ProcessDirtyRegisters: the paths below write without it.
     if (draw_manager.HasDeferredDraw() && !DrawManager::IsInstanceLoopMethod(method)) [[unlikely]] {
-        draw_manager.DrawDeferred(*this, true);
+        draw_manager.DrawDeferred(*this);
     }
     switch (method) {
     case MAXWELL3D_REG_INDEX(const_buffer.buffer):
@@ -1548,16 +1576,6 @@ void Maxwell3D::ProcessFirmwareCall4() {
     // These registers don't affect emulation and so are stubbed by setting 0xd00 to 1.
     regs.shadow_scratch[0] = 1;
     NotePrepReg(MAXWELL3D_REG_INDEX(shadow_scratch));
-}
-
-void Maxwell3D::StampQueryResult(Core::System& system, u64 payload, bool long_query) {
-    const GPUVAddr sequence_address{regs.report_semaphore.Address()};
-    if (long_query) {
-        memory_manager.Write<u64>(sequence_address + sizeof(u64), system.GPU().GetTicks());
-        memory_manager.Write<u64>(sequence_address, payload);
-    } else {
-        memory_manager.Write<u32>(sequence_address, static_cast<u32>(payload));
-    }
 }
 
 void Maxwell3D::ProcessQueryGet() {
@@ -1729,19 +1747,20 @@ void Maxwell3D::ProcessQueryCondition() {
             // the GPU wrote out of the caches, or this compares an older frame's values.
             namespace Perf = VideoCommon::Nx2Perf;
             constexpr u64 compare_bytes = sizeof(Regs::ReportSemaphore::Compare);
-            const auto wait_begin = std::chrono::steady_clock::now();
+            using Clock = std::chrono::steady_clock;
+            const auto wait_begin = Perf::enabled ? Clock::now() : Clock::time_point{};
             const VideoCore::QueryReadWait wait =
                 WaitQueryWritesFenced(condition_address, compare_bytes);
-            if (wait.unfenced) {
-                Perf::Add(Perf::Counter::CondCpuFenced);
-            }
             const VideoCommon::PrepCallerScope caller{VideoCommon::PrepCaller::Cond};
             if (memory_manager.IsMemoryDirty(condition_address, compare_bytes,
                                              VideoCommon::CacheType::BufferCache)) {
+#ifdef NX2_COH_DIAG
+                Perf::Add(Perf::Counter::CondReadDirty);
+#endif
                 memory_manager.FlushRegion(condition_address, compare_bytes,
                                            VideoCommon::CacheType::BufferCache);
             }
-            if (wait.reports) {
+            if (Perf::enabled && wait.reports) {
                 Perf::Add(Perf::Counter::CondCpuFallback);
                 Perf::Add(Perf::Counter::CondCpuWaitUs,
                           static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1749,21 +1768,9 @@ void Maxwell3D::ProcessQueryCondition() {
                                                .count()));
             }
         }
-        // EDEN_NX2_DRAWPREP_STATS: the compare's read, timed (cond_read_n, cond_read_ns).
-        const auto read_compare = [&](Regs::ReportSemaphore::Compare& cmp) {
-            namespace Perf = VideoCommon::Nx2Perf;
-            if (!Perf::DrawPrepStats()) [[likely]] {
-                memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp));
-                return;
-            }
-            const auto begin = std::chrono::steady_clock::now();
-            memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp));
-            Perf::Add(Perf::Counter::CondReadN);
-            Perf::Add(Perf::Counter::CondReadNs,
-                      static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           std::chrono::steady_clock::now() - begin)
-                                           .count()));
-        };
+        using VideoCommon::CacheType;
+        const auto caches = VideoCommon::BookDoor::decide && VideoCommon::GpuSplit::IsBackThread()
+                                ? CacheType::All | CacheType::Condition : CacheType::All;
         switch (mode) {
         case Regs::RenderEnable::Mode::True: {
             execute_on = true;
@@ -1775,20 +1782,20 @@ void Maxwell3D::ProcessQueryCondition() {
         }
         case Regs::RenderEnable::Mode::Conditional: {
             Regs::ReportSemaphore::Compare cmp;
-            read_compare(cmp);
+            memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp), caches);
             execute_on = cmp.initial_sequence != 0U && cmp.initial_mode != 0U;
             break;
         }
         case Regs::RenderEnable::Mode::IfEqual: {
             Regs::ReportSemaphore::Compare cmp;
-            read_compare(cmp);
+            memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp), caches);
             execute_on = cmp.initial_sequence == cmp.current_sequence &&
                          cmp.initial_mode == cmp.current_mode;
             break;
         }
         case Regs::RenderEnable::Mode::IfNotEqual: {
             Regs::ReportSemaphore::Compare cmp;
-            read_compare(cmp);
+            memory_manager.ReadBlock(condition_address, &cmp, sizeof(cmp), caches);
             execute_on = cmp.initial_sequence != cmp.current_sequence ||
                          cmp.initial_mode != cmp.current_mode;
             break;
@@ -1887,7 +1894,8 @@ void Maxwell3D::ProcessCBMultiData(const u32* start_base, u32 amount) {
             // An ordered store the back makes (the front writes no guest memory).
             prep->CbData(address, start_base, write_size);
         } else {
-            memory_manager.WriteBlockCached(address, start_base, write_size);
+            VideoCommon::LandHeldIn(*rasterizer, memory_manager, address, write_size, VideoCommon::GateDiag::Key::HeldWaitTarget);
+            memory_manager.WriteBlock(address, start_base, write_size);
         }
     }
     if (write_size != copy_size) [[unlikely]] {

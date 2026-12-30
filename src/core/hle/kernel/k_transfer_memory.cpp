@@ -30,6 +30,9 @@ Result KTransferMemory::Initialize(KernelCore& kernel, KProcessAddress addr, std
         m_page_group.reset();
     };
 
+    // Services can keep a raw pointer to it for good (EDEN_NX2_EARLY_DONE).
+    m_owner->GetMemory().AskBeforeLock(addr, size, true);
+
     // Lock the memory.
     R_TRY(page_table.LockForTransferMemory(std::addressof(*m_page_group), addr, size,
                                            ConvertToKMemoryPermission(own_perm)));

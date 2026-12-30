@@ -396,6 +396,10 @@ public:
         is_deferred = is_deferred_;
     }
 
+    /// What a handler that defers the request goes on with when it is tried again. Freed with the
+    /// request.
+    std::shared_ptr<void> deferred_state;
+
     /// fn(arg) runs once the reply has been sent, on the server thread, while the session is open.
     void SetAfterReply(void (*fn)(void*), void* arg) {
         after_reply = fn;

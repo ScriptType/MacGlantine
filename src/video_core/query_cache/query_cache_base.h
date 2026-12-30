@@ -25,6 +25,7 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "video_core/control/channel_state_cache.h"
+#include "video_core/rasterizer_interface.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/nx2_inval_skip.h"
 #include "video_core/nx2_perf_counters.h"
@@ -73,34 +74,15 @@ public:
                            [this](QueryLocation location) { InvalidateQuery(location); });
     }
 
-    /// InvalidateRegion for each range, under one lock.
-    void InvalidateRegions(std::span<const std::pair<DAddr, std::size_t>> ranges) {
-        std::scoped_lock lock(cache_mutex);
-        for (const auto& [addr, size] : ranges) {
-            IterateCacheLocked<true>(addr, size,
-                                     [this](QueryLocation location) { InvalidateQuery(location); });
-        }
-    }
-
-    /// EDEN_NX2_INVAL_SKIP=verify: InvalidateRegion counting the queries it found.
-    u64 InvalidateRegionCounted(DAddr addr, std::size_t size) {
-        std::scoped_lock lock(cache_mutex);
-        u64 found = 0;
-        IterateCacheLocked<true>(addr, size, [this, &found](QueryLocation location) {
-            ++found;
-            InvalidateQuery(location);
-        });
-        return found;
-    }
-
     void FlushRegion(VAddr addr, std::size_t size) {
         bool result = false;
-        IterateCache<false>(addr, size, [this, &result](QueryLocation location) {
-            result |= SemiFlushQueryDirty(location);
+        std::vector<std::function<void()>> after;
+        IterateCache<false>(addr, size, [this, &result, &after](QueryLocation location) {
+            result |= SemiFlushQueryDirty(location, after);
             return result;
         });
+        for (auto& store : after) store();
         if (result) {
-            Nx2Perf::t_query_host_sync = true; // qrw_ordered_host_sync
             Nx2Perf::HostWaitClassScope wait_class{Nx2Perf::HostWaitClass::Query};
             RequestGuestHostSync();
         }
@@ -162,12 +144,15 @@ public:
 
     void NotifyWFI();
 
-    bool AccelerateHostConditionalRendering();
+    bool AccelerateHostConditionalRendering(bool supported = true);
 
     /// The payload of the newest semaphore release to cpu_addr that the GPU processed but whose
     /// guest write still waits for the host GPU to finish the work before it (fences, and every
     /// release in accurate GPU mode).
     std::optional<u32> PendingRelease(DAddr cpu_addr);
+    /// RasterizerInterface::EnterRelease / LeaveRelease (when the entry goes: OwedRelease).
+    void EnterRelease(DAddr cpu_addr, u32 value);
+    void LeaveRelease(DAddr cpu_addr, u32 value);
 
     // Async downloads
     void CommitAsyncFlushes();
@@ -199,6 +184,21 @@ public:
     /// the thread that records reports (or with it drained, GpuSplit).
     PendingReportRead FindPendingReportWrites(Tegra::MemoryManager& memory, GPUVAddr addr,
                                               u64 size);
+
+    /// A report value the CPU still has to write lands in device [addr, addr + size): one with a
+    /// fence not released yet whose value the GPU did not copy into guest memory in stream
+    /// (IsDirectWritten). The thread that records reports; its lock is a leaf.
+    [[nodiscard]] bool CpuReportPending(DAddr addr, u64 size);
+
+    /// FenceManager, for the fence made now: the CPU writes one of its reports into bytes a draw
+    /// may still have to read through a direct window, or an older direct GPU write still has to
+    /// write. The host GPU must pass that fence.
+    [[nodiscard]] bool TakeReportOverGpuWork() noexcept {
+        return std::exchange(report_over_gpu_work, false);
+    }
+    [[nodiscard]] bool ReportOverGpuWorkDue() const noexcept {
+        return report_over_gpu_work;
+    }
 
     /// FenceManager, under its uncommitted_guard: the sequence number the next fence made gets
     /// (the fence that runs the operations queued now) / a fence took the operations queued.
@@ -297,13 +297,14 @@ protected:
             // A report's guest slot: 16 bytes with a timestamp, else 8 (the cached copy can hold
             // a 64-bit value). Guest-write invalidations are byte-exact
             // (exact guest-write invalidations): a write to the slot's upper half must still hit it.
+            // A store drops a report by the bytes it writes: 16, else 4 (StoreReport).
             const auto in_range = [this, page_start, addr_begin, addr_end](
                                       const u32 query_location, QueryLocation location) {
                 const u64 cache_begin = page_start + query_location;
                 if (!(cache_begin < addr_end && addr_begin < cache_begin + 16)) {
                     return false;
                 }
-                if (addr_begin < cache_begin + 8) {
+                if (addr_begin < cache_begin + (remove_from_cache ? 4 : 8)) {
                     return true;
                 }
                 return QueryHasTimestamp(location);
@@ -314,6 +315,13 @@ protected:
             }
             auto& contents = it->second;
             for (auto& query : contents) {
+                [[maybe_unused]] QueryBase* left = nullptr;
+                if constexpr (remove_from_cache) {
+                    const u64 slot = page_start + query.first;
+                    if (slot < addr_end && addr_begin < slot + 16) {
+                        left = InvalidateOlder(query.second, slot, addr_begin, addr_end);
+                    }
+                }
                 if (!in_range(query.first, query.second)) {
                     continue;
                 }
@@ -323,6 +331,11 @@ protected:
                     }
                 } else {
                     func(query.second);
+                }
+                if constexpr (remove_from_cache) {
+                    if (left != nullptr) [[unlikely]] {
+                        query.second = NameOlder(left);
+                    }
                 }
             }
             if constexpr (remove_from_cache) {
@@ -341,16 +354,23 @@ protected:
     using ContentCache = ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>>;
 
     void InvalidateQuery(QueryLocation location);
+    /// A store over [begin, end): the reports to `slot` before `newest`, which the cache does not
+    /// name any more. Each that still waits for its fence would land over the store. Returns the
+    /// newest one the store has no byte of (null: none).
+    QueryBase* InvalidateOlder(QueryLocation newest, u64 slot, u64 begin, u64 end);
+    /// `left` (InvalidateOlder) is its slot's newest report now: the ones after it are dropped. A
+    /// later store has to find it.
+    QueryLocation NameOlder(QueryBase* left);
     /// The query writes a timestamp after its value (a 16-byte guest slot). @pre cache_mutex
     bool QueryHasTimestamp(QueryLocation location);
     bool IsQueryDirty(QueryLocation location);
-    bool SemiFlushQueryDirty(QueryLocation location);
+    bool SemiFlushQueryDirty(QueryLocation location, std::vector<std::function<void()>>& after);
     void RequestGuestHostSync();
     void UnregisterPending();
 
     ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>> cached_queries;
     std::mutex cache_mutex;
-    /// EDEN_NX2_INVAL_SKIP: the pages cached_queries holds queries in (under cache_mutex), and
+    /// The pages cached_queries holds queries in (under cache_mutex), and
     /// every page a report write was registered for (never cleared).
     InvalSkip::PageFlags inval_query_pages{InvalSkip::QueryBit};
     InvalSkip::PageFlags inval_report_pages{InvalSkip::ReportBit};
@@ -359,8 +379,19 @@ protected:
     u64 highest_query_page = 0;
 
     /// Releases not written to guest memory yet (PendingRelease). Written on the GPU thread,
-    /// erased by the fence that writes them.
-    ::Common::unordered_map<DAddr, u32> pending_releases;
+    /// erased by the fence that writes them. With EDEN_NX2_HELD_DONE the last write to come
+    /// erases: a word can go down and come back to a value still on its way
+    /// (formal-v3/few-down.txt). Without it any write of the entry's value does.
+    struct OwedRelease {
+        u32 value{};  ///< the newest
+        u32 writes{}; ///< to come, one LeaveRelease each, also if refused; asked with the switch on
+        const u8* host{}; ///< the memory it is for: mapped to other memory since, the address has no value to come
+    };
+    void AddRelease(DAddr cpu_addr, u32 value);
+#ifdef NX2_COH_DIAG
+    VideoCore::ReleaseTicket release_ticket{}; ///< Of the release being held (HoldRelease). Recording thread
+#endif
+    ::Common::unordered_map<DAddr, OwedRelease> pending_releases;
     std::mutex pending_releases_mutex;
 
     /// Whether fence `seq` is not past `count` (fences made, or released) yet.
@@ -373,6 +404,11 @@ protected:
     /// Queued in report_write_batch, not taken into report_writes under its lock now (the
     /// prefilters move at once).
     void RegisterReportWrite(DAddr addr, u32 extent, u32 seq, u32 location);
+    /// EDEN_NX2_HELD_DONE: a release whose write waits for its fence (LandRelease). No query
+    /// record: nothing frees, reads early or cancels it.
+    void HoldRelease(DAddr cpu_addr, u32 payload, bool has_timestamp, u64 seq);
+    /// Its landing, on the fencing thread. Not a guest write of its own: the release was emitted.
+    void LandRelease(DAddr cpu_addr, u32 payload, std::span<const u8> bytes, u64 id, u64 place);
 
     /// How a host conditional compare can read the u64 at `addr` (AccelerateHostConditionalRendering).
     enum class ReportOperand {
@@ -406,6 +442,7 @@ protected:
     };
     static constexpr u32 NoReportLocation = ~u32{0};
     static constexpr u32 MaxReportExtent = 16;
+    bool report_over_gpu_work{}; ///< TakeReportOverGpuWork (recording thread)
     std::map<DAddr, ReportWrite> report_writes;          ///< Under report_writes_mutex
     std::deque<std::pair<DAddr, u32>> report_write_order; ///< Registrations in fence order
     std::mutex report_writes_mutex;

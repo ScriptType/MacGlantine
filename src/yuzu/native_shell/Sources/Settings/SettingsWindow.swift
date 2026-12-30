@@ -183,8 +183,8 @@ struct SettingsRootView: View {
             // While a game runs the view is its console's.
             .disabled(model.runningConsole != nil)
             .help(model.runningConsole != nil
-                ? "Shows the settings of the running game's console."
-                : "Show the settings as they apply to this console's games. Most settings are shared; a few differ.")
+                ? "Showing settings for the running game's console."
+                : "Show settings for Switch 2 or Switch 1. Most settings are shared; a few apply to only one console.")
             .accessibilityLabel("Console")
             ScrollViewReader { proxy in
                 ScrollView {
@@ -313,21 +313,21 @@ struct PaneHeader: View {
                 PaneTitle(title: title, subtitle: subtitle)
                 Spacer()
                 if model.environmentCount > 0 {
-                    Label("\(model.environmentCount) set outside the app", systemImage: "lock.fill")
+                    Label("\(model.environmentCount) set by environment", systemImage: "lock.fill")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Theme.amber)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Capsule().fill(Theme.amber.opacity(0.13)))
                         .fixedSize()
-                        .help("Environment variables win over these settings; such rows are shown locked.")
+                        .help("Environment variables override app settings and are shown locked.")
                         .padding(.top, 8)
                 }
             }
             if session.state.active && scope {
                 HStack(alignment: .center, spacing: 12) {
                     Image(systemName: "gamecontroller.fill").foregroundStyle(Theme.leaf)
-                    Text("\(session.title.isEmpty ? "A game" : session.title) is running. Settings marked \u{201C}Next game start\u{201D} are saved now and used when it starts again.")
+                    Text("\(session.title.isEmpty ? "A game" : session.title) is running. Settings marked \u{201C}Next game start\u{201D} will apply the next time you launch a game.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -379,7 +379,7 @@ private struct PendingBar: View {
                 if model.relaunchCount > 0 {
                     HStack {
                         Image(systemName: "arrow.clockwise").foregroundStyle(Theme.accent)
-                        Text("\(count(model.relaunchCount)) \(model.relaunchCount == 1 ? "needs" : "need") MacGlantine to be opened again.")
+                        Text("\(count(model.relaunchCount)) \(model.relaunchCount == 1 ? "requires" : "require") restarting MacGlantine.")
                         Spacer()
                         Button("Relaunch MacGlantine") { AppBridge.relaunch() }
                             .buttonStyle(ProminentButtonStyle(compact: true))
@@ -455,7 +455,7 @@ private struct PaneView: View {
                 }
             }
             if running && !model.showAll {
-                Text("Settings that apply at the next game start or after a relaunch are hidden while the game runs. Choose \u{201C}All\u{201D} to change them; they are saved and wait.")
+                Text("Settings that require a restart are hidden while a game is running. Switch to \u{201C}All\u{201D} to edit them for your next launch.")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
@@ -512,7 +512,7 @@ struct AdvancedHeader: View {
                     .frame(width: 22)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Advanced").font(.system(size: 13.5, weight: .semibold))
-                    Text("\(count) settings for special cases. The defaults are right for almost every game.")
+                    Text("\(count) extra settings for troubleshooting and fine-tuning. Defaults work well for most games.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -546,8 +546,8 @@ struct FrameRateRow: View {
                     }
                 }
                 Text(session.state.active
-                     ? "Original runs the game at its own frame rate. Uncapped removes the limit to measure headroom, until the game stops."
-                     : "Original is the pace each game sets itself. Uncapped (for measuring) can be chosen while a game runs and lasts until it stops.")
+                     ? "Original runs at the game's normal speed. Uncapped removes the frame limit for benchmarking until you close the game."
+                     : "Original uses the game's normal speed. Uncapped (for benchmarking) can be enabled while a game is running.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -578,8 +578,8 @@ private struct SearchResultsView: View {
                 && model.searchResultsElsewhere(developer: developer) == 0 {
                 VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").font(.system(size: 30, weight: .light)).foregroundStyle(.tertiary)
-                    Text("No setting matches \u{201C}\(model.search)\u{201D}.").foregroundStyle(.secondary)
-                    Button("Describe the problem instead") {
+                    Text("No settings match \u{201C}\(model.search)\u{201D}.").foregroundStyle(.secondary)
+                    Button("Troubleshoot by symptom instead") {
                         model.search = ""
                         model.pane = .help
                     }

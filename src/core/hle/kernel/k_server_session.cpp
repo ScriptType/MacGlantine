@@ -10,8 +10,10 @@
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "common/nx2_early_done.h"
 #include "common/scope_exit.h"
 #include "common/scratch_buffer.h"
+#include "core/nx2_kernel_stores.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_client_port.h"
@@ -374,14 +376,16 @@ Result CleanupServerHandles(KernelCore& kernel, uint64_t message, size_t buffer_
     // Get the linear message pointer.
     u32* msg_ptr;
     if (message) {
-        msg_ptr = kernel.System().DeviceMemory().GetPointer<u32>(message_paddr);
+        msg_ptr = Common::GuestBytes::KernelMessage(kernel.System().DeviceMemory().GetPointer<u32>(message_paddr));
     } else {
-        msg_ptr = GetCurrentMemory(kernel).GetPointer<u32>(thread.GetTlsAddress());
+        msg_ptr = Common::GuestBytes::KernelMessage(GetCurrentMemory(kernel).GetPointer<u32>(thread.GetTlsAddress()));
         buffer_size = MessageBufferSize;
         message = GetInteger(thread.GetTlsAddress());
     }
+    Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Message, msg_ptr, buffer_size);
 
     // Parse the message.
+    Common::EarlyDone::AskRound(msg_ptr, buffer_size, Common::EarlyDone::Who::Message, [] { return true; });
     const MessageBuffer msg(msg_ptr, buffer_size);
     const MessageBuffer::MessageHeader header(msg);
     const MessageBuffer::SpecialHeader special_header(msg, header);
@@ -561,25 +565,32 @@ Result ReceiveMessage(KernelCore& kernel, bool& recv_list_broken, uint64_t dst_m
     bool dst_user, src_user;
 
     if (dst_message_buffer) {
-        dst_msg_ptr = kernel.System().DeviceMemory().GetPointer<u32>(dst_message_paddr);
+        dst_msg_ptr = Common::GuestBytes::KernelMessage(kernel.System().DeviceMemory().GetPointer<u32>(dst_message_paddr));
         dst_user = true;
     } else {
-        dst_msg_ptr = dst_page_table.GetMemory().GetPointer<u32>(dst_thread.GetTlsAddress());
+        dst_msg_ptr = Common::GuestBytes::KernelMessage(dst_page_table.GetMemory().GetPointer<u32>(dst_thread.GetTlsAddress()));
         dst_buffer_size = MessageBufferSize;
         dst_message_buffer = GetInteger(dst_thread.GetTlsAddress());
         dst_user = false;
     }
+    Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Message, dst_msg_ptr, dst_buffer_size);
 
     if (src_message_buffer) {
         // NOTE: Nintendo does not check the result of this GetPhysicalAddress call.
-        src_msg_ptr = src_page_table.GetMemory().GetPointer<u32>(src_message_buffer);
+        src_msg_ptr = Common::GuestBytes::KernelMessage(src_page_table.GetMemory().GetPointer<u32>(src_message_buffer));
         src_user = true;
     } else {
-        src_msg_ptr = src_page_table.GetMemory().GetPointer<u32>(src_thread.GetTlsAddress());
+        src_msg_ptr = Common::GuestBytes::KernelMessage(src_page_table.GetMemory().GetPointer<u32>(src_thread.GetTlsAddress()));
         src_buffer_size = MessageBufferSize;
         src_message_buffer = GetInteger(src_thread.GetTlsAddress());
         src_user = false;
     }
+
+    // Both are raw pointers (EDEN_NX2_EARLY_DONE).
+    constexpr auto may_wait = [] { return true; };
+    Common::EarlyDone::AskRound(src_msg_ptr, src_buffer_size, Common::EarlyDone::Who::Message, may_wait);
+    Common::EarlyDone::AskRound(dst_msg_ptr, dst_buffer_size, Common::EarlyDone::Who::Message, may_wait);
+    const Common::EarlyDone::StoreScope early{dst_msg_ptr, dst_buffer_size, may_wait};
 
     // Parse the headers.
     const MessageBuffer dst_msg(dst_msg_ptr, dst_buffer_size);
@@ -875,24 +886,31 @@ Result SendMessage(KernelCore& kernel, uint64_t src_message_buffer, size_t src_b
 
     if (dst_message_buffer) {
         // NOTE: Nintendo does not check the result of this GetPhysicalAddress call.
-        dst_msg_ptr = dst_page_table.GetMemory().GetPointer<u32>(dst_message_buffer);
+        dst_msg_ptr = Common::GuestBytes::KernelMessage(dst_page_table.GetMemory().GetPointer<u32>(dst_message_buffer));
         dst_user = true;
     } else {
-        dst_msg_ptr = dst_page_table.GetMemory().GetPointer<u32>(dst_thread.GetTlsAddress());
+        dst_msg_ptr = Common::GuestBytes::KernelMessage(dst_page_table.GetMemory().GetPointer<u32>(dst_thread.GetTlsAddress()));
         dst_buffer_size = MessageBufferSize;
         dst_message_buffer = GetInteger(dst_thread.GetTlsAddress());
         dst_user = false;
     }
+    Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Message, dst_msg_ptr, dst_buffer_size);
 
     if (src_message_buffer) {
-        src_msg_ptr = src_page_table.GetMemory().GetPointer<u32>(src_message_buffer);
+        src_msg_ptr = Common::GuestBytes::KernelMessage(src_page_table.GetMemory().GetPointer<u32>(src_message_buffer));
         src_user = true;
     } else {
-        src_msg_ptr = src_page_table.GetMemory().GetPointer<u32>(src_thread.GetTlsAddress());
+        src_msg_ptr = Common::GuestBytes::KernelMessage(src_page_table.GetMemory().GetPointer<u32>(src_thread.GetTlsAddress()));
         src_buffer_size = MessageBufferSize;
         src_message_buffer = GetInteger(src_thread.GetTlsAddress());
         src_user = false;
     }
+
+    // Both are raw pointers (EDEN_NX2_EARLY_DONE).
+    constexpr auto may_wait = [] { return true; };
+    Common::EarlyDone::AskRound(src_msg_ptr, src_buffer_size, Common::EarlyDone::Who::Message, may_wait);
+    Common::EarlyDone::AskRound(dst_msg_ptr, dst_buffer_size, Common::EarlyDone::Who::Message, may_wait);
+    const Common::EarlyDone::StoreScope early{dst_msg_ptr, dst_buffer_size, may_wait};
 
     // Parse the headers.
     const MessageBuffer dst_msg(dst_msg_ptr, dst_buffer_size);
@@ -1066,9 +1084,11 @@ Result SendMessage(KernelCore& kernel, uint64_t src_message_buffer, size_t src_b
 void ReplyAsyncError(KProcess* to_process, uint64_t to_msg_buf, size_t to_msg_buf_size,
                      Result result) {
     // Convert the address to a linear pointer.
-    u32* to_msg = to_process->GetMemory().GetPointer<u32>(to_msg_buf);
+    u32* to_msg = Common::GuestBytes::KernelMessage(to_process->GetMemory().GetPointer<u32>(to_msg_buf));
+    Core::Memory::KernelStores::Look(Core::Memory::KernelStores::Case::Message, to_msg, to_msg_buf_size);
 
     // Set the error.
+    const Common::EarlyDone::StoreScope early{to_msg, to_msg_buf_size, [] { return true; }};
     MessageBuffer msg(to_msg, to_msg_buf_size);
     msg.SetAsyncResult(result);
 }
@@ -1142,7 +1162,8 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
             client_message = GetInteger(client_thread->GetTlsAddress());
         }
         Core::Memory::Memory& memory{client_thread->GetOwnerProcess()->GetMemory()};
-        u32* cmd_buf{reinterpret_cast<u32*>(memory.GetPointer(client_message))};
+        u32* cmd_buf{reinterpret_cast<u32*>(Common::GuestBytes::KernelMessage(memory.GetPointer(client_message)))};
+        Common::EarlyDone::AskRound(cmd_buf, MessageBufferSize, Common::EarlyDone::Who::Message, [] { return true; });
         *out_context =
             std::make_shared<Service::HLERequestContext>(kernel, memory, this, client_thread);
         (*out_context)->SetSessionRequestManager(manager);

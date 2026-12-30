@@ -149,24 +149,24 @@ void RemoveUnpacked() {
 std::string Describe(const Outcome& outcome, std::string_view source_name) {
     switch (outcome.result) {
     case Result::Success:
-        return outcome.version.empty() ? std::string{"It is ready to use."}
+        return outcome.version.empty() ? std::string{"Ready to use."}
                                        : fmt::format("Version {}.", outcome.version);
     case Result::NoFiles:
-        return fmt::format("No firmware files (.nca) were found in \u201c{}\u201d. Choose the "
-                           "folder or .zip that holds the dumped firmware.",
+        return fmt::format("No firmware files (.nca) found in \u201c{}\u201d. Select the folder or "
+                           ".zip containing your console firmware.",
                            source_name);
     case Result::DeleteFailed:
-        return "The installed firmware could not be removed, so nothing was changed. Check that "
-               "the data folder can be written.";
+        return "Could not remove the existing firmware, so nothing was changed. Check permissions "
+               "on MacGlantine's data folder.";
     case Result::CopyFailed:
-        return "Some firmware files could not be copied. The firmware is incomplete: install it "
-               "again.";
+        return "Some firmware files couldn't be copied. Firmware may be incomplete—try installing "
+               "it again.";
     case Result::Cancelled:
-        return "The installation was cancelled. The firmware is incomplete: install it again "
-               "before you start a game that needs it.";
+        return "Installation canceled. Firmware may be incomplete—install it again before running "
+               "games that require it.";
     case Result::VerifyFailed:
-        return fmt::format("{} firmware {} failed the integrity check. The dump may be damaged, "
-                           "or the keys do not match it.",
+        return fmt::format("{} firmware {} failed verification. The dump may be corrupted or "
+                           "incompatible with your keys.",
                            outcome.failed_files.size(),
                            outcome.failed_files.size() == 1 ? "file" : "files");
     }

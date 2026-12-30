@@ -26,8 +26,8 @@
 #include "video_core/draw_prep.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/nx2_direct.h"
+#include "video_core/nx2_held_done.h"
 #include "video_core/nx2_inline_stats.h"
-#include "video_core/nx2_profile.h"
 #include "video_core/nx2.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/dma_pusher.h"
@@ -48,13 +48,6 @@ KeplerCompute::KeplerCompute(MemoryManager& memory_manager_)
     : memory_manager{memory_manager_}
     , upload_state{memory_manager, regs.upload}
 {
-    // EDEN_NX2_QMD_TRACE: log the QMD scheduler's loads, dependency counts and launches.
-    if (std::getenv("EDEN_NX2_QMD_TRACE")) {
-        native_qmd.trace = [this](std::string_view event, u64 address, s32 value) {
-            LOG_INFO(HW_GPU, "QMD trace {} {:#x} {} (engine {} as {})", event, address, value,
-                     fmt::ptr(this), memory_manager.GetID());
-        };
-    }
     native_qmd.skipped_release = [](u64 address, std::size_t slot, std::span<const u32, 4> words) {
         // Each format once (the game's QMD thread and the GPU thread both launch QMDs).
         static std::mutex mutex;
@@ -109,7 +102,6 @@ bool KeplerCompute::TryNativeGpuMacroParameters(u32 method, GPUVAddr source, u32
     *native_indirect_dimensions = std::move(snapshot);
     std::fill_n(native_data_ram->begin() + 0x20, 3, 0);
     current_dirty = false;
-    native_executing_macro_logged = method;
     static u32 logged{};
     if (logged++ < 8) LOG_INFO(HW_GPU, "Native indirect dimensions captured at {:#x}", source);
     return true;
@@ -129,66 +121,7 @@ bool KeplerCompute::MaterializeNativeIndirectDimensions() {
     return true;
 }
 
-namespace {
-bool IndirectDimsTraceEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_INDIRECT_DIMS_TRACE");
-        return value != nullptr && value[0] == '1';
-    }();
-    return enabled;
-}
-} // Anonymous namespace
-
-void KeplerCompute::TraceIndirectDimsMaterialize(const char* why, std::optional<u32> start) {
-    if (!IndirectDimsTraceEnabled() || !native_macro || !native_indirect_dimensions || !*native_indirect_dimensions) {
-        return;
-    }
-    const std::span<const u32> code{native_macro->native_code};
-    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(code.data()),
-                                        code.size_bytes());
-    static std::mutex mutex;
-    static std::set<std::tuple<std::string, u32, u64>> seen;
-    {
-        std::scoped_lock lock{mutex};
-        if (!seen.emplace(why, start.value_or(~0U), hash).second) {
-            return;
-        }
-    }
-    if (!start) {
-        LOG_INFO(HW_GPU, "nx2 indirect dims materialized: {} (no macro), program {:#018x}", why,
-                 hash);
-        return;
-    }
-    NativeDimensionsAccess access;
-    const bool flagged = NativeMacroMayAccessDimensions(code, *start, &access);
-    static constexpr std::array kinds{"pc past the code", "data RAM access at an unknown address",
-                                      "data RAM access to the dimensions"};
-    std::string where = "-";
-    if (flagged) {
-        const u32 pc = access.pc;
-        where = fmt::format("pc {:#x} lane {} ({}", pc, access.lane,
-                            kinds[static_cast<size_t>(access.kind)]);
-        if (access.kind == NativeDimensionsAccess::Kind::Dimensions) {
-            where += fmt::format(" {:#x}", access.address);
-        }
-        where += ")";
-        if (std::size_t{pc} * 3 + 2 < code.size()) {
-            where += fmt::format(" words {:08x} {:08x} {:08x}", code[pc * 3], code[pc * 3 + 1],
-                                 code[pc * 3 + 2]);
-        }
-    }
-    LOG_INFO(HW_GPU,
-             "nx2 indirect dims materialized: {} macro start={:#x} method={:#x} program "
-             "{:#018x} known_program={} known_consumer_start={} may_access={} at {} "
-             "parameters={}",
-             why, *start, native_executing_macro_logged.value_or(0), hash,
-             hash == 0xa8ea7b84464e80b4ULL, IsNativeDimensionsConsumer(*start), flagged, where,
-             native_parameters.size());
-}
-
-bool KeplerCompute::ForwardsNativeDimensions(u32 start, std::string& why) {
-    // Refusal reasons are only formatted for EDEN_NX2_INDIRECT_DIMS_TRACE.
-    const bool explain = IndirectDimsTraceEnabled();
+bool KeplerCompute::ForwardsNativeDimensions(u32 start) {
     if (!native_dims_probe) {
         native_dims_probe = std::make_unique<TuringMacroInterpreter>();
     }
@@ -197,9 +130,9 @@ bool KeplerCompute::ForwardsNativeDimensions(u32 start, std::string& why) {
     probe.dram = *native_macro->native_interpreter.active_dram;
     probe.active_dram = &probe.dram;
     std::vector<u32> parameters = native_parameters;
-    const char* refusal = nullptr;
-    const auto refuse = [&](const char* reason) {
-        if (refusal == nullptr) refusal = reason;
+    bool refused = false;
+    const auto refuse = [&] {
+        refused = true;
         probe.abort_run = true; // no need to run on
     };
     u32 emits = 0;
@@ -211,7 +144,7 @@ bool KeplerCompute::ForwardsNativeDimensions(u32 start, std::string& why) {
         [&](u32 address) -> u32 {
             // The live run reads the same register values only while no emit has changed them.
             if (emits != 0) {
-                refuse("a register read after an emit");
+                refuse();
                 return 0;
             }
             if (address >= native_registers.size()) {
@@ -220,7 +153,7 @@ bool KeplerCompute::ForwardsNativeDimensions(u32 start, std::string& why) {
             if ((address >= 0xd4 && address <= 0xd6 && native_inline_dimensions &&
                  ((native_inline_dimension_mask >> (address - 0xd4)) & 1) != 0) ||
                 (address == 0x6d && native_upload_register_dimensions)) {
-                refuse("a read of registers holding pending dimensions");
+                refuse(); // they hold pending dimensions
                 return 0;
             }
             return native_registers[address];
@@ -234,10 +167,10 @@ bool KeplerCompute::ForwardsNativeDimensions(u32 start, std::string& why) {
             }
             if (dimension >= 0) {
                 if (dimension_emit[dimension] != ~0U) {
-                    refuse("a dimension emitted twice");
+                    refuse();
                 }
                 if (method == 0x6d && !upload_begun) {
-                    refuse("a dimension uploaded without its upload begun in the macro");
+                    refuse(); // its upload was not begun in the macro
                 }
                 dimension_emit[dimension] = emits;
                 dimension_method[dimension] = method;
@@ -245,21 +178,9 @@ bool KeplerCompute::ForwardsNativeDimensions(u32 start, std::string& why) {
             ++emits;
             return true;
         });
-    if (refusal != nullptr) {
-        why = refusal;
-        return false;
-    }
-    if (!result.success) {
-        if (explain) {
-            why = result.error == TuringMacroInterpreter::DimsUsedError
-                      ? fmt::format("dimensions used (pc {:#x})", result.pc)
-                      : fmt::format("dry run failed (pc {:#x}: {})", result.pc, result.error);
-        }
-        return false;
-    }
-    if (std::ranges::any_of(dimension_emit, [](u32 index) { return index == ~0U; })) {
-        why = "not all three dimensions emitted";
-        return false;
+    if (refused || !result.success ||
+        std::ranges::any_of(dimension_emit, [](u32 index) { return index == ~0U; })) {
+        return false; // a refused run, one that uses a dimension or fails, or not all three emitted
     }
     // Three consecutive emits, in order, no other method between them: the live run publishes
     // the whole snapshot at the first (inline registers) or copies all three words at the last
@@ -271,18 +192,7 @@ bool KeplerCompute::ForwardsNativeDimensions(u32 start, std::string& why) {
                                   dimension_method[1] == 0xd5 && dimension_method[2] == 0xd6;
     const bool upload = consecutive && dimension_method[0] == 0x6d &&
                         dimension_method[1] == 0x6d && dimension_method[2] == 0x6d;
-    if (!consecutive) {
-        why = "dimensions not emitted consecutively, in order";
-        return false;
-    }
-    if (!inline_registers && !upload) {
-        if (explain) {
-            why = fmt::format("dimensions emitted to {:#x}/{:#x}/{:#x}", dimension_method[0],
-                              dimension_method[1], dimension_method[2]);
-        }
-        return false;
-    }
-    return true;
+    return inline_registers || upload;
 }
 
 bool KeplerCompute::MaterializeNativeInlineDimensions() {
@@ -427,7 +337,7 @@ bool DirectReduction(Tegra::MemoryManager& memory_manager,
     }
     rasterizer->Query(address, VideoCommon::QueryType::Payload,
                       VideoCommon::QueryPropertiesFlags::IsAFence,
-                      op(memory_manager.Read<u32>(address)), 0);
+                      op(VideoCommon::ReadReleaseWord(*rasterizer, memory_manager, address)), 0);
     return true;
 }
 } // Anonymous namespace
@@ -467,14 +377,12 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
         if (prep != nullptr) {
             prep->SetFenceFootprint(address, sizeof(u32));
         }
-        rasterizer->SignalFence([this, address, reduce] {
-            Common::Nx2Direct::DeviceWriteScope guard{
-                memory_manager.GpuToCpuAddress(address).value_or(0), sizeof(u32)};
-            if (!guard) [[unlikely]] {
-                return;
-            }
-            memory_manager.Write<u32>(address, reduce(memory_manager.Read<u32>(address)));
-        });
+        VideoCommon::SignalReduction(*rasterizer, memory_manager, address, reduce,
+                                     [owner = memory_manager.weak_from_this(), address, reduce] {
+                                         if (const auto memory = owner.lock()) {
+                                             memory->ReduceWord(address, reduce);
+                                         }
+                                     });
         return;
     }
     rasterizer->Query(address, VideoCommon::QueryType::Payload,
@@ -501,7 +409,6 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         native_parameters.push_back(argument);
         if (!is_last_call) return true;
         const u32 entry = ((*native_executing_macro - 0xe00) / 2) % native_macro_positions.size();
-        native_executing_macro_logged = native_executing_macro;
         native_executing_macro.reset();
         // The macro's inline upload words (one per emitted 0x6d) become one write per run of
         // them: CallMethod flushes before any other method, CopyNativeDimensions before its
@@ -511,32 +418,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
             FlushUploadWords();
             upload_state.SetDeferPartial(false);
         };
-        static const u32 watch = [] {
-            const char* value = std::getenv("EDEN_NX2_SEM_WATCH");
-            return value ? static_cast<u32>(std::strtoull(value, nullptr, 16)) : 0U;
-        }();
-        const bool watched = watch != 0 && std::ranges::any_of(native_parameters,
-            [](u32 parameter) { return (parameter & ~0xfU) == watch; });
-        if (watched) {
-            LOG_INFO(HW_GPU, "Semaphore watch: compute macro start={:#x} parameters={:08x}",
-                     native_macro_positions[entry], fmt::join(native_parameters, ","));
-        }
-        // EDEN_NX2_MME_DUMP: write the compute macro code once per engine, and log each macro
-        // call with its entry and parameters (diagnostics).
-        if (static const bool mme_dump = std::getenv("EDEN_NX2_MME_DUMP") != nullptr; mme_dump) {
-            if (!native_mme_dumped && native_macro_positions[entry] == 0xda) {
-                native_mme_dumped = true;
-                std::ofstream dump(fmt::format("native-compute-mme-{}.bin", fmt::ptr(this)),
-                                   std::ios::binary);
-                dump.write(reinterpret_cast<const char*>(native_macro->native_code.data()),
-                           sizeof(native_macro->native_code));
-            }
-            LOG_INFO(HW_GPU, "MME call engine {} method {:#x} start={:#x} parameters={:08x}",
-                     fmt::ptr(this), *native_executing_macro_logged, native_macro_positions[entry],
-                     fmt::join(native_parameters, ","));
-        }
         if (native_data_ram) native_macro->native_interpreter.active_dram = native_data_ram;
-        const u32 dram0_before = (*native_macro->native_interpreter.active_dram)[0x27];
         const u32 start = native_macro_positions[entry];
         if (native_indirect_dimensions && *native_indirect_dimensions &&
             native_parameters.size() == 3 &&
@@ -552,26 +434,14 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                                               native_macro->native_code_generation);
         // A macro that only forwards the dimensions unchanged runs on the GPU snapshot (the dry
         // run in ForwardsNativeDimensions is the proof the known program's PC table gives).
-        std::string forward_refusal;
-        const bool forward_dimensions =
-            may_access && ForwardsNativeDimensions(start, forward_refusal);
+        const bool forward_dimensions = may_access && ForwardsNativeDimensions(start);
         const bool materialize = may_access && !forward_dimensions;
-        if (forward_dimensions) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DimsForwarded);
-        }
-        if (materialize) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DimsMaterialized);
-            TraceIndirectDimsMaterialize(forward_refusal.empty() ? "macro" : forward_refusal.c_str(),
-                                         start);
-        }
         if (materialize && !MaterializeNativeIndirectDimensions()) {
             native_parameters.clear();
             return true;
         }
         const auto emit = [&](u32 address, u32 value) {
             static u32 diagnostic_writes{};
-            static const bool log_emits = std::getenv("EDEN_NX2_SEM_WATCH_EMITS") != nullptr;
-            if (watched && log_emits) LOG_INFO(HW_GPU, "Semaphore watch: compute macro emit {:#x} = {:#x}", address, value);
             if (diagnostic_writes++ < 4096) LOG_DEBUG(HW_GPU, "Native compute MME emit method={:#x}, value={:#x}", address, value);
             if (address >= 0xe00) return false;
             if (!patch_dimensions && address == 0xd4 && native_inline_dimensions &&
@@ -579,7 +449,6 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 native_inline_dimensions.reset();
                 native_inline_dimension_mask = 0;
             }
-            VideoCommon::Nx2Profile::Scope method_scope{VideoCommon::Nx2Profile::Zone::Method};
             CallMethod(system, address, value, true);
             return true;
         };
@@ -665,7 +534,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         }
 #ifdef ARCHITECTURE_x86_64
         // Compiled macro code, as for 3D macros (macro_turing_jit.h).
-        if (!watched) {
+        {
             if (!native_macro->native_jit) {
                 native_macro->native_jit = std::make_shared<TuringMacroJit>();
             }
@@ -687,33 +556,29 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
 #elif defined(ARCHITECTURE_arm64)
         // Compiled macro code, as for 3D macros (macro_turing_jit_arm64.h). Interpreted below
         // when the code did not compile.
-        if (!watched) {
-            const auto read = [&](u32 address) { return ReadNativeRegister(address); };
-            if (native_macro->ExecuteComputeJit(start, native_parameters, read, emit)) {
-                native_parameters.clear();
-                return true;
-            }
+        const auto read = [&](u32 address) { return ReadNativeRegister(address); };
+        if (native_macro->ExecuteComputeJit(start, native_parameters, read, emit)) {
+            native_parameters.clear();
+            return true;
         }
 #endif
         // Repeated calls replay their writes, as for 3D macros (macro_memo.h).
         auto& memo = native_macro->native_memo;
-        if (!watched) {
-            memo.Synchronize(native_macro->native_code_generation);
-            if (std::remove_reference_t<decltype(memo)>::Effects effects;
-                memo.Find(start, native_parameters, *native_macro->native_interpreter.active_dram,
-                          effects)) {
-                auto& data_ram = *native_macro->native_interpreter.active_dram;
-                for (size_t i = 0; i < effects.data_ram_writes.size(); i += 2) {
-                    data_ram[effects.data_ram_writes[i]] = effects.data_ram_writes[i + 1];
-                }
-                for (size_t i = 0; i < effects.writes.size(); i += 2) {
-                    emit(effects.writes[i], effects.writes[i + 1]);
-                }
-                native_parameters.clear();
-                return true;
+        memo.Synchronize(native_macro->native_code_generation);
+        if (std::remove_reference_t<decltype(memo)>::Effects effects;
+            memo.Find(start, native_parameters, *native_macro->native_interpreter.active_dram,
+                      effects)) {
+            auto& data_ram = *native_macro->native_interpreter.active_dram;
+            for (size_t i = 0; i < effects.data_ram_writes.size(); i += 2) {
+                data_ram[effects.data_ram_writes[i]] = effects.data_ram_writes[i + 1];
             }
-            native_macro->native_writes.clear();
+            for (size_t i = 0; i < effects.writes.size(); i += 2) {
+                emit(effects.writes[i], effects.writes[i + 1]);
+            }
+            native_parameters.clear();
+            return true;
         }
+        native_macro->native_writes.clear();
         // The interpreter consumes native_parameters as its FIFO: keep the call's own parameters.
         native_memo_parameters.assign(native_parameters.begin(), native_parameters.end());
         const u64 code_generation = native_macro->native_code_generation;
@@ -725,16 +590,10 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 return emit(address, value);
             });
         const auto& interpreter = native_macro->native_interpreter;
-        if (!watched && result.success && !interpreter.read_registers &&
+        if (result.success && !interpreter.read_registers &&
             !interpreter.reread_data_ram && code_generation == native_macro->native_code_generation) {
             memo.Store(start, native_memo_parameters, interpreter.data_ram_reads,
                        interpreter.data_ram_writes, native_macro->native_writes);
-        }
-        if (static const bool mme_dump = std::getenv("EDEN_NX2_MME_DUMP") != nullptr;
-            mme_dump && (*native_macro->native_interpreter.active_dram)[0x27] != dram0_before) {
-            LOG_INFO(HW_GPU, "MME data RAM[0x27] {:#x} -> {:#x} by engine {} macro start={:#x}",
-                     dram0_before, (*native_macro->native_interpreter.active_dram)[0x27], fmt::ptr(this),
-                     native_macro_positions[entry]);
         }
         if (!result.success) {
             native_macro->native_execution_failed = true;
@@ -874,9 +733,6 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     overlay = prep->FrontRead(VideoCommon::PrepRead::Qmd, address,
                                               sizeof(descriptor), true);
                 }
-                if (native_dims) {
-                    Perf::Add(Perf::Counter::FrontTrimQmdSkip);
-                }
                 // With `native_dims`: the copies make the grid words GPU-modified.
                 const bool dirty_grid =
                     native_dims || memory_manager.IsMemoryDirty(
@@ -952,32 +808,31 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     if (prep != nullptr) {
                         prep->SetFenceFootprint(address, sizeof(u32));
                     }
-                    rasterizer->SignalFence([this, address, payload, op] {
-                        u32 value;
-                        {
-                            Common::Nx2Direct::DeviceWriteScope guard{
-                                memory_manager.GpuToCpuAddress(address).value_or(0), sizeof(u32)};
-                            if (!guard) [[unlikely]] {
-                                return;
-                            }
-                            value = VideoCommon::Reduce(op, memory_manager.Read<u32>(address),
-                                                        payload);
-                            memory_manager.Write<u32>(address, value);
+                    const auto reduce = [payload, op](u32 old_value) {
+                        return VideoCommon::Reduce(op, old_value, payload);
+                    };
+                    auto write = [owner = memory_manager.weak_from_this(), address, payload, op] {
+                        const auto memory = owner.lock();
+                        if (!memory) [[unlikely]] {
+                            return; // the game is being closed
                         }
-                        if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+                        const auto word =
+                            memory->ReduceWord(address, [payload, op](u32 old_value) {
+                                return VideoCommon::Reduce(op, old_value, payload);
+                            });
+                        if (!word) [[unlikely]] {
+                            return;
+                        }
+                        const u32 value = word->second;
+                        if (const auto device = VideoCommon::ReducedAt(*memory, address)) {
                             Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
-                                *device, value, VideoCommon::Nx2Perf::SemRelease::Qmd);
+                                *device, value);
                         }
-                        static const u64 watch = [] {
-                            const char* text = std::getenv("EDEN_NX2_SEM_WATCH");
-                            return text ? u64{std::strtoull(text, nullptr, 16)} : u64{};
-                        }();
-                        if (watch != 0 && (address & ~u64{0xf}) == watch) {
-                            LOG_INFO(HW_GPU, "Semaphore watch: QMD release reduction {:#x} -> {:#x}", address, value);
-                        }
-                        VideoCommon::TraceNativeQuery(1, memory_manager.GetID(), address,
-                            memory_manager.GpuToCpuAddress(address).value_or(0), 0, value, 1U << 26);
-                    });
+                        VideoCommon::TraceNativeQuery(1, memory->GetID(), address,
+                            memory->GpuToCpuAddress(address).value_or(0), 0, value, 1U << 26);
+                    };
+                    VideoCommon::SignalReduction(*rasterizer, memory_manager, address, reduce,
+                                                 std::move(write));
                 } else if (four_words) {
                     rasterizer->Query(address, VideoCommon::QueryType::Payload,
                         VideoCommon::QueryPropertiesFlags::IsAFence | VideoCommon::QueryPropertiesFlags::HasTimeout,
@@ -995,30 +850,30 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     if (prep != nullptr) {
                         prep->SetFenceFootprint(address, sizeof(u32));
                     }
-                    rasterizer->SignalFence([this, address, payload] {
-                        u32 value;
-                        {
-                            Common::Nx2Direct::DeviceWriteScope guard{
-                                memory_manager.GpuToCpuAddress(address).value_or(0), sizeof(u32)};
-                            if (!guard) [[unlikely]] {
-                                return;
-                            }
-                            value = (std::max)(memory_manager.Read<u32>(address), payload);
-                            memory_manager.Write<u32>(address, value);
+                    const auto reduce = [payload](u32 old_value) {
+                        return (std::max)(old_value, payload);
+                    };
+                    auto write = [owner = memory_manager.weak_from_this(), address, payload] {
+                        const auto memory = owner.lock();
+                        if (!memory) [[unlikely]] {
+                            return; // the game is being closed
                         }
-                        if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+                        const auto word =
+                            memory->ReduceWord(address, [payload](u32 old_value) {
+                                return (std::max)(old_value, payload);
+                            });
+                        if (!word) [[unlikely]] {
+                            return;
+                        }
+                        const u32 value = word->second;
+                        if (const auto device = VideoCommon::ReducedAt(*memory, address)) {
                             Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
-                                *device, value, VideoCommon::Nx2Perf::SemRelease::Qmd);
+                                *device, value);
                         }
-                    });
+                    };
+                    VideoCommon::SignalReduction(*rasterizer, memory_manager, address, reduce,
+                                                 std::move(write));
                 } else {
-                    static const u64 watch = [] {
-                        const char* text = std::getenv("EDEN_NX2_SEM_WATCH");
-                        return text ? u64{std::strtoull(text, nullptr, 16)} : u64{};
-                    }();
-                    if (watch != 0 && (address & ~u64{0xf}) == (watch & ~u64{0xf})) {
-                        LOG_INFO(HW_GPU, "Semaphore watch: QMD release {:#x} = {:#x} flags {:#x}", address, payload, flags);
-                    }
                     rasterizer->Query(address, VideoCommon::QueryType::Payload,
                         VideoCommon::QueryPropertiesFlags::IsAFence, payload, 0);
                 }
@@ -1276,6 +1131,7 @@ bool KeplerCompute::RejectedDispatch(const Shader::Exception& error,
         VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::ComputeRejected, [&] {
             return fmt::format("native compute program {:#x}: {}", program, error.what());
         });
+        VideoCommon::Nx2Diag::NoteLostCompute(program);
         static std::unordered_set<GPUVAddr> logged;
         if (logged.insert(program).second) {
             const auto& cbuf = launch_description.const_buffer_config[0];
@@ -1322,8 +1178,6 @@ void KeplerCompute::DescribeNativeResources(const NativeQmdScheduler::Descriptor
                  static_cast<u32>(tic.a_type.Value()));
     }
 }
-
-std::atomic<u32> g_nx2_trace_draws_after_upscale{};
 
 // Title 4's upscaler reads the tonemapped frame through the texture handle at cbuf0+0x90 and
 // writes the output resolution image through the surface handle at cbuf0+0xa0 (from its
@@ -1378,88 +1232,7 @@ bool KeplerCompute::UpscaleInsteadOfNativeProgram() {
         .src_x1 = static_cast<s32>(input->Width()),
         .src_y1 = static_cast<s32>(input->Height()),
     };
-    // Debug: does the input hold anything? Download it once and count non-zero words.
-    static const u32 sample_at = [] {
-        const char* value = std::getenv("EDEN_NX2_SAMPLE_AT");
-        return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 20U;
-    }();
-    if (static u32 sampled{}; sampled++ == sample_at) {
-        const auto sample = [&](const Texture::TICEntry& tic) {
-            const u64 size = u64{tic.Width()} * tic.Height() * 4;
-            if (const auto device = memory_manager.GpuToCpuAddress(tic.Address())) {
-                rasterizer->FlushRegion(*device, size, VideoCommon::CacheType::All);
-            }
-            u32 nonzero{}, samples{};
-            u64 sum{};
-            for (u64 offset = 0; offset < size; offset += 4096 + 4) {
-                const u32 word = memory_manager.Read<u32>(tic.Address() + offset);
-                ++samples;
-                nonzero += word != 0;
-                sum += (word & 0x3ff) + ((word >> 10) & 0x3ff) + ((word >> 20) & 0x3ff);
-            }
-            LOG_INFO(HW_GPU, "Upscale fallback image {:#x}: {}/{} sampled words non-zero, mean channel {}",
-                     tic.Address(), nonzero, samples, samples ? sum / (samples * 3) : 0);
-        };
-        sample(*input);
-        sample(*output);
-        // Every 2560x1440 target the in-game passes draw to (from EDEN_NX2_RT_TRACE).
-        for (const GPUVAddr address : {0x8116a03000ULL, 0x8117ae5000ULL, 0x8114b62000ULL,
-                                       0x8115a63000ULL, 0x8117904000ULL, 0x8114a02000ULL}) {
-            Texture::TICEntry fake = *input;
-            const u64 size = 2560ULL * 1440 * 4;
-            if (const auto device = memory_manager.GpuToCpuAddress(address)) {
-                rasterizer->FlushRegion(*device, size, VideoCommon::CacheType::All);
-            }
-            u32 nonzero{}, samples{}, distinct{};
-            u32 last{};
-            for (u64 offset = 0; offset < size; offset += 4096 + 4) {
-                const u32 word = memory_manager.Read<u32>(address + offset);
-                ++samples;
-                nonzero += word != 0;
-                distinct += word != last;
-                last = word;
-            }
-            LOG_INFO(HW_GPU, "Upscale fallback target {:#x}: {}/{} non-zero, {} changes", address, nonzero,
-                     samples, distinct);
-            (void)fake;
-        }
-    }
-    auto source = surface(*input);
-    // EDEN_NX2_UPSCALE_SOURCE=<gpu address>: blit from another same-sized image (debug aid).
-    if (static const u64 override_source = [] {
-            const char* value = std::getenv("EDEN_NX2_UPSCALE_SOURCE");
-            return value ? std::strtoull(value, nullptr, 16) : 0ULL;
-        }();
-        override_source != 0) {
-        source.addr_upper = static_cast<u32>(override_source >> 32);
-        source.addr_lower = static_cast<u32>(override_source);
-        if (const char* value = std::getenv("EDEN_NX2_UPSCALE_SOURCE_FORMAT")) {
-            source.format = static_cast<RTFormat>(std::strtoul(value, nullptr, 16));
-        }
-    }
-    const bool done = rasterizer->AccelerateSurfaceCopy(source, surface(*output), config);
-    if (static u32 checked{}; checked++ == sample_at) {
-        const u64 size = u64{output->Width()} * output->Height() * 4;
-        if (const auto device = memory_manager.GpuToCpuAddress(output->Address())) {
-            rasterizer->FlushRegion(*device, size, VideoCommon::CacheType::All);
-        }
-        u32 nonzero{}, samples{}, changes{}, last{};
-        for (u64 offset = 0; offset < size; offset += 4096 + 4) {
-            const u32 word = memory_manager.Read<u32>(output->Address() + offset);
-            ++samples;
-            nonzero += word != 0;
-            changes += word != last;
-            last = word;
-        }
-        LOG_INFO(HW_GPU, "Upscale fallback output after blit: {}/{} non-zero, {} changes", nonzero, samples,
-                 changes);
-    }
-    // Debug: trace the draws that follow one upscale (EDEN_NX2_RT_TRACE_AFTER_UPSCALE).
-    static const u32 trace_at = [] {
-        const char* value = std::getenv("EDEN_NX2_TRACE_AFTER_UPSCALE");
-        return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 30U;
-    }();
-    if (static u32 count{}; ++count == trace_at) g_nx2_trace_draws_after_upscale = 40;
+    const bool done = rasterizer->AccelerateSurfaceCopy(surface(*input), surface(*output), config);
     static u32 logged{};
     if (logged++ < 4) {
         LOG_INFO(HW_GPU, "Upscale fallback {:#x} {}x{} block {}/{}/{} -> {:#x} {}x{} block {}/{}/{} levels {}: {}",

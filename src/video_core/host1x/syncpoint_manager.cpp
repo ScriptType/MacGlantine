@@ -185,10 +185,12 @@ bool SyncpointManager::AttachGuestMirror(u64* values, u32 count) {
     // the fill and the publish missed the mirror, but the refresh sees it: its completion
     // (seq_cst) either precedes the fence, or its load of the mirror comes after the fence and
     // sees it.
-    for (u32 id = 0; id < count; ++id) {
-        std::atomic_ref<u64>{values[id]}.store(GetCompletedGuestSyncpointValue(id),
-                                               std::memory_order_relaxed);
-    }
+    guest_store(values, count * sizeof(u64), [&] {
+        for (u32 id = 0; id < count; ++id) {
+            std::atomic_ref<u64>{values[id]}.store(GetCompletedGuestSyncpointValue(id),
+                                                   std::memory_order_relaxed);
+        }
+    });
     slot->count.store(count, std::memory_order_relaxed);
     slot->values.store(values, std::memory_order_seq_cst);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -217,8 +219,18 @@ bool SyncpointManager::RefreshGuestMirror(u64* values, u32 count) const {
     count = (std::min)(count, static_cast<u32>(NUM_MAX_SYNCPOINTS));
     bool changed = false;
     for (u32 id = 0; id < count; ++id) {
-        changed |= RaiseMirror(values[id], GetCompletedGuestSyncpointValue(id));
+        changed |= StoreMirror(values[id], GetCompletedGuestSyncpointValue(id));
     }
+    return changed;
+}
+
+bool SyncpointManager::StoreMirror(u64& slot, u32 value) const {
+    const u64 current = std::atomic_ref<u64>{slot}.load(std::memory_order_relaxed);
+    if (static_cast<s32>(value - static_cast<u32>(current)) <= 0) {
+        return false;
+    }
+    bool changed = false;
+    guest_store(&slot, sizeof(slot), [&] { changed = RaiseMirror(slot, value); });
     return changed;
 }
 
@@ -241,7 +253,7 @@ void SyncpointManager::Increment(u32 syncpoint_id, bool guest, bool completes) {
         for (GuestMirror& mirror : guest_mirrors) {
             if (u64* const values = mirror.values.load(std::memory_order_seq_cst);
                 values && syncpoint_id < mirror.count.load(std::memory_order_relaxed)) {
-                RaiseMirror(values[syncpoint_id], completed);
+                StoreMirror(values[syncpoint_id], completed);
             }
         }
         guest_mirror_stores.fetch_sub(1, std::memory_order_release);

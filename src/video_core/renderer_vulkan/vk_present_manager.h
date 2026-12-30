@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <boost/container/deque.hpp>
@@ -141,6 +142,7 @@ private:
 
     // Display pacing (present thread).
     u64 last_target_ns{};
+    u64 last_ideal_ns{}; ///< The last target before rounding to a vblank.
     u64 present_seq{};
     u64 slips{};    ///< Frames that missed their cadence vblank.
     u64 catchups{}; ///< Frames shown early because another one was already queued behind them.
@@ -182,6 +184,8 @@ private:
     TransferMode transfer_mode{TransferMode::Unsupported};
     u64 hdr_metadata_generation{}; ///< DisplayHdrMonitor generation of the metadata sent
     bool storage_supported;
+    bool lean_output; ///< Settings::values.output_image_compression, for this Mac
+    std::optional<std::pair<bool, bool>> logged_output; ///< Last logged: lean, shader write
     bool use_present_thread;
     std::atomic<std::size_t> image_count{};
     std::atomic<std::size_t> swapchain_image_count{};

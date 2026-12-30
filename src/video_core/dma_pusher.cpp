@@ -22,7 +22,6 @@
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/memory.h"
-#include "video_core/nx2_profile.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/kepler_compute.h"
@@ -33,8 +32,9 @@
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_book_door.h"
+#include "video_core/nx2_coh_book_feed.h"
 #include "video_core/nx2.h"
-#include "video_core/nx2_param_watch.h"
 #include "video_core/nx2_pipeline_log.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/nx2_prov.h"
@@ -292,9 +292,6 @@ void DmaPusher::DispatchCalls() {
     if (prep != nullptr) {
         prep->SendPending();
     }
-    // The channel's guest writes still waiting for the caches are applied at the end of its command
-    // list, where its caches run: an idle address space must not keep them (and so the ownership
-    // transfers' copy-back, Core::Memory::DeferredBackingWrites) pending.
     if (split.Active()) {
         // Draw prep: a park gated on a fence-path reduction
         // (its callback runs when the back reaches the packet, a real fence submits itself)
@@ -304,11 +301,7 @@ void DmaPusher::DispatchCalls() {
         // submit came first; if the gate opens and the acquire still waits, it is made then.
         const bool gated = prep != nullptr && puller.PendingPassedEnd() != 0;
         park_flush_owed = gated;
-        if (gated) {
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::PrepParkFlushSkipped);
-        }
-        split.Defer([gpu = &system.GPU(), memory = &memory_manager, gated] {
-            memory->FlushDeferredBackingWrites();
+        split.Defer([gpu = &system.GPU(), gated] {
             if (!gated) {
                 gpu->FlushCommands();
             } else if (gpu->EndCommandEpoch()) {
@@ -319,20 +312,17 @@ void DmaPusher::DispatchCalls() {
         split.Publish();
         return;
     }
-    memory_manager.FlushDeferredBackingWrites();
     system.GPU().FlushCommands();
     system.GPU().OnCommandListEnd();
 }
 
 void DmaPusher::PayParkFlush() {
     park_flush_owed = false;
-    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::PrepParkFlushPaid);
     auto& split = VideoCommon::GpuSplit::Get();
     split.Defer([gpu = &system.GPU()] {
         using EpochPay = VideoCore::EpochPay;
         switch (gpu->PayCommandEpoch()) {
         case EpochPay::Paid:
-            VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::PrepParkOwedPaidOther);
             break;
         case EpochPay::None:
             // Paid since (an ordinary submit): the always-submit path made no submit here
@@ -469,36 +459,8 @@ bool DmaPusher::Step() {
                     const size_t bytes = words * sizeof(u32);
                     const VideoCommon::PrepCallerScope caller{VideoCommon::PrepCaller::MacroParams};
                     if (memory_manager.IsMemoryDirty(address, bytes, VideoCommon::CacheType::BufferCache)) {
-                        namespace Pw = VideoCommon::Nx2ParamWatch;
-                        std::array<u32, 64> before{};
-                        std::string owner;
-                        if (Pw::Enabled()) [[unlikely]] {
-                            memory_manager.ReadBlockUnsafe(address, before.data(), bytes);
-                            if (const auto daddr = memory_manager.GpuToCpuAddress(address)) {
-                                Pw::watch_daddr.store(*daddr, std::memory_order_relaxed);
-                                if (rasterizer) {
-                                    owner = rasterizer->DescribeGpuOwnership(*daddr, bytes);
-                                }
-                            }
-                        }
                         FlushCommandReadback("parameters", address, bytes);
                         flushed_parameters = true;
-                        if (Pw::Enabled()) [[unlikely]] {
-                            std::array<u32, 64> after{};
-                            memory_manager.ReadBlockUnsafe(address, after.data(), bytes);
-                            const bool changed = std::memcmp(before.data(), after.data(), bytes) != 0;
-                            static u64 flushes{}, changes{}, logged{};
-                            ++flushes;
-                            changes += changed ? 1 : 0;
-                            if (logged < 48 || (changed && logged < 96) || (flushes & 255) == 0) {
-                                ++logged;
-                                LOG_INFO(HW_GPU,
-                                         "ParamFlush va={:#x} words={} method={:#x} first before={:#x} "
-                                         "after={:#x} changed={} (flushes {}, changed {}) owner: {}",
-                                         address, words, dma_state.method, before[0], after[0],
-                                         changed, flushes, changes, owner);
-                            }
-                        }
                         static std::atomic<u32> flush_logs{};
                         if (flush_logs.fetch_add(1) < 20) {
                             LOG_INFO(HW_GPU, "Macro parameters at {:#x} ({} words) were written by the GPU: flushed",
@@ -574,7 +536,7 @@ bool DmaPusher::Step() {
             }
             command_resume_offset +=
                 ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset,
-                                selective_readback);
+                                selective_readback, headers.data() == command_headers.data());
         }
         if (puller.HasPendingAcquire()) {
             pb_check_wait_ns = PbCheckNowNs();
@@ -635,7 +597,7 @@ void DmaPusher::RecordCapture(const char* phase, std::span<const CommandHeader> 
 }
 
 size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset,
-                                 bool synchronize_parameters) {
+                                 bool synchronize_parameters, bool copied) {
     // The methods run here: their reads are not command reads.
     Common::Nx2Direct::ReaderSiteScope reader_site{0};
     RecordCapture("execute-begin", commands, word_offset);
@@ -664,6 +626,14 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 // A download can also refresh nearby words through readback prefetch.
                 memory_manager.ReadBlockUnsafe(address, refreshed_commands.data() + index,
                                                (commands.size() - index) * sizeof(u32));
+            } else if (copied || !refreshed_commands.empty()) {
+                // Clean now, but these words were copied before that was asked: a direct GPU write
+                // over them may have been under way then and be done since. Read them again.
+                if (refreshed_commands.empty()) {
+                    refreshed_commands.assign(commands.begin(), commands.end());
+                    commands = refreshed_commands;
+                }
+                memory_manager.ReadBlockUnsafe(address, refreshed_commands.data() + index, bytes);
             }
         }
         // Data word of methods command
@@ -734,28 +704,10 @@ void DmaPusher::SetState(const CommandHeader& command_header) {
     dma_state.method_count = command_header.method_count;
 }
 
-// EDEN_NX2_SEM_WATCH=<gpu address>: log every method whose argument is the low word of an
-// address in the 16 bytes there (finds the engine and method that release a semaphore).
-static const u32 g_semaphore_watch = [] {
-    const char* value = std::getenv("EDEN_NX2_SEM_WATCH");
-    return value ? static_cast<u32>(std::strtoull(value, nullptr, 16)) : 0U;
-}();
-
 // EDEN_NX2_PB_CHECK also keeps the last parsed entries, for DumpCurrentEntry.
 static const bool g_record_parsed_entries = std::getenv("EDEN_NX2_PB_CHECK") != nullptr;
 
-void DmaPusher::WatchArgument(u32 method, u32 argument) const {
-    const u32 watch = g_semaphore_watch;
-    if ((argument & ~0xfU) == watch) {
-        LOG_INFO(HW_GPU, "Semaphore watch: channel {} subchannel {} method {:#x} argument {:#x}",
-                 channel_state.bind_id, dma_state.subchannel, method, argument);
-    }
-}
-
 void DmaPusher::CallMethod(u32 argument) {
-    if (g_semaphore_watch != 0) [[unlikely]] {
-        WatchArgument(dma_state.method, argument);
-    }
     if (dma_state.method < non_puller_methods) {
         puller.CallPullerMethod(*this, Engines::Puller::MethodCall{
             dma_state.method,
@@ -772,7 +724,6 @@ void DmaPusher::CallMethod(u32 argument) {
         if (!subchannel->execution_mask[dma_state.method]) {
             subchannel->method_sink.emplace_back(dma_state.method, argument);
         } else {
-            VideoCommon::Nx2Profile::Scope method_scope{VideoCommon::Nx2Profile::Zone::Method};
             subchannel->ConsumeSink(system);
             subchannel->current_dma_segment = dma_state.dma_get + dma_state.dma_word_offset;
 #ifdef ARCHITECTURE_x86_64
@@ -791,11 +742,6 @@ void DmaPusher::CallMethod(u32 argument) {
 }
 
 void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
-    if (g_semaphore_watch != 0) [[unlikely]] {
-        for (u32 i = 0; i < num_methods; ++i) {
-            WatchArgument(dma_state.method + (dma_state.non_incrementing ? 0 : i), base_start[i]);
-        }
-    }
     if (dma_state.method < non_puller_methods) {
         puller.CallMultiMethod(*this, dma_state.method, dma_state.subchannel, base_start, num_methods, dma_state.method_count);
     } else {
@@ -804,7 +750,6 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
             ReportUnboundSubchannel();
             return;
         }
-        VideoCommon::Nx2Profile::Scope method_scope{VideoCommon::Nx2Profile::Zone::Method};
         subchannel->ConsumeSink(system);
         subchannel->current_dma_segment = dma_state.dma_get + dma_state.dma_word_offset;
 #ifdef ARCHITECTURE_x86_64
@@ -836,6 +781,12 @@ bool DmaPusher::TryNativeGpuCommandParameters(GPUVAddr address, size_t words) {
         const VideoCommon::PrepCallerScope caller{VideoCommon::PrepCaller::NativeParams};
         if (!memory_manager.IsMemoryDirty(address, words * sizeof(u32),
                                           VideoCommon::CacheType::BufferCache)) {
+#ifdef NX2_COH_DIAG
+            if (engine == Engines::EngineTypes::Maxwell3D) {
+                static_cast<Engines::Maxwell3D*>(subchannels[dma_state.subchannel])
+                    ->NoteIndirectRead(dma_state.method, address, static_cast<u32>(words));
+            }
+#endif
             return false;
         }
     }
@@ -982,7 +933,7 @@ bool PbGpuWritePending(const MemoryManager& memory, GPUVAddr address, u64 words)
     for (GPUVAddr at = address; at < end;) {
         const GPUVAddr stop = (std::min)(end, (at & ~(PageSize - 1)) + PageSize);
         if (const auto device = memory.GpuToCpuAddress(at)) {
-            if (Nx2IsRangeGpuModified(*device, stop - at) ||
+            if (VideoCommon::CohBook::Feed::BuffersOwe(*device, stop - at) ||
                 (pending != nullptr && pending(*device, stop - at))) {
                 return true;
             }

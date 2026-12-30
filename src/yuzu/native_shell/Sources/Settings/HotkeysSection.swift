@@ -154,21 +154,21 @@ struct ControllerHotkeysSection: View {
                 }
                 Spacer(minLength: 12)
                 if waiting {
-                    Text(capture.chord.isEmpty ? "Hold the buttons, then let go…" : Self.pretty(capture.chord))
+                    Text(capture.chord.isEmpty ? "Hold buttons together, then release…" : Self.pretty(capture.chord))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(Theme.accent)
                     Button("Cancel") { capture.cancel() }.keyboardShortcut(.cancelAction)
                 } else {
                     HotkeyCap(text: Self.pretty(hotkey.controller))
                     Button("Change") { capture.begin(hotkey.name) }
-                        .accessibilityLabel("Change the buttons for \(Self.title(hotkey.name))")
+                        .accessibilityLabel("Change buttons for \(Self.title(hotkey.name))")
                     Button {
                         capture.set(hotkey.name, "", before: hotkey.controller)
                         model.reload()
                     } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
                         .buttonStyle(.plain)
-                        .help("Remove this hotkey's buttons")
-                        .accessibilityLabel("Remove the buttons for \(Self.title(hotkey.name))")
+                        .help("Clear hotkey")
+                        .accessibilityLabel("Clear buttons for \(Self.title(hotkey.name))")
                 }
             }
             .padAction(model, "hotkey.\(hotkey.name)", order: 100 + index,
@@ -177,8 +177,8 @@ struct ControllerHotkeysSection: View {
             }
         }
         HStack(spacing: 12) {
-            Text(capture.last != nil ? "Changed \u{201C}\(Self.title(capture.last?.name ?? ""))\u{201D}."
-                                     : "Hold the buttons together on player 1's controller.")
+            Text(capture.last != nil ? "Updated \u{201C}\(Self.title(capture.last?.name ?? ""))\u{201D}."
+                                     : "Hold buttons together on Player 1's controller to trigger a hotkey.")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             Spacer(minLength: 12)
             if capture.last != nil {

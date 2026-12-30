@@ -10,6 +10,7 @@
 #include <memory>
 #include <variant>
 #include <vector>
+#include "video_core/nx2_entry_check.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -96,6 +97,7 @@ public:
     }
 
     void AddBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size) {
+        VideoCommon::EntryCheck::Bound(reinterpret_cast<u64>(buffer));
         *(payload_cursor++) = VkDescriptorBufferInfo{
             .buffer = buffer,
             .offset = offset,
@@ -109,6 +111,7 @@ public:
             AddBuffer(buffer, offset, size);
             return;
         }
+        VideoCommon::EntryCheck::Bound(reinterpret_cast<u64>(buffer));
         *(payload_cursor++) = DescriptorAddress{
             .address = base_address == 0 ? 0 : base_address + offset,
             .range = base_address == 0 ? VK_WHOLE_SIZE : size,

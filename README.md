@@ -194,10 +194,13 @@ You need an Apple Silicon Mac (M1 or later) with macOS 27 or newer.
 macOS asks once for permission to access that volume. Allow it.
 
 **HDR.** On an HDR screen (a MacBook Pro with an XDR display, a Pro Display XDR, or an HDR TV
-or monitor), games that support HDR, like Mario Kart World, can show their HDR picture. Turn it
-on in **Settings > Graphics > Display > HDR**, in Quick Settings (⌘J) or with the **HDR** button
-in the game bar. **Auto** uses HDR while the screen showing the game has HDR turned on. For an
-external screen, turn on **High Dynamic Range** for it in **System Settings > Displays** first.
+or monitor), games that support HDR, like Mario Kart World, show their HDR picture. **Auto**, the
+default, uses HDR on such a screen, but not while anti-aliasing, FSR, SGSR, a post-processing effect
+or frame generation is on, because HDR leaves these out. **On** always uses HDR; choose it for a
+screen with weak HDR that Auto does not count. All this applies to every game on that screen, also to games
+without HDR, and HDR always scales with Bilinear. Change it in
+**Settings > Graphics > Display > HDR**, in Quick Settings (⌘J) or with the **HDR** button in the
+game bar. For an external screen, turn on **High Dynamic Range** for it in **System Settings > Displays** first.
 
 **Low memory mode.** For Macs with little memory: Low memory mode keeps big games running at
 lower picture quality, so textures are softer and details can appear late. Turn it on in

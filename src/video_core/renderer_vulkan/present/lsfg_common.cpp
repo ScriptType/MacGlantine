@@ -54,7 +54,7 @@ vk::Image CreateChainImage(MemoryAllocator& memory_allocator, VkExtent2D extent,
         .pQueueFamilyIndices = nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
-    return memory_allocator.CreateImage(image_ci);
+    return VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Present, memory_allocator.CreateImage(image_ci));
 }
 
 vk::Buffer CreateUniformBuffer(MemoryAllocator& memory_allocator, VkDeviceSize size) {
@@ -68,7 +68,7 @@ vk::Buffer CreateUniformBuffer(MemoryAllocator& memory_allocator, VkDeviceSize s
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
     };
-    return memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::Upload);
+    return VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Present, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::Upload));
 }
 
 VkImageMemoryBarrier MakeBarrier(const LsfgImage& image, VkAccessFlags src_access,

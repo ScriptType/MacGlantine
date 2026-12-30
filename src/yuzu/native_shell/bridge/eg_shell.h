@@ -48,7 +48,7 @@ void eg_shell_screenshot_saved(const char* path);
 /// eg_session_capture_cover: the picture (a temporary JPEG the shell deletes; "" = none).
 void eg_shell_cover_captured(const char* path);
 /// A boot failed: {"title", "path", "reason": plain English, "code": str, "detail": str,
-/// "kind": "keys"|"file"|"addon"|"format"|"driver"|"relaunch"|"busy"|"" (which help to offer)}.
+/// "kind": "keys"|"file"|"addon"|"format"|"driver"|"relaunch"|"busy"|"later"|"" (which help to offer)}.
 void eg_shell_load_failed(const char* json);
 /// Fatal guest error while the game runs (it may keep running).
 void eg_shell_guest_error(const char* text);
@@ -57,6 +57,9 @@ void eg_shell_guest_error(const char* text);
 void eg_shell_graphics_fault(int32_t kind);
 /// The emulation thread had to be terminated: offer a relaunch.
 void eg_shell_relaunch_needed(const char* text);
+/// "MacGlantine is still opening" (1 for a game, 2 for the Library, 0 takes it away); the answer is
+/// eg_app_next_answer.
+void eg_shell_next_question(int what);
 /// Full screen on/off requested by the host app (controller hotkey).
 void eg_shell_toggle_full_screen(void);
 /// The game window is about to be hidden: leave full screen if it is in it (once).

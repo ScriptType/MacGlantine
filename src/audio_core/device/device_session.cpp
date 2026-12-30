@@ -126,9 +126,12 @@ void DeviceSession::AppendBuffers(std::span<const AudioBuffer> buffers) {
         if (type == Sink::StreamType::In) {
             stream->AppendBuffer(new_buffer, tmp_samples);
         } else {
-            Core::Memory::CpuGuestMemory<s16, Core::Memory::GuestMemoryFlags::UnsafeRead> samples(
-                handle->GetMemory(), buffer.samples, buffer.size / sizeof(s16));
-            stream->AppendBuffer(new_buffer, samples);
+            // A copy: AppendBuffer scales the samples in place, and the game may play its buffer again. Whole frames
+            // only: it goes from frame to frame.
+            const std::size_t count = new_buffer.frames * channel_count;
+            handle->GetMemory().ReadBlockUnsafe(buffer.samples, tmp_samples.data(),
+                                                count * sizeof(s16));
+            stream->AppendBuffer(new_buffer, {tmp_samples.data(), count});
         }
     }
 }
@@ -138,7 +141,7 @@ void DeviceSession::ReleaseBuffer(const AudioBuffer& buffer) const {
     if (type == Sink::StreamType::In) {
         auto samples{stream->ReleaseBuffer(buffer.size / sizeof(s16))};
         samples.resize(buffer.size / sizeof(s16) + (buffer.size % sizeof(s16) != 0), 0);
-        handle->GetMemory().WriteBlockUnsafe(buffer.samples, samples.data(), buffer.size);
+        handle->GetMemory().WriteBlock(buffer.samples, samples.data(), buffer.size);
     }
 }
 

@@ -54,7 +54,7 @@ void TurboMode::Run(std::stop_token stop_token) {
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
     };
-    vk::Buffer buffer = m_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
+    vk::Buffer buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Scratch, m_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal));
 
     // Create the descriptor pool to contain our descriptor.
     static constexpr VkDescriptorPoolSize pool_size{

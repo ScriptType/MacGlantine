@@ -23,14 +23,20 @@ void AssertFailSoftImpl();
 #define YUZU_NO_INLINE __attribute__((noinline))
 #endif
 
-#define ASSERT_MSG(_a_, ...)                                                                       \
-    ([&]() YUZU_NO_INLINE {                                                                         \
-        auto&& assert_condition = (_a_);                                                           \
-        if (!(assert_condition)) [[unlikely]] {                                                   \
-            LOG_CRITICAL(Debug, __FILE__ ": assert " __VA_ARGS__);                                \
-            AssertFailSoftImpl();                                                                  \
-        }                                                                                          \
-    }())
+#ifdef _MSC_VER
+#define ASSERT_COLD __declspec(noinline)
+#else
+#define ASSERT_COLD __attribute__((noinline, cold))
+#endif
+
+// The failure's handling, out of line: only a failed assert calls it.
+#define ASSERT_FAILED_IMPL(...)                                                                    \
+    [&]() ASSERT_COLD {                                                                            \
+        LOG_CRITICAL(Debug, __FILE__ ": assert " __VA_ARGS__);                                    \
+        AssertFailSoftImpl();                                                                      \
+    }()
+
+#define ASSERT_MSG(_a_, ...) ((_a_) ? static_cast<void>(0) : ASSERT_FAILED_IMPL(__VA_ARGS__))
 #define ASSERT(_a_) ASSERT_MSG(_a_, "{}", #_a_)
 
 #define UNREACHABLE_MSG(...)                                                                       \
@@ -61,8 +67,10 @@ void AssertFailSoftImpl();
 // If the assert is ignored, execute _b_
 #define ASSERT_OR_EXECUTE_MSG(_a_, _b_, ...)                                                       \
     do {                                                                                           \
-        ASSERT_MSG(_a_, __VA_ARGS__);                                                              \
-        if (!(_a_)) { _b_ }                                                                        \
+        if (!(_a_)) [[unlikely]] {                                                                 \
+            ASSERT_FAILED_IMPL(__VA_ARGS__);                                                       \
+            _b_                                                                                    \
+        }                                                                                          \
     } while (0)
 
 // If the assert is ignored, execute _b_

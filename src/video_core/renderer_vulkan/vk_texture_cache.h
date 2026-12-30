@@ -12,13 +12,18 @@
 #include <deque>
 #include <algorithm>
 #include <array>
-#include <bitset>
 #include <span>
 
 #include "video_core/texture_cache/texture_cache_base.h"
 
 #include "shader_recompiler/shader_info.h"
+#include "video_core/nx2_coh_book.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
+#include "video_core/renderer_vulkan/vk_move.h"
+#include "video_core/renderer_vulkan/vk_book_looks.h"
+#include "video_core/renderer_vulkan/vk_book_merge.h"
+#include "video_core/renderer_vulkan/vk_book_saves.h"
+#include "video_core/renderer_vulkan/vk_move_diag.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image_view_base.h"
@@ -59,6 +64,10 @@ public:
 
     [[nodiscard]] bool Finish();
 
+    /// The command buffer being recorded, and a wait until the GPU has passed one: that one is submitted first.
+    [[nodiscard]] u64 CurrentTick() const noexcept;
+    [[nodiscard]] bool Wait(u64 tick);
+
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
@@ -66,6 +75,10 @@ public:
     /// StagingBufferPool::Reserve and Budget (the staging budget), for the texture cache.
     bool ReserveStaging(size_t size, bool may_flush);
     [[nodiscard]] u64 StagingBudget() const noexcept;
+
+    /// Scheduler::OpenRecordWindow and CloseRecordWindow, for the texture cache (StagingWindow).
+    void OpenRecordWindow();
+    void CloseRecordWindow();
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
@@ -78,6 +91,8 @@ public:
     u64 GetDeviceMemoryUsage() const;
 
     u64 GetDeviceMemoryBudget() const;
+
+    u64 GetDeviceMemoryCeiling() const;
 
     bool CanReportMemoryUsage() const;
 
@@ -204,6 +219,14 @@ public:
         return true;
     }
 
+    /// A5B5G5R1 where the host lacks it: no other format has its one bit lowest, and creating the
+    /// image crashes the driver (KosmicKrisp leaves the format out for its border colours).
+    bool LacksFormat(VideoCore::Surface::PixelFormat format) const {
+        return format == VideoCore::Surface::PixelFormat::A5B5G5R1_UNORM &&
+               !device.IsFormatSupported(VK_FORMAT_R5G5B5A1_UNORM_PACK16,
+                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, FormatType::Optimal);
+    }
+
     [[nodiscard]] VkBuffer GetTemporaryBuffer(size_t needed_size);
 
     struct ResolveShadow {
@@ -235,7 +258,43 @@ public:
         return view_formats[static_cast<std::size_t>(format)];
     }
 
-    void BarrierFeedbackLoop();
+    /// A draw samples the depth/stencil attachment: ends the pass if it may have written one of
+    /// the sampled `parts` (Scheduler::DS_PART bits).
+    void BarrierFeedbackLoop(u32 parts);
+    /// Whether CheckFeedbackLoop asks for sampled colour targets too: unless EDEN_NX2_COLOR_FEEDBACK=0, and to count in every DIAG boot.
+    [[nodiscard]] static bool AsksColorFeedback() noexcept {
+#ifdef NX2_COH_DIAG
+        return true;
+#else
+        return EndsAtColorFeedback();
+#endif
+    }
+    [[nodiscard]] static bool EndsAtColorFeedback() noexcept;
+    /// A draw samples a level and layer that is a colour target of its own pass (`target`): ends the pass if that wrote colour, or records a parked clear, so that the
+    /// draw reads what was drawn. On a tile based GPU the texture's memory has it only after the pass. An assumption for compatibility, no documented
+    /// guarantee of the console: Donkey Kong draws its movie into a texture and samples it in the next draw without any barrier between.
+    /// `same_targets`: the draw before had the same targets (else its pass ends in any case; for the count only).
+    void ColorFeedback(const VideoCommon::ImageViewBase& target, u64 picture, bool same_targets);
+#ifdef NX2_COH_DIAG
+    struct ColorFeedbackSeen { u64 draws, written, barrier; };
+    std::map<std::tuple<u32, u32, u32>, ColorFeedbackSeen> color_feedback_seen; ///< By width, height, format of the target
+    u64 color_feedback_named{}, color_feedback_picture{};
+#endif
+    /// Whether BarrierFeedbackLoop's answer depends on `parts`: the pass wrote only one of the two.
+    [[nodiscard]] bool FeedbackNeedsParts() const;
+    /// The part a view of a depth/stencil image samples.
+    [[nodiscard]] static u32 FeedbackPart(const ImageView& view);
+
+#ifdef NX2_COH_DIAG
+    /// DIAG (Scheduler::DiagOn): what the feedback attribution and fragment-barrier windows see.
+    bool DiagOn() const;
+    /// This draw's views: reads of the current targets (1 colour, 2 depth/stencil) and the
+    /// aspects of the depth/stencil target its feedback views sample (for BarrierFeedbackLoop).
+    void DiagDrawReads(u32 reads, u32 feedback_aspect);
+    u32 diag_feedback_aspect = 0;
+    /// The parts of its depth/stencil target the draw being prepared samples (every DIAG boot).
+    u32 diag_feedback_parts = 0;
+#endif
 
     bool IsFormatDitherable(VideoCore::Surface::PixelFormat format);
     bool IsFormatScalable(VideoCore::Surface::PixelFormat format);
@@ -265,35 +324,14 @@ public:
     std::deque<PendingTranscode> pending_transcodes;
 
     std::optional<BlockLinearUnswizzle3DPass> bl3d_unswizzle_pass;
-    /// Plan Stage 2C (built with EDEN_NX2_COH_XFER): guest layout <-> linear on raw buffer bytes.
-    std::optional<BlockLinearCopyPass> bl_copy_pass;
-    /// Plan Stage 2C, the transfers between an image and its guest layout in a buffer without
-    /// the CPU. The image <-> linear leg is Image::DownloadMemory / UploadMemory with the copies
-    /// of the CPU paths, so the bytes are theirs for every format; the layout leg is
-    /// bl_copy_pass (a pitch-linear image needs none: its rows are copied with the pitch as row
-    /// length). `guest` holds the image's guest_size_bytes from `guest_offset` on, a multiple
-    /// of 16. False, and nothing done, for an image XferSupports refuses.
-    [[nodiscard]] bool XferSupports(const Image& image) const noexcept;
-    /// The image <-> linear copies of both transfers: VideoCommon::FullDownloadCopies with a
-    /// level's row length and row count rounded up to whole blocks, as a copy of a compressed
-    /// format must name them (a tail level smaller than a block; the bytes are the same).
-    [[nodiscard]] static boost::container::small_vector<VideoCommon::BufferImageCopy, 16>
-    XferCopies(const VideoCommon::ImageInfo& info);
-    /// R3's transfer: the image's bytes into the buffer. Bytes no texel covers are not written.
-    bool XferImageToGuest(Image& image, VkBuffer guest, VkDeviceSize guest_offset,
-                          bool native_tiling);
-    /// R2's transfer: the buffer's bytes into the image, all levels and layers.
-    bool XferGuestToImage(Image& image, VkBuffer guest, VkDeviceSize guest_offset,
-                          bool native_tiling);
-    /// ... their layout leg: every layer of every level between `linear` (the layout of the
-    /// copies) and `guest`.
-    void XferLayout(const VideoCommon::ImageInfo& info, VkBuffer linear, VkDeviceSize linear_offset,
-                    VkBuffer guest, VkDeviceSize guest_offset, VkDeviceSize guest_size,
-                    bool native_tiling, bool to_guest);
-    /// The formats whose transfers gave the CPU paths' bytes in the boot self-test
-    /// (RasterizerVulkan::XferImageSelfTest); XferSupports refuses the others.
-    std::bitset<VideoCore::Surface::MaxPixelFormat> xfer_formats;
     const Settings::ResolutionScalingInfo& resolution;
+    /// Bytes from one image to another, for whoever keeps the book of guest memory.
+    Mover mover{device, scheduler, memory_allocator, resolution};
+    std::unique_ptr<MoveDiag> move_diag; ///< EDEN_NX2_MOVE=test
+    std::unique_ptr<BookLooks> book_looks;
+    std::unique_ptr<BookOpLooks> book_op_looks;
+    std::unique_ptr<BookSaves> book_saves;
+    std::unique_ptr<BookMerge> book_merge;
     std::array<std::vector<VkFormat>, VideoCore::Surface::MaxPixelFormat> view_formats;
 
     static constexpr size_t indexing_slots = 8 * sizeof(size_t);
@@ -370,6 +408,11 @@ public:
         return layers;
     }
 
+    /// The layers of its most layered attachment: more than Layers() where they differ.
+    [[nodiscard]] u32 MostLayers() const noexcept {
+        return most_layers;
+    }
+
     [[nodiscard]] VkSampleCountFlagBits Samples() const noexcept {
         return samples;
     }
@@ -430,6 +473,7 @@ private:
     VkRenderPass renderpass{};
     VkExtent2D render_area{};
     u32 layers = 1;
+    u32 most_layers = 1;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     u32 num_color_buffers = 0;
     u32 num_images = 0;
@@ -455,6 +499,7 @@ private:
 
 class Image : public VideoCommon::ImageBase {
 public:
+    VideoCommon::CohBook::View book_view; ///< Borrowed until the book ends this entry's full name
     explicit Image(TextureCacheRuntime&, const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr,
                    VAddr cpu_addr);
     explicit Image(const VideoCommon::NullImageParams&);
@@ -487,6 +532,10 @@ public:
     [[nodiscard]] VkImage Handle() const noexcept {
         return *(this->*current_image);
     }
+    /// Its other host image, if it has two (scaled and not): not the one in use.
+    [[nodiscard]] VkImage OtherHandle() const noexcept {
+        return !scaled_image ? VkImage{} : current_image == &Image::scaled_image ? *original_image : *scaled_image;
+    }
 
     [[nodiscard]] VkImageAspectFlags AspectMask() const noexcept {
         return aspect_mask;
@@ -499,6 +548,9 @@ public:
     /// Returns true when the image is already initialized and mark it as initialized
     [[nodiscard]] bool ExchangeInitialization() noexcept {
         return std::exchange(initialized, true);
+    }
+    [[nodiscard]] bool IsInitialized() const noexcept {
+        return initialized;
     }
 
     VkImageView StorageImageView(s32 level) noexcept;
@@ -544,12 +596,20 @@ public:
     bool SparseLayerWhole(u32 layer) const noexcept;
     u64 SparseTileLayers() const noexcept;
 
-    /// With memory by tile: the byte ranges written or remapped since the last upload, as
-    /// [begin, end) offsets from the image start, unsorted (TextureCache::NoteTileWrite).
-    std::vector<std::pair<u64, u64>>& TileDirtyRanges() noexcept;
+    /// With memory by tile: the pages written or remapped since the last upload, counted from the start of each
+    /// layer, so that none is in two (TextureCache::NoteTileWrite).
+    VideoCommon::PageSet& TileDuePages() noexcept;
     /// What was due when the last refresh that held remaps ended (TextureCache's mark of the
-    /// dirty ranges and layers): nothing new is due while it still matches.
+    /// due pages and dirty layers): nothing new is due while it still matches.
     u64& SparseHeldDue() noexcept;
+    /// What was noted as due since the last refresh (TextureCache::NoteTileWrite): how many ranges, one that touches the
+    /// last taken into it, and that last one.
+    struct TileNotes {
+        u64 count{};
+        u64 begin{};
+        u64 end{};
+    };
+    TileNotes& SparseNotes() noexcept;
 
     /// Gives the sparse tiles under `rects` (host levels) memory where they have none, and takes
     /// the "unmapped" mark off those that have. The binds run in command order before the
@@ -562,12 +622,12 @@ public:
         return {sparse_layers.tile_width, sparse_layers.tile_height};
     }
     /// The backing key of a tile: what the game's memory behind it is (0: nothing shareable),
-    /// for tile (x, y) of a host level of a layer (TextureCache::TileBackingKey).
+    /// for tile (x, y) of a host level of a layer.
     using TileKey = std::function<u64(u32 layer, u32 level, u32 x, u32 y)>;
     /// BindTiles for an image whose tiles share memory: a tile takes the heap slot of its key,
     /// which another tile may hold already (then nothing new is allocated, and the slot's
     /// texels are those tiles' too), or a new one. A tile bound to another key's slot moves
-    /// (the game mapped other memory there). `new_tiles` gets the bytes of new slots.
+    /// (the game mapped other memory there). `new_bytes` gets the bytes of new slots.
     /// With `left`: only onto slots that exist (no upload follows for these tiles); a tile
     /// whose key has none, or that must wait (HoldTileRemaps), is put there instead.
     bool BindTilesAliased(std::span<const VideoCommon::ImageRect> rects, const TileKey& key,
@@ -728,6 +788,7 @@ private:
         u64 refresh_tick{};
         u64 held_tick{};
         u64 held_due{}; ///< Image::SparseHeldDue
+        TileNotes notes; ///< Image::SparseNotes
         u32 remap_stalls{}; ///< Ticks in a row (first refreshes) in which tiles were held
         bool refresh_first{};
         u64 bound_tiles{}; ///< Tiles with a slot
@@ -742,8 +803,8 @@ private:
         u64 unmapped_tick{};
         u64 unmapped_new_tick{};
         u64 unmapped_new{}; ///< Tiles of the newer batch (counted in unmapped_tiles too)
-        /// Byte ranges written or remapped since the last upload (Image::TileDirtyRanges).
-        std::vector<std::pair<u64, u64>> dirty;
+        /// Pages written or remapped since the last upload (Image::TileDuePages).
+        VideoCommon::PageSet due;
     };
     /// Deletes it (null: nothing). Out of line and noexcept, see SparseTileMemory.
     [[gnu::noinline]] static void FreeSparseTiles(SparseTileMemory* tiles) noexcept;
@@ -1011,8 +1072,14 @@ public:
     /// binding applied on top of the TSC's minimum LOD and bias.
     [[nodiscard]] VkSampler HandleFor(const ImageView& image_view, bool is_depth,
                                       u16 tic_min_lod_clamp, u16 tic_mip_lod_bias);
+    /// The first and the last of a view's `levels` levels that a sample can read with this clamp of the texture header, counted from the view's first one.
+    /// (A gather reads the first one, whatever the limits.)
+    [[nodiscard]] std::pair<s32, s32> Levels(u16 tic_min_lod_clamp, s32 levels) const noexcept;
 
 private:
+    /// The limits a variant is made with.
+    [[nodiscard]] std::pair<f32, f32> LodLimits(u16 tic_min_lod_clamp) const noexcept;
+
     struct VariantKey {
         bool reduce_anisotropy;
         bool force_nearest;
@@ -1059,7 +1126,7 @@ private:
     bool has_custom_border_colors{};
     bool has_srgb_border_color{};
     bool needs_swizzle_mapping{};
-    bool applies_tic_lod{}; ///< Mipmapped (TIC LOD fields mean something) and not FORCE_LOD0
+    bool applies_tic_lod{}; ///< Mipmapped (TIC LOD fields mean something)
 };
 
 struct TextureCacheParams {

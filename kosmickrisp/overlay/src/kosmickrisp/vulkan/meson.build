@@ -57,6 +57,7 @@ kk_files = files(
   'kk_buffer.h',
   'kk_air.c',
   'kk_dep_probe.c',
+  'kk_fold_probe.c',
   'kk_hmma_probe.c',
   'kk_buffer.c',
   'kk_cmd_buffer.h',
@@ -91,6 +92,8 @@ kk_files = files(
   'kk_image.c',
   'kk_instance.h',
   'kk_instance.c',
+  'kk_nir_fold_gs.h',
+  'kk_nir_fold_gs.c',
   'kk_nir_lower_custom_border.c',
   'kk_nir_lower_descriptors.c',
   'kk_nir_lower_image_view_min_lod.c',
@@ -118,6 +121,13 @@ kk_files = files(
   'kk_wsi.h',
   'kk_wsi.c',
 )
+
+# Diagnostics only (kk_diag.h); release builds compile none of it
+kk_diag_args = []
+if get_option('kosmickrisp-diag')
+  kk_files += files('kk_diag.h', 'kk_diag.c')
+  kk_diag_args = ['-DKK_DIAG=1']
+endif
 
 kk_drirc = custom_target(
   'kk_drirc',
@@ -185,6 +195,7 @@ libkk = static_library(
     inc_include,
     inc_src,
   ],
+  c_args : kk_diag_args,
   dependencies : [kk_deps],
   gnu_symbol_visibility : 'hidden',
 )

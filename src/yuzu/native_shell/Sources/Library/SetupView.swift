@@ -18,12 +18,12 @@ struct SetupView: View {
         VStack(spacing: 0) {
             Spacer(minLength: 12)
             StepPanel(symbol: task == .keys ? "glyph.key" : "glyph.chip",
-                      title: task == .keys ? "Add your keys" : "Add the firmware",
+                      title: task == .keys ? "Add your keys" : "Add firmware",
                       text: task == .keys
-                          ? "MacGlantine reads encrypted games (NSP, XCI) with prod.keys from your own console. Games in .nup files and loose dumps start without keys."
-                          : "Some games and system features need your console's firmware: a folder of .nca files, or a .zip of one.") {
+                          ? "Encrypted games (NSP, XCI) need prod.keys from your console. .nup files and extracted folders work without keys."
+                          : "Some games and system features need your console's firmware (a folder of .nca files or a .zip archive).") {
                 DropZone(symbol: task == .keys ? "key" : "shippingbox",
-                         title: task == .keys ? "Drop prod.keys here" : "Drop the firmware folder or .zip here",
+                         title: task == .keys ? "Drop prod.keys here" : "Drop firmware folder or .zip here",
                          button: task == .keys ? "Choose Keys…" : "Choose Firmware…") { choose() }
                 if !model.setupError.isEmpty {
                     Label(model.setupError, systemImage: "exclamationmark.triangle.fill")
@@ -61,13 +61,13 @@ struct SetupView: View {
             panel.canChooseFiles = true
             panel.canChooseDirectories = false
             panel.prompt = "Install Keys"
-            panel.message = "Choose prod.keys (title.keys next to it is installed too)."
+            panel.message = "Select prod.keys (title.keys in the same folder will be installed too)."
         } else {
             panel.canChooseFiles = true
             panel.canChooseDirectories = true
             panel.allowedContentTypes = [.zip, .folder]
             panel.prompt = "Install Firmware"
-            panel.message = "Choose a firmware folder (.nca files) or a .zip of one."
+            panel.message = "Select a firmware folder (.nca files) or a .zip archive."
         }
         guard let window = shell.libraryWindow?.window else { return }
         panel.beginSheetModal(for: window) { response in

@@ -17,6 +17,7 @@ namespace Service::Sockets {
 
 enum class Errno : u32 {
     SUCCESS = 0,
+    INTR = 4,
     BADF = 9,
     AGAIN = 11,
     INVAL = 22,

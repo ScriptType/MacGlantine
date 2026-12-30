@@ -4,6 +4,7 @@
  */
 
 #include "kk_air.h"
+#include "kk_diag.h"
 
 #include "kk_device.h"
 
@@ -47,6 +48,9 @@ static void
 kk_air_log_once(const char *kind, const char *reason, const char *detail,
                 uint64_t hash)
 {
+#ifdef KK_DIAG
+   kk_diag_air(kind, reason, detail, hash);
+#endif
    char key[160];
    snprintf(key, sizeof(key), "%s:%s:%s", kind, reason, detail ? detail : "");
    simple_mtx_lock(&kk_air_log_lock);
@@ -592,6 +596,7 @@ kk_air_init_compute(struct kk_physical_device *pdev, const uint8_t *build_sha)
    if (!ok) {
       fprintf(stderr, "kkair: self-test FAILED (emitter: %s %s), AIR off\n", res.reason,
               res.detail);
+      snprintf(pdev->self_test_note, sizeof(pdev->self_test_note), "compute: %s", res.reason);
    } else {
       char why[256] = "";
       /* Consumes res.metallib */
@@ -633,6 +638,7 @@ kk_air_init_compute(struct kk_physical_device *pdev, const uint8_t *build_sha)
          }
       } else {
          fprintf(stderr, "kkair: self-test FAILED (%s), AIR off\n", why);
+         snprintf(pdev->self_test_note, sizeof(pdev->self_test_note), "compute: %s", why);
       }
    }
    ralloc_free(msl);
@@ -684,6 +690,7 @@ kk_air_init(struct kk_physical_device *pdev, const uint8_t *build_sha)
          fprintf(stderr, "kkair: graphics self-test FAILED (%s), vertex and fragment shaders "
                          "via MSL\n",
                  why);
+         snprintf(pdev->self_test_note, sizeof(pdev->self_test_note), "graphics: %s", why);
       }
    }
    ralloc_free(marker);
@@ -706,6 +713,7 @@ kk_air_init(struct kk_physical_device *pdev, const uint8_t *build_sha)
       } else {
          fprintf(stderr, "kkair: mesh self-test FAILED (%s), mesh and object shaders via MSL\n",
                  why);
+         snprintf(pdev->self_test_note, sizeof(pdev->self_test_note), "mesh: %s", why);
       }
    }
    ralloc_free(marker);

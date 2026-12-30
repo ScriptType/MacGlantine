@@ -39,12 +39,12 @@ enum Diagnostics {
         panel.nameFieldStringValue = "MacGlantine Diagnostics \(stamp.string(from: Date())).zip"
         panel.allowedContentTypes = [.zip]
         panel.prompt = "Export"
-        panel.message = "Crash reports, the log, the effective settings and build info. No saves, keys or game files; file paths are included, with your login name replaced by \"user\"."
+        panel.message = "Includes crash reports, logs, settings, and build info. Saves, keys, and games are excluded. File paths are included, with your username replaced by \"user\"."
         let finish = { (response: NSApplication.ModalResponse) in
             guard response == .OK, let url = panel.url else { return }
             export(to: url) { error in
                 if let error {
-                    Shell.shared?.message(level: 2, text: "Diagnostics could not be exported: \(error)")
+                    Shell.shared?.message(level: 2, text: "Could not export diagnostics: \(error)")
                 } else {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 }

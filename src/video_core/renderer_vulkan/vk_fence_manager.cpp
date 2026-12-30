@@ -18,13 +18,29 @@ InnerFence::InnerFence(Scheduler& scheduler_, bool is_stubbed_)
 
 InnerFence::~InnerFence() = default;
 
+bool InnerFence::Ride(std::stop_token stop, bool save) {
+    if (!scheduler.CanRide(save)) return false;
+    ride_stop = std::move(stop);
+    return true;
+}
+
+void InnerFence::NoteReleased() {
+    if (queued_at != std::chrono::steady_clock::time_point{}) scheduler.FenceReleased(queued_at);
+}
+
 void InnerFence::Queue(VideoCore::RasterizerInterface& rasterizer) {
+    if (scheduler.MeasuringRide()) queued_at = std::chrono::steady_clock::now();
     if (is_stubbed) {
         return;
     }
     // Get the current tick so we can wait for it
     wait_tick = scheduler.CurrentTick();
     Common::FrameTimeline::Record(Common::FrameTimeline::Ev::FenceQueued, wait_tick);
+    if (scheduler.MeasuringRide()) scheduler.FenceQueued(queued_at);
+    if (ride_stop.stop_possible()) {
+        scheduler.EndFenceEpoch();
+        return;
+    }
     rasterizer.FlushCommands();
     if (scheduler.CurrentTick() == wait_tick) {
         scheduler.Flush();
@@ -42,8 +58,9 @@ bool InnerFence::Wait() {
     if (is_stubbed) {
         return true;
     }
-    // Queue submitted wait_tick on the recording thread, so this (the fencing thread) never
-    // flushes here and waits for the GPU itself: no submission timeout counts as completion.
+    // The recorder may still be adding work to this tick. Neither submit from
+    // the fencing thread nor turn the present thread's 20 ms limit into a stop.
+    if (ride_stop.stop_possible()) return scheduler.GetMasterSemaphore().Wait(wait_tick, ride_stop);
     return scheduler.Wait(wait_tick);
 }
 

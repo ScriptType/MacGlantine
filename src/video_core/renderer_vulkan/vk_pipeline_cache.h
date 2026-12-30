@@ -6,12 +6,14 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -93,6 +95,7 @@ namespace Vulkan {
 class ComputePipeline;
 class DescriptorPool;
 class Device;
+class PipelineBuildJob;
 class PipelineStatistics;
 class RenderPassCache;
 class Scheduler;
@@ -151,15 +154,26 @@ void EndPairDropIf(bool kept) noexcept;
 /// unbuilt-pipeline draw skip or the pipeline log.
 [[nodiscard]] bool TracksDrawnTargets();
 
+[[nodiscard]] constexpr bool IsNever(Tegra::Engines::Maxwell3D::Regs::ComparisonOp op) noexcept {
+    using Op = Tegra::Engines::Maxwell3D::Regs::ComparisonOp;
+    return op == Op::Never_D3D || op == Op::Never_GL;
+}
+
 /// Unbuilt-pipeline draw skip: whether a draw with these registers writes its stencil buffer (the
 /// stencil test on with an operation other than keep and a nonzero write mask on a face it uses).
-[[nodiscard]] inline bool WritesStencil(const Tegra::Engines::Maxwell3D::Regs& regs) {
+/// `passes` false (TestsNeverPass): only operations that still run count, the one for a failed
+/// stencil test, and on a face whose stencil test can pass the one for a failed depth test.
+[[nodiscard]] inline bool WritesStencil(const Tegra::Engines::Maxwell3D::Regs& regs,
+                                        bool passes = true) {
     using Op = Tegra::Engines::Maxwell3D::Regs::StencilOp::Op;
     if (regs.zeta_enable == 0 || regs.stencil_enable == 0) {
         return false;
     }
-    const auto changes = [](const auto& op) {
+    const auto changes = [passes](const auto& op) {
         const auto keep = [](Op value) { return value == Op::Keep_D3D || value == Op::Keep_GL; };
+        if (!passes) {
+            return !keep(op.fail) || (!IsNever(op.func) && !keep(op.zfail));
+        }
         return !keep(op.fail) || !keep(op.zfail) || !keep(op.zpass);
     };
     if ((regs.stencil_front_mask & 0xff) != 0 && changes(regs.stencil_front_op)) {
@@ -169,14 +183,54 @@ void EndPairDropIf(bool kept) noexcept;
            changes(regs.stencil_back_op);
 }
 
+/// Whether a draw with these registers writes its depth buffer.
+[[nodiscard]] inline bool WritesDepth(const Tegra::Engines::Maxwell3D::Regs& regs) {
+    return regs.zeta_enable != 0 && regs.depth_test_enable != 0 && regs.depth_write_enabled != 0;
+}
+
+/// Whether a draw with these registers may write any colour target.
+[[nodiscard]] inline bool WritesColor(const Tegra::Engines::Maxwell3D::Regs& regs) {
+    const size_t masks = regs.color_mask_common ? 1 : regs.color_mask.size();
+    return std::any_of(regs.color_mask.begin(), regs.color_mask.begin() + masks, [](const auto& mask) { return mask.raw != 0; });
+}
+
 /// Unbuilt-pipeline draw skip, and the depth/stencil modification mark of a draw
 /// (UpdateRenderTargets, EDEN_NX2_DS_READONLY_NOMOD): whether a draw with these registers writes
 /// its depth/stencil target (depth test and depth writes on, or WritesStencil). It must never
 /// miss a host write: a missed one leaves a sampled alias of the target stale.
 [[nodiscard]] inline bool WritesDepthStencil(const Tegra::Engines::Maxwell3D::Regs& regs) {
-    return (regs.zeta_enable != 0 && regs.depth_test_enable != 0 &&
-            regs.depth_write_enabled != 0) ||
-           WritesStencil(regs);
+    return WritesDepth(regs) || WritesStencil(regs);
+}
+
+/// Whether the depth or the stencil test lets no fragment of a draw with these registers through.
+/// `target()`: its framebuffer, asked only when a test says never (without the aspect in it that
+/// test does not run). With two-sided stencil both faces must say never.
+[[nodiscard]] bool TestsNeverPass(const Tegra::Engines::Maxwell3D::Regs& regs, auto&& target) {
+    const bool depth{regs.depth_test_enable != 0 && IsNever(regs.depth_test_func)};
+    const bool stencil{
+        regs.stencil_enable != 0 && IsNever(regs.stencil_front_op.func) &&
+        (regs.stencil_two_side_enable == 0 || IsNever(regs.stencil_back_op.func))};
+    if (!depth && !stencil) {
+        return false;
+    }
+    const auto& framebuffer = target();
+    return (depth && framebuffer.HasAspectDepthBit()) ||
+           (stencil && framebuffer.HasAspectStencilBit());
+}
+
+/// Whether every scissor a draw with these registers can reach is empty. `picks_viewport()`:
+/// whether its shaders can choose another viewport than the first, asked only when the first
+/// scissor is empty. As RasterizerVulkan::UpdateScissorsState sets them: without
+/// viewport_scale_offset_enabled the surface clip counts, not these registers, and one whose
+/// maximum lies below its minimum is not empty (the host draws there).
+[[nodiscard]] bool ScissorsEmpty(const Tegra::Engines::Maxwell3D::Regs& regs,
+                                 auto&& picks_viewport) {
+    const auto empty = [](const auto& scissor) {
+        return scissor.enable != 0 && (scissor.max_x.Value() == scissor.min_x.Value() ||
+                                       scissor.max_y.Value() == scissor.min_y.Value());
+    };
+    return empty(regs.scissor_test[0]) && regs.viewport_scale_offset_enabled != 0 &&
+           (!picks_viewport() || std::ranges::all_of(regs.scissor_test, empty));
 }
 
 /// Unbuilt-pipeline draw skip: whether a native draw of `pipeline` with these registers may be
@@ -203,7 +257,30 @@ public:
                            TextureCache& texture_cache, VideoCore::ShaderNotify& shader_notify_);
     ~PipelineCache();
 
-    [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline();
+    /// A draw that may be dropped until its programs are translated.
+    struct LateDraw {
+        bool indirect{};
+        bool counted_observed{}; ///< As CanSkipUnbuiltNativeDraw's.
+        /// Out: the draw is to be dropped, and the target slots it would have written.
+        bool dropped{};
+        u32 written{};
+    };
+
+    /// `late`: when the pipeline's programs are not translated yet and the draw may be dropped
+    /// (async shader building), they are translated on a worker and the draw is dropped (null).
+    /// Without it, or when the draw must be shown, this waits for the translation.
+    [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline(LateDraw* late = nullptr);
+
+    /// Whether the current draw leaves nothing behind, so that no pipeline is needed for it:
+    /// rasterisation off, transform feedback on that the device cannot write, and no program
+    /// that can store to memory (StagesStoreFree, which says no when unsure). Xenoblade 3's
+    /// particle programs: 14 such pipelines took 5.7 of 16 s of waiting on a cold cache.
+    [[nodiscard]] bool DrawLeavesNothing();
+
+    /// The session ends: no queued build begins any more, the running ones end at their next
+    /// step, and the workers go on at a normal priority, so that no thread waits long for
+    /// pipelines nobody will draw with. Any thread, before the guest is paused.
+    void StopBuilds();
 
     /// Draw prep, a draw the back drops: the shader infos of the current state's programs and
     /// the stages a pipeline of them configures (its write signature). Programs not in the
@@ -268,7 +345,40 @@ private:
                            std::optional<std::chrono::steady_clock::time_point> deadline,
                            VideoCommon::ShaderPrecache::Result& result);
 
-    [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
+    [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath(LateDraw* late);
+
+    /// A translation whose draws are dropped until it arrives. The worker fills `shaders` and
+    /// `emit_ns`, then sets `done`; everything else is the GPU thread's.
+    struct LateTranslation {
+        std::shared_ptr<const ReusableShaders> shaders; ///< Null: the GPU thread translates.
+        std::array<GraphicsEnvironment, Maxwell::MaxShaderProgram> envs;
+        /// The page table the worker asks which pointers are mapped, and its state when the
+        /// draw was dropped.
+        std::shared_ptr<Tegra::MemoryManager> memory;
+        u64 mapping_generation{};
+        std::shared_ptr<VideoCommon::PipelineLog::Build> build_log;
+        u64 emit_ns{};
+        std::shared_ptr<PipelineBuildJob> job; ///< The translation, queued behind Demand work.
+        std::atomic_bool done{};
+    };
+
+    /// Whether the draw of graphics_key, which has no pipeline yet, may be dropped by the rules
+    /// of CanSkipUnbuiltNativeDraw. Their facts about the programs come from before translation:
+    /// the store proof, which says no when unsure, and the fragment program's header.
+    [[nodiscard]] bool MayDropUntranslated(LateDraw& late);
+
+    /// Queues graphics_key's translation for draws that may be dropped. False: not possible.
+    bool QueueLateTranslation();
+
+    /// graphics_key's pipeline from its finished late translation. Null: translate as usual.
+    std::unique_ptr<GraphicsPipeline> AdoptLateTranslation(LateTranslation& translation);
+
+    /// The pipeline of translated shaders; its driver compile goes to the pipeline workers with
+    /// `build_in_parallel`.
+    std::unique_ptr<GraphicsPipeline> MakeGraphicsPipeline(
+        const GraphicsPipelineCacheKey& key, const ReusableShaders& shaders,
+        PipelineStatistics* statistics, bool build_in_parallel,
+        std::shared_ptr<VideoCommon::PipelineLog::Build> build_log);
 
     /// Clears the vertex attribute types of a task/mesh draw's key, which has no vertex input.
     /// The key held the types the last vertex draw left in the registers, so the same programs
@@ -435,6 +545,14 @@ private:
     std::atomic<u32> compute_unbound_logged{};
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
 
+    /// GPU thread only: keys that are not in graphics_cache yet. A finished one stays until a draw
+    /// of its key takes it, like the pipeline it stands for. The translation workers use the
+    /// entries; the destructor waits for them.
+    ::Common::unordered_map<GraphicsPipelineCacheKey, std::shared_ptr<LateTranslation>>
+        late_translations;
+    /// Texture pool copies of late translations that did not run yet.
+    std::atomic<size_t> late_snapshot_bytes{};
+
     /// GPU thread only. Consecutive failed builds of keys that are not in graphics_cache; at
     /// MaxGraphicsBuildFailures a key's draws are dropped without building. Cleared when programs
     /// are removed (stage_removals_seen moves past graphics_build_failures_removals).
@@ -468,7 +586,10 @@ private:
     /// Set first in the destructor: queued snapshots leave the work to its final one.
     std::atomic_bool shutting_down{};
 
+    SessionStop session_stop; ///< Before the workers: their builds read it.
     Common::ThreadWorker workers;
+    /// pipeline_cache_filename, open from the first record on (serialization_thread only)
+    std::ofstream pipeline_cache_file;
     Common::ThreadWorker serialization_thread;
     DynamicFeatures dynamic_features;
 

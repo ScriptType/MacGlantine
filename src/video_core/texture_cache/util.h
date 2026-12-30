@@ -15,7 +15,9 @@
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
 
-#include "video_core/nx2_coh_dir.h"
+#include "video_core/nx2_coh_book_landing.h"
+#include "video_core/nx2_coh_book_feed.h"
+#include "video_core/nx2_entry_check.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/types.h"
@@ -33,7 +35,6 @@ using LevelArray = std::array<u32, MAX_MIP_LEVELS>;
 
 struct OverlapResult {
     GPUVAddr gpu_addr;
-    VAddr cpu_addr;
     SubresourceExtent resources;
 };
 
@@ -44,6 +45,17 @@ struct OverlapResult {
                                                s32 first_level = 0) noexcept;
 
 [[nodiscard]] u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;
+
+/// 24-bit depth on a host without it: the game has integers in the low 24 bits, the host image floats. Every integer comes back as itself.
+/// Out of 0 to 1 there is no integer: the nearest one, as the game's own format clamps.
+[[nodiscard]] u32 Depth24FromFloat(float depth) noexcept;
+[[nodiscard]] float FloatFromDepth24(u32 bits) noexcept;
+/// The image is one of these. Its rows cross between host and game only in TextureCache::UploadGuestRows and in SwizzleImage; what lands leaves the
+/// upper 8 bits of each texel as memory has them (BookLanding::LandBook, keep_x8). A copy of raw bytes is refused (DmaImageId, MOVE).
+[[nodiscard]] bool HoldsDepth24(const ImageBase& image) noexcept;
+/// Rows of such an image, in place. As integers their upper 8 bits are 0 and nobody's.
+void Depth24FromFloats(std::span<u8> rows) noexcept;
+void FloatsFromDepth24(std::span<u8> rows) noexcept;
 
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
@@ -57,6 +69,13 @@ using CopySpans = boost::container::small_vector<std::pair<u64, u64>, 4>;
 [[nodiscard]] CopySpans CohCopySpans(const ImageInfo& info, u64 base, u64 begin, u64 end,
                                      std::span<const ImageCopy> copies, bool block_units,
                                      s32 src_trim = 0);
+/// Where a copy puts texels: `same`: at the very address the source has them, `other`: elsewhere in the target. The addresses are
+/// those of `to_base`. Two images of unlike blocks can lie at one place and have a texel at different bytes.
+struct CopyPlaces {
+    CopySpans same, other;
+};
+[[nodiscard]] CopyPlaces CohCopyPlaces(const ImageInfo& from, u64 from_base, u64 from_size, s32 from_trim, const ImageInfo& to, u64 to_base, u64 to_size, s32 to_trim,
+                                       std::span<const ImageCopy> copies, bool block_units);
 
 [[nodiscard]] LevelArray CalculateMipLevelOffsets(const ImageInfo& info) noexcept;
 
@@ -201,9 +220,14 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
 [[nodiscard]] boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(
     const ImageInfo& info);
 
+/// Lands through `tickets`: one for the image's device range, or, with `pages`, one for each span of that list. Then the
+/// list says where the bytes go, not the mapping of the moment. `refused`: takes the ranges of the image whose texels
+/// guest memory has not got now, each in one layer (bytes something newer owns are there). `depth24`: `memory` is of an image that HoldsDepth24.
 bool SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
-                  Common::ScratchBuffer<u8>& tmp_buffer, const CohDir::Ticket& ticket = {});
+                  Common::ScratchBuffer<u8>& tmp_buffer, std::span<const BookLanding::Ticket> tickets = {},
+                  const ImagePages* pages = nullptr, std::vector<std::pair<u64, u64>>* refused = nullptr,
+                  bool depth24 = false);
 
 /// Plan Stage 2C, R0's private legs: SwizzleImage's and UnswizzleImage's layout code with a span
 /// in place of guest memory (the reference the GPU transfers are byte-tested against).
@@ -234,8 +258,7 @@ void SwizzleImageToSpan(const ImageInfo& info, std::span<const BufferImageCopy> 
                                                          u32 lhs_level, u32 rhs_level) noexcept;
 
 [[nodiscard]] std::optional<OverlapResult> ResolveOverlap(const ImageInfo& new_info,
-                                                          GPUVAddr gpu_addr, VAddr cpu_addr,
-                                                          const ImageBase& overlap,
+                                                          GPUVAddr gpu_addr, const ImageBase& overlap,
                                                           bool strict_size, bool broken_views,
                                                           bool native_bgr);
 

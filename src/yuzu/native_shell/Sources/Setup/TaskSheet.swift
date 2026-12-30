@@ -61,7 +61,7 @@ struct TaskSheet: View {
             HStack(spacing: 10) {
                 Spacer()
                 // Undoing a move-in runs to its end (it puts saves back).
-                if running && event?.title == "Undoing the move-in" {
+                if running && event?.title == "Undoing the import" {
                     EmptyView()
                 } else if running {
                     Button("Cancel", role: .cancel) { cancel() }

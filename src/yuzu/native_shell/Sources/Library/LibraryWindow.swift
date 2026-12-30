@@ -226,7 +226,7 @@ final class LibraryWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             selectionMode: .selectOne, labels: ["Showcase", "Grid", "List"], target: self,
             action: #selector(viewModeChanged(_:)))
         viewModeItem.label = "View"
-        viewModeItem.toolTip = "Showcase (the focused game on stage), grid or list"
+        viewModeItem.toolTip = "Switch between Showcase, Grid, and List views"
 
         // One menu for how the games are listed: order, what is shown, cover size.
         optionsMenu.delegate = self

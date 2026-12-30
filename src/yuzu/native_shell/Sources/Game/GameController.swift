@@ -1176,8 +1176,8 @@ final class GameController {
               let chord = SettingsBridge.hotkeys().first(where: { $0.group == "Main Window" && $0.name == "Game Bar" })?
                   .controller, !chord.isEmpty else { return }
         UserDefaults.standard.set(true, forKey: key)
-        let text = chord == "Left_Stick+Right_Stick" ? "Press both sticks in for the game bar"
-            : "Press \(ControllerHotkeysSection.pretty(chord)) for the game bar"
+        let text = chord == "Left_Stick+Right_Stick" ? "Press both sticks to open the game bar"
+            : "Press \(ControllerHotkeysSection.pretty(chord)) to open the game bar"
         notice(.controller, text, "gamecontroller", seconds: 7)
     }
 
@@ -1250,18 +1250,18 @@ final class GameController {
               let game = shell?.library.games.first(where: { $0.programId.uppercased() == id })
         else {
             if !path.isEmpty { try? FileManager.default.removeItem(atPath: path) }
-            notice(.screenshot, "No picture for the cover", "exclamationmark.triangle.fill", seconds: 3)
+            notice(.screenshot, "No frame available for cover", "exclamationmark.triangle.fill", seconds: 3)
             return
         }
         Covers.set(game, from: URL(fileURLWithPath: path)) { [weak self] ok in
             try? FileManager.default.removeItem(atPath: path)
-            self?.notice(.screenshot, ok ? "Now the cover of \(game.displayTitle)" : "The cover could not be saved",
+            self?.notice(.screenshot, ok ? "Cover updated for \(game.displayTitle)" : "Could not save cover",
                          ok ? "photo.fill" : "exclamationmark.triangle.fill", seconds: 4)
         }
     }
 
     func screenshotSaved(_ path: String) {
-        notice(.screenshot, "Screenshot saved \u{2013} click to show it", "camera.fill", path: path,
+        notice(.screenshot, "Screenshot saved — click to view", "camera.fill", path: path,
                seconds: 5)
     }
 

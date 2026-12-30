@@ -91,11 +91,6 @@ public:
         /// ... the hold-offs counted for its gate (bit 0 readers, bit 1 queued), so each counts
         /// once while the acquire is decided again at every poll.
         u8 forward_held{};
-        /// EDEN_NX2_HANDOFF_STATS: the front value chain met it at the park (it would pass), and
-        /// it was gated then.
-        bool hs_counted{};
-        bool hs_pass{};
-        bool hs_gated{};
 
         [[nodiscard]] bool Matches(u32 current) const;
     };

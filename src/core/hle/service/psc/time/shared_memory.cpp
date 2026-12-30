@@ -50,7 +50,8 @@ constexpr inline void WriteToLockFreeAtomicType(LockFreeAtomicType<T>* p, const 
 
 SharedMemory::SharedMemory(Core::System& system)
     : m_system{system}, m_k_shared_memory{m_system.Kernel().GetTimeSharedMem()},
-      m_shared_memory_ptr{reinterpret_cast<SharedMemoryStruct*>(m_k_shared_memory.GetPointer())} {
+      m_shared_memory_ptr{reinterpret_cast<SharedMemoryStruct*>(
+          Common::GuestBytes::ServiceMemory(m_k_shared_memory.GetPointer()))} {
     std::memset(m_shared_memory_ptr, 0, sizeof(*m_shared_memory_ptr));
 }
 

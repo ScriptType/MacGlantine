@@ -31,7 +31,6 @@ add_library(shader_recompiler STATIC
     backend/spirv/emit_spirv_warp.cpp
     backend/spirv/spirv_emit_context.cpp
     backend/spirv/spirv_emit_context.h
-    coh_witness.h
     environment.h
     exception.h
     frontend/ir/abstract_syntax_list.h
@@ -178,6 +177,7 @@ add_library(shader_recompiler STATIC
     ir_opt/collect_shader_info_pass.cpp
     ir_opt/conditional_barrier_pass.cpp
     ir_opt/warp_shared_order_pass.cpp
+    ir_opt/write_reach_pass.cpp
     ir_opt/constant_propagation_pass.cpp
     ir_opt/dead_code_elimination_pass.cpp
     ir_opt/dual_vertex_pass.cpp
@@ -202,7 +202,9 @@ add_library(shader_recompiler STATIC
     program_header.h
     runtime_info.h
     shader_info.h
-    varying_state.h)
+    varying_state.h
+    write_reach.cpp
+    write_reach.h)
 
 if (ENABLE_OPENGL)
     target_sources(shader_recompiler PRIVATE

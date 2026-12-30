@@ -17,6 +17,7 @@
 #include "core/hle/service/nvdrv/core/nvmap.h"
 #include "core/memory.h"
 #include "video_core/host1x/host1x.h"
+#include "video_core/nx2_coh_book_feed.h"
 
 using Core::Memory::YUZU_PAGESIZE;
 constexpr size_t BIG_PAGE_SIZE = YUZU_PAGESIZE * 16;
@@ -91,6 +92,7 @@ void NvMap::AddHandle(std::shared_ptr<Handle> handle_description) {
 }
 
 void NvMap::UnmapHandle(Handle& handle_description) {
+    const VideoCommon::CohBook::Feed::OffRecorder paper{handle_description.d_address, handle_description.aligned_size};
     // Remove pending unmap queue entry if needed
     if (handle_description.unmap_queue_entry) {
         unmap_queue.erase(*handle_description.unmap_queue_entry);
@@ -171,6 +173,15 @@ DAddr NvMap::GetHandleAddress(Handle::Id handle) {
 }
 
 DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
+    std::vector<std::pair<DAddr, size_t>> made;
+    const DAddr address = PinHandle(handle, low_area_pin, made);
+    for (const auto& [begin, size] : made) {
+        host1x.MemoryManager().TellMapped(begin, size);
+    }
+    return address;
+}
+
+DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin, std::vector<std::pair<DAddr, size_t>>& made) {
     auto handle_description{GetHandle(handle)};
     if (!handle_description) [[unlikely]] {
         return 0;
@@ -214,7 +225,7 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
         const VAddr vaddress = handle_description->address;
         const size_t map_size = handle_description->aligned_size;
         if (session->has_preallocated_area && session->mapper->IsInBounds(vaddress, map_size)) {
-            handle_description->d_address = session->mapper->Map(vaddress, map_size);
+            handle_description->d_address = session->mapper->Map(vaddress, map_size, made);
             handle_description->in_heap = true;
         } else {
             size_t aligned_up = Common::AlignUp(map_size, BIG_PAGE_SIZE);
@@ -234,6 +245,7 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
 
             handle_description->d_address = address;
             smmu.Map(address, vaddress, map_size, session->asid, true);
+            made.emplace_back(address, map_size);
             handle_description->in_heap = false;
         }
     }

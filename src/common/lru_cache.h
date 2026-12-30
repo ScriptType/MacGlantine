@@ -91,29 +91,21 @@ public:
     /// visited where it is. At most `budget` items are relinked or visited per walk; the next
     /// walk goes on from the head. A relinked item's list tick (its stamp) can be older than the
     /// tail's, so order is approximate: it delays evictions, an item whose stamp or tick is not
-    /// below `tick` is never visited. Returns the relinks and why the walk ended.
+    /// below `tick` is never visited.
     /// With `resume`, a walk that used up `budget` is continued by the next one where it stopped
     /// (items a user keeps at the head then cost each walk nothing); a walk that reached the end
     /// or a fresh item starts the next one at the head again.
-    struct LazyWalk {
-        size_t relinks{};
-        bool stop_fresh{};  ///< Ended at an item whose list tick is not below `tick`.
-        bool stop_budget{}; ///< Ended with `budget` used up and items left.
-    };
     template <typename StampFunc, typename Func>
-    LazyWalk ForEachItemBelowLazy(TickType tick, size_t budget, StampFunc&& stamp_of,
-                                  Func&& func, bool resume = false) {
+    void ForEachItemBelowLazy(TickType tick, size_t budget, StampFunc&& stamp_of, Func&& func,
+                              bool resume = false) {
         static constexpr bool RETURNS_BOOL =
             std::is_same_v<std::invoke_result_t<Func, ObjectType>, bool>;
-        LazyWalk result;
-        size_t& relinks = result.relinks;
         Item* iterator = resume && resume_item != nullptr ? resume_item : first_item;
         resume_item = nullptr;
         for (; iterator != nullptr && budget != 0; --budget) {
             if (static_cast<s64>(tick) - static_cast<s64>(iterator->tick) < 0) {
-                result.stop_fresh = true;
                 resume_item = nullptr;
-                return result;
+                return;
             }
             Item* next = iterator->next;
             // `func` may free items, `next` among them (Detach moves the cursor on).
@@ -126,7 +118,6 @@ public:
                         Detach(*iterator);
                         Attach(*iterator);
                     }
-                    ++relinks;
                     iterator = resume_item = next;
                     continue;
                 }
@@ -134,18 +125,16 @@ public:
             if constexpr (RETURNS_BOOL) {
                 if (func(iterator->obj)) {
                     resume_item = nullptr;
-                    return result;
+                    return;
                 }
             } else {
                 func(iterator->obj);
             }
             iterator = resume_item;
         }
-        result.stop_budget = iterator != nullptr;
         if (!resume) {
             resume_item = nullptr;
         }
-        return result;
     }
 
 private:

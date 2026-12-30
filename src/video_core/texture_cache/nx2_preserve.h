@@ -35,7 +35,6 @@ struct Run {
     // Exceptional raw device changes never wait for the GPU. An old pop
     // must not follow such a change, even to a numerically identical page.
     mutable bool revoked{};
-    mutable bool observed{}; // only under the full, page-aligned DMM counter_guard
     bool Revoked() const { return std::atomic_ref{revoked}.load(std::memory_order_acquire); }
     bool operator==(const Run& other) const {
         return offset == other.offset && device == other.device && host == other.host &&
@@ -154,8 +153,8 @@ public:
     // Only the exceptional callers that bypass the recorder (e.g. S1
     // UnmapHandle) reach here with a live hold. Keep base mutation ordering;
     // do not wait, queue a raw operation or release the old pin early.
-    template <class Remove>
-    void OffRecorder(Range range, bool replacing, Remove&& remove) {
+    // The debts of the revoked runs end with their download: until then the old memory stays closed, nothing more.
+    void OffRecorder(Range range, bool replacing) {
         if (!Pending() && !queued.load(std::memory_order_acquire)) return;
         std::vector<std::shared_ptr<Batch>> affected;
         {
@@ -172,15 +171,10 @@ public:
             for (const auto& image : batch->images) {
                 for (const auto& run : image.runs) {
                     if (!range.Overlaps(run.device)) continue;
-                    {
-                        std::scoped_lock cut{batch->publication};
-                        if (!std::atomic_ref{run.revoked}.exchange(true, std::memory_order_acq_rel)) {
-                            LegacyFallback(Admission::Abandoned);
-                        }
+                    std::scoped_lock cut{batch->publication};
+                    if (!std::atomic_ref{run.revoked}.exchange(true, std::memory_order_acq_rel)) {
+                        LegacyFallback(Admission::Abandoned);
                     }
-                    // A concurrent abandoner may have marked but not yet
-                    // removed the observer. Every entrant completes this cut.
-                    remove(run);
                 }
             }
         }

@@ -19,9 +19,11 @@
 
 #include "video_core/nx2_upcensus.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
+#include "video_core/buffer_cache/closest_uses.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/nx2_held_words.h"
 #include "video_core/nx2_inline_stats.h"
-#include "video_core/readback_diagnostics.h"
+#include "video_core/nx2_same_bytes.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
@@ -276,6 +278,12 @@ void Buffer::MarkUsage(u64 offset, u64 size, bool may_write) noexcept {
     last_usage_tick = tick;
     const u64 end = offset + size;
     const u64 stamp = scheduler->UseStamp();
+    if (now_stamp != stamp) {
+        now_stamp = stamp;
+        now_uses.clear();
+    }
+    now_uses.emplace_back(offset, end);
+    VideoCommon::CohBook::bound_proofs.Used(stamp);
     // Draws bind the same ranges again and again: grow a use of this command buffer (and kind)
     // the range touches. Newest first: this command buffer's uses were appended last (every
     // draw's bindings come here; a full scan of a long list cost MKW ~1 ms a frame).
@@ -283,6 +291,11 @@ void Buffer::MarkUsage(u64 offset, u64 size, bool may_write) noexcept {
         UseRange& use = *it;
         if (use.tick == tick && use.may_write == may_write && use.begin <= end &&
             offset <= use.end) {
+            if (use.stamp != stamp) {
+                use.was_begin = use.begin;
+                use.was_end = use.end;
+                use.was_stamp = use.stamp;
+            }
             use.begin = (std::min)(use.begin, offset);
             use.end = (std::max)(use.end, end);
             use.stamp = stamp;
@@ -298,50 +311,47 @@ void Buffer::MarkUsage(u64 offset, u64 size, bool may_write) noexcept {
                                         }),
                          use_ranges.end());
     }
+#ifdef NX2_COH_DIAG
+    const size_t full = use_ranges.size() == MaxUseRanges ? MaxUseRanges : 0;
+    if (full != 0) {
+        // Would another search for the closest two pay? How often the list is full, how often all of it is of one command buffer, and then in the order of the begins.
+        using VideoCommon::Nx2Perf::Counter;
+        const bool one_tick = std::ranges::all_of(use_ranges, [&](const UseRange& use) { return use.tick == use_ranges[0].tick; });
+        VideoCommon::Nx2Perf::Add(Counter::UseListFull);
+        VideoCommon::Nx2Perf::Add(Counter::UseListOneTick, one_tick);
+        VideoCommon::Nx2Perf::Add(Counter::UseListOrdered, one_tick && std::ranges::is_sorted(use_ranges, {}, &UseRange::begin));
+    }
+#endif
     if (use_ranges.size() == MaxUseRanges) {
         // Still full: merge pairs conservatively (the merged use covers both ranges and the gap
         // between, at the newer tick, writing if either may) down to 3/4 full, so the next uses
         // don't each pay a purge and a merge. Each time the closest two uses of one command
         // buffer (their ticks stay exact), else two touching ones of different ones.
-        constexpr size_t LowUseRanges = MaxUseRanges * 3 / 4;
-        while (use_ranges.size() > LowUseRanges) {
-            size_t first = 0;
-            size_t second = 0;
-            std::pair<u32, u64> best{2, 0}; // rank (0: same tick, 1: touching), gap
-            for (size_t i = 0; i < use_ranges.size(); ++i) {
-                for (size_t j = i + 1; j < use_ranges.size(); ++j) {
-                    const UseRange& a = use_ranges[i];
-                    const UseRange& b = use_ranges[j];
-                    const u64 low_end = (std::min)(a.end, b.end);
-                    const u64 high_begin = (std::max)(a.begin, b.begin);
-                    const u64 gap = high_begin > low_end ? high_begin - low_end : 0;
-                    const u32 rank = a.tick == b.tick ? 0 : gap == 0 ? 1 : 2;
-                    if (rank < 2 && std::pair{rank, gap} < best) {
-                        best = {rank, gap};
-                        first = i;
-                        second = j;
-                    }
-                }
-            }
-            if (best.first == 2) {
-                break; // only the hull is left
-            }
+        VideoCommon::MergeClosestUses<MaxUseRanges>(use_ranges, MaxUseRanges * 3 / 4, [this](size_t first, size_t second) {
             UseRange& into = use_ranges[first];
             const UseRange& use = use_ranges[second];
+            u64 older_lo = 0, older_hi = 0, older_stamp = 0;
+            for (const UseRange* const one : {&std::as_const(into), &use}) one->Older((std::max)(into.stamp, use.stamp), older_lo, older_hi, older_stamp);
+            into.was_begin = older_lo;
+            into.was_end = older_hi;
+            into.was_stamp = older_stamp;
             into.begin = (std::min)(into.begin, use.begin);
             into.end = (std::max)(into.end, use.end);
             into.tick = (std::max)(into.tick, use.tick);
             into.may_write = into.may_write || use.may_write;
             into.stamp = (std::max)(into.stamp, use.stamp);
             use_ranges.erase(use_ranges.begin() + second);
-        }
+        });
     }
+#ifdef NX2_COH_DIAG
+    if (full != 0) VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::UseListMerges, full - use_ranges.size());
+#endif
     if (use_ranges.size() == MaxUseRanges) {
         // Full of unfinished uses: one use covering them all, at the newest tick, writing if any
         // of them may.
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::UseRangeHull);
         UseRange hull{offset, end, tick, may_write, stamp};
         for (const UseRange& use : use_ranges) {
+            use.Older(stamp, hull.was_begin, hull.was_end, hull.was_stamp);
             hull.begin = (std::min)(hull.begin, use.begin);
             hull.end = (std::max)(hull.end, use.end);
             hull.may_write = hull.may_write || use.may_write;
@@ -403,16 +413,25 @@ u64 Buffer::LiveUseTick(u64 offset, u64 size, bool writes_only, bool first_only)
     return tick;
 }
 
-u64 Buffer::PeekRangeUseTick(u64 offset, u64 size) const noexcept {
-    const u64 end = offset + size;
+bool Buffer::UsedNow(u64 offset, u64 size) const noexcept {
+    const u64 now = scheduler->UseStamp();
+    return now_stamp == now && std::ranges::any_of(now_uses, [&](const auto& use) { return use.first <= offset && offset + size <= use.second; });
+}
+
+bool Buffer::UsedBefore(u64 offset, u64 size, u64 since) noexcept {
+    const u64 end = offset + size, now = scheduler->UseStamp();
     const Scheduler::FreeRecordedState state = scheduler->LoadFreeRecorded();
-    u64 tick = 0;
-    for (const UseRange& use : use_ranges) {
-        if (use.begin < end && offset < use.end && !scheduler->IsFreeRecorded(state, use.tick)) {
-            tick = (std::max)(tick, use.tick);
+    return std::ranges::any_of(use_ranges, [&](const UseRange& use) {
+        if (scheduler->IsFreeRecorded(state, use.tick)) {
+            return false;
         }
-    }
-    return tick;
+        if (use.may_write && use.stamp >= now) {
+            return use.begin < end && offset < use.end;
+        }
+        u64 lo = 0, hi = 0, last = 0;
+        use.Older(now, lo, hi, last);
+        return lo < end && offset < hi && last >= since;
+    });
 }
 
 void Buffer::MarkPendingTransfer(u64 offset, u64 size, u8 kind) noexcept {
@@ -611,7 +630,7 @@ public:
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
         };
-        buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
+        buffer = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Tables, memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal));
         if (device.HasDebuggingToolAttached()) {
             buffer.SetObjectNameEXT("Quad LUT");
         }
@@ -763,6 +782,15 @@ private:
     }
 };
 
+namespace {
+/// MESA_KK_GS_FOLD as the driver reads it; OpenLibrary has set it for this game.
+bool DriverFoldsGeometry() {
+    // Every word the driver takes for "on" (1, y, yes, t, true in any case) starts like this
+    const char* const value = std::getenv("MESA_KK_GS_FOLD");
+    return value != nullptr && *value != '\0' && std::strchr("1yYtT", *value) != nullptr;
+}
+} // Anonymous namespace
+
 BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& memory_allocator_,
                                        Scheduler& scheduler_, StagingBufferPool& staging_pool_,
                                        GuestDescriptorQueue& guest_descriptor_queue_,
@@ -772,7 +800,8 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
       staging_pool{staging_pool_}, guest_descriptor_queue{guest_descriptor_queue_},
       quad_index_pass(device, scheduler, descriptor_pool, staging_pool,
                       compute_pass_descriptor_queue),
-      direct(device_, scheduler_), multi_range_buffers(device_) {
+      direct(device_, scheduler_), multi_range_buffers(device_),
+      folds_geometry{DriverFoldsGeometry()} {
     // Only the host writes the upload ring: copies from it need no read tracking
     scheduler.SetHostWrittenCopySource(staging_pool.StreamBuf());
     const VkDriverIdKHR driver_id = device.GetDriverID();
@@ -792,16 +821,10 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
 }
 
 StagingBufferRef BufferCacheRuntime::UploadStagingBuffer(size_t size) {
-    VideoCommon::ReadbackDiagnostics::Scope diagnostic{
-        VideoCommon::ReadbackDiagnostics::Event::UploadStaging, size};
     return staging_pool.Request(size, MemoryUsage::Upload);
 }
 
 StagingBufferRef BufferCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
-    VideoCommon::ReadbackDiagnostics::Scope diagnostic{
-        deferred ? VideoCommon::ReadbackDiagnostics::Event::DeferredDownloadStaging
-                 : VideoCommon::ReadbackDiagnostics::Event::DownloadStaging,
-        size};
     return staging_pool.Request(size, MemoryUsage::Download, deferred);
 }
 
@@ -858,11 +881,9 @@ bool BufferCacheRuntime::VerifyCleanUniform(Tegra::MaxwellDeviceMemoryManager& d
     std::array<u8, UniformStreamReuse::MaxBytes> fresh;
     Common::Nx2Direct::BeforeGuestRead(slot.device_addr, slot.size);
     device_memory.ReadBlockUnsafe(slot.device_addr, fresh.data(), slot.size);
-    VideoCommon::Nx2Perf::Add(Counter::UbsVerify);
     if (std::memcmp(fresh.data(), slot.ref.mapped_span.data(), slot.size) == 0) {
         return true;
     }
-    VideoCommon::Nx2Perf::Add(Counter::UbsVerifyMm);
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
         size_t first = 0;
@@ -881,8 +902,6 @@ bool BufferCacheRuntime::VerifyCleanUniform(Tegra::MaxwellDeviceMemoryManager& d
 bool BufferCacheRuntime::BindSmallUniformReusing(
     Tegra::MaxwellDeviceMemoryManager& device_memory, size_t stage, u32 index,
     DAddr device_addr, u32 size, bool may_untag) {
-    // EDEN_NX2_COH_R1: a stream reads guest memory: over a record, counted (today's bytes)
-    VideoCommon::Coh::R1NoteBypass(device_addr, size);
     using VideoCommon::Nx2Perf::Counter;
     // EDEN_NX2_UBOREUSE_VERIFY=1: also read each reused range the old way and compare.
     static const bool verify = [] {
@@ -905,9 +924,6 @@ bool BufferCacheRuntime::BindSmallUniformReusing(
             VideoCommon::UboTags::back_tags[stage] &= ~tag_bit;
         } else {
             VideoCommon::UboTags::back_tags[stage] |= tag_bit;
-            if (!may_untag) {
-                VideoCommon::Nx2Perf::Add(Counter::UbsNoClean);
-            }
         }
     }
     // The previous copy of this slot is still the bytes the guest has: bind its ring slice again.
@@ -918,18 +934,14 @@ bool BufferCacheRuntime::BindSmallUniformReusing(
     if (slot.tick == tick && slot.device_addr == device_addr && slot.size == size && one_page) {
         Common::Nx2Direct::BeforeGuestRead(device_addr, size);
         const u8* const guest = device_memory.GetPointer<u8>(device_addr);
-        if (guest != nullptr && std::memcmp(guest, slot.ref.mapped_span.data(), size) == 0) {
-            if (tags_on) {
-                VideoCommon::Nx2Perf::Add(Counter::UbsCompareEqual);
-            }
+        if (guest != nullptr && !VideoCommon::HeldWords::In(device_addr, size) &&
+            VideoCommon::SameSnapshot(guest, slot.ref.mapped_span.data(), size)) {
             if (verify) [[unlikely]] {
                 std::array<u8, UniformStreamReuse::MaxBytes> fresh;
                 device_memory.ReadBlockUnsafe(device_addr, fresh.data(), size);
                 const bool mismatch =
                     std::memcmp(fresh.data(), slot.ref.mapped_span.data(), size) != 0;
-                VideoCommon::Nx2Perf::Add(Counter::DpVerify);
                 if (mismatch) {
-                    VideoCommon::Nx2Perf::Add(Counter::DpVerifyMismatch);
                     static std::atomic<u32> logged{};
                     if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
                         LOG_ERROR(Render_Vulkan,
@@ -938,10 +950,6 @@ bool BufferCacheRuntime::BindSmallUniformReusing(
                     }
                 }
             }
-            if (VideoCommon::Nx2Perf::DrawPrepStats()) {
-                VideoCommon::Nx2Perf::Add(Counter::DpUboReuse);
-            }
-            VideoCommon::Nx2Perf::Add(Counter::CcUboReuseBytes, size); // copycensus
             scheduler.NoteDispatchBuffer(slot.ref.buffer, slot.ref.offset, size, false);
             guest_descriptor_queue.AddBuffer(slot.ref.buffer, slot.ref.device_address,
                                              static_cast<u32>(slot.ref.offset), size);
@@ -950,8 +958,6 @@ bool BufferCacheRuntime::BindSmallUniformReusing(
     }
     const StagingBufferRef ref = staging_pool.RequestUniform(size);
     device_memory.ReadBlockUnsafe(device_addr, ref.mapped_span.data(), size);
-    VideoCommon::Nx2Perf::Add(Counter::CcUboStream); // copycensus
-    VideoCommon::Nx2Perf::Add(Counter::CcUboStreamBytes, size);
     slot = UniformStreamReuse::Slot{
         .ref = ref, .tick = tick, .device_addr = device_addr, .size = size};
     scheduler.NoteDispatchBuffer(ref.buffer, ref.offset, size, false);
@@ -983,24 +989,35 @@ void BufferCacheRuntime::BindRootTableUniform(size_t stage, std::span<const u8> 
                                      static_cast<u32>(slot.ref.offset), size);
 }
 
-StagingBufferRef BufferCacheRuntime::ShadowUpload(std::span<const u8> bytes, DAddr device_addr) {
+const BufferCacheRuntime::ShadowSlot* BufferCacheRuntime::KeptShadow(DAddr device_addr,
+                                                                     size_t size) const {
+    const ShadowSlot& slot = shadow_slots[ShadowSlotOf(device_addr, size)];
+    return slot.tick == scheduler.CurrentTick() && slot.device_addr == device_addr &&
+                   slot.ref.mapped_span.size() == size
+               ? &slot
+               : nullptr;
+}
+
+StagingBufferRef BufferCacheRuntime::ShadowUpload(
+    std::span<const u8> bytes, DAddr device_addr,
+    VideoCommon::CohBook::SnapshotProof& proof) {
     using VideoCommon::Nx2Perf::Counter;
     const u64 tick = scheduler.CurrentTick();
-    ShadowSlot& slot =
-        shadow_slots[((device_addr >> 8) ^ (device_addr >> 20) ^ bytes.size()) % shadow_slots.size()];
+    ShadowSlot& slot = shadow_slots[ShadowSlotOf(device_addr, bytes.size())];
+    std::swap(slot.proof, proof); // (either way the slot has these bytes from here on)
     // A slice of this command buffer is neither read by the GPU yet nor handed out again.
     if (slot.tick == tick && slot.device_addr == device_addr &&
         slot.ref.mapped_span.size() == bytes.size() &&
-        std::memcmp(slot.ref.mapped_span.data(), bytes.data(), bytes.size()) == 0) {
-        VideoCommon::Nx2Perf::Add(Counter::ShadowReuse);
+        VideoCommon::SameSnapshot(slot.ref.mapped_span.data(), bytes.data(), bytes.size())) {
         return slot.ref;
     }
     // May be bound as a uniform buffer (BindShadowBuffer).
     const StagingBufferRef ref = staging_pool.RequestUniform(bytes.size());
     std::memcpy(ref.mapped_span.data(), bytes.data(), bytes.size());
-    slot = ShadowSlot{.device_addr = device_addr, .tick = tick, .ref = ref};
+    slot.device_addr = device_addr;
+    slot.tick = tick;
+    slot.ref = ref;
     VideoCommon::Nx2Perf::Add(Counter::UploadShadow);
-    VideoCommon::Nx2Perf::Add(Counter::UploadShadowBytes, bytes.size());
     return ref;
 }
 
@@ -1021,13 +1038,11 @@ bool BufferCacheRuntime::Wait(u64 tick) {
 }
 
 bool BufferCacheRuntime::Finish() {
-    VideoCommon::ReadbackDiagnostics::Scope diagnostic{
-        VideoCommon::ReadbackDiagnostics::Event::BufferFinish};
     return scheduler.Finish();
 }
 
 std::span<const u8> BufferCacheRuntime::ReadBufferMapped(Buffer& buffer, u64 tick, DAddr addr,
-                                                         u64 size, std::string_view watch_owner) {
+                                                         u64 size) {
     using namespace VideoCommon::Nx2Perf;
     const auto mapped = buffer.HostReadbackMemory();
     if (mapped.empty()) {
@@ -1045,7 +1060,6 @@ std::span<const u8> BufferCacheRuntime::ReadBufferMapped(Buffer& buffer, u64 tic
         // Every submitted command buffer ends with a MEMORY_WRITE -> HOST_READ barrier
         // (Scheduler::SubmitExecution): once its tick is signaled, its writes are visible here.
         Readback(site, ReadbackWait::Free);
-        TraceReadback("buffer", ReadbackWait::Free, addr, size, tick, current, 0);
         return mapped;
     }
     if (tick < current) {
@@ -1060,26 +1074,6 @@ std::span<const u8> BufferCacheRuntime::ReadBufferMapped(Buffer& buffer, u64 tic
         Readback(site, ReadbackWait::Wait);
         Add(Counter::RbWaitUs, us);
         Add(Counter::RbWaitLag, current - tick);
-        TraceReadback("buffer", ReadbackWait::Wait, addr, size, tick, current, us);
-        if (!watch_owner.empty()) [[unlikely]] {
-            // Buffer cache lock: at most 64 lines a second.
-            static u64 window{};
-            static u32 lines{};
-            const u64 second = static_cast<u64>(std::chrono::duration_cast<std::chrono::seconds>(
-                                                    start.time_since_epoch())
-                                                    .count());
-            if (second != window) {
-                window = second;
-                lines = 0;
-            }
-            if (++lines <= 64) {
-                LOG_INFO(Render_Vulkan,
-                         "nx2 markwatch readback wait=wait range={:#x}+{:#x} producer_tick={} "
-                         "current_tick={} completed_tick={} us={} {}",
-                         addr, size, tick, current, scheduler.GetMasterSemaphore().KnownGpuTick(),
-                         us, watch_owner);
-            }
-        }
         return mapped;
     }
     const auto start = std::chrono::steady_clock::now();
@@ -1108,35 +1102,11 @@ std::span<const u8> BufferCacheRuntime::ReadBufferMapped(Buffer& buffer, u64 tic
                                         .count());
     Readback(site, ReadbackWait::Flush);
     Add(Counter::RbFlushUs, us);
-    TraceReadback("buffer", ReadbackWait::Flush, addr, size, tick, current, us);
     [[maybe_unused]] static const bool reported = [] {
         LOG_INFO(Render_Vulkan, "Using coherent mapped GPU buffers for direct CPU readback");
         return true;
     }();
     return mapped;
-}
-
-void BufferCacheRuntime::TraceReadback(const char* what, VideoCommon::Nx2Perf::ReadbackWait wait,
-                                       DAddr addr, u64 size, u64 tick, u64 current, u64 us) {
-    static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_READBACK_TRACE");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!enabled) {
-        return;
-    }
-    static std::atomic<u32> logged{};
-    if (logged.fetch_add(1, std::memory_order_relaxed) >= 20000) {
-        return;
-    }
-    static constexpr std::array site_names{"indirect", "dma", "invalidate", "other"};
-    static constexpr std::array wait_names{"free", "wait", "flush"};
-    LOG_INFO(Render_Vulkan,
-             "nx2 readback {} site={} wait={} range={:#x}+{:#x} producer_tick={} current_tick={} "
-             "completed_tick={} us={}",
-             what, site_names[static_cast<size_t>(VideoCommon::Nx2Perf::readback_site)],
-             wait_names[static_cast<size_t>(wait)], addr, size, tick,
-             current, scheduler.GetMasterSemaphore().KnownGpuTick(), us);
 }
 
 bool BufferCacheRuntime::UploadSlotAllowed(Buffer& buffer,
@@ -1151,22 +1121,82 @@ bool BufferCacheRuntime::UploadSlotAllowed(Buffer& buffer,
     // buffer's draws note none while it stays bound.
     if (Perf::upload_site != Perf::UploadSite::UboGfx &&
         Perf::upload_site != Perf::UploadSite::SsboRo) {
-        Perf::Add(Perf::Counter::RpkUpSite);
         return false;
     }
     // Moved before the pass's draws: none of them may use the range.
     const u64 stamp = scheduler.PassSlotStamp();
     for (const VideoCommon::BufferCopy& copy : copies) {
         if (buffer.UsedSince(copy.dst_offset, copy.size, stamp)) {
-            Perf::Add(Perf::Counter::RpkUpUsed);
             return false;
         }
         if (buffer.VertexBoundNear(copy.dst_offset, copy.size)) {
-            Perf::Add(Perf::Counter::RpkUpVertex);
             return false;
         }
     }
     return true;
+}
+
+void BufferCacheRuntime::OrderPassDraw(const VideoCommon::PassRanges::Draw& draw,
+                                       bool geometry_writes, bool samples, bool samples_target) {
+    using VideoCommon::Nx2Perf::Counter;
+    using Meets = VideoCommon::PassRanges::Meets;
+    if (!geometry_writes) {
+        return;
+    }
+    VideoCommon::Nx2Perf::Add(Counter::FoldWriters);
+    const u64 serial = scheduler.RenderPassSerial();
+    Meets meets = Meets::Nothing;
+    if (!pass_ranges_on) {
+        // The draws of the open pass were not noted
+        pass_ranges_on = true;
+        meets = serial != 0 ? Meets::Unknown : Meets::Nothing;
+    } else if (serial != 0 && serial == pass_ranges_serial) {
+        meets = pass_ranges.Check(draw);
+        if (meets == Meets::Nothing && samples && pass_image_written) {
+            meets = Meets::Own;
+        }
+    }
+    if (meets == Meets::Nothing && samples_target) {
+        // The same image, so no refresh ends the pass for it
+        meets = Meets::Own;
+    }
+    switch (meets) {
+    case Meets::Nothing:
+        return;
+    case Meets::Written:
+        VideoCommon::Nx2Perf::Add(Counter::FoldEndWritten);
+        break;
+    case Meets::Read:
+        VideoCommon::Nx2Perf::Add(Counter::FoldEndRead);
+        break;
+    case Meets::Own:
+        VideoCommon::Nx2Perf::Add(Counter::FoldEndOwn);
+        break;
+    case Meets::Unknown:
+        VideoCommon::Nx2Perf::Add(Counter::FoldEndUnknown);
+        break;
+    }
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
+}
+
+void BufferCacheRuntime::OrderPassReader(bool samples_target) {
+    if (!scheduler.PassWroteMemory() && !samples_target) {
+        return;
+    }
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::FoldEndReader);
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
+}
+
+void BufferCacheRuntime::NotePassDraw(const VideoCommon::PassRanges::Draw& draw,
+                                      bool writes_image) {
+    if (const u64 serial = scheduler.RenderPassSerial(); serial != pass_ranges_serial) {
+        pass_ranges.Begin();
+        pass_ranges_serial = serial;
+        pass_image_written = false;
+    }
+    pass_image_written |= writes_image;
+    pass_ranges.Add(draw);
+    VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::FoldNoted);
 }
 
 bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
@@ -1259,7 +1289,6 @@ bool BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
     if (barrier && slot_ok && reason == VideoCommon::Nx2Perf::BreakReason::Upload &&
         scheduler.TryPassSlotCopy(src_buffer, dst_buffer,
                                   std::span{vk_copies.data(), vk_copies.size()}, true)) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::RpkUpSlot);
         upload_in_slot = true;
         return false;
     }
@@ -1276,32 +1305,139 @@ bool BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
     return false;
 }
 
-void BufferCacheRuntime::PreCopyBarrier(VideoCommon::Nx2Perf::BreakReason reason) {
+u64 BufferCacheRuntime::UseStamp() const {
+    return scheduler.UseStamp();
+}
+
+u64 BufferCacheRuntime::BookPass() const {
+    return scheduler.RenderPassSerial();
+}
+
+BufferCacheRuntime::BookDoor BufferCacheRuntime::BookAtDoor() const {
+    namespace Perf = VideoCommon::Nx2Perf;
+    return {.in_pass = scheduler.IsRenderPassActive() || scheduler.IsClearDeferred(),
+            .slot = Perf::AbOn(Perf::rp_keep_upload) && scheduler.IsRenderPassActive() && scheduler.PassSlotOpen() && !scheduler.DispatchCaptureActive(),
+            .slot_stamp = scheduler.PassSlotStamp()};
+}
+
+BufferCacheRuntime::BookWay BufferCacheRuntime::BookWayOf(Buffer& buffer, u64 offset, u64 size, bool noted, const BookDoor& door) {
+    if (!buffer.HasPendingTransfer(offset, size) && !buffer.UsedBefore(offset, size)) {
+        if (!buffer.HostWriteMemory().empty()) {
+            return BookWay::Direct;
+        }
+        if (!Settings::values.disable_buffer_reorder) {
+            return BookWay::Ahead;
+        }
+    }
+    if (!door.in_pass) {
+        return BookWay::Main;
+    }
+    // (UploadSlotAllowed's questions, without the operation's own uses)
+    const bool slot = door.slot && noted && !buffer.UsedBefore(offset, size, door.slot_stamp) && !buffer.VertexBoundNear(offset, size);
+    return slot ? BookWay::Slot : BookWay::WouldEnd;
+}
+
+bool BufferCacheRuntime::BookCopy(Buffer& buffer, const StagingBufferRef& from, std::span<const VideoCommon::BufferCopy> copies, BookWay way, const BookDoor& door) {
+    using Reason = VideoCommon::Nx2Perf::BreakReason;
+    const auto pending = [&](u8 kind) {
+        for (const VideoCommon::BufferCopy& copy : copies) {
+            buffer.MarkPendingTransfer(copy.dst_offset, copy.size, kind);
+        }
+        return true;
+    };
+    upload_slot_ok = false;
+    if (way == BookWay::Ahead && from.buffer == staging_pool.StreamBuf()) { // (else CopyBuffer takes the main one)
+        (void)CopyBuffer(buffer, from.buffer, copies, true, Reason::Upload, true);
+        return pending(Buffer::PendingUpload);
+    }
+    const bool pass_open = scheduler.IsRenderPassActive() || scheduler.IsClearDeferred();
+    if (way == BookWay::Slot && pass_open) {
+        boost::container::small_vector<VkBufferCopy, 8> vk_copies(copies.size());
+        std::ranges::transform(copies, vk_copies.begin(), MakeBufferCopy);
+        return scheduler.TryPassSlotCopy(from.buffer, buffer, std::span{vk_copies.data(), vk_copies.size()}, true) &&
+               pending(Buffer::PendingUpload | Buffer::PendingInMain);
+    }
+    if (door.in_pass && pass_open) {
+        return false;
+    }
+    (void)CopyBuffer(buffer, from.buffer, copies, true, Reason::Upload, false);
+    PostCopyBarrier(Reason::Upload); // (as behind BindHostStageBuffers)
+    return pending(Buffer::PendingUpload | Buffer::PendingInMain);
+}
+
+namespace {
+void BeforeBufferCopy(vk::CommandBuffer cmdbuf) {
     static constexpr VkMemoryBarrier READ_BARRIER{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .pNext = nullptr,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
     };
-    scheduler.RequestOutsideRenderPassOperationContext(reason);
-    scheduler.Record([](vk::CommandBuffer cmdbuf) {
-        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, READ_BARRIER);
-    });
+    cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, READ_BARRIER);
 }
 
-void BufferCacheRuntime::PostCopyBarrier(VideoCommon::Nx2Perf::BreakReason reason) {
+void AfterBufferCopy(vk::CommandBuffer cmdbuf) {
     static constexpr VkMemoryBarrier WRITE_BARRIER{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .pNext = nullptr,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
     };
-    scheduler.RequestOutsideRenderPassOperationContext(reason);
-    scheduler.RecordNoAccess([](vk::CommandBuffer cmdbuf) {
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
-                               0, WRITE_BARRIER);
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
+                           0, WRITE_BARRIER);
+}
+} // Anonymous namespace
+
+void BufferCacheRuntime::BeginSaveBatch() {
+    scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Readback);
+}
+
+u64 BufferCacheRuntime::RecordSaveBatch(
+    VkBuffer dst, std::span<const std::pair<VideoCommon::BufferCopy, VideoCommon::BufferId>> downloads,
+    const Common::SlotVector<Buffer>& buffers) {
+    // As in CopyBuffer, a readback consumes any permission for the next upload.
+    upload_slot_ok = upload_in_slot = false;
+    struct Group {
+        VkBuffer src;
+        size_t first, count;
+    };
+    boost::container::small_vector<Group, 2> groups;
+    boost::container::small_vector<VkBufferCopy, 4> regions;
+    regions.reserve(downloads.size());
+    for (const auto& [copy, id] : downloads) {
+        const VkBuffer src = buffers[id].Handle();
+        if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE) continue; // as in CopyBuffer
+        // The staging offsets increase. Require it here too: even with a bad list no two
+        // regions of a command may overlap in the destination. Never fill gaps or reorder.
+        if (groups.empty() || groups.back().src != src ||
+            copy.dst_offset < regions.back().dstOffset ||
+            copy.dst_offset - regions.back().dstOffset < regions.back().size) {
+            groups.push_back({src, regions.size(), 0});
+        }
+        regions.push_back(MakeBufferCopy(copy));
+        ++groups.back().count;
+    }
+    const u64 count = groups.size();
+    scheduler.Record([dst, groups = std::move(groups), regions = std::move(regions)](vk::CommandBuffer cmdbuf) {
+        BeforeBufferCopy(cmdbuf);
+        for (const Group& group : groups) {
+            cmdbuf.CopyBuffer(group.src, dst,
+                              vk::Span<VkBufferCopy>(regions.data() + group.first, group.count));
+        }
+        AfterBufferCopy(cmdbuf);
     });
+    return count;
+}
+
+void BufferCacheRuntime::PreCopyBarrier(VideoCommon::Nx2Perf::BreakReason reason) {
+    scheduler.RequestOutsideRenderPassOperationContext(reason);
+    scheduler.Record([](vk::CommandBuffer cmdbuf) { BeforeBufferCopy(cmdbuf); });
+}
+
+void BufferCacheRuntime::PostCopyBarrier(VideoCommon::Nx2Perf::BreakReason reason) {
+    scheduler.RequestOutsideRenderPassOperationContext(reason);
+    scheduler.RecordNoAccess([](vk::CommandBuffer cmdbuf) { AfterBufferCopy(cmdbuf); });
 }
 
 void BufferCacheRuntime::ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value,
@@ -1342,14 +1478,9 @@ bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
         return false;
     }
     if (is_written && !ref.sparse) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::MultiRangeWrittenFallback);
         return false;
     }
-    if (ref.sparse) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::MultiRangeSparseBind);
-    }
     if (ref.needs_gather) {
-        VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::MultiRangeGather);
         VideoCommon::Nx2Perf::UploadSiteScope site{VideoCommon::Nx2Perf::UploadSite::MultiRange};
         PreCopyBarrier(VideoCommon::Nx2Perf::BreakReason::Upload);
         VkDeviceSize dst_offset = 0;
@@ -1403,7 +1534,7 @@ void BufferCacheRuntime::BindIndexBuffer(PrimitiveTopology topology, IndexFormat
     });
 }
 
-void BufferCacheRuntime::BindWidenedU8IndexBuffer(PrimitiveTopology topology, bool restart,
+std::pair<std::span<const u8>, u32> BufferCacheRuntime::BindWidenedU8IndexBuffer(PrimitiveTopology topology, bool restart,
                                                   std::span<const u8> indices) {
     VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::U8CpuWiden);
     // KosmicKrisp unrolls strips with restart disabled unless the indices are 32-bit
@@ -1425,6 +1556,7 @@ void BufferCacheRuntime::BindWidenedU8IndexBuffer(PrimitiveTopology topology, bo
                       index_type](vk::CommandBuffer cmdbuf) {
         cmdbuf.BindIndexBuffer(buffer, offset, index_type);
     });
+    return {staging.mapped_span.first(indices.size() * BytesPerIndex(index_type)), static_cast<u32>(BytesPerIndex(index_type))};
 }
 
 u32 BufferCacheRuntime::BindFlatRotatedIndexBuffer(IndexFormat index_format, bool strip,
@@ -1623,7 +1755,7 @@ vk::Buffer BufferCacheRuntime::CreateNullBuffer() {
     if (device.IsBufferDeviceAddressSupported()) {
         create_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
-    vk::Buffer ret = memory_allocator.CreateBuffer(create_info, MemoryUsage::DeviceLocal);
+    vk::Buffer ret = VideoCommon::EntryCheck::HostOnly(VideoCommon::EntryCheck::Why::Tables, memory_allocator.CreateBuffer(create_info, MemoryUsage::DeviceLocal));
     if (device.HasDebuggingToolAttached()) {
         ret.SetObjectNameEXT("Null buffer");
     }

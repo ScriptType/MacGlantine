@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -13,6 +14,7 @@
 
 #include "common/cityhash.h"
 #include "common/logging.h"
+#include "core/file_sys/romfs.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/program_address_map.h"
@@ -25,12 +27,13 @@ namespace {
 
 std::mutex mutex;
 std::function<GameFiles()> game_files;
-Result last_result;
 std::atomic<bool> skip_requested{false};
 
 // 4: task/mesh sections of 3 could hold pipelines as failed that had only been in flight next
 // to a compile that took the compiler service down (before the size rule kept that one away).
-constexpr std::array<char, 8> MarkerMagic{'n', 'x', '2', 'p', 'r', 'e', 'c', '4'};
+// 5: more file formats and the add-on packages are read. A new reader needs a new number: a
+// complete marker keeps the step from ever looking at the files again.
+constexpr std::array<char, 8> MarkerMagic{'n', 'x', '2', 'p', 'r', 'e', 'c', '5'};
 // Lists longer than these are a damaged marker.
 constexpr u32 MaxMarkerEntries = 1U << 20;
 constexpr u32 MaxMarkerMeshStates = 64;
@@ -39,6 +42,11 @@ constexpr u32 MaxConstantBytes = 1U << 16;
 // A shader container larger than this is not read (a damaged RomFS entry must not take the
 // memory of the start); the largest seen is 0.2 GB.
 constexpr u64 MaxGameFileBytes = 1ULL << 30;
+
+// The programs of all files kept for the builds take at most this much (the most seen: 62 MiB).
+constexpr u64 MaxProgramBytes = 512ULL << 20;
+// Reasons for unread parts that are logged, the most frequent first.
+constexpr size_t MaxLoggedReasons = 3;
 
 struct Cancelled {};
 
@@ -93,26 +101,42 @@ bool SkipRequested() {
     return skip_requested.load(std::memory_order_relaxed);
 }
 
-Result LastResult() {
-    std::scoped_lock lock{mutex};
-    return last_result;
-}
-
 void BeginStep() {
     skip_requested.store(false, std::memory_order_relaxed);
-    std::scoped_lock lock{mutex};
-    last_result = {};
 }
 
-void EndStep(const Result& result) {
-    std::scoped_lock lock{mutex};
-    last_result = result;
-}
-
-std::vector<GameFile> ListShaderFiles(const FileSys::VirtualDir& root) {
+std::vector<GameFile> ListShaderFiles(const GameFiles& game) {
     std::vector<GameFile> files;
-    if (root) {
-        ListFiles(root, {}, files);
+    const auto list_package = [&files](const FileSys::VirtualFile& romfs, const std::string& prefix) {
+        const auto root = romfs ? FileSys::ExtractRomFS(romfs) : nullptr;
+        if (!root) {
+            return;
+        }
+        std::vector<GameFile> package;
+        ListFiles(root, {}, package);
+        // Switch 2 Editions hold the Switch 1 variant of a file beside the native one.
+        constexpr std::string_view Switch1Variant{".Nin_NX_NVN."};
+        std::unordered_set<std::string> paths;
+        for (const GameFile& file : package) {
+            paths.insert(file.path);
+        }
+        const size_t skipped = std::erase_if(package, [&](const GameFile& file) {
+            const size_t at = file.path.find(Switch1Variant);
+            return at != std::string::npos &&
+                   paths.contains(std::string{file.path}.replace(at, Switch1Variant.size(),
+                                                                 ".Nin_Ounce_NVN2."));
+        });
+        if (skipped != 0) {
+            LOG_INFO(HW_GPU, "Shader precache: {} Switch 1 variants of native files skipped", skipped);
+        }
+        for (GameFile& file : package) {
+            file.path.insert(0, prefix);
+            files.push_back(std::move(file));
+        }
+    };
+    list_package(game.romfs, {});
+    for (const auto& [id, romfs] : game.add_ons) {
+        list_package(romfs, fmt::format("{:016x}/", id));
     }
     // The dictionaries first, the effect sets last (as upstream's builder reads them).
     std::ranges::stable_sort(files, [](const GameFile& a, const GameFile& b) {
@@ -134,6 +158,15 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
     std::unordered_set<u64> seen_compute;
     std::unordered_map<u64, u32> graphics_index;
     std::unordered_set<u64> seen_variations;
+    u64 kept_bytes{};
+    bool full{};
+    const auto keep = [&](size_t bytes) {
+        full = bytes > MaxProgramBytes - kept_bytes;
+        if (full) {
+            throw Cancelled{};
+        }
+        kept_bytes += bytes;
+    };
     // Null: the program is not one the builder can use (its variation is left out).
     const auto read_graphics = [](const ShaderRecord& record) -> std::optional<GraphicsProgram> {
         if (record.control.size() < GraphicsControlBytes ||
@@ -174,6 +207,7 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
         const auto [it, is_new] = graphics_index.try_emplace(
             program.identity, static_cast<u32>(programs.graphics.size()));
         if (is_new) {
+            keep(program.code.size());
             programs.graphics.push_back(std::move(program));
         }
         return it->second;
@@ -238,12 +272,24 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
     };
     ZstdDictionaries dictionaries;
     errors = 0;
+    struct Rejects {
+        u32 count{};
+        std::string first;
+    };
+    std::map<std::string, Rejects> reasons;
+    const auto on_error = [&](const std::string& name, const std::string& reason) {
+        ++errors;
+        Rejects& rejects = reasons[reason];
+        if (rejects.count++ == 0) {
+            rejects.first = name;
+        }
+    };
     for (const GameFile& game_file : files) {
         if (stop.stop_requested() || SkipRequested()) {
             break;
         }
         if (game_file.file->GetSize() > MaxGameFileBytes) {
-            ++errors;
+            on_error(game_file.path, "file too large");
             continue;
         }
         vertex_open = has_fragment = has_task = false;
@@ -256,9 +302,6 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
             WalkArchive(
                 data, game_file.path, dictionaries.Count() != 0 ? &dictionaries : nullptr,
                 [&](const ShaderRecord& record) {
-                    if (stop.stop_requested() || SkipRequested()) {
-                        throw Cancelled{};
-                    }
                     if (record.stage != ProgramStage::Compute) {
                         on_graphics(record);
                         return;
@@ -277,6 +320,7 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
                     if (!seen_compute.insert(identity).second) {
                         return;
                     }
+                    keep(record.code.size());
                     programs.compute.push_back(ComputeProgram{
                         .code{record.code.begin(), record.code.end()},
                         .workgroup_size{fields[0], fields[1], fields[2]},
@@ -284,15 +328,31 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
                         .local_memory_size = fields[4],
                     });
                 },
-                [&](const std::string&) { ++errors; });
+                on_error,
+                [&stop] {
+                    if (stop.stop_requested() || SkipRequested()) {
+                        throw Cancelled{};
+                    }
+                });
         } catch (const Cancelled&) {
             break;
         } catch (const std::exception& error) {
             // ArchiveError, or a damaged file the readers did not foresee (bad_alloc, length
             // errors): that file is skipped.
-            ++errors;
-            LOG_DEBUG(HW_GPU, "Shader precache: {}: {}", game_file.path, error.what());
+            on_error(game_file.path, error.what());
         }
+    }
+    if (full) {
+        LOG_WARNING(HW_GPU, "Shader precache: over {} MiB of programs, the other files are not read",
+                    MaxProgramBytes >> 20);
+    }
+    std::vector<std::pair<std::string, Rejects>> sorted{reasons.begin(), reasons.end()};
+    std::ranges::stable_sort(sorted, std::ranges::greater{},
+                             [](const auto& entry) { return entry.second.count; });
+    for (size_t i = 0; i < (std::min)(sorted.size(), MaxLoggedReasons); ++i) {
+        const auto& [reason, rejects] = sorted[i];
+        LOG_INFO(HW_GPU, "Shader precache: {} parts not read: {} (first: {}; reason {} of {})",
+                 rejects.count, reason, rejects.first, i + 1, sorted.size());
     }
     return programs;
 }

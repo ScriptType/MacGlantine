@@ -116,7 +116,7 @@ struct WelcomeFlow: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Welcome to \(Brand.name)")
             .accessibilityAddTraits(.isHeader)
-            Text("Play the games you own on your Mac. Setting up takes a minute: the keys and firmware of your own console, your games, and a controller.")
+            Text("Play the console games you own on your Mac. Setup takes a minute: console keys, firmware, games, and a controller.")
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -137,10 +137,10 @@ struct WelcomeFlow: View {
 
     private var keys: some View {
         StepPanel(symbol: "glyph.key", title: "Add your keys",
-                  text: "MacGlantine reads encrypted games (NSP, XCI) with prod.keys from your own console. Games in .nup files and loose dumps start without keys.",
+                  text: "Encrypted games (NSP, XCI) need prod.keys from your console. .nup files and extracted folders work without keys.",
                   done: status.keys) {
             if status.keys {
-                DoneLine(text: "Keys are installed.")
+                DoneLine(text: "Keys installed.")
             } else {
                 DropZone(symbol: "key", title: "Drop prod.keys here", button: "Choose File…") { chooseKeys() }
                 if !model.setupError.isEmpty {
@@ -153,18 +153,18 @@ struct WelcomeFlow: View {
     }
 
     private var firmware: some View {
-        StepPanel(symbol: "glyph.chip", title: "Add the firmware",
-                  text: "Some games and system features need your console's firmware: a folder of .nca files, or a .zip of one.",
+        StepPanel(symbol: "glyph.chip", title: "Add firmware",
+                  text: "Some games and system features need your console's firmware (a folder of .nca files or a .zip archive).",
                   done: status.firmware) {
             if status.firmware {
-                DoneLine(text: "Firmware \(status.firmwareVersion.isEmpty ? "" : status.firmwareVersion + " ")is installed.")
+                DoneLine(text: "Firmware \(status.firmwareVersion.isEmpty ? "" : status.firmwareVersion + " ")installed.")
             } else if !status.keys {
-                Label("Firmware can be installed once the keys are. You can do both later in Settings > Firmware.",
+                Label("Install keys first before adding firmware. You can also do both later in Settings > Firmware.",
                       systemImage: "info.circle")
                     .font(.system(size: 12.5)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                DropZone(symbol: "shippingbox", title: "Drop the firmware folder or .zip here",
+                DropZone(symbol: "shippingbox", title: "Drop firmware folder or .zip here",
                          button: "Choose…") { chooseFirmware() }
             }
         }
@@ -172,7 +172,7 @@ struct WelcomeFlow: View {
 
     private var games: some View {
         StepPanel(symbol: "glyph.shelf", title: "Add your games",
-                  text: "Choose the folder your games are in, or single games. Game files (.nup, .nsp, .xci), loose dumps and whole folders all work; updates and DLC attach to their game.",
+                  text: "Pick a folder of games or individual files (.nup, .nsp, .xci, or extracted folders). Updates and DLC are detected automatically.",
                   done: !model.games.isEmpty && !model.scanning) {
             DropZone(symbol: "folder.badge.plus", title: "Drop games or folders here", button: "Add Games…") {
                 shell.addGames()
@@ -180,7 +180,7 @@ struct WelcomeFlow: View {
             if model.scanning {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Looking for games…").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    Text("Scanning for games…").font(.system(size: 12.5)).foregroundStyle(.secondary)
                 }
             } else if !model.games.isEmpty {
                 DoneLine(text: model.games.count == 1 ? "1 game found." : "\(model.games.count) games found.")
@@ -192,11 +192,11 @@ struct WelcomeFlow: View {
         let watch = shell.controllers
         let check = shell.welcomePad
         return StepPanel(symbol: "glyph.controller", title: "Connect a controller",
-                         text: "Pair a controller with your Mac (System Settings > Bluetooth) or plug it in, then press a button on it to make it Player 1. Without one, Player 1 plays on the keyboard.",
+                         text: "Pair a controller in System Settings > Bluetooth or plug it in via USB, then press any button to assign it as Player 1. You can also play with the keyboard.",
                          done: check.answered && !shell.session.state.active) {
             if shell.session.state.active {
                 // Nothing moves or polls beside a running game.
-                Label("Paused while a game runs: the game has the controllers.", systemImage: "pause.circle")
+                Label("Paused while a game is running.", systemImage: "pause.circle")
                     .font(.system(size: 13)).foregroundStyle(.secondary)
                     .padding(.vertical, 6)
             } else if watch.pads.isEmpty {
@@ -211,13 +211,13 @@ struct WelcomeFlow: View {
                     // Seeing the controller is not yet playing with it: player 1 has to answer.
                     Group {
                         if check.answered {
-                            Label("\(check.player1) is Player 1, and its buttons work.", systemImage: "checkmark.circle.fill")
+                            Label("\(check.player1) is ready as Player 1.", systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(Theme.leaf)
                         } else if !check.player1.isEmpty {
-                            Text("\(check.player1) is Player 1. Press a button again to check it.")
+                            Text("\(check.player1) assigned to Player 1. Press any button to verify.")
                                 .foregroundStyle(Color.secondary)
                         } else {
-                            Text("Press a button on the controller you want to use as Player 1.")
+                            Text("Press any button on the controller to assign it as Player 1.")
                                 .foregroundStyle(Color.secondary)
                         }
                     }
@@ -244,8 +244,8 @@ struct WelcomeFlow: View {
         let settings = shell.presetModel
         let current = settings.currentPreset
         return VStack(spacing: 16) {
-            Text("How should games look?").font(.display(26))
-            Text("Pick a starting point for all games. You can change it at any time in Settings > Overview.")
+            Text("Choose graphics quality").font(.display(26))
+            Text("Pick a starting preset for all games. You can change it anytime in Settings > Overview.")
                 .font(.system(size: 14)).foregroundStyle(.secondary).multilineTextAlignment(.center)
             HStack(alignment: .top, spacing: 12) {
                 ForEach(Array(PicturePreset.all.enumerated()), id: \.element.id) { index, preset in
@@ -278,19 +278,19 @@ struct WelcomeFlow: View {
         let playable = model.games.contains(where: \.canPlay)
         return VStack(spacing: 16) {
             RoseMark(size: 96, color: playable ? Theme.leaf : Theme.accent, blooms: true)
-            Text(playable ? "You're set" : "Setup can wait").font(.display(32))
+            Text(playable ? "You're ready to play" : "Finish setup anytime").font(.display(32))
             if !playable {
-                Text("Nothing is lost by skipping. The open steps are in Settings > Overview whenever you want them.")
+                Text("You can complete any skipped steps later in Settings > Overview.")
                     .font(.system(size: 14)).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             VStack(alignment: .leading, spacing: 9) {
-                SummaryLine(ok: status.keys, text: status.keys ? "Keys installed" : "Keys: later, in Settings > Firmware")
-                SummaryLine(ok: status.firmware, text: status.firmware ? "Firmware installed" : "Firmware: later, in Settings > Firmware")
+                SummaryLine(ok: status.keys, text: status.keys ? "Keys installed" : "Keys: add later in Settings > Firmware")
+                SummaryLine(ok: status.firmware, text: status.firmware ? "Firmware installed" : "Firmware: add later in Settings > Firmware")
                 SummaryLine(ok: !model.games.isEmpty,
-                            text: model.games.isEmpty ? "No games yet: drag them onto the library" : "\(model.games.count) \(model.games.count == 1 ? "game" : "games") in your library")
+                            text: model.games.isEmpty ? "No games yet — drag files onto the Library anytime" : "\(model.games.count) \(model.games.count == 1 ? "game" : "games") in your library")
                 SummaryLine(ok: shell.welcomePad.answered || !pads.isEmpty,
-                            text: shell.welcomePad.answered ? "\(shell.welcomePad.player1) is Player 1"
-                                : pads.first.map { "\($0.name) connected (press a button on it to make it Player 1)" } ?? "Keyboard for now")
+                            text: shell.welcomePad.answered ? "\(shell.welcomePad.player1) assigned to Player 1"
+                                : pads.first.map { "\($0.name) connected (assign in Settings > Input)" } ?? "Using keyboard for now")
             }
             .padding(16)
             .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Color.primary.opacity(0.05)))
@@ -400,7 +400,7 @@ struct WelcomeFlow: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Install Keys"
-        panel.message = "Choose prod.keys (title.keys next to it is installed too)."
+        panel.message = "Select prod.keys (title.keys in the same folder will be installed too)."
         present(panel) { installKeys($0) }
     }
 
@@ -411,7 +411,7 @@ struct WelcomeFlow: View {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.zip, .folder]
         panel.prompt = "Install Firmware"
-        panel.message = "Choose a firmware folder (.nca files) or a .zip of one."
+        panel.message = "Select a firmware folder (.nca files) or a .zip archive."
         present(panel) { SetupBridge.installFirmware($0.path) }
     }
 

@@ -57,8 +57,8 @@ enum class C : u32 {
     BackingCheckPages,  ///< pages of reused device ranges compared with their CPU range (9d90f25bfe)
     BackingRefreshes,   ///< reused device ranges that pointed at old pages and were mapped again
     DestroyOtherRanges, ///< GPU ranges still mapped into memory nx2:gpu 102 destroyed (bcb37c49f7)
-    SemMirrored,        ///< EDEN_NX2_SEM_MIRROR: second-page releases copied into the first page
-    SemShadowed,        ///< ... that went to the shadow table (a word with direct releases)
+    SemMirrored,        ///< Reserved log columns of the retired semaphore mirror
+    SemShadowed,
     TexHeaderOffsetRemaps, ///< texture handles EDEN_NX2_TEX_HEADER_OFFSET reads as byte offsets
     WritebackOtherSpace, ///< image write-backs through their own address space, another one bound
     WritebackFallback,  ///< ... through another address space, their own closed (cd6c464d96)

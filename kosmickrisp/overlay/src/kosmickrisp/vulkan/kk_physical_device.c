@@ -10,6 +10,7 @@
 #include "kosmickrisp/compiler/nir_to_air.h"
 
 #include "kk_debug.h"
+#include "kk_diag.h"
 #include "kk_entrypoints.h"
 #include "kk_image.h"
 #include "kk_instance.h"
@@ -1030,8 +1031,28 @@ kk_get_device_properties(
    memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
 
    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "KosmicKrisp");
-   snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+   /* With what the start-up self-tests chose (kk_air_init, kk_hmma_probe_init):
+    * the emulator logs this string, so the log of any Mac shows a slow path */
+   int len = snprintf(
+      properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+      "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 ", GPU family %u, direct shaders %s, "
+      "matrix unit %s%s",
+      pdev->info.gpu_apple_family,
+      pdev->air_mesh       ? "all"
+      : pdev->air_graphics ? "compute+graphics"
+      : pdev->air_compute  ? "compute only"
+                           : "off",
+      !pdev->hmma_hw     ? "off"
+      : !pdev->hmma_fwd  ? "on without forwarding"
+      : !pdev->hmma_air  ? "on via MSL"
+                         : "on",
+      /* KK_WORKAROUND_19 (M1/M2; off: MESA_KK_DISABLE_WORKAROUNDS=19) */
+      pdev->settings.disabled_workarounds & BITFIELD64_BIT(19)
+         ? ""
+         : ", spill workaround on");
+   if (pdev->self_test_note[0] && len < VK_MAX_DRIVER_INFO_SIZE)
+      snprintf(properties->driverInfo + len, VK_MAX_DRIVER_INFO_SIZE - len,
+               ", SELF-TEST FAILED %s", pdev->self_test_note);
 }
 
 /* The cache identity's manual part (KK_CODEGEN_HASH covers the codegen
@@ -1085,6 +1106,19 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
                                       KK_DEBUG(FORCE_ROBUSTNESS) ? 1 : 0};
    _mesa_blake3_update(&blake3_ctx, ubo_bounds_key, sizeof(ubo_bounds_key));
 
+   /* What keeps the compiled results (Metal's caches, the archives and the
+    * disk cache below) belongs to one GPU, OS build and Metal version. The
+    * application takes this UUID as the name of that store (the marker of
+    * its shader precache), so another one must change it. */
+   char gpu_name[256] = {0};
+   mtl_device_get_name(pdev->mtl_dev_handle, gpu_name);
+   _mesa_blake3_update(&blake3_ctx, gpu_name, strlen(gpu_name));
+   char binary_id[256] = {0};
+   mtl_get_library_binary_id(pdev->mtl_dev_handle, binary_id, sizeof(binary_id));
+   if (!binary_id[0])
+      ns_os_build_version(binary_id);
+   _mesa_blake3_update(&blake3_ctx, binary_id, strlen(binary_id));
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
@@ -1108,6 +1142,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx, &no_hmma_fwd, sizeof(no_hmma_fwd));
    /* Direct AIR: shaders carry AIR built by this emitter version */
    _mesa_blake3_update(&blake3_ctx, &air_key, sizeof(air_key));
+#ifdef KK_DIAG
+   /* Shaders built for the forced flat path never mix with others */
+   const bool diag_flat_first = kk_diag_flat_first();
+   _mesa_blake3_update(&blake3_ctx, &diag_flat_first, sizeof(diag_flat_first));
+#endif
    /* MESA_KK_NONCE (cold-compile measurements): a namespace of its own */
    if (kk_nonce())
       _mesa_blake3_update(&blake3_ctx, kk_nonce(), strlen(kk_nonce()));
@@ -1281,6 +1320,9 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
    if (settings->dep_fences)
       fprintf(stderr, "kk: dependency fences %s (MESA_KK_DEP_FENCES)\n",
               dep_names[settings->dep_fences]);
+   settings->gs_fold = debug_get_bool_option("MESA_KK_GS_FOLD", false);
+   if (settings->gs_fold)
+      fprintf(stderr, "kk: geometry shaders fold into the vertex stage (MESA_KK_GS_FOLD)\n");
    static const char *const ubo_bounds_names[] = {"clamp", "check"};
    const char *ubo_bounds = os_get_option("MESA_KK_UBO_BOUNDS");
    settings->ubo_bounds = KK_UBO_BOUNDS_CLAMP;
@@ -1353,6 +1395,11 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(10);
       settings->disabled_workarounds |= BITFIELD64_BIT(19);
    }
+
+   /* Tests: workarounds (a list) of other GPUs, to run their code on this one */
+   list = debug_get_option("MESA_KK_ENABLE_WORKAROUNDS", "");
+   for (unsigned n; n = strcspn(list, ","), *list; list += MAX2(1, n))
+      settings->disabled_workarounds &= ~BITFIELD64_BIT(atoi(list) & 63);
 }
 
 VkResult

@@ -17,11 +17,11 @@
 #include <boost/container/small_vector.hpp>
 
 #include "video_core/buffer_cache/buffer_cache_base.h"
-#include "video_core/buffer_cache/memory_tracker_base.h"
 #include "video_core/buffer_cache/usage_tracker.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/nx2_ubo_tags.h"
+#include "video_core/nx2_coh_book.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_direct_memory.h"
 #include "video_core/renderer_vulkan/vk_multi_range_buffer.h"
@@ -43,6 +43,7 @@ class BufferCacheRuntime;
 
 class Buffer : public VideoCommon::BufferBase {
 public:
+    VideoCommon::CohBook::View book_view; ///< Borrowed until the book ends this entry's full name
     explicit Buffer(BufferCacheRuntime&, VideoCommon::NullBufferParams null_params);
     explicit Buffer(BufferCacheRuntime& runtime, VAddr cpu_addr_, u64 size_bytes_,
                     bool sparse_compatible_);
@@ -118,10 +119,6 @@ public:
         return LiveUseTick(offset, size, writes_only, false);
     }
 
-    /// RangeUseTick (every use) without dropping the uses found to have run: inspection only
-    /// (measurement counters), the use list is left as it is.
-    [[nodiscard]] u64 PeekRangeUseTick(u64 offset, u64 size) const noexcept;
-
     /// A use of [offset, offset + size) that may not have run yet: the usage bitmap (cheap, but a
     /// set bit stays until the whole buffer is idle), confirmed by the uses by range. Reads count
     /// too: a CPU write must not change bytes a recorded or running command still reads. So do
@@ -146,6 +143,13 @@ public:
             return use.stamp >= stamp && use.begin < end && offset < use.end;
         });
     }
+
+    /// Step 4c: the operation under way has bound its buffers, so its own uses are noted already, and nothing of it is recorded.
+    /// Whether [offset, offset + size) has a use from before it (`since`: at that use stamp or later) that may not have run, or one of its
+    /// own that is recorded (a copy: may_write).
+    [[nodiscard]] bool UsedBefore(u64 offset, u64 size, u64 since = 0) noexcept;
+    /// Whether the operation under way has noted a use of all of it: else what it bound there is no part of this buffer (a snapshot).
+    [[nodiscard]] bool UsedNow(u64 offset, u64 size) const noexcept;
 
     /// A vertex buffer binding of [offset, offset + size) was recorded. Its draws note no use while
     /// it stays bound, so the hull of the command buffer's ones stands for their uses.
@@ -185,6 +189,17 @@ private:
         u64 tick;       ///< Command buffer recording the use(s)
         bool may_write; ///< MarkUsage's may_write
         u64 stamp;      ///< Latest Scheduler::UseStamp of the use(s)
+        /// The same range as it was before the latest stamp came (none: was_end 0), and the latest one then.
+        u64 was_begin{}, was_end{}, was_stamp{};
+        /// What of it is older than `now`
+        void Older(u64 now, u64& lo, u64& hi, u64& last) const noexcept {
+            const bool all = stamp < now;
+            const u64 a = all ? begin : was_begin, b = all ? end : was_end;
+            if (b == 0) return;
+            lo = hi == 0 ? a : (std::min)(lo, a);
+            hi = (std::max)(hi, b);
+            last = (std::max)(last, all ? stamp : was_stamp);
+        }
     };
     /// NoteVertexBind: hull of the vertex buffer bindings of command buffer vertex_tick, and of
     /// the one before it (empty if none).
@@ -193,6 +208,9 @@ private:
     u64 vertex_end{};
     u64 vertex_prev_begin{};
     u64 vertex_prev_end{};
+    /// UsedNow: the uses the operation under way noted, each as it was. `use_ranges` joins them, and what lies between them.
+    std::vector<std::pair<u64, u64>> now_uses;
+    u64 now_stamp{};
     static constexpr size_t MaxUseRanges = 16;
     /// Uses not known run, by range (RangeUseTick); merged conservatively when full.
     boost::container::small_vector<UseRange, MaxUseRanges> use_ranges;
@@ -259,14 +277,72 @@ public:
                                          static_cast<u32>(slice.offset), size);
     }
 
+    /// Ends the active pass if one of its draws may have written device memory [addr, addr +
+    /// size): draws of one pass are not ordered, the pass end's barrier orders the next one.
+    bool EndPassThatWrote(DAddr addr, u64 size) {
+        if (!scheduler.PassWroteMemory() ||
+            direct.PendingWriteTick(addr, size) < scheduler.CurrentTick()) {
+            return false;
+        }
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
+        return true;
+    }
+
+    /// Ends the active pass if one of its draws reads [addr, addr + size) through a window.
+    bool EndPassThatReads(DAddr addr, u64 size) {
+        if (!scheduler.PassReadsWindow(addr, addr + size)) [[likely]] {
+            return false;
+        }
+        scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Other);
+        return true;
+    }
+
+    /// Whether the driver runs geometry programs that write memory inside the open pass, folded
+    /// into the vertex stage (MESA_KK_GS_FOLD, read as the driver does), and not in an encoder
+    /// of their own after ending it: PassRanges then orders them.
+    [[nodiscard]] bool FoldsGeometry() const noexcept {
+        return folds_geometry;
+    }
+
+    /// The draw set up now, before it asks for its pass: ends the active one if the draw's
+    /// geometry program writes memory (`geometry_writes`) that something in it touches.
+    /// `samples`: it reads images; `samples_target`: one is an attachment of that pass.
+    void OrderPassDraw(const VideoCommon::PassRanges::Draw& draw, bool geometry_writes,
+                       bool samples, bool samples_target);
+
+    /// The same for a draw whose geometry program only reads: the driver used to end the pass at
+    /// every geometry draw, so it saw all that earlier draws wrote. Formal model:
+    /// formal-v3/f5-look.txt.
+    void OrderPassReader(bool samples_target);
+
+    /// That draw's pass is active: it is recorded into it. `writes_image`: from a shader.
+    void NotePassDraw(const VideoCommon::PassRanges::Draw& draw, bool writes_image);
+
+    /// Whether draws are noted: from the first geometry program that writes memory on.
+    [[nodiscard]] bool OrdersPassDraws() const noexcept {
+        return pass_ranges_on;
+    }
+
+    /// Reused by every draw noted.
+    std::vector<VideoCommon::PassRange> pass_draw_writes, pass_draw_reads;
+
+    /// The words of the indirect draw bound now ([1]: their count), where the chip reads them in memory itself. No buffer: from the copy.
+    std::array<std::pair<VkBuffer, u32>, 2> indirect_windows{};
+
+    /// Scheduler::NoteWindowRead for the uniform buffer or the indirect words bound now.
+    void NoteWindowRead(DAddr addr, u64 size) {
+        scheduler.NoteWindowRead(addr, addr + size);
+    }
+
+    /// The indices bound now lie in a window. Draws of one pass are not ordered: neither behind a write of this pass, nor a later one before them.
+    void OrderIndexWindow(DAddr addr, u64 size) {
+        (void)EndPassThatWrote(addr, size);
+        scheduler.NoteIndexWindowRead(addr, addr + size);
+    }
+
     /// EDEN_NX2_GPU_CENSUS: the provable reach of the next bound storage buffer (a native one).
     void SetDispatchReach(std::optional<u64> reach) {
         scheduler.SetDispatchReach(reach);
-    }
-
-    /// EDEN_NX2_DEP_CENSUS: the device address the next bound storage buffer begins at.
-    void SetDispatchDevice(u64 device_addr) noexcept {
-        scheduler.SetDispatchDevice(device_addr);
     }
 
     /// EDEN_NX2_DEP_CENSUS: the census capture runs (the dump window, EDEN_NX2_DEP_VERIFY):
@@ -277,7 +353,7 @@ public:
 
     /// The hazard tracking's resource for guest memory itself (no real buffer handle).
     [[nodiscard]] static VkBuffer GuestMemoryHazardKey() noexcept {
-        return reinterpret_cast<VkBuffer>(uintptr_t{1});
+        return reinterpret_cast<VkBuffer>(uintptr_t{Scheduler::GuestMemoryKey});
     }
 
     u64 CurrentTick();
@@ -313,6 +389,14 @@ public:
         return scheduler.RecordWindowDepth() != 0;
     }
 
+    /// Scheduler::OpenRecordWindow and CloseRecordWindow (MappedUploadMemory).
+    void OpenRecordWindow() {
+        scheduler.OpenRecordWindow();
+    }
+    void CloseRecordWindow() {
+        scheduler.CloseRecordWindow();
+    }
+
     /// Scheduler::RecordedTick: the command buffer work noted at `tick` is recorded in.
     [[nodiscard]] u64 RecordedTick(u64 tick) {
         return scheduler.RecordedTick(tick);
@@ -337,13 +421,8 @@ public:
 
     /// The buffer's coherent mapping once the GPU work up to `tick` (the latest that writes the
     /// bytes to be read, BufferCache::ReadbackTick) is done and visible to the host; empty for a
-    /// buffer without one. `watch_owner` (EDEN_NX2_MARK_WATCH): logged with a waited readback.
-    std::span<const u8> ReadBufferMapped(Buffer& buffer, u64 tick, DAddr addr, u64 size,
-                                         std::string_view watch_owner = {});
-
-    /// EDEN_NX2_READBACK_TRACE=1: logs one readback of [addr, addr + size) (the first 20000).
-    void TraceReadback(const char* what, VideoCommon::Nx2Perf::ReadbackWait wait, DAddr addr,
-                       u64 size, u64 tick, u64 current, u64 us);
+    /// buffer without one.
+    std::span<const u8> ReadBufferMapped(Buffer& buffer, u64 tick, DAddr addr, u64 size);
 
     u64 GetDeviceLocalMemory() const;
 
@@ -381,6 +460,13 @@ public:
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
+    // One nonempty fence download: leave the render pass before taking the tickets,
+    // then record both barriers and all regions in a single scheduler command.
+    void BeginSaveBatch();
+    u64 RecordSaveBatch(VkBuffer dst,
+                        std::span<const std::pair<VideoCommon::BufferCopy, VideoCommon::BufferId>> downloads,
+                        const Common::SlotVector<Buffer>& buffers);
+
     void PreCopyBarrier(VideoCommon::Nx2Perf::BreakReason reason);
 
     /// Returns true when the copy went into the upload command buffer.
@@ -397,7 +483,8 @@ public:
                          u32 base_vertex, VkBuffer buffer, u32 offset, u32 size, bool restart);
 
     /// Binds CPU-current guest 8-bit indices widened to 16 or 32 bits in the upload ring.
-    void BindWidenedU8IndexBuffer(PrimitiveTopology topology, bool restart,
+    /// The bytes that are bound, and how wide an index is there.
+    std::pair<std::span<const u8>, u32> BindWidenedU8IndexBuffer(PrimitiveTopology topology, bool restart,
                                   std::span<const u8> indices);
 
     /// Binds CPU-current guest triangle (list or strip) indices as a list rotated for first-vertex
@@ -467,17 +554,44 @@ public:
         if (Perf::ubo_tags_verify && !VerifyCleanUniform(device_memory, stage, index)) [[unlikely]] {
             return false;
         }
-        Perf::Add(Perf::Counter::UbsSkip);
-        Perf::Add(Perf::Counter::CcUboReuseBytes, size); // copycensus: reused without a compare
         scheduler.NoteDispatchBuffer(slot.ref.buffer, slot.ref.offset, size, false);
         guest_descriptor_queue.AddBuffer(slot.ref.buffer, slot.ref.device_address,
                                          static_cast<u32>(slot.ref.offset), size);
         return true;
     }
 
+    /// How many descriptors this draw has queued so far.
+    [[nodiscard]] size_t NumDescriptors() const noexcept {
+        return guest_descriptor_queue.NumEntries();
+    }
+
+    /// ConfigureImpl binds the vertex stage first, uniforms first within that stage (another stage's: behind BufferCache::uniform_entries).
+    /// These stream slices (including reuse and shadows) are filled by the host only;
+    /// GPU-patched uniforms are compute-only. The record window spans descriptor setup
+    /// through draw_func: the pool cannot recycle the slice even across a submit.
+    [[nodiscard]] std::span<const u8> PaperVertexUniform(size_t ordinal) const {
+        if (!scheduler.RecordWindowSerial() || ordinal >= guest_descriptor_queue.NumEntries())
+            return {};
+        const auto& d = guest_descriptor_queue.UpdateData()[ordinal];
+        if (guest_descriptor_queue.UsesDescriptorBuffer()) {
+            return staging_pool.StreamUpload(VK_NULL_HANDLE, d.address.address, 0, d.address.range);
+        }
+        return staging_pool.StreamUpload(d.buffer.buffer, 0, d.buffer.offset, d.buffer.range);
+    }
+
     /// Copies guest bytes of a read-only binding into the upload ring. Within one command buffer
     /// the previous snapshot of the same address is reused when the bytes did not change.
-    [[nodiscard]] StagingBufferRef ShadowUpload(std::span<const u8> bytes, DAddr device_addr);
+    /// `proof`, made before the bytes were read, goes to the slot; the slot's old one comes back.
+    [[nodiscard]] StagingBufferRef ShadowUpload(std::span<const u8> bytes, DAddr device_addr,
+                                                VideoCommon::CohBook::SnapshotProof& proof);
+    struct ShadowSlot {
+        DAddr device_addr{};
+        u64 tick{};
+        StagingBufferRef ref{};
+        VideoCommon::CohBook::SnapshotProof proof;
+    };
+    /// The snapshot of that range in this command buffer, if there is one.
+    [[nodiscard]] const ShadowSlot* KeptShadow(DAddr device_addr, size_t size) const;
 
     /// Binds a ShadowUpload slice as the next uniform or storage buffer descriptor.
     void BindShadowBuffer(const StagingBufferRef& ref, u32 size) {
@@ -620,6 +734,32 @@ private:
 
     /// CanReorderUpload's verdict for the next CopyBuffer: its upload may go to the pass slot.
     bool upload_slot_ok{};
+public:
+    /// Step 4c: how memory's bytes get into a buffer copy right before an operation whose buffers are bound: by the upload ways above, and
+    /// never by ending a pass that is open at its door. A dispatch ends the pass itself: its door has none.
+    enum class BookWay : u8 {
+        Direct,   ///< Written into the mapped buffer
+        Ahead,    ///< In the upload command buffer
+        Slot,     ///< Before the begin of the open pass
+        Main,     ///< No pass is open
+        WouldEnd, ///< None of them: nothing is done
+    };
+    /// The pass as the operation finds it. The check's own copies may end it before anything is carried: what could have gone into its slot
+    /// is recorded outside then, and still counts as Slot.
+    struct BookDoor {
+        bool in_pass{};   ///< A pass is open, or a clear waits to become one
+        bool slot{};      ///< ... and copies may still go before its begin
+        u64 slot_stamp{};
+    };
+    [[nodiscard]] BookDoor BookAtDoor() const;
+    [[nodiscard]] u64 BookPass() const;
+    [[nodiscard]] u64 UseStamp() const; ///< Of the operation under way (Scheduler)
+    /// `noted`: its binding notes a use at every draw (UploadSlotAllowed).
+    [[nodiscard]] BookWay BookWayOf(Buffer& buffer, u64 offset, u64 size, bool noted, const BookDoor& door);
+    /// All of one way. False: nothing was recorded, it would have ended the pass.
+    [[nodiscard]] bool BookCopy(Buffer& buffer, const StagingBufferRef& from, std::span<const VideoCommon::BufferCopy> copies, BookWay way, const BookDoor& door);
+
+private:
     /// The last CopyBuffer put its upload in the pass slot (TakeUploadInSlot).
     bool upload_in_slot{};
 
@@ -632,6 +772,12 @@ private:
     QuadIndexedPass quad_index_pass;
 
     DirectMemory direct;
+
+    VideoCommon::PassRanges pass_ranges;
+    u64 pass_ranges_serial{}; ///< Scheduler::RenderPassSerial of the pass they describe
+    bool pass_ranges_on{};
+    const bool folds_geometry;
+    bool pass_image_written{}; ///< A shader of a draw in that pass writes an image
 
     struct RetiredSparseSource {
         Buffer buffer;
@@ -659,11 +805,9 @@ private:
     bool VerifyCleanUniform(Tegra::MaxwellDeviceMemoryManager& device_memory, size_t stage,
                             u32 index);
 
-    struct ShadowSlot {
-        DAddr device_addr{};
-        u64 tick{};
-        StagingBufferRef ref{};
-    };
+    [[nodiscard]] static size_t ShadowSlotOf(DAddr device_addr, size_t size) {
+        return ((device_addr >> 8) ^ (device_addr >> 20) ^ size) % 64;
+    }
     std::array<ShadowSlot, 64> shadow_slots{};
 
     bool limit_dynamic_storage_buffers = false;
@@ -674,7 +818,6 @@ struct BufferCacheParams {
     using Runtime = Vulkan::BufferCacheRuntime;
     using Buffer = Vulkan::Buffer;
     using Async_Buffer = Vulkan::StagingBufferRef;
-    using MemoryTracker = VideoCommon::MemoryTrackerBase<Tegra::MaxwellDeviceMemoryManager>;
 
     static constexpr bool IS_OPENGL = false;
     static constexpr bool HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS = false;

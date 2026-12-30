@@ -103,6 +103,8 @@ public:
 
 void CancelPendingSocketOperations();
 void RestartSocketOperations();
+/// Between the two calls above, as emulation stops.
+bool SocketOperationsCancelled();
 
 #ifdef _WIN32
 constexpr IPv4Address TranslateIPv4(in_addr addr) {

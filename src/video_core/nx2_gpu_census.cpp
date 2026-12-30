@@ -81,7 +81,7 @@ constexpr std::array<const char*, NumKeys> key_names{
     "qmd_drains",      "qmd_drain_ns",     "qmd_drain_bytes",  "qmd_drain_bounded",
     "qmd_drain_guessed", "qmd_drain_wildcard", "fiv_calls",    "fiv_views",
     "fiv_same",        "mcr_walk_new",     "mcr_walk_answer_stale", "mcr_walk_run_stale",
-    "mcr_run_extends", "rtclip_cases",     "rtclip_clip_eq_existing",
+    "mcr_run_extends", "mcr_runs_forgotten", "rtclip_cases",     "rtclip_clip_eq_existing",
     "rtclip_reg_is_pad_of_clip",
     "park_count",      "park_gated",       "park_geq",         "park_geq_proven",
     "park_back_idle_ns", "park_drain_same", "park_drain_other", "park_drain_none",

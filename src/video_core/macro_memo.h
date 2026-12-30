@@ -40,11 +40,6 @@ public:
         std::span<const std::uint32_t> writes; ///< (method, value) in order
     };
 
-    struct Statistics {
-        std::uint64_t hits{}, slot_hits{}, misses{}, guard_failures{}, stores{}, overwrites{},
-            compactions{}, clears{};
-    };
-
     BasicMacroMemo() {
         last_by_start.fill({0, NoRecord});
     }
@@ -57,21 +52,16 @@ public:
         auto& last = last_by_start[start % last_by_start.size()];
         if (last.first == start && last.second != NoRecord &&
             Match(last.second, start, parameters, data_ram, effects)) {
-            ++statistics.hits;
-            ++statistics.slot_hits;
             return true;
         }
         const auto it = entries.find(Hash(start, parameters));
         if (it == entries.end()) {
-            ++statistics.misses;
             return false;
         }
         if (!Match(it->second, start, parameters, data_ram, effects)) {
-            ++statistics.guard_failures; // or another call with the same hash
             return false;
         }
         last = {start, it->second};
-        ++statistics.hits;
         return true;
     }
 
@@ -107,7 +97,6 @@ public:
     void Store(std::uint32_t start, std::span<const std::uint32_t> parameters,
                const MacroMemoPairs& data_ram_reads, const MacroMemoPairs& data_ram_writes,
                const MacroMemoPairs& writes) {
-        ++statistics.stores;
         const std::uint64_t hash = Hash(start, parameters);
         // A call stored again (its data RAM reads no longer held) usually has the same shape:
         // rewrite its record in place, or the arena fills with stale copies.
@@ -124,7 +113,6 @@ public:
                         *out++ = value;
                     }
                 }
-                ++statistics.overwrites;
                 return;
             }
         }
@@ -146,18 +134,6 @@ public:
         }
         entries.insert_or_assign(hash, offset);
         last_by_start[start % last_by_start.size()] = {start, offset};
-    }
-
-    const Statistics& GetStatistics() const {
-        return statistics;
-    }
-
-    std::size_t Size() const {
-        return entries.size();
-    }
-
-    std::size_t ArenaWords() const {
-        return arena.size();
     }
 
     /// Forgets every call when the macro code is no longer the code they ran.
@@ -202,10 +178,8 @@ private:
         }
         arena.swap(compacted);
         last_by_start.fill({0, NoRecord});
-        ++statistics.compactions;
         if (arena.size() >= MaxArenaWords / 4 * 3) {
             Clear();
-            ++statistics.clears;
         }
     }
 
@@ -215,7 +189,6 @@ private:
     /// The last record found or stored per macro start (direct mapped).
     std::array<std::pair<std::uint32_t, std::uint32_t>, 256> last_by_start{};
     std::uint64_t generation{};
-    Statistics statistics;
 };
 
 } // namespace Tegra

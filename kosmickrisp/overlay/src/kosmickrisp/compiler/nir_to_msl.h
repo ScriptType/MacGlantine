@@ -119,6 +119,36 @@ bool msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
 
 bool msl_gather_uses_per_draw_data(nir_shader *nir);
 
+/* The root table's attribute fetch words and their "per instance" bit
+ * (kk_cmd_buffer.h, kk_nir_lower_vbo.h; kk_shader.c asserts they agree) */
+#define MSL_ROOT_ATTRIB_FETCH       520u
+#define MSL_ATTRIB_FETCH_INSTANCED  (1u << 25)
+
+/* What can make a vertex shader's user varyings (VARn: bit or index n) differ
+ * between the vertices of one instance, see msl_nir_flat_vary.c */
+struct msl_flat_vary {
+   /* Attribute slots: VARn differs only if one of them steps per vertex */
+   uint32_t attribs[32];
+   /* VARn differs whatever the attributes do */
+   uint32_t per_vertex;
+   uint32_t written;
+   /* False: nothing above counts, unknown says why */
+   bool known;
+   const char *unknown;
+};
+/* nir: a vertex shader after msl_optimize_nir_ssa. Only reads it. */
+void msl_nir_gather_flat_vary(nir_shader *nir, struct msl_flat_vary *vary);
+
+/* Whether intr of a fragment shader reads a flat input: none, the user
+ * varying in *vars (a bit), or one that cannot be named */
+enum msl_flat_input {
+   MSL_FLAT_INPUT_NONE,
+   MSL_FLAT_INPUT_VAR,
+   MSL_FLAT_INPUT_UNKNOWN,
+};
+enum msl_flat_input msl_nir_flat_input(nir_intrinsic_instr *intr,
+                                       uint32_t *vars);
+
 bool msl_nir_lower_hmma_calls(nir_shader *nir);
 
 /* msl_nir_forward_hmma: counts of one run. sites: calls split; converted:

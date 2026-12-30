@@ -288,6 +288,29 @@ void AppLoader_NUP::ReadSiblingRomFS(std::unordered_map<u64, FileSys::VirtualFil
     }
 }
 
+std::vector<AppLoader_NUP::AddOnPackage> AppLoader_NUP::GetSeparateAddOns() const {
+    std::vector<AddOnPackage> add_ons;
+    if (!selected || add_on_content.empty()) {
+        return add_ons;
+    }
+    const auto& packages = nup->GetPackages();
+    // As GetProgramRomFS merges it.
+    const auto merged =
+        selected->switch2 == true ? nup->FindUpgradePack(selected->program_id) : std::nullopt;
+    for (const auto& [id, romfs] : add_on_content) {
+        u32 version{};
+        for (const auto& package : packages) {
+            if (package.kind == FileSys::NupContainer::PackageKind::Addon && package.title_id == id) {
+                version = (std::max)(version, package.version);
+            }
+        }
+        if (!merged || packages[*merged].title_id != id || packages[*merged].version != version) {
+            add_ons.push_back({id, version, romfs});
+        }
+    }
+    return add_ons;
+}
+
 bool AppLoader_NUP::DlcEnabled() const {
     if (!selected) {
         return DlcEnabledFor(base_title_id);

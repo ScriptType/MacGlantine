@@ -14,14 +14,12 @@
 #include "common/alignment.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
-#include "video_core/buffer_cache/word_manager.h"
 
 namespace VideoCommon {
 
 enum class BufferFlagBits {
     Picked = 1 << 0,
     CachedWrites = 1 << 1,
-    PreemtiveDownload = 1 << 2,
     HostOnly = 1 << 3,
 };
 DECLARE_ENUM_FLAG_OPERATORS(BufferFlagBits)
@@ -57,10 +55,6 @@ public:
     /// Mark buffer as picked
     void Pick() noexcept {
         flags |= BufferFlagBits::Picked;
-    }
-
-    void MarkPreemtiveDownload() noexcept {
-        flags |= BufferFlagBits::PreemtiveDownload;
     }
 
     /// A host allocation without a guest range (inline indices: created at address 0).
@@ -100,10 +94,6 @@ public:
     /// Returns true when the buffer has pending cached writes
     [[nodiscard]] bool HasCachedWrites() const noexcept {
         return True(flags & BufferFlagBits::CachedWrites);
-    }
-
-    bool IsPreemtiveDownload() const noexcept {
-        return True(flags & BufferFlagBits::PreemtiveDownload);
     }
 
     /// Returns the base CPU address of the buffer

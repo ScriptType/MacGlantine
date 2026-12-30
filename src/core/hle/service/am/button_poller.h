@@ -30,6 +30,8 @@ class ButtonPoller {
 public:
     explicit ButtonPoller(Core::System& system, WindowSystem& window_system);
     ~ButtonPoller();
+    /// Removes the button callbacks; one that runs is waited for.
+    void Stop();
     void OnButtonStateChanged(WindowSystem& window_system);
 
 private:
@@ -41,6 +43,7 @@ private:
     Core::HID::EmulatedController* m_player1{};
     int32_t m_handheld_key{};
     int32_t m_player1_key{};
+    bool m_stopped{};
     bool m_home_button_long_sent : 1 = false;
     bool m_capture_button_long_sent : 1 = false;
     bool m_power_button_long_sent : 1 = false;

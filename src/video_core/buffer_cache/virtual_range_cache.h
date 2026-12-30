@@ -41,13 +41,10 @@ public:
         }
     }
 
-    /// `compute`: the binding's pipeline kind (perf counters only). The answer is valid until
-    /// the next Query (a prefix answer lives in one buffer).
-    const VirtualSegments* Query(Tegra::MemoryManager& memory, GPUVAddr gpu_addr, u32 size,
-                                 bool compute = false) {
+    /// The answer is valid until the next Query (a prefix answer lives in one buffer).
+    const VirtualSegments* Query(Tegra::MemoryManager& memory, GPUVAddr gpu_addr, u32 size) {
         ApplyPendingUnmaps();
         if (entries.size() > MAX_ENTRIES) {
-            Nx2Perf::Add(Nx2Perf::Counter::VrcInvalidated, entries.size());
             entries.clear();
         }
         const size_t as_id = memory.GetID();
@@ -56,7 +53,6 @@ public:
         const bool known =
             it != entries.end() && it->second.as_id == as_id && it->second.gpu_addr == gpu_addr;
         if (known && it->second.size == size) {
-            Nx2Perf::Add(Nx2Perf::Counter::VrcHit);
             return &it->second.segments;
         }
         // Bindings at one address change size (a window into a pool): the walk of a prefix of a
@@ -73,15 +69,7 @@ public:
                 prefix.back().size =
                     static_cast<u32>((std::min<u64>)(segment.size, end - segment.gpu_addr));
             }
-            Nx2Perf::Add(Nx2Perf::Counter::VrcHitPrefix);
             return &prefix;
-        }
-        if (Nx2Perf::enabled) {
-            Nx2Perf::Add(known ? Nx2Perf::Counter::VrcMissSize : Nx2Perf::Counter::VrcMissNew);
-            Nx2Perf::Add(compute ? Nx2Perf::Counter::VrcWalksCompute
-                                 : Nx2Perf::Counter::VrcWalksGfx);
-            Nx2Perf::Add(Nx2Perf::Counter::VrcPagesWalked,
-                         ((gpu_addr + size - 1) >> 12) - (gpu_addr >> 12) + 1);
         }
         Entry entry{};
         entry.as_id = as_id;
@@ -175,7 +163,6 @@ private:
             deferred_overflow = false;
         }
         if (overflow) {
-            Nx2Perf::Add(Nx2Perf::Counter::VrcInvalidated, entries.size());
             entries.clear();
             return;
         }
@@ -196,7 +183,6 @@ private:
                 }
             }
             if (overlaps) {
-                Nx2Perf::Add(Nx2Perf::Counter::VrcInvalidated);
                 it = entries.erase(it);
             } else {
                 ++it;

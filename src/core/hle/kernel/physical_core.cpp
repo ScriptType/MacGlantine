@@ -474,9 +474,6 @@ void PhysicalCore::Idle() {
         }
         if (slot) {
             const PollEnd end = poll(entry + std::chrono::microseconds{m_idle_poll_window_us});
-            if (Perf::wake_stamps) [[unlikely]] {
-                Perf::CountCpuTier(Perf::Counter::PollEndTier0);
-            }
             if (end != PollEnd::BudgetExit) {
                 idle_pollers.fetch_sub(1, std::memory_order_relaxed);
             }

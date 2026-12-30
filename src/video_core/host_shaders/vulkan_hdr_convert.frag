@@ -21,7 +21,6 @@ layout (push_constant) uniform Params {
     uint input_encoding;
     uint output_encoding;
     float reference_white; // nits SDR white is shown at
-    float peak;            // nits an SDR output rolls highlights off to
     float nits_per_unit;   // nits of linear 1.0 in a scRGB input
     uint premultiplied;    // colour is premultiplied by alpha
 };
@@ -81,12 +80,9 @@ vec3 Encode(vec3 nits) {
         return nits / reference_white;
     }
     vec3 c = max(nits / reference_white, 0.0);
-    // Extended Reinhard on the brightest channel, so hue holds as highlights roll off
-    float m = max(max(c.r, c.g), c.b);
-    if (m > 0.0) {
-        float w = max(peak / reference_white, 1.0);
-        c *= (1.0 + m / (w * w)) / (1.0 + m);
-    }
+    // Up to paper white nothing changes, so a white HUD stays white. Brighter colours come down to
+    // the edge of the SDR range by their brightest channel, so hue holds.
+    c /= max(max(max(c.r, c.g), c.b), 1.0);
     return LinearToSrgb(clamp(c, 0.0, 1.0));
 }
 

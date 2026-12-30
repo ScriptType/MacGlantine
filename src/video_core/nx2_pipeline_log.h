@@ -32,7 +32,8 @@
 //     queue=bg|demand|- promoted=0|1 stolen=0|1 dq_us= diff=<fields>|first
 //
 // src: disk = loaded from the disk cache at boot; new = translated on the GPU thread; async =
-// translated on a translation worker while the GPU thread waits; reuse = an earlier pipeline's
+// translated on a translation worker while the GPU thread waits, or while its draws are dropped
+// (PipelineCache::QueueLateTranslation; gpu_wait_us is then what the GPU thread spent on it); reuse = an earlier pipeline's
 // shaders fit, only the driver compile is left. wait_us = gpu_wait_us (the GPU thread blocked:
 // translation, SPIR-V, environments, or the wait for the translation worker) + drv_wait_us (the
 // scheduler thread blocked at the first draw/dispatch for the driver compile). emit_us =

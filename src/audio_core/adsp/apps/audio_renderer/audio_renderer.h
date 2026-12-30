@@ -71,6 +71,11 @@ public:
     void Signal();
     void Wait();
 
+    /**
+     * Lets the running command lists end without waiting for the output: a renderer closes.
+     */
+    void SkipOutputWait();
+
     void Send(Direction dir, u32 message);
     u32 Receive(Direction dir);
 

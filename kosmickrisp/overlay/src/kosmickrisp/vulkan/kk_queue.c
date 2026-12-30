@@ -619,6 +619,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                            cmd_buffer->drawable);
          mtl_release(cmd_buffer->drawable);
          cmd_buffer->drawable = NULL;
+         p_atomic_inc(&dev->pictures);
          kk_stats_present();
       }
    }

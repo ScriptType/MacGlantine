@@ -419,6 +419,9 @@ kk_hmma_probe_init(struct kk_physical_device *pdev, const uint8_t *build_sha)
    pdev->hmma_fwd = pdev->hmma_hw && r.fwd;
    pdev->hmma_air = !pdev->hmma_hw || !pdev->air_compute || r.air;
    const bool degraded = !pdev->hmma_hw || pdev->hmma_fwd != want_fwd || !pdev->hmma_air;
+   if (degraded)
+      snprintf(pdev->self_test_note, sizeof(pdev->self_test_note), "matrix%s: %s",
+               r.ran ? "" : " (did not run)", r.why);
    if (degraded && strcmp(how, "process"))
       fprintf(stderr, "kk: HMMA self-test %s (%.1f ms): %s\n",
               !r.ran         ? "did not run, HMMA on the software helper"

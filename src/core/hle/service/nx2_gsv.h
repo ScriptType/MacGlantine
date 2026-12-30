@@ -36,6 +36,7 @@
 #endif
 #include <fmt/format.h>
 
+#include "common/awake_wait.h"
 #include "common/nx2_frame_timeline.h"
 #include "common/nx2_mem_census.h"
 #include "common/alignment.h"
@@ -43,6 +44,7 @@
 #include "common/display_hdr.h"
 #include "common/div_ceil.h"
 #include "common/settings.h"
+#include "common/sound_hold.h"
 #include "common/swap.h"
 #include "common/nx2_sched_class.h"
 #include "common/thread.h"
@@ -68,7 +70,6 @@
 #include "video_core/gpu.h"
 #include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_pipeline_log.h"
-#include "video_core/nx2_lc_census.h"
 #include "video_core/framebuffer_config.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_client_session.h"
@@ -92,10 +93,11 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_upcensus.h"
 #include "video_core/nx2_bind_diag.h"
+#include "video_core/nx2_gate_diag.h"
 #include "video_core/nx2_gpu_census.h"
 #include "video_core/nx2_inval_skip.h"
+#include "video_core/nx2_last_done.h"
 #include "video_core/nx2_perf_counters.h"
-#include "video_core/nx2_sgate_log.h"
 #include "video_core/textures/decoders.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -317,11 +319,19 @@ private:
             VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SyncptSlotWaits);
             wait_start = std::chrono::steady_clock::now();
         }
+#ifdef NX2_COH_DIAG
+        const u64 asked = VideoCommon::LastDone::Now();
+        const bool waits = manager.GetCompletedGuestSyncpointValue(syncpoint) < static_cast<u32>(value);
+#endif
         // The action runs on the completing thread (one action at a time), or inline if the
         // value is already reached. At completion, as the counter (103) the client rechecks.
         request.handle = manager.RegisterCompletedAction(
             syncpoint, static_cast<u32>(value),
-            [shared = m_shared, &kernel = system.Kernel(), &request, event, wait_start] {
+            [shared = m_shared, &kernel = system.Kernel(), &request, event, wait_start
+#ifdef NX2_COH_DIAG
+             , slot, syncpoint, asked, waits
+#endif
+            ] {
                 if (wait_start != std::chrono::steady_clock::time_point{}) {
                     VideoCommon::Nx2Perf::Add(
                         VideoCommon::Nx2Perf::Counter::SyncptSlotWaitUs,
@@ -334,6 +344,9 @@ private:
                     return;
                 }
                 event->Signal(kernel);
+#ifdef NX2_COH_DIAG
+                VideoCommon::LastDone::Signalled(slot, syncpoint, asked, waits);
+#endif
                 request.pending = false;
             });
         TipcReplyWords(ctx, {});
@@ -362,6 +375,9 @@ private:
     /// Returns true if the request was still pending.
     bool Cancel(SlotRequest& request) {
         const bool was_pending = request.pending.exchange(false);
+#ifdef NX2_COH_DIAG
+        VideoCommon::LastDone::cancelled.fetch_add(was_pending, std::memory_order_relaxed);
+#endif
         // Also when it is no longer pending: its action may still be between taking the lock and
         // signalling the event. Deregistering waits for a running action, so it never signals
         // the slot after the next request cleared its event.
@@ -546,6 +562,9 @@ private:
 
     // Sub 101: (start u64, last u64, flags...) after CreateGpuAccessibleMemory's svc 0x80.
     void SubRegisterMemory(HLERequestContext& ctx) {
+#ifdef NX2_COH_DIAG
+        GateTest();
+#endif
         const auto* b = ctx.CommandBuffer();
         const u64 start = u64{b[2]} | (u64{b[3]} << 32);
         const u64 last = u64{b[4]} | (u64{b[5]} << 32);
@@ -587,6 +606,9 @@ private:
     // the job slot whose event (gpu TIPC 12) the SDK then waits on. Nothing runs here, so
     // complete it at once.
     void SubSubmitJob(HLERequestContext& ctx) {
+#ifdef NX2_COH_DIAG
+        GateTest();
+#endif
         const auto* cmd_buf = ctx.CommandBuffer();
         const u32 slot = cmd_buf[17];
         const u64 a = u64{cmd_buf[3]} | (u64{cmd_buf[4]} << 32);
@@ -1316,6 +1338,48 @@ private:
                  start, released >> 20);
     }
 
+#ifdef NX2_COH_DIAG
+    /// EDEN_NX2_GATE_TEST=1: the page gate's planted cases (RasterizerInterface::GateSelfTest), once, after 300
+    /// frames at the next mapping request, on memory of their own that is never given back.
+    void GateTest() {
+        static const bool wanted = [] {
+            const char* const value = std::getenv("EDEN_NX2_GATE_TEST");
+            return value != nullptr && value[0] == '1';
+        }();
+        static std::atomic<bool> done{false};
+        if (!wanted || VideoCommon::GateDiag::frames.load(std::memory_order_relaxed) < 300 || done.exchange(true)) {
+            return;
+        }
+        constexpr u64 Size = 0x200000;
+        auto backing = AllocateGpuOnlyBacking(Size, true, true);
+        if (!backing) {
+            LOG_ERROR(Service, "gate test: not run, no memory");
+            return;
+        }
+        const u64 address = backing->address;
+        {
+            std::scoped_lock lk{m_region_mutex};
+            RegisterGpuOnlyBacking(address, std::move(*backing));
+        }
+        Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MapAt(address, address, Size);
+        system.GPU().RunInOrder([rasterizer = system.GPU().Renderer().ReadRasterizer(),
+                                 &memory = system.ApplicationMemory(), address] {
+            rasterizer->GateSelfTest(memory, address, false);
+            rasterizer->GateSelfTest(memory, address + Size / 2, true);
+            rasterizer->GateSelfTestCut(memory, address + 0x80000, false);
+            rasterizer->GateSelfTestCut(memory, address + 0x90000, true);
+            rasterizer->GateSelfTestForced(memory, address + 0xA0000, false);
+            rasterizer->GateSelfTestForced(memory, address + 0xC0000, true);
+            rasterizer->GateSelfTestMarked(memory, address + 0xE0000, false);
+            rasterizer->GateSelfTestMarked(memory, address + 0xE8000, true);
+            rasterizer->GateSelfTestRescue(memory, address + 0x180000, 0);
+            rasterizer->GateSelfTestRescue(memory, address + 0x1A8000, 1);
+            rasterizer->GateSelfTestRescue(memory, address + 0x1D0000, 2);
+            VideoCommon::GateDiag::plants.store(true); // from now on some of the game's own stores (Plant)
+        });
+    }
+#endif
+
     // Returns the pages of destroyed regions the GPU thread is done with to the kernel. Call it
     // without m_region_mutex: the lock only covers taking them off the list, because unmapping
     // waits on the guest page table lock (see AllocateGpuOnlyBacking).
@@ -1454,6 +1518,7 @@ private:
                 // walk would only meet the same lock).
                 bool contended = false;
                 std::chrono::steady_clock::time_point wait_start{};
+                Common::AwakeWait wait;
                 while (true) {
                     result = page_table.TryMapPageGroup(address, *pg,
                                                         Kernel::KMemoryState::IoMemory,
@@ -1467,18 +1532,17 @@ private:
                     if (!contended) {
                         contended = true;
                         wait_start = std::chrono::steady_clock::now();
-                        VideoCommon::Nx2Perf::Add(
-                            VideoCommon::Nx2Perf::Counter::SparseLockContended);
                     }
                     if (std::chrono::steady_clock::now() >= *deadline) {
                         CensusHostWait(wait_start, true);
+                        VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::KernelGaveUp, in_kernel.counted);
                         pg->Close(kernel_core);
                         if (out_busy != nullptr) {
                             *out_busy = true;
                         }
                         return std::nullopt;
                     }
-                    std::this_thread::yield();
+                    wait.Step();
                 }
             } else {
                 result = page_table.MapPageGroup(address, *pg, Kernel::KMemoryState::IoMemory,
@@ -1633,10 +1697,6 @@ private:
                     Nvidia::Devices::Nx2GpuMemoryRegistry::Get().BackSparse(block_address, address,
                                                                             block.size);
                     m_sparse_backed_bytes += block.size;
-                    if (Tegra::t_nx2_sparse_zero_write) [[unlikely]] {
-                        VideoCommon::Nx2Perf::Add(
-                            VideoCommon::Nx2Perf::Counter::SparseZeroBackedKib, block.size >> 10);
-                    }
                     if (++m_sparse_blocks == 1 || (m_sparse_blocks % 64) == 0) {
                         LOG_INFO(Service, "nx2:gpu {} sparse blocks backed ({} MiB); {} MiB of GPU-only "
                                           "memory in use, peak {} MiB",
@@ -1928,6 +1988,16 @@ inline u64 Nx2MonoRawNs() {
 #endif
 }
 
+/// When the `nx2perf frame` line has a counter: always, or with one switch on (the X_WHEN lines of
+/// nx2_perf_counters.inc).
+enum class FrameLineHas : u8 { Always, Stats, WakeStamps, GpuHotWait, BackHotWait };
+inline constexpr std::array FrameLineWhen{
+#define X(name, text) FrameLineHas::Always,
+#define X_WHEN(when, name, text) FrameLineHas::when,
+#include "video_core/nx2_perf_counters.inc"
+#undef X
+};
+
 inline void Nx2PerfOnPresent(u64 present) {
     namespace Perf = VideoCommon::Nx2Perf;
     if (present % 600 == 0) [[unlikely]] {
@@ -2003,8 +2073,8 @@ inline void Nx2PerfOnPresent(u64 present) {
         }
         return snap;
     };
-    // The process's CPU time and energy so far (proc_pid_rusage) into proc_cpu_us and
-    // proc_energy_nj, before each snapshot of the window: the frame line prints their deltas.
+    // The process's CPU time so far (proc_pid_rusage) into proc_cpu_us, before each snapshot of the
+    // window: the frame line prints its deltas.
     const auto read_rusage = [] {
 #ifdef __APPLE__
         rusage_info_v6 info{};
@@ -2022,8 +2092,6 @@ inline void Nx2PerfOnPresent(u64 present) {
                             timebase.numer / timebase.denom;
         Perf::counters.values[static_cast<size_t>(Perf::Counter::ProcCpuUs)].store(
             static_cast<u64>(cpu_ns / 1000), std::memory_order_relaxed);
-        Perf::counters.values[static_cast<size_t>(Perf::Counter::ProcEnergyNj)].store(
-            info.ri_energy_nj, std::memory_order_relaxed);
 #endif
     };
 
@@ -2114,12 +2182,10 @@ inline void Nx2PerfOnPresent(u64 present) {
         if (VideoCommon::GpuCensus::On()) {
             VideoCommon::GpuCensus::Frame(nullptr, present);
         }
-        VideoCommon::LcMaps::Begin(); // EDEN_NX2_LC_MAPS
         // The frame maxima start with the window.
         for (const Perf::Counter counter :
              {Perf::Counter::SemAcquireParkMaxNs, Perf::Counter::HvReadBlockMaxUs,
-              Perf::Counter::HvReadQeGapMaxUs,
-              Perf::Counter::AcqFwdLeadWordsMax}) {
+              Perf::Counter::HvReadQeGapMaxUs}) {
             Perf::counters.values[static_cast<size_t>(counter)].store(0,
                                                                       std::memory_order_relaxed);
         }
@@ -2157,14 +2223,10 @@ inline void Nx2PerfOnPresent(u64 present) {
         // Levels, not counts: 1 in every frame after a draw prep failure latched; the size of
         // the clip-width blocked list.
         const bool level = counter == Perf::Counter::PrepVerifyFailed ||
-                           counter == Perf::Counter::RtClipWidthBlocked ||
-                           counter == Perf::Counter::TablePtrRunMaxMib ||
-                           counter == Perf::Counter::SparseZeroBackedKib ||
-                           counter == Perf::Counter::InvalSkipFailed;
+                           counter == Perf::Counter::RtClipWidthBlocked;
         if (counter == Perf::Counter::SemAcquireParkMaxNs ||
             counter == Perf::Counter::HvReadBlockMaxUs ||
-            counter == Perf::Counter::HvReadQeGapMaxUs ||
-            counter == Perf::Counter::AcqFwdLeadWordsMax) {
+            counter == Perf::Counter::HvReadQeGapMaxUs) {
             // A maximum: the frame's, started over for the next one.
             fmt::format_to(std::back_inserter(line), " {}={}", Perf::counter_names[i],
                            Perf::counters.values[i].exchange(0, std::memory_order_relaxed));
@@ -2173,10 +2235,22 @@ inline void Nx2PerfOnPresent(u64 present) {
         fmt::format_to(std::back_inserter(line), " {}={}", Perf::counter_names[i],
                        level ? current.values[i] : current.values[i] - state.last.values[i]);
     };
-    const bool gpu_hot_wait_off =
-        Perf::gpu_hot_wait.load(std::memory_order_relaxed) == Perf::AbMode::Off;
-    const bool back_hot_wait_off =
-        Perf::back_hot_wait.load(std::memory_order_relaxed) == Perf::AbMode::Off;
+    // Keys a switch leaves off stay off the line (X_WHEN in nx2_perf_counters.inc); the hot waits
+    // as resolved for the title, also in an `ab` run's phase 0.
+    const auto has = [](FrameLineHas when) {
+        switch (when) {
+        case FrameLineHas::Stats:
+            return Perf::DrawPrepStats();
+        case FrameLineHas::WakeStamps:
+            return Perf::wake_stamps;
+        case FrameLineHas::GpuHotWait:
+            return Perf::gpu_hot_wait.load(std::memory_order_relaxed) != Perf::AbMode::Off;
+        case FrameLineHas::BackHotWait:
+            return Perf::back_hot_wait.load(std::memory_order_relaxed) != Perf::AbMode::Off;
+        default:
+            return true;
+        }
+    };
     value(Perf::Counter::RpBegin);
     value(Perf::Counter::RpEnd);
     for (size_t i = 0; i < NumReasons; ++i) {
@@ -2188,128 +2262,7 @@ inline void Nx2PerfOnPresent(u64 present) {
                        current.ends[i] - state.last.ends[i]);
     }
     for (size_t i = static_cast<size_t>(Perf::Counter::Uploads); i < NumCounters; ++i) {
-        // The hw_* block only with EDEN_NX2_WAKE_STAMPS, gpu_hot_wait_* only with
-        // EDEN_NX2_GPU_HOT_WAIT on, back_hot_wait_* only with EDEN_NX2_BACK_HOT_WAIT on (as
-        // resolved for the title, also in an `ab` run's phase 0): keys off the line else.
-        static_assert(static_cast<u32>(Perf::Counter::GpuHotWaitNs) ==
-                      static_cast<u32>(Perf::Counter::GpuHotWaitHits) + 2);
-        static_assert(static_cast<u32>(Perf::Counter::BackHotWaitNs) ==
-                      static_cast<u32>(Perf::Counter::BackHotWaitHits) + 2);
-        static_assert(static_cast<u32>(Perf::Counter::VkWorkerHotNs) ==
-                      static_cast<u32>(Perf::Counter::VkWorkerHotHits) + 2);
-        if (!Perf::wake_stamps && i == static_cast<size_t>(Perf::Counter::HwGpuPopWaits)) {
-            i = static_cast<size_t>(Perf::Counter::HwFenceWaitNotifyNs);
-            continue;
-        }
-        if (gpu_hot_wait_off && i == static_cast<size_t>(Perf::Counter::GpuHotWaitHits)) {
-            i = static_cast<size_t>(Perf::Counter::GpuHotWaitNs);
-            continue;
-        }
-        if (back_hot_wait_off && i == static_cast<size_t>(Perf::Counter::BackHotWaitHits)) {
-            i = static_cast<size_t>(Perf::Counter::BackHotWaitNs);
-            continue;
-        }
-        // The ssbo_bind_memo_* block always.
-        static_assert(static_cast<u32>(Perf::Counter::SsboBindMemoBackoffLost) ==
-                      static_cast<u32>(Perf::Counter::SsboBindMemoHits) + 6);
-        // The ssbo_bind_*, sem_park*, back_wait_*, cs_*, ssbo_demoted_age_*, gw_*,
-        // ssbo_demoted_*, cs_written_*, g_read_fault_mark_*, ssbo_resolve_* and cs_mark_repeat_*
-        // block only with EDEN_NX2_DRAWPREP_STATS; prep_refresh_took_dirty, fb_layer_mismatch and
-        // tex_header_offset_remaps after it always; the qcopy_dst_*, pop_*, table_ptr_*,
-        // cond_read_*, shadow_try_*, shadow_clean_*, cs_demoted_bind_*, sparse_zero_backed_kib,
-        // sync_fast_verify_*, store_fast_hits, inval_*, sync_fast_check_*, lock_spin_*,
-        // sched_lock_*, lru_*, lru_walk_stop_* and gc_visit_kept block after those only with
-        // EDEN_NX2_DRAWPREP_STATS; gpu_va_allocs and the sparse_lock_*, sparse_wait_drops,
-        // gc_sparse_kept block after it always; the fork-fix fault counters (dirty_collect_split to
-        // sw_blit_refused, also on the nx2census_fix line) always; the hv_read_qe_* / hv_read_bw_*
-        // block always; the hs_* block only with EDEN_NX2_HANDOFF_STATS,
-        // split_wake_syscalls_skipped always; the inval_skip_* block always; the cs_publish_skip*,
-        // cs_written_memo_* and cs_range_memo_* block only with EDEN_NX2_CS_PUBLISH_SKIP; the cc_*
-        // and lc_* blocks always; the acqfwd_* block always; the wk_* block (P1 wake) always; the
-        // rpk_* block (EDEN_NX2_RP_KEEP_*) always; the ubs_* block (EDEN_NX2_UBO_TAGS) and the
-        // cond_nis_* counters always, last.
-        static_assert(static_cast<u32>(Perf::Counter::CsMarkRepeatBytes) + 1 ==
-                      static_cast<u32>(Perf::Counter::PrepRefreshTookDirty));
-        static_assert(static_cast<u32>(Perf::Counter::TexHeaderOffsetRemaps) + 1 ==
-                      static_cast<u32>(Perf::Counter::QcopyDstOverlap));
-        static_assert(static_cast<u32>(Perf::Counter::GcVisitKept) + 1 ==
-                      static_cast<u32>(Perf::Counter::GpuVaAllocs));
-        static_assert(static_cast<u32>(Perf::Counter::GcSparseKept) + 1 ==
-                      static_cast<u32>(Perf::Counter::DirtyCollectSplit));
-        static_assert(static_cast<u32>(Perf::Counter::SwBlitRefused) + 1 ==
-                      static_cast<u32>(Perf::Counter::HvReadQeEarly));
-        static_assert(static_cast<u32>(Perf::Counter::HvReadQeGapMaxUs) + 1 ==
-                      static_cast<u32>(Perf::Counter::HsRedFenced));
-        static_assert(static_cast<u32>(Perf::Counter::SplitWakeSyscallsSkipped) + 1 ==
-                      static_cast<u32>(Perf::Counter::InvalSkipRanges));
-        static_assert(static_cast<u32>(Perf::Counter::InvalSkipTrackerClearsOther) + 1 ==
-                      static_cast<u32>(Perf::Counter::CsPublishSkips));
-        static_assert(static_cast<u32>(Perf::Counter::CsRangeMemoMisses) + 1 ==
-                      static_cast<u32>(Perf::Counter::CcTexRefresh));
-        static_assert(static_cast<u32>(Perf::Counter::CcJoinBytes) + 1 ==
-                      static_cast<u32>(Perf::Counter::LcRounds));
-        static_assert(static_cast<u32>(Perf::Counter::LcGfxLegRoCleanSame) + 1 ==
-                      static_cast<u32>(Perf::Counter::AcqFwdRedPredicted));
-        static_assert(static_cast<u32>(Perf::Counter::SemAcquireResumeForward) + 1 ==
-                      static_cast<u32>(Perf::Counter::WkGuestWaits));
-        static_assert(static_cast<u32>(Perf::Counter::WkGpuWakes) + 1 ==
-                      static_cast<u32>(Perf::Counter::RpkUpSlot));
-        static_assert(static_cast<u32>(Perf::Counter::RpkClearImage) + 1 ==
-                      static_cast<u32>(Perf::Counter::UbsSkip));
-        static_assert(static_cast<u32>(Perf::Counter::UbsFrontAsync) + 1 ==
-                      static_cast<u32>(Perf::Counter::CondNisGone));
-        static_assert(static_cast<u32>(Perf::Counter::CondNisUnsynced) + 1 ==
-                      static_cast<u32>(Perf::Counter::FeedbackVerify));
-        static_assert(static_cast<u32>(Perf::Counter::FeedbackVerifyNeedless) + 1 ==
-                      static_cast<u32>(Perf::Counter::PipeTransitionMiss));
-        static_assert(static_cast<u32>(Perf::Counter::ScratchMaps64m) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohMints));
-        static_assert(static_cast<u32>(Perf::Counter::CohFailed) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohLinks));
-        static_assert(static_cast<u32>(Perf::Counter::CohUnprotects) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohInvalidates));
-        static_assert(static_cast<u32>(Perf::Counter::CohRetires) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohPossibleBinds));
-        static_assert(static_cast<u32>(Perf::Counter::CohSuspectBinds) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohOps));
-        static_assert(static_cast<u32>(Perf::Counter::CohOps) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohDroppedBinds));
-        static_assert(static_cast<u32>(Perf::Counter::CohSuspectOverflow) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohStoreMarked));
-        static_assert(static_cast<u32>(Perf::Counter::CohStoreOverflow) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohEdgeOpens));
-        static_assert(static_cast<u32>(Perf::Counter::CohHvForced) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohFaults));
-        static_assert(static_cast<u32>(Perf::Counter::CohSelftestFail) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohBlockOverflow));
-        static_assert(static_cast<u32>(Perf::Counter::CohCloseCross) + 1 ==
-                      static_cast<u32>(Perf::Counter::CohExactFragments));
-        // The perf-v031 lr_* (list restart proof) and quad_* (CPU quad expansion) blocks always,
-        // last.
-        static_assert(static_cast<u32>(Perf::Counter::CacheAliasUncache) + 1 ==
-                      static_cast<u32>(Perf::Counter::LrDraws));
-        static_assert(static_cast<u32>(Perf::Counter::LrSplitClean) + 1 ==
-                      static_cast<u32>(Perf::Counter::Count));
-        if (!Perf::DrawPrepStats() &&
-            i == static_cast<size_t>(Perf::Counter::SsboBindGfxDirectResolved)) {
-            i = static_cast<size_t>(Perf::Counter::CsMarkRepeatBytes);
-            continue;
-        }
-        if (!Perf::DrawPrepStats() && i == static_cast<size_t>(Perf::Counter::QcopyDstOverlap)) {
-            i = static_cast<size_t>(Perf::Counter::GcVisitKept);
-            continue;
-        }
-        // The hs_* block only with EDEN_NX2_HANDOFF_STATS.
-        if (!Perf::HandoffStats() && i == static_cast<size_t>(Perf::Counter::HsRedFenced)) {
-            i = static_cast<size_t>(Perf::Counter::HsBackIdleNRing);
-            continue;
-        }
-        // The cs_publish_skip*, cs_written_memo_* and cs_range_memo_* block only with
-        // EDEN_NX2_CS_PUBLISH_SKIP set (the memo counters stay 0: their switches are removed); the
-        // copycensus cc_* and legacycost lc_* blocks after it always.
-        if (Perf::cs_publish_skip == Perf::CsPublishSkip::Off &&
-            i == static_cast<size_t>(Perf::Counter::CsPublishSkips)) {
-            i = static_cast<size_t>(Perf::Counter::CsRangeMemoMisses);
+        if (!has(FrameLineWhen[i])) {
             continue;
         }
         value(static_cast<Perf::Counter>(i));
@@ -2320,9 +2273,6 @@ inline void Nx2PerfOnPresent(u64 present) {
     line.push_back('\n');
     // One write per line, so other threads' output can't split it.
     std::fwrite(line.data(), 1, line.size(), stderr);
-    if (VideoCommon::Nx2SGateLog::On()) [[unlikely]] {
-        VideoCommon::Nx2SGateLog::Frame(present, frame_phase); // EDEN_NX2_SGATE_LOG
-    }
     if (Perf::wake_stamps) [[unlikely]] {
         Perf::WakeFrameLine(present, frame_phase, true); // EDEN_NX2_WAKE_STAMPS
     }
@@ -2330,7 +2280,6 @@ inline void Nx2PerfOnPresent(u64 present) {
     if (present >= state.end_present) {
         state.phase = Phase::Done;
         Perf::window_end_ns.store(now, std::memory_order_release);
-        VideoCommon::LcMaps::End(window); // EDEN_NX2_LC_MAPS
         Common::FrameTimeline::Finish();
         std::fprintf(stderr, "nx2perf window_end present=%llu mono_ns=%llu\n",
                      static_cast<unsigned long long>(present), static_cast<unsigned long long>(now));
@@ -2355,7 +2304,7 @@ inline void Nx2PerfVsyncGuest(u64 present, u64 enter_ns, u64 composite_ns) {
 // the start of PresentClientBuffer, before the present is counted and stamped (frame delta_us,
 // enter_ns, PresentEnter). The presenting guest thread waits for this reply, so the burn lands
 // in guest time like N ns more guest work per frame. `N`: always; `ab:N`: in A/B phase 1 only;
-// unset or 0: off. Counted in burn_guest_n.
+// unset or 0: off.
 inline void Nx2BurnGuest() {
     namespace Perf = VideoCommon::Nx2Perf;
     struct Burn {
@@ -2377,7 +2326,6 @@ inline void Nx2BurnGuest() {
     const u64 end = Common::DisplayClock::NowNs() + burn.ns;
     while (Common::DisplayClock::NowNs() < end) {
     }
-    Perf::Add(Perf::Counter::BurnGuestN);
 }
 
 // Placeholder for the Switch 2 display session (nn::vi2::sdk), handed out by gsv 305. Reply
@@ -2492,6 +2440,7 @@ private:
         const auto* w = ctx.CommandBuffer();
         ++m_presents;
         const u64 present_id = Core::g_nx2_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        Common::SoundHold::OnPicture();
         const u32 ran_phase = VideoCommon::Nx2Perf::ab_phase.load(std::memory_order_relaxed);
         Nx2PerfOnPresent(present_id);
         Common::SchedClass::OnPresent(
@@ -2501,11 +2450,14 @@ private:
             // EDEN_NX2_SKIP_TRACE=1: log every present whose frame had skipped draws.
             static const bool trace = std::getenv("EDEN_NX2_SKIP_TRACE") != nullptr;
             static u64 last_skipped = 0;
-            const u64 skipped = Core::g_nx2_skipped_draws.load(std::memory_order_relaxed);
+            const u64 skipped = Core::g_nx2_skipped_draws.load(std::memory_order_acquire);
             const u64 delta = skipped - last_skipped;
             last_skipped = skipped;
-            m_skip_window_total += delta;
-            m_skip_window_frames += delta ? 1 : 0;
+            // Read after the total, which a waiting draw is added to last: a draw caught between
+            // the two counts late, never as lost.
+            const u64 waiting = Core::g_nx2_waiting_draws.load(std::memory_order_relaxed);
+            m_waiting_draws.Add(waiting);
+            m_lost_draws.Add(skipped > waiting ? skipped - waiting : 0);
             if (trace && delta) {
                 LOG_INFO(Service, "nx2:skip present #{} skipped {} draws", m_presents, delta);
             }
@@ -2592,17 +2544,27 @@ private:
                 const u64 draws = VideoCommon::Nx2Perf::counters
                                       .values[static_cast<size_t>(VideoCommon::Nx2Perf::Counter::Draws)]
                                       .load(std::memory_order_relaxed);
-                if (m_skip_window_total != 0) {
-                    LOG_WARNING(Service, "nx2:vi2 last {} presents: skipped draws {} in {} frames, {} draws per frame",
-                                stats_every, m_skip_window_total, m_skip_window_frames,
-                                (draws - last_draws) / stats_every);
+                // Lost: drawn never. Waiting: left out only until their shader is compiled.
+                static u64 last_dispatches = 0;
+                const u64 dispatches = VideoCommon::Nx2Diag::LostDispatches();
+                const u64 lost_dispatches = dispatches - std::exchange(last_dispatches, dispatches);
+                const std::string causes = VideoCommon::Nx2Diag::LostCauses();
+                const bool lost = m_lost_draws.window != 0 || lost_dispatches != 0;
+                const std::string line = fmt::format(
+                    "nx2:vi2 last {} presents: lost draws {} in {} frames, lost dispatches {}{}, "
+                    "waiting for shader {} in {} frames, {} draws per frame",
+                    stats_every, m_lost_draws.window, m_lost_draws.frames, lost_dispatches,
+                    lost && !causes.empty() ? fmt::format(" [{}]", causes) : std::string{},
+                    m_waiting_draws.window, m_waiting_draws.frames,
+                    (draws - last_draws) / stats_every);
+                if (lost) {
+                    LOG_WARNING(Service, "{}", line);
                 } else {
-                    LOG_INFO(Service, "nx2:vi2 last {} presents: skipped draws {} in {} frames, {} draws per frame",
-                             stats_every, m_skip_window_total, m_skip_window_frames,
-                             (draws - last_draws) / stats_every);
+                    LOG_INFO(Service, "{}", line);
                 }
                 last_draws = draws;
-                m_skip_window_total = m_skip_window_frames = 0;
+                m_lost_draws.window = m_lost_draws.frames = 0;
+                m_waiting_draws.window = m_waiting_draws.frames = 0;
                 // Frame times are present-to-present intervals: one fewer than presents in the
                 // first block (no previous present), as many afterwards.
                 auto& deltas = m_stats.deltas;
@@ -3632,8 +3594,20 @@ private:
     };
     std::mutex m_recorded_mutex; ///< The release thread stamps too
     std::array<Recorded, 15> m_recorded{};
-    u64 m_skip_window_total = 0;
-    u64 m_skip_window_frames = 0;
+    /// Growth of a draw count over the presents of one report.
+    struct DrawWindow {
+        u64 last{};
+        u64 window{};
+        u64 frames{};
+        void Add(u64 total) {
+            if (total > last) {
+                window += total - std::exchange(last, total);
+                ++frames;
+            }
+        }
+    };
+    DrawWindow m_lost_draws;
+    DrawWindow m_waiting_draws;
     u64 m_shown_layout{}; // image and crop size last logged
     u64 m_logged_hdr_output{~u64{}}; // HDR status last logged
     u64 m_hdr_generation{}; // DisplayHdrMonitor generation NotifyHdrChange last saw
@@ -3669,6 +3643,10 @@ inline bool Nx2FirstVideoCommand(std::string_view service, u32 command) {
 //   u32 height, u32 colour space, TimeSpan pts (ns), u8 end of stream.
 // A NativeSyncHandle is {u32 SyncCounterId (~syncpoint), u32 mode, u64 value}; clients wait on it
 // with nx2:syncpt 103/201. Each decoder service owns a syncpoint that counts its finished frames.
+// An output image is in exactly one place: free (m_free), being written (m_writing), finished
+// (m_outputs) or with the client. After flush (8) the movie library of SDK 19 still asks 213 for
+// each completed fence and aborts without an answer; those of SDK 20 and 22 release such images
+// unasked. So flush keeps m_outputs, and an answer goes when it is fetched or its image released.
 // FFmpeg decodes on a thread of the session's own (a 1440p VP9 frame takes milliseconds, and the
 // service thread also serves presents and syncpoint waits) into the layout gsv 961 describes.
 class INx2VideoSession final : public ServiceFramework<INx2VideoSession> {
@@ -3860,24 +3838,19 @@ private:
         u32 value;
         {
             std::scoped_lock lk{m_mutex};
+            DropOutputs(image);
             m_free.push_back(image);
             m_registered.insert(image);
             if (release_fence) {
                 m_release_fences[image] = *release_fence;
             }
-            // This fence means a new frame is ready, including after EOF. An already-reached
-            // value makes the client fetch another frame from an empty output queue.
-            // After the end of a stream nothing fills an image again, so a released image becomes
-            // another end-of-stream frame at once: its fence is a new value with an output queued.
-            // Mario Kart World releases its images after a movie ends and waits for the returned
-            // fences; a fence for a frame that never comes hit svcBreak (2111-3604).
-            if (release_fence && m_stream_ended && m_inputs.Empty() && m_decoded.empty()) {
-                value = DrainFreeAsEndOfStream();
-                m_sync_base = value;
-                m_handed = 0;
-            } else {
-                value = m_sync_base + ++m_handed;
-            }
+            // This fence means a new decoded frame is in the image, also after the end of the
+            // stream: it then waits for the next stream, Stop or Finalize. An already-reached
+            // value makes the client fetch a frame from an empty output queue (2111-3604), and an
+            // extra end-of-stream frame is one the client does not expect: the movie player of
+            // Donkey Kong Bananza queued it, restarted its looping movie with Flush, which takes
+            // back every frame, and aborted when it released it (2162-0001).
+            value = m_sync_base + ++m_handed;
         }
         m_cv.notify_one();
         return {~m_syncpoint, 0, value, 0};
@@ -3914,8 +3887,15 @@ private:
         {
             std::scoped_lock lk{m_mutex};
             std::erase(m_free, image);
+            DropOutputs(image);
+            if (m_writing == image) {
+                m_writing.reset();
+            }
             m_registered.erase(image);
             m_release_fences.erase(image);
+            if (m_registered.empty()) {
+                CompleteHandedFences(); // no image is left that a frame could still go into
+            }
         }
         TipcReplyWords(ctx, {});
     }
@@ -3948,7 +3928,6 @@ private:
                 rb.PushRaw<u32>(ResultDecoderBusy.raw);
                 return;
             }
-            m_stream_ended = false;
             m_end_queued |= end;
             m_ready->room.store(!m_end_queued && m_inputs.HasRoom(), std::memory_order_relaxed);
         }
@@ -3957,7 +3936,7 @@ private:
         TipcReplyWords(ctx, {static_cast<u32>(id), static_cast<u32>(id >> 32)});
     }
 
-    // Flush (8) and Stop (207): drop queued input and frames not yet in an image. Images already
+    // Flush (8) and Stop (207): drop queued input and frames not yet finished. Images already
     // handed out keep their place, so the sync values stay in step with the client's ring.
     void Flush(HLERequestContext& ctx) {
         Log(ctx, ctx.GetCommand() == 8 ? "flush" : "stop");
@@ -3969,7 +3948,6 @@ private:
             LogDrift(ctx.GetCommand() == 8 ? "flush" : "stop");
             m_inputs.Clear();
             m_flush = true;
-            m_stream_ended = false;
             m_end_queued = false;
             m_clock.Reset();
             m_stream_start.reset();
@@ -4061,7 +4039,13 @@ private:
         return m_registered.size() > ours ? m_registered.size() - ours : 0;
     }
 
-    // Advances the decoder's syncpoint to the last value handed out (m_mutex held).
+    // Removes the answer 213 still had for an image that changes hands (m_mutex held).
+    void DropOutputs(u32 image) {
+        std::erase_if(m_outputs, [image](const Output& output) { return output.image == image; });
+    }
+
+    // Advances the decoder's syncpoint to the last value handed out: every image is the client's
+    // then, also the one being written (m_mutex held).
     void CompleteHandedFences() {
         if (m_syncpoint == NoSyncpoint) {
             return;
@@ -4073,6 +4057,9 @@ private:
             syncpoints.IncrementGuest(m_syncpoint);
             ++current;
         }
+        m_free.clear();
+        m_release_fences.clear();
+        m_writing.reset();
     }
 
     void GetOutputInfo(HLERequestContext& ctx) {
@@ -4162,6 +4149,7 @@ private:
                     fence = it->second;
                     m_release_fences.erase(it);
                 }
+                m_writing = image;
                 lk.unlock();
                 if (fence) {
                     WaitForRelease(*fence);
@@ -4169,26 +4157,20 @@ private:
                 const auto [width, height] =
                     WriteImage(decoder.get(), image, frame, bytes, tiled_bytes);
                 lk.lock();
-                // Even an image written during a flush counts: the client waits for its value.
+                if (!std::exchange(m_writing, std::nullopt)) {
+                    continue; // Stop, Finalize or unregister gave the image back meanwhile
+                }
+                if (m_flush) {
+                    m_free.push_front(image); // its fence waits for the next stream's first frame
+                    continue;
+                }
                 m_outputs.push_back(
                     {image, width, height, frame.pts, frame.end, frame.frame_interval});
-                m_stream_ended = frame.end;
                 if (frame.end) {
                     m_end_queued = false;
                     m_ready->room.store(false, std::memory_order_relaxed);
                 }
-                // Not past the last value handed out: Stop or Finalize completed this frame's
-                // fence while it was written (CompleteHandedFences).
-                auto& syncpoints = system.Host1x().GetSyncpointManager();
-                if (static_cast<s32>(m_sync_base + m_handed -
-                                     static_cast<u32>(
-                                         syncpoints.GetGuestSyncpointValue(m_syncpoint))) > 0) {
-                    syncpoints.IncrementGuest(m_syncpoint);
-                }
-                m_last_output = m_outputs.back();
-                if (frame.end && m_inputs.Empty() && m_decoded.empty()) {
-                    DrainFreeAsEndOfStream();
-                }
+                system.Host1x().GetSyncpointManager().IncrementGuest(m_syncpoint);
                 ++m_frames_out;
                 const s64 written_us = HostTimeUs();
                 if (!m_stream_start) {
@@ -4214,7 +4196,6 @@ private:
                 continue;
             }
             Input input = m_inputs.Pop();
-            m_stream_ended = false;
             if (!m_end_queued) {
                 m_ready->room.store(m_inputs.HasRoom(), std::memory_order_relaxed);
             }
@@ -4260,21 +4241,6 @@ private:
                 }
             }
         }
-    }
-
-    // Turns every free image into another end-of-stream frame (m_mutex held): one output and one
-    // syncpoint step each, so every fence still means a frame. Returns the reached value.
-    u32 DrainFreeAsEndOfStream() {
-        auto& syncpoints = system.Host1x().GetSyncpointManager();
-        while (!m_free.empty()) {
-            const u32 image = m_free.front();
-            m_free.pop_front();
-            m_release_fences.erase(image);
-            m_outputs.push_back(
-                {image, m_last_output.width, m_last_output.height, m_last_output.pts, true});
-            syncpoints.IncrementGuest(m_syncpoint);
-        }
-        return static_cast<u32>(syncpoints.GetGuestSyncpointValue(m_syncpoint));
     }
 
     // Waits (bounded) until the client's reads of an image it gave back have passed.
@@ -4326,21 +4292,14 @@ private:
                         layout.chroma_offset, bytes);
         DumpFrame(bytes, layout, width, height);
         auto& memory = system.ApplicationMemory();
-        // The game samples the image on the GPU: drop the texture cache's copy of the old frame.
-        const auto invalidate = [&] {
-            if (const auto device =
-                    Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
-                system.GPU().InvalidateRegion(*device, layout.size);
-            }
-        };
         if (layout.block_linear) {
             tiled_bytes.assign(layout.size, 0);
             Tegra::Texture::SwizzleSubrect(tiled_bytes, bytes, 4, layout.width, layout.height, 1,
                                            0, 0, width, height, layout.gob_height_log2, 0,
                                            static_cast<u32>(layout.pitch), true);
             if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
-                // Native order: mark the backing (through the device mapping the GPU samples,
-                // as the invalidation below), fenced, before the bytes (Coh::Ingress C4).
+                // Native order: mark the backing (through the device mapping the GPU samples), fenced,
+                // before the bytes (Coh::Ingress C4).
                 if (const auto device =
                         Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
                     VideoCommon::Coh::Ingress::MarkDevice(*device, tiled_bytes.size());
@@ -4355,8 +4314,8 @@ private:
                     VideoCommon::Coh::Ingress::Fence();
                 }
             }
+            // WriteBlock tells the caches of every page one of them counts.
             memory.WriteBlock(address, tiled_bytes.data(), tiled_bytes.size());
-            invalidate();
             return {width, height};
         }
         memory.WriteBlock(address, bytes.data(), layout.pitch * height);
@@ -4364,7 +4323,6 @@ private:
             memory.WriteBlock(address + layout.chroma_offset, bytes.data() + layout.chroma_offset,
                               layout.pitch * ((height + 1) / 2));
         }
-        invalidate();
         return {width, height};
     }
 
@@ -4439,12 +4397,11 @@ private:
     Nx2VideoInputQueue m_inputs;
     std::deque<Decoded> m_decoded;     ///< Waiting for a free output image
     std::deque<u32> m_free;            ///< Output images, in the order the client acquires them
+    std::optional<u32> m_writing;      ///< The output image the decode thread is writing
     std::map<u32, Fence> m_release_fences;
     std::deque<Output> m_outputs;      ///< Finished, for 213
     std::optional<u32> m_acquired_image; ///< The output image the client acquired last
     std::set<u32> m_registered;        ///< Output images the client has registered
-    Output m_last_output{};
-    bool m_stream_ended{};             ///< End-of-stream frame handed out, nothing submitted since
     bool m_end_queued{};               ///< An end-of-stream packet is queued or being decoded
     bool m_h264_detected{};            ///< The configuration was replaced after an H.264 stream came
     bool m_flush{};
@@ -4715,6 +4672,9 @@ private:
             Core::Hv::Gprof::NoteRegion("syncpt_ro", m_syncpt_ro, ro->GetSize());
 #endif
             auto& memory = *m_syncpt_memory;
+            // The mirror and the poll read them for good through raw pointers and under a lock.
+            memory.AskBeforeLock(m_syncpt_rw, rw->GetSize(), false);
+            memory.AskBeforeLock(m_syncpt_ro, ro->GetSize(), true);
             memory.Write32(m_syncpt_ro + 0x00, 1); // version
             memory.Write32(m_syncpt_ro + 0x04, 0); // base id (guess)
             memory.Write32(m_syncpt_ro + 0x08, max_syncpoints);
@@ -4731,7 +4691,7 @@ private:
             const u64 values_address = m_syncpt_ro + SyncptValuesOffset;
             const u32 values_count = std::min(m_syncpt_count, HostSyncpoints);
             const u64 values_size = u64{values_count} * sizeof(u64);
-            u8* const values = memory.GetPointer(values_address);
+            u8* const values = Common::GuestBytes::Store(memory.GetPointer(values_address));
             const bool one_range =
                 values_size != 0 && values != nullptr &&
                 reinterpret_cast<uintptr_t>(values) % alignof(u64) == 0 &&

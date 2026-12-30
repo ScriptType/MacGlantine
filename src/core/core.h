@@ -122,6 +122,8 @@ namespace Core {
 extern std::atomic<u64> g_nx2_present_count;
 /// Draws the renderer skipped (no pipeline etc.), for diagnostics.
 extern std::atomic<u64> g_nx2_skipped_draws;
+/// Of those: draws whose shader is still compiling (async shader building). Added to first.
+extern std::atomic<u64> g_nx2_waiting_draws;
 /// Conditional rendering diagnostics: query-based predicate evaluations, false results, draws dropped.
 /// Set while the renderer configures a draw selected by EDEN_NX2_TRACE_VSHASH (diagnostics).
 extern std::atomic<bool> g_nx2_trace_draw;
@@ -170,6 +172,7 @@ enum class SystemResultStatus : u32 {
     ErrorSystemFiles,    ///< Error in finding system files
     ErrorSharedFont,     ///< Error in finding shared font
     ErrorVideoCore,      ///< Error in the video core
+    ErrorUsed,           ///< This process has loaded (or tried to load) a game before
     ErrorUnknown,        ///< Any other error
     ErrorLoader,         ///< The base for loader errors (too many to repeat)
 };

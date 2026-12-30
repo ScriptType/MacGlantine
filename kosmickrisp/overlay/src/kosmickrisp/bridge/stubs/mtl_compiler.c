@@ -163,6 +163,11 @@ mtl_pso_cache_compact(const struct mtl_pso_compact_info *info, bool exiting)
 {
 }
 
+PUBLIC void
+kk_stop_compaction(void)
+{
+}
+
 void
 mtl_library_binary_queued(mtl_library *library, mtl_pso_cache *cache)
 {
@@ -233,4 +238,20 @@ bool
 mtl_compile_timed_out(void)
 {
    return false;
+}
+
+void
+mtl_compile_note(bool interrupted, bool timed_out)
+{
+}
+
+void
+mtl_compile_set_stop_mark(const uint64_t *mark)
+{
+}
+
+const uint64_t *
+mtl_compile_stop_mark(void)
+{
+   return NULL;
 }

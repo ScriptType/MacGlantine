@@ -145,7 +145,7 @@ public:
         CachedQuery* query = TryGet(*cpu_addr);
         if (!query) {
             ASSERT_OR_EXECUTE(cpu_addr, return;);
-            u8* const host_ptr = gpu_memory->GetPointer(gpu_addr);
+            u8* const host_ptr = Common::GuestBytes::Landing(gpu_memory->GetPointer(gpu_addr));
 
             query = Register(type, *cpu_addr, host_ptr, timestamp.has_value());
         }

@@ -21,15 +21,15 @@
 #endif
 #ifdef __APPLE__
 #include <climits>
-#include <csignal>
+#include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
-#include <spawn.h>
 #include "common/fs/path_util.h"
 #endif
 
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_common.h"
+#include "common/start_request.h"
 
 #ifndef _WIN32
 extern char** environ;
@@ -52,16 +52,13 @@ using StringMap = std::map<std::string, std::string, std::less<>>;
 
 struct StartupState {
     bool loaded{};
-    /// argv[0] as started (owned: QApplication compacts the live argv). A relaunch passes only
-    /// this, like a Finder launch: it returns to the library and never boots a game again.
-    std::string argv0;
-    std::filesystem::path cwd;
     std::filesystem::path exe_dir;
     std::filesystem::path template_path;
     /// NAME=VALUE entries of the real environment (no file-originated variables, no marker).
     std::vector<std::string> real_environment;
     std::set<std::string, std::less<>> real_names;
     std::map<std::string, Source, std::less<>> file_origin;
+    bool late_values{}; ///< LoadAtStartup: set too late for the static initialisers
     StringMap values; ///< Registry env names set at start
     StringMap bundle_default;
     StringMap bundle_template;
@@ -75,7 +72,6 @@ StartupState& State() {
 std::mutex pending_mutex;
 std::vector<std::pair<std::string, std::string>> pending; ///< (id, value), in change order
 Settings::Linkage* ui_linkage{};
-bool relaunch_requested{};
 /// The updater relaunches the app itself (SuppressRelaunch): no second start.
 bool relaunch_suppressed{};
 
@@ -456,11 +452,48 @@ std::filesystem::path BundleTemplateFilePath() {
 #endif
 }
 
+namespace {
+
+using FileSwitches = std::map<std::string, std::pair<std::string, Source>, std::less<>>;
+
+/// The switch files as they are now, in precedence order (later wins). The real environment wins
+/// over all of them.
+FileSwitches ReadSwitchFiles(StartupState& state, bool have_exe_dir) {
+    FileSwitches switches;
+    const auto add = [&switches](const std::filesystem::path& path, Source source,
+                                 StringMap* keep) {
+        StringMap parsed = ParseSwitchFile(path);
+        for (const auto& [name, value] : parsed) {
+            switches.insert_or_assign(name, std::pair{value, source});
+        }
+        if (keep != nullptr) {
+            *keep = std::move(parsed);
+        }
+    };
+#ifdef __APPLE__
+    add(BundleTemplateFilePath(), Source::BundleTemplate, &state.bundle_template);
+#endif
+    if (have_exe_dir) {
+        add(state.exe_dir / "nx2_switches.txt", Source::BundleDefault, &state.bundle_default);
+    }
+    add(UserFileFromEnvironment(), Source::UserFile, nullptr);
+    return switches;
+}
+
+/// A test's bundle (native_host/main.mm, GlantineTestHome).
+bool TestBundle() {
+#ifdef __APPLE__
+    return CFBundleGetValueForInfoDictionaryKey(CFBundleGetMainBundle(),
+                                                CFSTR("GlantineTestHome")) != nullptr;
+#else
+    return false;
+#endif
+}
+
+} // namespace
+
 void LoadAtStartup(char* argv[]) {
     StartupState& state = State();
-    state.argv0 = argv[0];
-    std::error_code cwd_ec;
-    state.cwd = std::filesystem::current_path(cwd_ec);
     std::error_code ec;
     const std::filesystem::path exe = std::filesystem::absolute(argv[0], ec);
     if (!ec) {
@@ -476,25 +509,7 @@ void LoadAtStartup(char* argv[]) {
 #endif
     }
 
-    // Files in precedence order (later wins); the real environment wins over all of them.
-    std::map<std::string, std::pair<std::string, Source>, std::less<>> switches;
-    const auto add = [&switches](const std::filesystem::path& path, Source source,
-                                 StringMap* keep) {
-        StringMap parsed = ParseSwitchFile(path);
-        for (const auto& [name, value] : parsed) {
-            switches.insert_or_assign(name, std::pair{value, source});
-        }
-        if (keep != nullptr) {
-            *keep = std::move(parsed);
-        }
-    };
-#ifdef __APPLE__
-    add(BundleTemplateFilePath(), Source::BundleTemplate, &state.bundle_template);
-#endif
-    if (!ec) {
-        add(state.exe_dir / "nx2_switches.txt", Source::BundleDefault, &state.bundle_default);
-    }
-    add(UserFileFromEnvironment(), Source::UserFile, nullptr);
+    const FileSwitches switches = ReadSwitchFiles(state, !ec);
 
     bool newly_set = false;
     for (const auto& [name, entry] : switches) {
@@ -541,7 +556,16 @@ void LoadAtStartup(char* argv[]) {
     // from a CLI run with the same switches. Re-executing the same image keeps the pid (so
     // LaunchServices keeps tracking the app) and runs the initialisers with the switches in the
     // environment; the marker stops the second image from doing it again.
-    if (newly_set && std::getenv(kMarker) == nullptr) {
+    if (newly_set && StartRequestPresent()) {
+        // Never for an instance that another one opened: the values came with the request
+        // (NextEnvironment), so a file has changed since. macOS loses track of the process when it
+        // replaces its image, and a test must not do it at all. The new value counts from here on;
+        // a static initialiser has missed it until the next ordinary start.
+        if (TestBundle()) {
+            _exit(79);
+        }
+        state.late_values = true;
+    } else if (newly_set && std::getenv(kMarker) == nullptr) {
         setenv(kMarker, "1", 1);
         setenv(kOriginVar, EncodeOrigin(state.file_origin).c_str(), 1);
         char path[PATH_MAX];
@@ -690,10 +714,6 @@ bool RelaunchPending() {
     return false;
 }
 
-void RequestRelaunch(bool relaunch) {
-    relaunch_requested = relaunch;
-}
-
 void SuppressRelaunch() {
     relaunch_suppressed = true;
 }
@@ -702,86 +722,31 @@ void AllowRelaunch() {
     relaunch_suppressed = false;
 }
 
-bool ConsumeRelaunchRequest() {
-    return std::exchange(relaunch_requested, false) && !relaunch_suppressed;
+bool RelaunchSuppressed() {
+    return relaunch_suppressed;
 }
 
-bool RelaunchNow() {
-#ifdef __APPLE__
+const std::vector<std::string>& OwnEnvironment() {
+    return State().real_environment;
+}
+
+bool LateValues() {
+    return State().late_values;
+}
+
+std::vector<std::string> NextEnvironment() {
     StartupState& state = State();
-    if (!state.loaded) {
-        return false;
-    }
-    char path[PATH_MAX];
-    uint32_t size = sizeof(path);
-    if (_NSGetExecutablePath(path, &size) != 0) {
-        return false;
-    }
-    char resolved[PATH_MAX];
-    const char* const exe = realpath(path, resolved) != nullptr ? resolved : path;
-    std::vector<char*> envp;
-    envp.reserve(state.real_environment.size() + 1);
-    for (std::string& entry : state.real_environment) {
-        envp.push_back(entry.data());
-    }
-    envp.push_back(nullptr);
-    std::array<char*, 2> args{state.argv0.data(), nullptr};
-
-    LOG_INFO(Frontend, "Relaunching to apply the switch files");
-    Common::Log::Stop();
-    std::fflush(nullptr);
-
-    // CLOEXEC_DEFAULT: only the standard streams survive, like a fresh launch; the signal mask
-    // and handlers start clean.
-    const auto spawn = [&](short extra_flags, pid_t* pid) {
-        posix_spawnattr_t attr;
-        posix_spawn_file_actions_t actions;
-        posix_spawnattr_init(&attr);
-        posix_spawn_file_actions_init(&actions);
-        sigset_t no_signals;
-        sigset_t all_signals;
-        sigemptyset(&no_signals);
-        sigfillset(&all_signals);
-        posix_spawnattr_setsigmask(&attr, &no_signals);
-        posix_spawnattr_setsigdefault(&attr, &all_signals);
-        posix_spawnattr_setflags(&attr, static_cast<short>(POSIX_SPAWN_CLOEXEC_DEFAULT |
-                                                           POSIX_SPAWN_SETSIGMASK |
-                                                           POSIX_SPAWN_SETSIGDEF | extra_flags));
-        for (int fd = 0; fd <= 2; ++fd) {
-            // A closed standard stream would fail the spawn: give the new image /dev/null.
-            if (fcntl(fd, F_GETFD) != -1) {
-                posix_spawn_file_actions_addinherit_np(&actions, fd);
-            } else {
-                posix_spawn_file_actions_addopen(&actions, fd, "/dev/null",
-                                                 fd == 0 ? O_RDONLY : O_WRONLY, 0);
-            }
+    std::vector<std::string> environment = state.real_environment;
+    std::map<std::string, Source, std::less<>> origin;
+    for (const auto& [name, entry] : ReadSwitchFiles(state, !state.exe_dir.empty())) {
+        if (!state.real_names.contains(name)) {
+            environment.emplace_back(name + '=' + entry.first);
+            origin.emplace(name, entry.second);
         }
-        if (!state.cwd.empty()) {
-            posix_spawn_file_actions_addchdir_np(&actions, state.cwd.c_str());
-        }
-        const int result = posix_spawn(pid, exe, &actions, &attr, args.data(), envp.data());
-        posix_spawn_file_actions_destroy(&actions);
-        posix_spawnattr_destroy(&attr);
-        return result;
-    };
-    // SETEXEC replaces this image like execve: same pid, LaunchServices keeps the app.
-    pid_t pid{};
-    const int result = spawn(POSIX_SPAWN_SETEXEC, &pid);
-    // Only reached when that failed: start a separate instance and let this one exit.
-    const int fallback = spawn(0, &pid);
-    if (fallback == 0) {
-        LOG_WARNING(Frontend, "In-place relaunch failed ({}); started a new instance (pid {})",
-                    std::strerror(result), pid);
-        Common::Log::Stop();
-        return true;
     }
-    LOG_ERROR(Frontend, "Relaunch failed: {}; new instance: {}", std::strerror(result),
-              std::strerror(fallback));
-    Common::Log::Stop();
-    return false;
-#else
-    return false;
-#endif
+    environment.emplace_back(std::string{kMarker} + "=1");
+    environment.emplace_back(std::string{kOriginVar} + '=' + EncodeOrigin(origin));
+    return environment;
 }
 
 void RegisterUiLinkage(Settings::Linkage& linkage) {
