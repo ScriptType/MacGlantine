@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The page gate of a sampled operation (RULES-BOOK.md, T 2 and O4): before a view reads memory its pages are closed to the game's stores,
+// The page gate of a sampled operation (rules T and O4): before a view reads memory its pages are closed to the game's stores,
 // and they stay closed as long as anybody but memory stands there. Most are closed already, by the caches' own counts. This closes the rest,
 // by the same count, once for a page of the backing.
 // Who stands there the book says and nobody else: here is no list of names. When the last one has gone the book tells it once (Watch), and
@@ -146,6 +146,7 @@ void NotCounted(std::span<const Part> parts, std::vector<Part>& rest) {
         }
     }
 }
+#ifdef NX2_COH_DIAG
 /// Pages of these device ranges on which this gate has no count now, while `lost` still stands. (One without memory needs none. None if a count has gone since the
 /// question: another thread may unmap in between, and that is no fault.)
 std::optional<u64> Uncounted(std::span<const std::pair<u64, u64>> ranges, u64 lost) {
@@ -160,21 +161,14 @@ std::optional<u64> Uncounted(std::span<const std::pair<u64, u64>> ranges, u64 lo
     }
     return without;
 }
+#endif
 /// Whether these pages of the backing are in force, asked of the memory itself and not of this gate.
 /// False: one is open, so this operation is no sample. (With `decide` it goes on.)
 bool AskGate(std::span<const u64> pages, OpCarrier& carrier) {
     gate.asked += pages.size();
     if (carrier.AllClosed(pages)) return true;
-    if (BookDoor::decide) { // (memory whose pages stay open to the game for good: it is read at every use, and nobody holds it beside memory)
-        for (const u64 page : pages) gate.stay_open += gate.device[page].load() == 0 || !PageClosed(gate.device[page].load() - 1, page * PageSize);
-        return false;
-    }
-    // One this gate counts itself must not be open. One that others kept closed can have opened since: no fault, no sample.
-    for (const u64 page : pages) {
-        const u32 device = gate.device[page].load();
-        gate.open += device != 0 && !PageClosed(device - 1, page * PageSize) && PlaceOf((device - 1) * PageSize) == page * PageSize;
-    }
-    if (plants[static_cast<size_t>(Fault::OpPage)].on) Found(Fault::OpPage);
+    // (memory whose pages stay open to the game for good: it is read at every use, and nobody holds it beside memory)
+    for (const u64 page : pages) gate.stay_open += gate.device[page].load() == 0 || !PageClosed(gate.device[page].load() - 1, page * PageSize);
     return false;
 }
 /// An operation is over: a page it closed stays so only if somebody stands there now.
@@ -200,7 +194,7 @@ void GateMoves(u64 begin, u64 end) {
         if (const u64 place = PlaceOf(page * PageSize); place != Nowhere) {
             u32 mine = static_cast<u32>(page) + 1;
             gate.lost.fetch_add(1, std::memory_order_seq_cst);
-            if (gate.device[place / PageSize].compare_exchange_strong(mine, 0) && BookDoor::decide && gate_alias && gate_count) {
+            if (gate.device[place / PageSize].compare_exchange_strong(mine, 0) && gate_alias && gate_count) {
                 // The old count still stands. Transfer protection before either the count or its mapping can go.
                 const u64 other = gate_alias(place / PageSize, begin, end);
                 if (other && other < GatePages && PlaceOf(other * PageSize) == place && The().Watch(place / PageSize)) {
@@ -252,6 +246,9 @@ u32 GateCount(u64 device_page) noexcept {
     return gate.since && device_page < GatePages && gate.since[device_page].load(std::memory_order_seq_cst) != 0 ? 1 : 0;
 }
 #ifdef NX2_COH_DIAG
+bool ChecksOn() noexcept {
+    return Checks();
+}
 bool SampleGateCounts(const std::function<void(u64, u32)>& inspect) {
     std::unique_lock lock{gate.mutex, std::try_to_lock};
     if (!lock) return false;
@@ -282,6 +279,13 @@ GateWatch::~GateWatch() {
         if (place == Nowhere || TellsReport(place, place + (hi - lo))) continue;
         ++gate_stores;
         const u32 views = ViewsHave(place, place + (hi - lo));
+#ifdef NX2_COH_DIAG
+        if (t_store_drill) [[unlikely]] {
+            ++t_store_drill->looked;
+            t_store_drill->lost += views != 0;
+            if (t_store_drill->lose) continue; // (found, as planted: no fault of the boot)
+        }
+#endif
         if (views == 0) continue;
         if (The().Entries() != entries || Book::Entering(entries)) {
             ++gate_raced;
@@ -292,7 +296,4 @@ GateWatch::~GateWatch() {
         if (gate_lost++ < 16) LOG_INFO(HW_GPU, "coh_op GATE_LOST: the book did not hear of a store at {:#x}, bytes [{:#x},{:#x}) of the backing, number {}: {} views have them still", lo, place, place + (hi - lo), seq, views);
 #endif
     }
-}
-GateHeard GateStores() noexcept {
-    return {gate_stores.load(std::memory_order_relaxed), gate_lost.load(std::memory_order_relaxed), gate_raced.load(std::memory_order_relaxed)};
 }

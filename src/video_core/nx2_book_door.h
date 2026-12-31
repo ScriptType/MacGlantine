@@ -10,11 +10,10 @@
 #include "common/common_types.h"
 #include "video_core/nx2_store_short.h"
 
-/// The book (nx2_coh_book.h, RULES-BOOK.md 3.7a) alone says who has the newest bytes of guest memory, what is fetched
+/// The book (nx2_coh_book.h) alone says who has the newest bytes of guest memory, what is fetched
 /// before a use, which pages stay closed and what is saved before a view leaves.
 namespace VideoCommon::BookDoor {
 
-inline constexpr bool decide = true;
 #ifdef NX2_COH_DIAG
 /// EDEN_NX2_QUERY_TRACE=draw:N (DIAG only, either book): commands and reports
 /// around present N, individual draws at N. No additional read of guest memory.

@@ -255,7 +255,7 @@ void ForEachPoolChunk(Core::System& system, Kernel::KPageGroup& page_group, u64 
             Common::EarlyDone::AskRound(at, length, Common::EarlyDone::Who::Shared, [] { return true; });
             const Common::EarlyDone::StoreScope early{at, length, [] { return true; }};
             const auto store = [&] { writer(at, chunk_begin - offset + done, length); };
-            if (gpu_maps && (VideoCommon::BookDoor::decide ? VideoCommon::BookDoor::Active() : device.HasDevicePage(backing))) {
+            if (gpu_maps && VideoCommon::BookDoor::Active()) {
                 system.ApplicationMemory().StoreBacking(at, length, store);
             } else {
                 const Core::Memory::BackingWriteScope backing_write;

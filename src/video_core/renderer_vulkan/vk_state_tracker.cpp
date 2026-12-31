@@ -262,6 +262,10 @@ void StateTracker::ChangeChannel(Tegra::Control::ChannelState& channel_state) {
     flags = &channel_state.BackMaxwell3D().dirty.flags;
 }
 
+void StateTracker::ReleaseChannel() {
+    flags = &default_flags;
+}
+
 void StateTracker::InvalidateState() {
     flags->set();
     current_topology = INVALID_TOPOLOGY;

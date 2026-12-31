@@ -104,6 +104,9 @@ void MarkRoutableStoresWritten(Info& info) {
             !Backend::UsesNvnStorageDescriptor(info, desc)) {
             continue;
         }
+        if (desc.indirect_offset == INDIRECT_CBUF_DESCRIPTOR) {
+            continue; // a constant buffer: the route leaves it out for stores and atomics
+        }
         desc.is_written = true;
         desc.written_size = 0;
         desc.access_size = 0;
@@ -147,9 +150,18 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
             continue;
         }
         const u32 offset{base + index * descriptor_size};
-        const auto it{std::ranges::find_if(descs, [=](const StorageBufferDescriptor& desc) {
-            return desc.cbuf_index == driver_cbuf && desc.cbuf_offset == offset;
+        bool names_cbuf{};
+        const auto it{std::ranges::find_if(descs, [&](const StorageBufferDescriptor& desc) {
+            if (desc.cbuf_index != driver_cbuf || desc.cbuf_offset != offset) {
+                return false;
+            }
+            const bool cbuf_descriptor{desc.indirect_offset == INDIRECT_CBUF_DESCRIPTOR};
+            names_cbuf |= cbuf_descriptor;
+            return !cbuf_descriptor;
         })};
+        if (it == descs.end() && names_cbuf) {
+            continue; // the word is a constant buffer's descriptor: no slot, and never written
+        }
         if (it != descs.end()) {
             it->is_written |= program.info.stores_global_memory;
             // The global fallback may reach any byte of it.
@@ -176,17 +188,24 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
 
 using IR::IsLegacyAttribute; //rescoped to attribute.h to make it visible in load_store_attribute.cpp IPA
 
+/// The generic each legacy varying takes; none for one that finds no generic free, and none for one
+/// of `left_out` that the previous stage's mapping lacks.
 std::map<IR::Attribute, IR::Attribute> GenerateLegacyToGenericMappings(
     const VaryingState& state, std::queue<IR::Attribute> unused_generics,
-    const std::map<IR::Attribute, IR::Attribute>& previous_stage_mapping) {
+    const std::map<IR::Attribute, IR::Attribute>& previous_stage_mapping,
+    const VaryingState& left_out) {
     std::map<IR::Attribute, IR::Attribute> mapping;
-    auto update_mapping = [&mapping, &unused_generics, previous_stage_mapping](IR::Attribute attr,
-                                                                               size_t count) {
+    const auto is_left_out = [&left_out](IR::Attribute attr, size_t count) {
+        size_t i{};
+        while (i < count && !left_out[attr + i]) ++i;
+        return i != count;
+    };
+    auto update_mapping = [&](IR::Attribute attr, size_t count) {
         if (previous_stage_mapping.find(attr) != previous_stage_mapping.end()) {
             for (size_t i = 0; i < count; ++i) {
                 mapping.insert({attr + i, previous_stage_mapping.at(attr + i)});
             }
-        } else {
+        } else if (!unused_generics.empty() && !is_left_out(attr, count)) {
             for (size_t i = 0; i < count; ++i) {
                 mapping.insert({attr + i, unused_generics.front() + i});
             }
@@ -344,10 +363,10 @@ void LowerGeometryPassthrough(const IR::Program& program, const HostTranslateInf
 }
 
 // The lines of a 32-element group in a mesh program's stage buffer: one per attribute an output
-// map enables, in attribute order (system values, then generics).
+// map enables, in attribute order (system values, generics, then clip distances: The Duskbloods).
 void AddMeshLines(const ProgramHeader& sph, boost::container::static_vector<u32, 136>& lines) {
     const auto& c{sph.vtg.omap_systemc};
-    if (c.clip_distances != 0 || c.point_sprite_s != 0 || c.point_sprite_t != 0 ||
+    if (c.point_sprite_s != 0 || c.point_sprite_t != 0 ||
         c.fog_coordinate != 0 || c.tessellation_eval_point_u != 0 ||
         c.tessellation_eval_point_v != 0 || c.instance_id != 0 || c.vertex_id != 0) {
         throw NotImplementedException("Mesh outputs past the generic attributes");
@@ -363,6 +382,11 @@ void AddMeshLines(const ProgramHeader& sph, boost::container::static_vector<u32,
             if (mask[element]) {
                 lines.push_back(static_cast<u32>(IR::Attribute::Generic0X) + generic * 4 + element);
             }
+        }
+    }
+    for (u32 clip = 0; clip < 8; ++clip) {
+        if (((c.clip_distances >> clip) & 1) != 0) {
+            lines.push_back(static_cast<u32>(IR::Attribute::ClipDistance0) + clip);
         }
     }
 }
@@ -785,15 +809,21 @@ void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& run
             }
         }
         program.info.legacy_stores_mapping =
-            GenerateLegacyToGenericMappings(stores, unused_output_generics, {});
+            GenerateLegacyToGenericMappings(stores, unused_output_generics, {}, {});
+        const auto& mapping = program.info.legacy_stores_mapping;
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::SetAttribute: {
                     const auto attr = inst.Arg(0).Attribute();
-                    if (IsLegacyAttribute(attr)) {
-                        stores.Set(program.info.legacy_stores_mapping[attr], true);
-                        inst.SetArg(0, Shader::IR::Value(program.info.legacy_stores_mapping[attr]));
+                    if (!IsLegacyAttribute(attr)) {
+                        break;
+                    }
+                    if (const auto it = mapping.find(attr); it != mapping.end()) {
+                        stores.Set(it->second, true);
+                        inst.SetArg(0, Shader::IR::Value(it->second));
+                    } else {
+                        inst.Invalidate();
                     }
                     break;
                 }
@@ -814,16 +844,31 @@ void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& run
                 unused_input_generics.push(IR::Attribute::Generic0X + index * 4);
             }
         }
-        auto mappings = GenerateLegacyToGenericMappings(
-            loads, unused_input_generics, runtime_info.previous_stage_legacy_stores_mapping);
+        // A previous stage that stores every generic may have had none for a legacy varying: any
+        // given to it here would read another one. (Without a previous stage the whole mask is set.)
+        const auto& previous_stores = runtime_info.previous_stage_stores;
+        bool previous_is_full = !previous_stores.mask.all();
+        for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+            previous_is_full = previous_is_full && previous_stores.Generic(index);
+        }
+        const auto mappings = GenerateLegacyToGenericMappings(
+            loads, unused_input_generics, runtime_info.previous_stage_legacy_stores_mapping,
+            previous_is_full ? previous_stores : VaryingState{});
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::GetAttribute: {
                     const auto attr = inst.Arg(0).Attribute();
-                    if (IsLegacyAttribute(attr)) {
-                        loads.Set(mappings[attr], true);
-                        inst.SetArg(0, Shader::IR::Value(mappings[attr]));
+                    if (!IsLegacyAttribute(attr)) {
+                        break;
+                    }
+                    if (const auto it = mappings.find(attr); it != mappings.end()) {
+                        loads.Set(it->second, true);
+                        inst.SetArg(0, Shader::IR::Value(it->second));
+                    } else {
+                        // As a varying nothing stores: (0, 0, 0, 1)
+                        const bool is_w = static_cast<size_t>(attr) % 4 == 3;
+                        inst.ReplaceUsesWith(Shader::IR::Value(is_w ? 1.0f : 0.0f));
                     }
                     break;
                 }

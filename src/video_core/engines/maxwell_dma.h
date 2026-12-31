@@ -69,7 +69,9 @@ static_assert(sizeof(Parameters) == 24);
 
 struct ImageOperand {
     u32 bytes_per_pixel;
-    Parameters params;
+    Parameters params; ///< Without its packed origin (origin_x, origin_y)
+    u32 origin_x;
+    u32 origin_y;
     GPUVAddr address;
 };
 
@@ -105,15 +107,11 @@ public:
     virtual bool BufferToImage(const DMA::ImageCopy& copy_info, const DMA::BufferOperand& src,
                                const DMA::ImageOperand& dst) = 0;
 
+    /// Copies bytes by the chip where a copy through guest memory would have to wait for it. False: nothing was done.
+    [[nodiscard]] virtual bool BufferCopyInPlace(GPUVAddr, GPUVAddr, u64) { return false; }
+
     /// CPU conversion reads require completion of direct GPU writes (Vulkan only).
     [[nodiscard]] virtual bool WaitForRead(DAddr, u64) { return true; }
-
-    /// Software block-linear writers (Coh::Ingress): true only if every live image over
-    /// [address, +size) is in Maxwell order and one of them covers it whole.
-    [[nodiscard]] virtual bool MaxwellOrderAt([[maybe_unused]] GPUVAddr address,
-                                              [[maybe_unused]] u64 size) {
-        return false;
-    }
 };
 
 /**
@@ -121,6 +119,11 @@ public:
  * https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/dma-copy/clb0b5.h
  * https://github.com/envytools/envytools/blob/master/rnndb/fifo/gk104_copy.xml
  */
+
+/// How a copy of one line goes between two page kinds: straight, or through the GOB order of its
+/// tiled side. Asked once, on the front, and carried to where the copy runs: a map in between can
+/// change the kinds.
+enum class DmaLineOrder : u8 { Straight, FromTiled, ToTiled };
 
 class MaxwellDMA final : public EngineInterface {
     friend class VideoCommon::PrepChannel;
@@ -265,6 +268,11 @@ public:
     };
     static_assert(sizeof(RemapConst) == 12);
 
+    struct Bytes {
+        GPUVAddr begin;
+        u64 size;
+    };
+
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
     explicit MaxwellDMA(MemoryManager& memory_manager_);
@@ -280,21 +288,17 @@ private:
     /// Performs the copy from the source buffer to the destination buffer as configured in the
     /// registers.
     void Launch();
+    void Execute(DmaLineOrder order);
+
+    [[nodiscard]] DmaLineOrder FindLineOrder() const;
+
+    /// Every byte the launch may read (`target` false) or write on a side of rows, from the lowest
+    /// one on: also bytes some way of it only writes back. Not for the tiled side of a rectangle.
+    [[nodiscard]] Bytes RowBytes(bool target, DmaLineOrder order) const;
+
+    void StoreRegister(u32 method, u32 value);
 
     [[nodiscard]] bool AdmitRead(GPUVAddr address, u64 size);
-
-    /// Coh::Ingress order of a software block-linear write to [address, +size); marks if native.
-    /// `late`: a destination page had no memory yet; mark again after the write.
-    [[nodiscard]] bool WriterOrder(GPUVAddr address, u64 size, bool& late);
-    [[nodiscard]] bool MarkGobs(GPUVAddr address, u64 size);
-    /// Coh::Ingress source order: every live image over it is Maxwell (texture cache query).
-    [[nodiscard]] bool SourceOrder(GPUVAddr address, u64 size);
-    /// Read, fence, walk for a Maxwell source decode: a copy of `bytes`, or `bytes` if native.
-    struct SourceShape {
-        u32 bytes_per_pixel, width, height, depth, block_height, block_depth;
-    };
-    [[nodiscard]] std::span<const u8> OrderedSource(GPUVAddr address, std::span<const u8> bytes,
-                                                    bool& maxwell, const SourceShape& shape);
 
     [[nodiscard]] bool CopyBlockLinearToPitch();
 
@@ -314,7 +318,6 @@ private:
     Common::ScratchBuffer<u8> read_buffer;
     Common::ScratchBuffer<u8> write_buffer;
     Common::ScratchBuffer<u8> intermediate_buffer;
-    std::vector<u8> order_buffer; ///< Coh::Ingress: a Maxwell source's bytes, read before its walk
 
     static constexpr std::size_t NUM_REGS = 0x800;
     struct Regs {
@@ -344,7 +347,13 @@ private:
                 DMA::Parameters dst_params;
                 INSERT_PADDING_BYTES_NOINIT(0x4);
                 DMA::Parameters src_params;
-                INSERT_PADDING_BYTES_NOINIT(0x9D4);
+                INSERT_PADDING_BYTES_NOINIT(0x4);
+                /// What the copies use. A write of the packed origin sets them too (StoreRegister).
+                u32 src_origin_x;
+                u32 src_origin_y;
+                u32 dst_origin_x;
+                u32 dst_origin_y;
+                INSERT_PADDING_BYTES_NOINIT(0x9C0);
                 u32 pm_trigger_end;
                 INSERT_PADDING_BYTES_NOINIT(0xEE8);
             };
@@ -370,6 +379,8 @@ private:
     ASSERT_REG_POSITION(remap_const, 0x700);
     ASSERT_REG_POSITION(dst_params, 0x70C);
     ASSERT_REG_POSITION(src_params, 0x728);
+    ASSERT_REG_POSITION(src_origin_x, 0x744);
+    ASSERT_REG_POSITION(dst_origin_x, 0x74C);
     ASSERT_REG_POSITION(pm_trigger_end, 0x1114);
 #undef ASSERT_REG_POSITION
 };

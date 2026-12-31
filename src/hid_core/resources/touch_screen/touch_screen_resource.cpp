@@ -19,6 +19,37 @@
 namespace Service::HID {
 constexpr auto GestureUpdatePeriod = std::chrono::nanoseconds{4 * 1000 * 1000}; // (4ms, 1000Hz)
 
+namespace {
+
+/// The gesture a program gets to see: an idle one without touch input. It keeps the sampling
+/// number: nn::hid::GetGestureStates reads again until the numbers it finds are consecutive.
+GestureState GestureForProgram(const AruidData& applet_data, const GestureState& state) {
+    if (applet_data.flag.enable_touchscreen) {
+        return state;
+    }
+    GestureState idle{};
+    idle.sampling_number = state.sampling_number;
+    idle.detection_count = state.detection_count;
+    return idle;
+}
+
+/// Positions in the range the program asked for (SetTouchScreenResolution), not the sensor's.
+TouchScreenState ScaleToOutputRange(TouchScreenState state, const TouchAruidData& data) {
+    if (data.resolution_width == 0 || data.resolution_height == 0) {
+        return state;
+    }
+    for (s32 i = 0; i < state.entry_count; i++) {
+        auto& position = state.states[i].position;
+        position.x =
+            static_cast<u32>(u64{position.x} * data.resolution_width / TouchSensorWidth);
+        position.y =
+            static_cast<u32>(u64{position.y} * data.resolution_height / TouchSensorHeight);
+    }
+    return state;
+}
+
+} // namespace
+
 TouchResource::TouchResource(Core::System& system_) : system{system_} {
     m_set_sys = system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys");
 }
@@ -87,7 +118,8 @@ Result TouchResource::ActivateTouch(u64 aruid) {
             StorePreviousTouchState(previous_touch_state, touch_data.finger_map,
                                     current_touch_state,
                                     applet_data->flag.enable_touchscreen.Value() != 0);
-            touch_shared.touch_screen_lifo.WriteNextEntry(previous_touch_state);
+            touch_shared.touch_screen_lifo.WriteNextEntry(
+                ScaleToOutputRange(previous_touch_state, touch_data));
         }
     }
     return ResultSuccess;
@@ -150,7 +182,8 @@ Result TouchResource::ActivateGesture(u64 aruid, u32 basic_gesture_id) {
         if (gesture_shared.gesture_lifo.buffer_count == 0) {
             touch_data.basic_gesture_id = basic_gesture_id;
 
-            gesture_shared.gesture_lifo.WriteNextEntry(gesture_state);
+            gesture_shared.gesture_lifo.WriteNextEntry(
+                GestureForProgram(*applet_data, gesture_state));
         }
     }
 
@@ -306,14 +339,17 @@ Result TouchResource::SetTouchScreenResolution(u32 width, u32 height, u64 aruid)
         const auto* applet_data = applet_resource->GetAruidDataByIndex(aruid_index);
         TouchAruidData& data = aruid_data[aruid_index];
 
-        if (!applet_data->flag.is_assigned) {
+        if (applet_data == nullptr || !applet_data->flag.is_assigned ||
+            applet_data->aruid != aruid) {
             continue;
         }
-        if (aruid != data.aruid) {
-            continue;
+        // A program asks for its range before it activates the touch screen: kept from here on.
+        if (data.aruid != aruid) {
+            data = {};
+            data.aruid = aruid;
         }
-        data.resolution_width = static_cast<u16>(width);
-        data.resolution_height = static_cast<u16>(height);
+        data.resolution_width = width;
+        data.resolution_height = height;
     }
 
     return ResultSuccess;
@@ -510,6 +546,12 @@ void TouchResource::OnTouchUpdate(s64 timestamp) {
 
     std::scoped_lock lock{*shared_mutex};
 
+    // Asking for an update uses it up: once for all programs, or each misses some numbers.
+    const bool has_gesture = gesture_ref_counter != 0 && gesture_handler.NeedsUpdate();
+    if (has_gesture) {
+        gesture_handler.UpdateGestureState(gesture_state, timestamp);
+    }
+
     for (std::size_t aruid_index = 0; aruid_index < AruidIndexMax; aruid_index++) {
         const auto* applet_data = applet_resource->GetAruidDataByIndex(aruid_index);
         TouchAruidData& data = aruid_data[aruid_index];
@@ -524,15 +566,9 @@ void TouchResource::OnTouchUpdate(s64 timestamp) {
             data.aruid = applet_data->aruid;
         }
 
-        if (gesture_ref_counter != 0) {
-            if (!applet_data->flag.enable_touchscreen) {
-                gesture_state = {};
-            }
-            if (gesture_handler.NeedsUpdate()) {
-                gesture_handler.UpdateGestureState(gesture_state, timestamp);
-                auto& gesture_shared = applet_data->shared_memory_format->gesture;
-                gesture_shared.gesture_lifo.WriteNextEntry(gesture_state);
-            }
+        if (has_gesture) {
+            applet_data->shared_memory_format->gesture.gesture_lifo.WriteNextEntry(
+                GestureForProgram(*applet_data, gesture_state));
         }
 
         if (touch_ref_counter != 0) {
@@ -551,7 +587,8 @@ void TouchResource::OnTouchUpdate(s64 timestamp) {
 
             if (applet_data->flag.enable_touchscreen) {
                 StorePreviousTouchState(previous_touch_state, data.finger_map, current_touch_state, true);
-                touch_shared.touch_screen_lifo.WriteNextEntry(current_touch_state);
+                touch_shared.touch_screen_lifo.WriteNextEntry(
+                    ScaleToOutputRange(current_touch_state, data));
             } else {
                 TouchScreenState denied{};
                 denied.sampling_number = current_touch_state.sampling_number;

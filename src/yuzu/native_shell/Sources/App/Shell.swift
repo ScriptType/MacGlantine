@@ -540,6 +540,34 @@ final class Shell: NSObject {
         pad.sync()
     }
 
+    /// A game file opened in Finder or dropped on the Dock icon starts, as Play does. As with a
+    /// Spotlight result, a running or paused game is never replaced: the app only comes forward.
+    func openFromFinder(_ path: String) {
+        Log.write("finder: open \(path)")
+        if !AppBridge.quiet { NSApp.activate() }
+        if session.state.active {
+            Log.write("finder: a game is active (\(session.state.phase)); only coming forward")
+            if session.state.gameWindow {
+                if !AppBridge.quiet { game.bringToFront() }
+            } else {
+                showLibrary()
+            }
+            return
+        }
+        showLibrary()
+        let known = library.games.first { $0.path == path }
+        if let known { library.selection = known.id }
+        guard library.welcomeStep == nil else {
+            Log.write("finder: welcome flow active; added only")
+            return
+        }
+        if let known {
+            GameActions.play(self, known)
+        } else {
+            play(path) // Just added: the scan has not read it yet.
+        }
+    }
+
     func openGame() {
         guard canStartGame else { return }
         let panel = NSOpenPanel()
@@ -864,6 +892,7 @@ final class Shell: NSObject {
     /// LowMemory.swift: sheets that wait until no game runs.
     var pendingGraphicsFault = false
     var pendingFaultOutOfMemory = false
+    var pendingFaultChipStands = false
     var pendingAbnormalRunOffer = false
     /// The open load-failure sheet.
     private(set) var failureSheet: NSWindow?
@@ -928,7 +957,7 @@ final class Shell: NSObject {
         dismissAlertOnHiddenParent()
         noticeGivesWay()
         if alert != nil || game.state.padQuestion != nil {
-            // The Cmd+Q-during-the-stop-question case (phase 2): no second question on top.
+            // Cmd+Q during the stop question: no second question on top.
             Log.write("confirm \(action): a confirmation is already open")
             alert?.window.makeKeyAndOrderFront(nil)
             NSSound.beep()

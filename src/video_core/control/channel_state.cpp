@@ -91,10 +91,8 @@ void ChannelState::Init(Core::System& system, u64 program_id_) {
         const auto macros = Nx2MacroContext();
         payload->maxwell_3d.SetNativeMacroContext(macros);
         payload->maxwell_3d.SetNativeTuringMacroMode(true);
-        payload->kepler_compute.SetNativeMacroMode(&macros->engine, macros->positions,
-                                                   macros.get());
-        payload->kepler_compute.SetNativeDataRam(&payload->maxwell_3d.GetNativeDataRam(),
-                                               &payload->maxwell_3d.GetNativeIndirectDimensions());
+        payload->kepler_compute.SetNativeMacroMode(payload->maxwell_3d, &macros->engine,
+                                                   macros->positions, macros.get());
     }
     initialized = true;
 }

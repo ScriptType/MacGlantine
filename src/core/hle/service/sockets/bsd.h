@@ -8,10 +8,12 @@
 
 #include <array>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 #include <variant>
 
@@ -57,6 +59,9 @@ private:
         /// Raised after every change that may end a wait (see PollNotifier).
         std::atomic<u64> changes{};
         std::atomic<bool> closed{};
+        /// What the guest set last, by level and option: what it reads back of options the host is not asked for.
+        std::mutex options_mutex;
+        std::map<std::pair<u32, u32>, std::vector<u8>> options;
     };
 
     struct FileDescriptor {
@@ -145,6 +150,8 @@ private:
     void RecvFrom(HLERequestContext& ctx);
     void Send(HLERequestContext& ctx);
     void SendTo(HLERequestContext& ctx);
+    void RecvMMsg(HLERequestContext& ctx);
+    void SendMMsg(HLERequestContext& ctx);
     void Write(HLERequestContext& ctx);
     void Read(HLERequestContext& ctx);
     void Close(HLERequestContext& ctx);
@@ -187,6 +194,7 @@ private:
     std::pair<s32, Errno> RecvFromImpl(const FileDescriptor& descriptor, u32 flags,
                                        std::vector<u8>& message, std::vector<u8>& addr);
     std::pair<s32, Errno> SendImpl(s32 fd, u32 flags, std::span<const u8> message);
+    std::pair<s32, Errno> SendMMsgImpl(s32 fd, u32 count, u32 flags, std::span<u8> buffer);
     std::pair<s32, Errno> SendToImpl(s32 fd, u32 flags, std::span<const u8> message,
                                      std::span<const u8> addr);
 

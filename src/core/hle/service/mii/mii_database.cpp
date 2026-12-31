@@ -131,7 +131,7 @@ Result NintendoFigurineDatabase::CheckIntegrity() {
         return ResultInvalidDatabaseChecksum;
     }
 
-    if (database_length >= MaxDatabaseLength) {
+    if (database_length > MaxDatabaseLength) { // A full list is no fault.
         return ResultInvalidDatabaseLength;
     }
 

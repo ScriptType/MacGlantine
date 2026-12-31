@@ -556,7 +556,7 @@ public:
     void SetGPUDirtyManagers(std::span<Core::GPUDirtyMemoryManager> managers);
 
     /// A guest write by host pointer into the backing, inside one page that a device page maps
-    /// (DeviceMemoryManager::HasDevicePage): announces it, runs `store` under the page's store
+    /// (the caller has asked): announces it, runs `store` under the page's store
     /// lock and publishes it there (VideoCommon::Coh::StoreSection), as a host store by guest
     /// address. It waits for the GPU caches' locks, never for GPU work.
     /// Not to be called while holding one of those locks or a reservation of direct memory

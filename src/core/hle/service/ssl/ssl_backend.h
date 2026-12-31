@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -32,11 +33,26 @@ constexpr Result ResultInternalError{ErrorModule::SSLSrv, 999}; // made up
 // polling for read (with a timeout).
 constexpr Result ResultWouldBlock{ErrorModule::SSLSrv, 204};
 
+/// This is nn::ssl::Connection::VerifyOption
+enum VerifyOption : u32 {
+    VerifyPeerCa = 1U << 0,   ///< The server's certificate comes from an authority we trust
+    VerifyHostName = 1U << 1, ///< It is for the host that was asked for
+    VerifyDateCheck = 1U << 2,
+    VerifyDefault = VerifyPeerCa | VerifyHostName, ///< What a console does unless told otherwise
+};
+
+/// Certificates a program brought along, to trust beside the system's.
+struct ServerPki {
+    bool is_pem{};
+    std::vector<u8> data;
+};
+
 class SSLConnectionBackend {
 public:
     virtual ~SSLConnectionBackend() {}
     virtual void SetSocket(std::shared_ptr<Network::SocketBase> socket) = 0;
-    virtual void SetVerifyOption(u32 option) = 0;
+    /// To be called once, before the handshake. 0: the server is not checked at all; else at least what `option` names is.
+    virtual Result SetVerification(u32 option, const std::map<u64, ServerPki>& imported) = 0;
     virtual Result DoHandshake() = 0;
     virtual Result Read(size_t* out_size, std::span<u8> data) = 0;
     virtual Result Peek(size_t* out_size, std::span<u8> data) = 0;

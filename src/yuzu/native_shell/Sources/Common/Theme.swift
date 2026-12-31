@@ -26,7 +26,7 @@ enum Theme {
     static let canvas = Color(dark: 0x0D0C0B, light: 0xF5F3EF)
     static let hairline = Color.primary.opacity(0.09)
 
-    /// Flat fill of things that stay over a running game (never live glass, see design.md §5).
+    /// Flat fill of things that stay over a running game (never live glass).
     static let hudFill = Color.black.opacity(0.62)
 
     /// How much of a game's colours the window takes (1 = the full wash), and how saturated.
@@ -50,7 +50,7 @@ enum Theme {
     @MainActor static var spring: Animation { Motion.quick }
 }
 
-/// The app's few movements (design.md "Motion"). Small things answer fast and settle with a
+/// The app's few movements. Small things answer fast and settle with a
 /// little spring; whole pages and layouts move calmly, without bounce; light changes slowly.
 /// With Reduce Motion, places that move use `fade` and no offset.
 @MainActor

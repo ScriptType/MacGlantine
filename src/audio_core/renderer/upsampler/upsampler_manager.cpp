@@ -31,7 +31,9 @@ UpsamplerInfo* UpsamplerManager::Allocate() {
     auto& upsampler{upsampler_infos[free_index]};
     upsampler.manager = this;
     upsampler.sample_count = TargetSampleCount;
-    upsampler.samples_pos = CpuAddr(&workbuffer[upsampler.sample_count * MaxChannels]);
+    // A channel's samples lie at its mix buffer index: each upsampler has room for exactly all of
+    // those (System::Initialize).
+    upsampler.samples_pos = CpuAddr(&workbuffer[workbuffer.size() / count * free_index]);
     upsampler.enabled = true;
     return &upsampler;
 }

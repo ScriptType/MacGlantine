@@ -128,11 +128,11 @@ struct TouchAruidData {
     u64 used_3;
     u64 used_4;
     GestureType gesture_type;
-    u16 resolution_width;
-    u16 resolution_height;
+    u32 resolution_width;
+    u32 resolution_height;
     TouchFingerMap finger_map;
 };
-static_assert(sizeof(TouchAruidData) == 0x80, "TouchAruidData is an invalid size");
+static_assert(sizeof(TouchAruidData) == 0x88, "TouchAruidData is an invalid size");
 
 struct AutoPilotState {
     u64 count;

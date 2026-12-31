@@ -13,7 +13,7 @@
 #include "common/common_types.h"
 #include "video_core/nx2_coh_book.h"
 
-/// One guest operation as the book's rules want it (RULES-BOOK.md 3.7a, "The operation"): what it needs is taken, inputs first,
+/// One guest operation as the book's rules want it: what it needs is taken, inputs first,
 /// then outputs; all of it becomes one plan; whoever can (renderer_vulkan/vk_book_op.h) carries it out.
 ///
 /// Local to one operation, under both cache locks from Take to the acceptance. It keeps no fact of its own: who has the newest

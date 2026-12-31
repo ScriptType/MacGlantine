@@ -45,7 +45,7 @@ namespace VideoCommon {
 
 /// The word a GPU acquire checks and a reduction builds on, also while its write waits for a
 /// fence. The table before memory: a landing writes memory before its entry goes, so no entry
-/// means that memory is new (LandRelease; formal-v3/few-split.txt).
+/// means that memory is new (LandRelease).
 [[nodiscard]] inline u32 ReadReleaseWord(VideoCore::RasterizerInterface& rasterizer,
                                          Tegra::MemoryManager& memory, GPUVAddr address) {
     if (ReleaseIsDone(address)) {

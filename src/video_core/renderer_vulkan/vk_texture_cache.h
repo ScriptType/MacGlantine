@@ -121,7 +121,7 @@ public:
 
     /// Memory profile, array and texture trim: an image at `gpu_addr` keeps all its mip levels
     /// from now on, because it does not stand alone there or is used for more than sampling
-    /// (TextureCache::ReplaceTrimmedOverlaps, KeepJoinedUntrimmed, SamplingOnly). False when an
+    /// (TextureCache::ReplaceTrimmedOverlaps, KeepJoinedUntrimmed). False when an
     /// image of this shape there would not be trimmed anyway.
     bool KeepUntrimmed(const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr) noexcept;
     [[nodiscard]] bool IsKeptUntrimmed(GPUVAddr gpu_addr) const noexcept;
@@ -155,7 +155,8 @@ public:
 
     [[nodiscard]] VkImage AcquireMsaaScratchImage(const VkImageCreateInfo& image_ci);
 
-    void ReleaseMsaaScratchImage(VkImage image);
+    /// `used`: by commands recorded since. Else it can be taken again at once.
+    void ReleaseMsaaScratchImage(VkImage image, bool used = true);
 
     void BlitImage(Framebuffer* dst_framebuffer, ImageView& dst, ImageView& src,
                    const Region2D& dst_region, const Region2D& src_region,
@@ -165,6 +166,13 @@ public:
     void CopyImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
     void CopyImageMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
+
+    /// Whether CopyImageMSAA will bring all of it. Asked before anybody is told of the copy: the memory it needs is there from now on.
+    [[nodiscard]] bool CanCopySamples(const Image& dst, const Image& src, std::span<const VideoCommon::ImageCopy> copies);
+
+    /// Samples to texels (`msaa_to_non_msaa`) or texels to samples.
+    void ConvertSamples(VkImage dst, VkImage src, VideoCore::Surface::PixelFormat format, u32 num_samples,
+                        std::span<const VideoCommon::ImageCopy> copies, bool msaa_to_non_msaa);
 
     bool ShouldReinterpret(Image& dst, Image& src);
 
@@ -197,17 +205,6 @@ public:
     /// that reads zero (block-compressed formats: copied from a zero buffer). False (nothing
     /// recorded) for images whose host bytes aren't the guest's or formats it can't write.
     bool ClearImageToZero(Image& image);
-
-    /// Whether the load op of `framebuffer`'s render pass can zero all of the single-level,
-    /// single-layer `image`, its colour target `index` (NUM_RT: the depth/stencil target): the
-    /// render area covers it. Records nothing.
-    [[nodiscard]] bool CanZeroOnLoad(const Framebuffer& framebuffer, const Image& image,
-                                     size_t index) const;
-
-    /// Zeroes the images (CanZeroOnLoad; images[i] is target i, null: none) through the load ops
-    /// of `framebuffer`'s next render pass: deferred clears, realized before anything else is
-    /// recorded. Returns the mask of the targets taken.
-    u32 ZeroOnLoad(const Framebuffer& framebuffer, const std::array<Image*, NUM_RT + 1>& images);
 
     bool HasBrokenTextureViewFormats() const noexcept {
         // No known Vulkan driver has broken image views
@@ -261,15 +258,6 @@ public:
     /// A draw samples the depth/stencil attachment: ends the pass if it may have written one of
     /// the sampled `parts` (Scheduler::DS_PART bits).
     void BarrierFeedbackLoop(u32 parts);
-    /// Whether CheckFeedbackLoop asks for sampled colour targets too: unless EDEN_NX2_COLOR_FEEDBACK=0, and to count in every DIAG boot.
-    [[nodiscard]] static bool AsksColorFeedback() noexcept {
-#ifdef NX2_COH_DIAG
-        return true;
-#else
-        return EndsAtColorFeedback();
-#endif
-    }
-    [[nodiscard]] static bool EndsAtColorFeedback() noexcept;
     /// A draw samples a level and layer that is a colour target of its own pass (`target`): ends the pass if that wrote colour, or records a parked clear, so that the
     /// draw reads what was drawn. On a tile based GPU the texture's memory has it only after the pass. An assumption for compatibility, no documented
     /// guarantee of the console: Donkey Kong draws its movie into a texture and samples it in the next draw without any barrier between.
@@ -327,7 +315,9 @@ public:
     const Settings::ResolutionScalingInfo& resolution;
     /// Bytes from one image to another, for whoever keeps the book of guest memory.
     Mover mover{device, scheduler, memory_allocator, resolution};
+#ifdef NX2_COH_DIAG
     std::unique_ptr<MoveDiag> move_diag; ///< EDEN_NX2_MOVE=test
+#endif
     std::unique_ptr<BookLooks> book_looks;
     std::unique_ptr<BookOpLooks> book_op_looks;
     std::unique_ptr<BookSaves> book_saves;
@@ -647,15 +637,10 @@ public:
     /// HoldTileRemaps held tiles in the tick being recorded: nothing about them can change
     /// before the next one.
     bool SparseRemapsHeld() const noexcept;
-    /// The key of the slot a tile is bound to (0: private or none), and whether it has one.
-    std::pair<u64, bool> SparseTileSlotKey(u32 layer, u32 level, u32 x, u32 y) const noexcept;
     /// The host level from which a layer's levels are its mip tail (no tiles there).
     u32 SparseTailLevel() const noexcept {
         return sparse_layers.tiles != nullptr ? sparse_layers.tiles->tail_lod : 0;
     }
-    /// For the verifier: up to `max` pairs {layer, other layer, tile x, tile y} of host level 0
-    /// tiles that are on one heap slot.
-    std::vector<std::array<u32, 4>> SparseSharedPairs(size_t max) const;
     /// Tiles bound, and heap slots they take (fewer where tiles share); the bytes sharing saves.
     std::pair<u64, u64> SparseTileCounts() const noexcept;
     u64 SparseAliasSavedBytes() const noexcept;
@@ -1006,9 +991,11 @@ public:
     }
 
 private:
-    struct StorageViews {
-        std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> signeds;
-        std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> unsigneds;
+    /// One view for each way programs declare it as a storage image (mostly one).
+    struct DeclaredStorageView {
+        Shader::TextureType type;
+        Shader::ImageFormat format;
+        vk::ImageView view;
     };
 
     [[nodiscard]] vk::ImageView MakeView(VkFormat vk_format, VkImageAspectFlags aspect_mask,
@@ -1018,8 +1005,7 @@ private:
     const SlotVector<Image>* slot_images = nullptr;
 
     std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
-    std::optional<StorageViews> storage_views;
-    vk::ImageView typeless_storage_view;
+    std::vector<DeclaredStorageView> storage_views;
     vk::ImageView depth_view;
     vk::ImageView stencil_view;
     vk::ImageView color_view;

@@ -61,6 +61,7 @@ struct RequestShape {
     u32 scalar_bytes;
     u32 copy_handles;
     InputBuffer buffer;
+    bool send_pid{};
 };
 
 Result ValidateRequest(std::span<const u32> words, bool domain, RequestShape shape,

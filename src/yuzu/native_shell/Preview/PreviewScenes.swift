@@ -188,6 +188,27 @@ enum PreviewScenes {
                 .padding(14)
             }
         }
+        for (name, chord, connected) in [("hud-sticks", "Left_Stick+Right_Stick", false), ("hud-chord", "Home+Plus", true),
+                                         ("hud-connected", "Left_Stick+Right_Stick", true)] {
+            chrome(name, alignment: .bottom) { shell in
+                let state = shell.game.state
+                let hud = shell.game.hud
+                if connected {
+                    state.post(.init(kind: .controller, text: "DualSense Wireless Controller connected",
+                                     symbol: "gamecontroller.fill"))
+                }
+                precondition(state.gameBarHint("") == nil)
+                let hint = state.gameBarHint(chord, left: connected ? nil : "l.joystick.press.down",
+                                             right: connected ? nil : "r.joystick.press.down")
+                if let hint { state.post(hint) }
+                precondition(state.notices.count == (connected ? 2 : 1) && state.gameBarHint(chord) == nil)
+                return VStack(spacing: 6) {
+                    NoticeView(state: state, hud: hud, hintOnly: true)
+                    if connected { NoticeView(state: state, hud: hud) }
+                }
+                .padding(14)
+            }
+        }
         chrome("game-error", glass: 20) { shell in
             shell.game.state.guestError = "svcBreak: the game stopped a thread (Panic)."
             shell.game.state.guestErrorCount = 1

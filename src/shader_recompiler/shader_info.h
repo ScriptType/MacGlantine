@@ -209,6 +209,12 @@ enum class WriteBoundOp : u32 {
     Instance, ///< the instance id (from 0): [0, instances - 1], unknown for a dispatch
     Primitive, ///< the input primitive's id in a geometry program: [0, primitives - 1], unknown
                ///< for a dispatch
+    Record,    ///< next word: bytes; the 32-bit word that far behind the binding's pointer, where that one
+               ///< stands in a record in guest memory (exact). 0: the pointer's own low word. Unknown when
+               ///< nobody can say what the program will read, and when it is 0
+    Behind,    ///< next three words: constant buffer index, byte offset, bytes; the 32-bit word that far
+               ///< behind the 64-bit pointer the draw's uniform buffer holds there (exact), unknown when
+               ///< that is not known
 };
 
 /// StorageBufferDescriptor::written_bound_reject: why a written buffer has no bound. Below
@@ -222,6 +228,17 @@ constexpr u32 WRITE_BOUND_REJECT_SIZE = 0x10005;        ///< the program grew to
 constexpr u32 WRITE_BOUND_REJECT_IMMEDIATE = 0x10006;   ///< an immediate that is not a u32
 constexpr u32 WRITE_BOUND_REJECT_LOOP = 0x10007;        ///< a value carried around a loop
 
+/// StorageBufferDescriptor::indirect_offset of a constant buffer an Ampere program names by a
+/// descriptor in uniform registers (cx[URn][offset]), bound as a storage buffer nothing writes: the
+/// two constant buffer words hold its address / 16 in bits 0-44 and its size / 16 in bits 45-62.
+constexpr u32 INDIRECT_CBUF_DESCRIPTOR{~1U};
+[[nodiscard]] constexpr u64 CbufDescriptorAddress(u64 words) {
+    return (words & 0x1fff'ffff'ffffULL) << 4;
+}
+[[nodiscard]] constexpr u64 CbufDescriptorSize(u64 words) {
+    return ((words >> 45) & 0x3'ffffULL) << 4;
+}
+
 struct StorageBufferDescriptor {
     u32 cbuf_index;
     u32 cbuf_offset;
@@ -231,7 +248,7 @@ struct StorageBufferDescriptor {
     /// buffer smaller than this cannot hold what the shader reads or writes (Nx2Diag).
     u32 static_size{};
     /// When set, the buffer pointer is read from memory at this offset from the constant buffer
-    /// pointer, which is bound as its own descriptor.
+    /// pointer, which is bound as its own descriptor; or INDIRECT_CBUF_DESCRIPTOR.
     u32 indirect_offset{~0U};
     /// A written buffer whose every write (store or atomic) is at a constant offset from its
     /// pointer: the bytes past the pointer those writes reach. 0: some write is at a computed
@@ -271,6 +288,10 @@ struct StorageBufferDescriptor {
     /// global accesses try this binding's real range before any other buffer, and the program is
     /// not routed by nearest base for it.
     bool paired_range{};
+    /// A pointer from a table that is only read, in a program whose stores all have their buffer: bound
+    /// to 64 MiB as a written one, not to a table's own reach. (A store under a condition used to be
+    /// routed at run time, and every binding of the program counted as written.)
+    bool short_table{};
 
     auto operator<=>(const StorageBufferDescriptor&) const = default;
 };
@@ -455,6 +476,8 @@ struct Info {
     static constexpr size_t MAX_INDIRECT_CBUFS{14};
     static constexpr size_t MAX_CBUFS{18};
     static constexpr size_t MAX_SSBOS{64}; ///< (lane G, 6645721f2c: native programs bind 33-37)
+    /// Sampled and storage texel buffers of a stage together
+    static constexpr size_t MAX_TEXEL_BUFFERS{32};
 
     bool is_task{}; ///< Switch 2 task program (Stage::Task)
     bool is_mesh{}; ///< Switch 2 mesh program (Stage::Mesh)
@@ -591,9 +614,10 @@ struct Info {
     bool uses_global_memory{};
     bool requires_coherent_global_memory{};
     bool requires_coherent_image_memory{};
-    /// A texture descriptor's handle word is a pointer the program doesn't bind as a storage
+    /// A texture or image's handle word is a pointer the program doesn't bind as a storage
     /// buffer: the capture saw that pointer null or unmapped, and a capture with it mapped
-    /// translates differently (a handle table instead of the word). Only with handle table arrays.
+    /// translates differently (a handle table instead of the word). Sampled textures: only with
+    /// handle table arrays.
     bool binds_unmapped_pointer_word{};
     /// Native global accesses whose pointer is chosen at run time: every storage buffer descriptor
     /// is a candidate and its bound length (not an NVN size word) limits the range.
@@ -696,18 +720,27 @@ enum class HandleOp : u32 {
     Index,  ///< the element of the descriptor array being computed (see TextureDescriptor)
 };
 
+/// The slots Tee and Load can name
+inline constexpr size_t MAX_HANDLE_SLOTS{256};
+
 /// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
 /// words it reads, and element is the descriptor array element computed (HandleOp::Index).
-/// Returns nothing for a malformed program.
+/// Returns nothing for a malformed program, or one that keeps more values at once than the stack
+/// holds: without one of them it would give another texture's handle.
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
                                          ReadStorage&& read_storage, u32 element = 0) {
     std::array<u32, 64> stack{};
-    std::array<u32, 256> slots{};
+    std::array<u32, MAX_HANDLE_SLOTS> slots{};
     size_t size = 0;
+    bool overflow = false;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) {
-        if (size < stack.size()) stack[size++] = value;
+        if (size < stack.size()) {
+            stack[size++] = value;
+        } else {
+            overflow = true;
+        }
     };
     for (size_t pc = 0; pc < code.size();) {
         const HandleOp op = static_cast<HandleOp>(code[pc++]);
@@ -787,7 +820,7 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         default: return std::nullopt;
         }
     }
-    if (size != 1) return std::nullopt;
+    if (size != 1 || overflow) return std::nullopt;
     return stack[0];
 }
 

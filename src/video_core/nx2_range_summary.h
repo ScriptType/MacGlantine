@@ -67,10 +67,6 @@ inline Counts counts{};
 inline void NotePlace(Place place) {
     counts.places[static_cast<size_t>(place)].fetch_add(1, std::memory_order_relaxed);
 }
-inline void NoteBlocks(u64 skipped, u64 walked) {
-    counts.skipped.fetch_add(skipped, std::memory_order_relaxed);
-    counts.walked.fetch_add(walked, std::memory_order_relaxed);
-}
 /// The full walk's answer, compared.
 inline bool Compare(const char* what, u64 addr, u64 size, bool summary, bool walk) {
     const u64 n = counts.checks.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -101,7 +97,6 @@ constexpr bool Planted(Place) {
     return false;
 }
 constexpr void NotePlace(Place) {}
-constexpr void NoteBlocks(u64, u64) {}
 constexpr bool Compare(const char*, u64, u64, bool, bool walk) {
     return walk;
 }

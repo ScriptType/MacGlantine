@@ -4,21 +4,13 @@
 namespace VideoCommon::CohBook::Feed {
 struct Wait;
 static thread_local bool off_recorder = false;
-std::string_view CoverOption() noexcept {
-    static const std::string option = [] {
-        const char* const value = std::getenv("EDEN_NX2_BOOK");
-        const std::string_view text{value ? value : ""};
-        return std::string{text.find("+cover") != text.npos && (text.starts_with("paper") || text.starts_with("op")) ? text : std::string_view{}};
-    }();
-    return option;
-}
 namespace {
 
 constexpr u64 PageSize = 4096;
 constexpr u64 Nowhere = ~u64{0};
 
 std::atomic<bool> running{};
-/// EDEN_NX2_BOOK_CHECKS=0, with EDEN_NX2_BOOK=decide only and without planted faults: nothing is asked, compared or timed that only the log
+/// EDEN_NX2_BOOK_CHECKS=0, without planted faults: nothing is asked, compared or timed that only the log
 /// reads. Whatever a rule, a repair or a count of lost bytes goes by does not ask this. The drill at the start always has them on.
 /// =answers: off as well, but one in 256 answers that were carried on is worked out again (MapOf).
 #ifdef NX2_COH_DIAG
@@ -155,7 +147,7 @@ struct Entry {
     std::shared_ptr<const std::vector<Texels>> texels; ///< By `lo`, once the check asked for them
     u64 suspect_from{};        ///< Its older bytes are looked at again from this picture on
 };
-// Temporary 3.7t diagnosis only. Observations never decide what is saved or landed.
+// Diagnosis of rule 3.7t only. Observations never decide what is saved or landed.
 namespace SaveLengths {
 #ifdef NX2_COH_DIAG
 const bool on = [] {
@@ -369,6 +361,7 @@ struct Ticket {
     std::vector<Range> at;                    ///< The part of `saves`, in device addresses
     std::vector<std::vector<Range>> where;    ///< ... and the places the save is for
     std::vector<Range> bare;                  ///< ... of an image, the places where it has no texel, ascending: the write-back never asks for them
+    std::vector<Range> no_texel; ///< `bare` as it was asked for, also on pages with a second address: for the count at the end
     std::vector<std::vector<Part>> shown;     ///< ... and all places of an image there, by place. Behind them it brings nothing
     bool image{};
     Unlanded why{}; ///< Told by whoever lands it (SaveUnlanded)
@@ -433,8 +426,8 @@ u64 orders{};
 
 /// By how often. The first lines: what the rules do not have, or the old rules do otherwise.
 #define BOOK_SEEN(X) \
-    X(clears) X(ghosts) X(ghost_bytes) X(buffers_moved) X(still_closed) X(forced_open) \
-    X(forced_open_bytes) X(forced_open_view) X(forced_open_report) X(forced_open_due) X(forced_open_nobody) X(window_over_newer) X(null_view_writes) X(images_nowhere) X(nowhere_unknown) X(nowhere_nameless) X(nowhere_unmapped) X(images_moved) X(copies_unnamed) X(copies_named) X(copies_moved) X(copy_same_bytes) X(copy_moved_bytes) \
+    X(clears) X(ghosts) X(ghost_bytes) X(buffers_moved) X(still_closed) \
+    X(window_over_newer) X(null_view_writes) X(images_nowhere) X(nowhere_unknown) X(nowhere_nameless) X(nowhere_unmapped) X(images_moved) X(copies_unnamed) X(copies_named) X(copies_moved) X(copy_same_bytes) X(copy_moved_bytes) \
     X(open_filled_bytes) X(open_landed_bytes) X(open_brought_bytes) X(written_asked) X(written_open_bytes) \
     X(images_shown) X(used_by_range) X(slices) X(slice_gap_bytes) X(padding_left_bytes) X(layout_invalid) X(place_parts) X(place_most) X(writes_in_part) X(written_whole_bytes) X(written_reached_bytes) X(landed_padding_bytes) \
     X(rest_gob_bytes) X(rest_image_bytes) X(rest_stores) X(rest_writes_asked) X(rest_writes) \
@@ -450,7 +443,7 @@ u64 orders{};
     X(reports) X(reports_landed) X(reports_dropped) X(reports_most) X(reports_extra) X(reports_forgotten) X(report_not_struck) X(reports_replayed) X(reports_unexpected) \
     X(land_agreed_bytes) X(land_over_newer_bytes) X(land_over_newer_same) X(land_over_nobody_bytes) X(handover_compared_bytes) X(handover_unknown_bytes) X(wrong_handover) X(wrong_handover_bytes) X(land_over_older_bytes) X(land_refused_bytes) \
     X(loads_open_bytes) X(load_needless_bytes) X(load_older_bytes) X(buffer_load_older_bytes) X(buffer_load_older_sure) X(uses) X(used_bytes) X(used_nobody_bytes) X(images_used) X(uses_lacking) X(lacking_bytes) X(lacking_by_layer) X(lacking_from_memory) X(lacking_from_image) \
-    X(lacking_from_buffer) X(lacking_from_save) X(lacking_from_nobody) X(lacking_other) X(proof_open) X(proof_window) X(proof_unheld) X(proof_slice) X(write_lacking_proven) X(write_lacking_clear) X(write_lacking_other) X(write_lacking_shader) X(memory_got_bytes) X(given_away) X(operations) X(outputs) X(sole_unsavable_bytes) \
+    X(lacking_from_buffer) X(lacking_from_save) X(lacking_from_nobody) X(lacking_other) X(proof_open) X(proof_window) X(proof_unheld) X(proof_slice) X(write_lacking_proven) X(write_lacking_clear) X(write_lacking_other) X(write_lacking_shader) X(given_away) X(operations) X(outputs) X(sole_unsavable_bytes) \
     X(fences) X(fence_unsaved_bytes) X(fence_unsaved_most) \
     X(looks) X(look_images) X(look_memory) X(look_pair_image) X(look_pair_buffer) X(look_nonzero) X(look_bytes) X(looks_lost_race) \
     X(looks_touched) X(looks_refused) X(looks_gaps) X(looks_none) X(looks_busy) X(looks_empty) X(look_other_form) X(look_buffers) X(wrong_image) X(wrong_pair) X(wrong_buffer) \
@@ -480,6 +473,7 @@ struct Ended {
     }
 };
 std::array<Ended, 4> ended;
+std::atomic<u64> ended_no_texel{}; ///< Bytes without a texel of the saved image (V138): not among `missing`
 /// Reports without a value yet, by their first place, the oldest first: the entry and its save.
 struct Waiting {
     Name report{}, save{};
@@ -816,7 +810,6 @@ static void ForgetPreparation() noexcept;
 static std::unique_ptr<Book> world;
 static bool started = false;
 static void MemoryTold(bool there) noexcept {
-    if (!Counting && !BookDoor::decide) return; // (the old rules decide: no book, no memory for one)
     if (!started && world) ForgetPreparation();
     if (!there) {
         running.store(false);
@@ -826,7 +819,7 @@ static void MemoryTold(bool there) noexcept {
     if (started) return; // the first session owns its book for the rest of the process
     world = std::make_unique<Book>(Common::PageGate::g_pages);
 #ifdef NX2_COH_DIAG
-    world->decides = BookDoor::decide;
+    world->decides = true;
 #endif
     // Only a successful preflight publishes this book and backing (PrepareStart).
 }
@@ -846,7 +839,7 @@ void Start(const u8* (*pointer)(void*, u64), bool (*closed)(void*, u64, u64), st
     ReadPlants();
     RunSelfTest();
     RunDrill();
-    if (const char* const value = std::getenv("EDEN_NX2_BOOK_CHECKS"); value && (std::string_view{value} == "0" || std::string_view{value} == "answers") && BookDoor::decide) {
+    if (const char* const value = std::getenv("EDEN_NX2_BOOK_CHECKS"); value && (std::string_view{value} == "0" || std::string_view{value} == "answers")) {
         checks_on.store(any_plant);
         answers_on.store(any_plant || std::string_view{value} == "answers");
         LOG_INFO(HW_GPU, "coh_book checks {}", any_plant ? "stay on: faults are planted" : "OFF: the book decides and nobody looks whether it is right");
@@ -867,6 +860,7 @@ void Start(const u8* (*pointer)(void*, u64), bool (*closed)(void*, u64, u64), st
     StartOperating();
     LOG_INFO(HW_GPU, "The central book decides who has the newest bytes of guest memory");
     for (Ended& e : ended) e.saves = e.bytes = e.missing = e.missing_bytes = 0; // (without the self-tests)
+    ended_no_texel = 0;
 #ifdef NX2_COH_DIAG
     entrances.all = entrances.elsewhere = entrances.again = 0;
     entrances.thread = nullptr;
@@ -903,6 +897,7 @@ static void ReportEnded() {
         all += saves;
         missing += less;
     }
+    text += fmt::format("; no_texel_bytes={}", ended_no_texel.load());
     std::scoped_lock lock{names_mutex};
     LOG_INFO(HW_GPU, "coh_book saves_landed {}:{}; under way={}", missing ? "WRONG" : all ? "RIGHT" : "NOT_EXERCISED", text, tickets.size());
 }
@@ -912,7 +907,7 @@ void End() noexcept {
     Report(true);
     ReportEnded();
     ReportEntrances();
-    if (BookDoor::decide) {
+    {
         std::scoped_lock lock{names_mutex};
         tickets.clear(); // End any remaining physical debts before the page gate goes away.
         ticket_chunks.Clear();
@@ -1091,7 +1086,7 @@ static void Place(u64 handle, const Range& gone, Unplaced why) {
     }
     if (moves) {
         for (const Part& r : places) Trace(Event::Move, name, r.lo, r.hi);
-        if (BookDoor::decide && !lost.empty()) CountUnplaced(name, lost, why);
+        if (!lost.empty()) CountUnplaced(name, lost, why);
         The().MovePlace(name, lost, SizeOf(places));
         std::scoped_lock lock{names_mutex}; // (another change came between the list and its size: the newest list has the last word)
         if (const Entry* const e = Find(handle); e && e->name == name && e->version != version) The().MovePlace(name, {}, SizeOf(Places(e->shows)));
@@ -1153,7 +1148,7 @@ void Left(u64 handle) noexcept {
     const std::vector<Part> places = Places(left.shows);
     std::vector<Range> sole;
     The().SoleIn(name, places, sole);
-    if (!sole.empty()) { // G: a ghost, if the book decided. The old rules let it go
+    if (!sole.empty()) { // G: a ghost, if the book decided
         ++seen.ghosts;
         for (const Range& r : sole) seen.ghost_bytes += r.hi - r.lo;
         for (const Range& r : sole) Trace(Event::LeaveSole, name, r.lo, r.hi);
@@ -1234,6 +1229,9 @@ static u32 ViewsHave(u64 lo, u64 hi) noexcept try {
 
 void Stored(u64 begin, u64 end) noexcept {
     if (!running.load(std::memory_order_relaxed)) return;
+#ifdef NX2_COH_DIAG
+    if (t_store_drill && t_store_drill->lose) [[unlikely]] return;
+#endif
     const Timed timed{Work::Store};
     ForPlaces(begin, end, [](u64 device, u64 place, u64 size) {
         if (TellsReport(place, place + size)) return;
@@ -1257,7 +1255,7 @@ void Stored(u64 begin, u64 end) noexcept {
 }
 
 namespace {
-/// EDEN_NX2_BOOK=decide (nx2_coh_book_decide.inc), by how often.
+/// Counts of nx2_coh_book_decide.inc, by how often.
 #define BOOK_DECIDED(X) \
     X(clears_told) X(clear_pieces) X(clear_short) X(target_put) X(target_cleared) X(geometry_copies) X(geometry_loads) X(geometry_windows) X(geometry_bound) X(store_short) X(store_told_late) X(store_full_pages) X(store_full_sparse) X(store_full_memory) X(store_full_switch) X(store_full_query) X(store_full_report) \
     X(store_full_program) X(store_full_trap) X(store_full_buffer) X(store_rows) X(store_rows_cut) X(store_rows_longest) X(store_rows_unheard) X(store_rows_looked) X(store_rows_wrong) X(store_rows_misplaced) X(store_rows_foreign) X(stamps_foreign) X(answers_used) X(answers_fell) X(answers_landed) X(answers_moved) X(answers_kept) X(answers_looked) X(answers_wrong) X(binds_by_note) X(notes_looked) X(notes_wrong) X(words_read_bytes) X(words_agreed_bytes) X(buffer_loads) X(buffer_load_bytes) X(memory_asked) X(memory_by_word) X(lacked_asked) X(lacked_by_word) X(binds_by_mark) X(binds_early) X(binds_looked) X(binding_uploads) X(binding_wider_bytes) X(binding_snapshots) X(snapshot_stood) X(snapshot_fell) X(snapshot_compared_bytes) X(carrier_uploads) \
@@ -1265,7 +1263,7 @@ namespace {
     X(group_would_ask) X(capture_hoisted) X(capture_slot) X(capture_lacking) X(capture_pending) X(capture_checked) X(capture_wrong) \
     X(binding_in_pass) X(binding_pass_ended) X(carrier_in_pass) X(carrier_pass_ended) X(image_whole) X(image_layers) X(layers_walked) X(later_used) X(later_looked) X(later_wrong) X(image_later) X(image_partial_refused) X(image_put_off) X(image_put_off_bytes) X(read_elsewhere) X(read_elsewhere_bytes) X(screen_from_memory) X(screen_brought) X(screen_off_recorder) X(read_waits_for_save) X(read_waits_us) X(read_waits_longest_us) X(read_saves_left) X(image_put_off_shared) X(image_held_layers_written) X(image_written_back) X(drawn_asked) X(drawn_memory_has) X(drawn_not_marked) X(image_written_back_nowhere) X(image_unknown) \
     X(image_asked) X(image_walked) X(image_lacks_nothing) X(image_clean_again) X(image_again) X(image_again_whole) X(clean_looked) X(clean_raced) X(clean_wrong) X(quiet_alone_pieces) X(quiet_alone_raced) X(quiet_alone_wrong) \
-    X(prep_mesh_refused) X(prep_program_busy) X(prep_program_late) X(prep_program_made) X(closings_kept) X(closings_lost) X(closings_new) X(closings_other) X(closings_looked) X(closings_wrong) X(targets_masked) X(targets_masked_long) X(storage_targets_proven) X(storage_targets_open) X(clears_quiet) X(clears_shared) X(clears_stale) X(clears_other) X(opened) X(open_refused_image) X(open_refused_busy) X(busy_not_allowed) X(busy_in_use) X(busy_transfer) X(busy_held) X(busy_unmapped) X(open_refused_due) X(open_excluded) X(open_handed_bytes) X(forced) X(forced_lost_bytes) X(forced_report_bytes) X(forced_waits) X(forced_waits_leaving) X(forced_waits_leaving_bytes) X(open_refused_report) X(read_older_bytes) X(stored_unmapped) X(order_at_door) \
+    X(prep_mesh_refused) X(prep_program_busy) X(prep_program_late) X(prep_program_made) X(closings_kept) X(closings_lost) X(closings_new) X(closings_other) X(closings_looked) X(closings_wrong) X(targets_masked) X(targets_masked_long) X(storage_targets_proven) X(storage_targets_open) X(clears_quiet) X(clears_shared) X(clears_stale) X(clears_other) X(opened) X(open_refused_image) X(open_refused_busy) X(busy_not_allowed) X(busy_in_use) X(busy_transfer) X(busy_held) X(busy_unmapped) X(open_refused_due) X(open_excluded) X(open_handed_bytes) X(forced) X(forced_lost_bytes) X(forced_report_bytes) X(forced_waits) X(forced_waits_leaving) X(forced_waits_leaving_bytes) X(open_refused_report) X(read_older_bytes) X(stored_unmapped) \
     X(opened_already_lost) X(opened_already_lost_bytes) X(copy_unnamed_lost_bytes) X(copy_without_lost_bytes) X(copy_shows_nothing_bytes) \
     X(opened_unasked) X(opened_unasked_bytes) X(landed) X(landed_bytes) X(land_overtaken_bytes) X(mirrored_bytes) X(mirror_left_bytes) \
     X(report_no_ticket) X(report_unfinished) X(report_moved) X(report_given_back) X(report_retold) X(report_superseded) X(written_closed) X(obtain_without_images) X(obtain_in_operation) X(obtain_only_reports) X(holder_on_open_page) \
@@ -1287,41 +1285,17 @@ void Opened(u64 device_page) noexcept {
     }
     Trace(Event::Open, Memory, place, place + PageSize);
     MeetsReport(place, place + PageSize, seen.report_page_opens);
-    if (BookDoor::decide) { // P ran under the stripe before this notification. Observe, never strike here.
-        if constexpr (!Counting) return;
-        u64 lost;
-        if (const u64 bytes = The().HeldAfterOpen(place, place + PageSize, lost)) {
-            ++decided.opened_unasked;
-            decided.opened_unasked_bytes += bytes;
-        }
-        if (lost) {
-            ++decided.opened_already_lost;
-            decided.opened_already_lost_bytes += lost;
-        }
-        return;
+    // P ran under the stripe before this notification. Observe, never strike here.
+    if constexpr (!Counting) return;
+    u64 lost;
+    if (const u64 bytes = The().HeldAfterOpen(place, place + PageSize, lost)) {
+        ++decided.opened_unasked;
+        decided.opened_unasked_bytes += bytes;
     }
-    if (The().Open(place, place + PageSize)) return;
-    ++decided.opened_unasked; // (with `decide`: by the rules everybody was struck before the count went)
-    ++seen.forced_open;
-    std::vector<Book::Piece> pieces;
-    The().Look(place, place + PageSize, pieces, 256);
-    // Why the book would not: a view has newer bytes, only a report's value is still to come, or a save could still land.
-    const Book::Piece *view = nullptr, *report = nullptr, *nobody = nullptr;
-    for (const auto& p : pieces) {
-        if (p.what.hold.Has(Memory)) continue;
-        if (p.what.hold.Has(Lost)) {
-            nobody = &p;
-            continue;
-        }
-        const bool waits = std::any_of(p.what.hold.begin(), p.what.hold.end(), [](Key k) { return The().KindOf(Book::NameOf(k)) == Kind::Query; });
-        (waits ? report : view) = &p;
+    if (lost) {
+        ++decided.opened_already_lost;
+        decided.opened_already_lost_bytes += lost;
     }
-    ++(view ? seen.forced_open_view : report ? seen.forced_open_report : nobody ? seen.forced_open_nobody : seen.forced_open_due);
-    const auto& why = view ? *view : report ? *report : pieces.front();
-    if (view || report || !nobody) Differ(view ? Differs::ForcedOpen : report ? Differs::ForcedOpenReport : Differs::ForcedOpenDue, why.lo, why.hi - why.lo, "opened the page");
-    const u64 forced = The().ForcedOpen(place, place + PageSize);
-    decided.opened_unasked_bytes += forced;
-    seen.forced_open_bytes += forced;
 }
 
 /// The outputs of one operation come one by one, but the book has to judge them together: by who held the bytes before all of
@@ -1378,11 +1352,11 @@ void OperationAccepted() noexcept {
     if (!ShortAccepted(outputs) && !OpAccepted(outputs))
     {
         const Timed inner{Work::BookAccept};
-        if (operating && BookDoor::decide) operating->untaken += std::ranges::any_of(outputs, [](const Output& w) { return !w.covers; });
+        if (operating) operating->untaken += std::ranges::any_of(outputs, [](const Output& w) { return !w.covers; });
         // (by the rules a write counts only where its view has the bytes: a store that came meanwhile stays the newest)
-        The().Accepted(outputs, operating && BookDoor::decide);
+        The().Accepted(outputs, operating != nullptr);
     }
-    if (operating && BookDoor::decide) KeepParts();
+    if (operating) KeepParts();
     if (Counting) for (const Wait& w : waiting) { // nobody can heal it, if it ends as the only holder
         if (!w.unsavable) continue;
         std::vector<Range> sole;
@@ -1392,7 +1366,7 @@ void OperationAccepted() noexcept {
     waiting.clear();
 }
 static void Wrote(Wait&& output) {
-    if (BookDoor::decide && !The().Alone(output.name)) {
+    if (!The().Alone(output.name)) {
         ++decided.written_closed;
         CloseWritten(output.name, output.places, output.version, output.a, output.b);
     }
@@ -1440,9 +1414,9 @@ void GivenAway(u64 place, u64 size) noexcept {
     ++seen.given_away;
     Trace(Event::Given, Memory, place, place + size);
     if (operating) GiveUpSavesIn(place, size); // (a landing under way on such a page ends first)
-    if (operating && BookDoor::decide) EndReportsIn(place, (std::min)(size, backing_size - place));
+    if (operating) EndReportsIn(place, (std::min)(size, backing_size - place));
     The().GivenAway(place, (std::min)(place + size, backing_size));
-    if (operating && BookDoor::decide) {
+    if (operating) {
         std::scoped_lock lock{names_mutex};
         for (const void* const ticket : ticket_chunks.In(place, (std::min)(place + size, backing_size))) {
             tickets.at(ticket).debts.Drop(place / PageSize, (place + size) / PageSize);
@@ -1459,11 +1433,13 @@ void Written(bool window, u64 begin, u64 end, bool may) noexcept {
     if (!running.load(std::memory_order_relaxed) || resolving) return;
     const Timed timed{Work::Draw};
     if (window) {
-        ForPlaces(begin, end, [&](u64, u64 place, u64 size) {
+        const auto tell = [&](u64, u64 place, u64 size) {
             if (TellsReport(place, place + size)) return;
             Trace(Event::Window, Memory, place, place + size);
             seen.window_over_newer += !The().WindowWritten(place, place + size, !may);
-        });
+        };
+        if (bound_now.host != 0) tell(begin, bound_now.host - reinterpret_cast<u64>(backing), end - begin);
+        else ForPlaces(begin, end, tell);
         return;
     }
     // After type, acceptance and reach were resolved, but also for a quiet
@@ -1555,7 +1531,7 @@ void ReportBegins(u64 begin, u64 end) noexcept {
     if (places.empty()) return;
     const u64 first = places.front().lo;
     std::unique_lock<std::mutex> stripe;
-    if (BookDoor::decide && operating) {
+    if (operating) {
         if (places.size() != 1 || places.front().hi - first != end - begin ||
             first / PageSize != (places.front().hi - 1) / PageSize) return void(++decided.report_no_ticket);
         std::mutex* const lock = stripe_of ? stripe_of(backing + first) : nullptr;
@@ -1582,7 +1558,7 @@ void ReportBegins(u64 begin, u64 end) noexcept {
         std::scoped_lock lock{shelf.mutex};
         auto [it, fresh] = shelf.reports.try_emplace(first, &shelf.nodes);
         auto& line = it->second;
-        if ((!BookDoor::decide || !operating) && line.size() == MostReports) {
+        if (!operating && line.size() == MostReports) {
             oldest = std::move(line.older.front());
             line.older.pop_front();
         }
@@ -1611,7 +1587,7 @@ NamedReport ReportNamed(u64 begin, u64 id) noexcept {
         Waiting& w = it->second.back();
         w.id = id;
         if (id & 1) words_on[w.page].fetch_add(1, std::memory_order_seq_cst);
-        if (BookDoor::decide && operating && (id & 1)) The().Value(w.report, w.save);
+        if (operating && (id & 1)) The().Value(w.report, w.save);
         return {w.report, place};
     }
     // (given back between its beginning and here: a held word keeps its place, and finds no report there)
@@ -1681,7 +1657,7 @@ u64 ReportTicket(const u8* target, u64 id, bool* gone) noexcept {
     std::scoped_lock lock{shelf.mutex};
     const auto it = shelf.reports.find(place);
     const Waiting* const at = it == shelf.reports.end() ? nullptr : it->second.Find(id, &Waiting::id);
-    if (gone) *gone = !at && BookDoor::decide && operating; // (else the oldest of very many is forgotten: ReportBegins)
+    if (gone) *gone = !at && operating; // (else the oldest of very many is forgotten: ReportBegins)
     return at ? at->save : 0;
 }
 
@@ -1737,7 +1713,7 @@ void ReportPermission::Reduced(u32 told, u32 value) const noexcept {
 }
 
 void ReportWritten(u64 begin, u64 end) noexcept {
-    if (BookDoor::decide && operating) return void(++decided.report_no_ticket);
+    if (operating) return void(++decided.report_no_ticket);
     if (!running.load(std::memory_order_relaxed)) return;
     const u64 place = PlaceOf(begin);
     if (place == Nowhere) return;
@@ -1842,7 +1818,7 @@ void ImageWritten(u64 handle, bool may, bool clear, Reaches reaches, bool null_v
     for (const Part& r : places) Trace(clear ? Event::Clear : may ? Event::Write : Event::Cover, name, r.lo, r.hi);
     TraceImage(clear ? ImageEvent::Cleared : may ? ImageEvent::Written : ImageEvent::Covered, name, 0, places);
     // What it lacks just now, by how far the write is known to cover it: what a fetch could skip.
-    if (BookDoor::decide && operating && clear && may) { // C1: where its bytes are known it writes just these, for certain. Else its targets were taken before (W3)
+    if (operating && clear && may) { // C1: where its bytes are known it writes just these, for certain. Else its targets were taken before (W3)
         std::scoped_lock lock{names_mutex};
         if (Entry* const e = Find(handle); e && e->cleared) {
             std::vector<Part> cleared;
@@ -1923,7 +1899,6 @@ static void Both(const Entry& from, const Entry& to, u64 begin, u64 end, std::ve
         const auto part = [&](u64 lo, u64 until) { return Part{t.place + (lo - t.device), t.place + (until - t.device), t.edge}; };
         // J: where the source shows no byte at all nothing was copied, and the target stays as it is. Else it has other bytes than the newest now.
         const auto unnamed = [&](u64 lo, u64 until) {
-            if (!BookDoor::decide) return without.push_back(part(lo, until));
             for (auto s = FirstOver(from.shows, from.longest, lo); s != from.shows.end() && s->device < until; ++s) {
                 const u64 begins = (std::max)(lo, s->device), ends = (std::min)(until, s->device + s->size);
                 if (begins >= ends) continue;
@@ -1969,13 +1944,6 @@ void ImageLoads(u64 handle, u64 image_begin, std::span<const std::pair<u64, u64>
     for (const Part& r : places) LoadsMemory(name, r);
 }
 
-void ImageLoadDropped(u64 handle, u64 image_begin, std::span<const std::pair<u64, u64>> ranges) noexcept {
-    if (!running.load(std::memory_order_relaxed)) return;
-    std::vector<Part> places;
-    const Name name = ImagePlaces(handle, image_begin, ranges, places);
-    The().Overwritten(name, places);
-}
-
 void BufferLoads(u64 begin, u64 end) noexcept {
     if (!running.load(std::memory_order_relaxed)) return;
     for (const BufferPart& part : BuffersOver(begin, end)) {
@@ -1984,17 +1952,6 @@ void BufferLoads(u64 begin, u64 end) noexcept {
             LoadsMemory(part.name, r);
         }
     }
-}
-
-void ImageZeroed(u64 handle) noexcept {
-    if (!running.load(std::memory_order_relaxed)) return;
-    Name name = Memory;
-    std::vector<Part> places;
-    {
-        std::scoped_lock lock{names_mutex};
-        if (const Entry* const e = Find(handle)) name = e->name, places = Places(e->shows);
-    }
-    if (name) The().Overwritten(name, places);
 }
 
 void ImageCopied(u64 from, u64 to, std::span<const std::pair<u64, u64>> ranges, std::span<const std::pair<u64, u64>> moved,
@@ -2040,16 +1997,16 @@ void ImageCopied(u64 from, u64 to, std::span<const std::pair<u64, u64>> ranges, 
             if (!moved.empty()) NoteMoved(*a, *b);
         }
     }
-    if ((gpu || (BookDoor::decide && from != to)) && source && (!ranges.empty() || !moved.empty()) && pairs.empty() && without.empty())
+    if ((gpu || from != to) && source && (!ranges.empty() || !moved.empty()) && pairs.empty() && without.empty())
         return; // the copied rectangle has no mapped texel in the target; or the source shows none there (J)
     if (!source || (pairs.empty() && without.empty())) {
         ++seen.copies_unnamed;
         Trace(Event::CopyUnnamed, target, 0, Nowhere);
         const u64 lost = The().Overwritten(target, all);
-        if (lost && BookDoor::decide) decided.copy_unnamed_lost_bytes += lost;
+        if (lost) decided.copy_unnamed_lost_bytes += lost;
         return;
     }
-    if (BookDoor::decide) {
+    {
         std::vector<Part> to_hold;
         for (const auto& [key, p] : pairs) to_hold.push_back(p);
         CloseView(target, to_hold);
@@ -2060,7 +2017,7 @@ void ImageCopied(u64 from, u64 to, std::span<const std::pair<u64, u64>> ranges, 
         The().Copied(key, target, p);
     }
     const u64 lost = The().Overwritten(target, without);
-    if (lost && BookDoor::decide) decided.copy_without_lost_bytes += lost;
+    if (lost) decided.copy_without_lost_bytes += lost;
 }
 
 void BufferJoined(u64 to, u64 from) noexcept {
@@ -2075,7 +2032,7 @@ void BufferJoined(u64 to, u64 from) noexcept {
         target = b->name;
         Both(*a, *b, a->begin, a->end, pairs, without);
     }
-    if (BookDoor::decide) {
+    {
         std::vector<Part> to_hold;
         for (const auto& [key, p] : pairs) to_hold.push_back(p);
         CloseView(target, to_hold);
@@ -2105,7 +2062,7 @@ void SaveBegins(const void* ticket, u64 image, u64 begin, u64 end) noexcept {
     t.image = image != 0;
     t.picture = Core::g_nx2_present_count.load(std::memory_order_relaxed);
     if (SaveLengths::on && !t.image && BookDoor::Active()) t.lengths = SaveLengths::Capture(begin, end);
-    if (BookDoor::decide && operating) {
+    if (operating) {
         ForPlaces(begin, end, [&](u64 device, u64 place, u64 size) { t.route.push_back({device, place, size}); });
     }
     std::vector<BufferPart> parts;
@@ -2113,7 +2070,7 @@ void SaveBegins(const void* ticket, u64 image, u64 begin, u64 end) noexcept {
         std::scoped_lock lock{names_mutex};
         if (const Entry* const e = Find(image)) {
             parts.push_back({e->name, begin, end, Within(*e, begin, end)});
-            if (BookDoor::decide && operating) t.bare = PlacesBare(*e, begin, end);
+            if (operating) t.no_texel = t.bare = PlacesBare(*e, begin, end);
         }
     } else {
         parts = BuffersOver(begin, end);
@@ -2133,7 +2090,7 @@ void SaveBegins(const void* ticket, u64 image, u64 begin, u64 end) noexcept {
         std::ranges::sort(t.shown.back(), {}, &Part::lo);
     }
     The().EndOperation();
-    if (BookDoor::decide && operating) {
+    if (operating) {
         // S under the caches: the view's count still protects these pages. TakeDebt uses
         // alias_guard. Use the actual counted alias, not necessarily this ticket's address.
         std::scoped_lock lock{gate.mutex};
@@ -2232,15 +2189,6 @@ void BufferBrought(u64 begin, u64 end) noexcept {
     StrikeOpen(begin, end, seen.open_brought_bytes);
 }
 
-void MemoryGot(u64 begin, u64 end) noexcept {
-    if (!running.load(std::memory_order_relaxed)) return;
-    ForPlaces(begin, end, [](u64, u64 place, u64 size) {
-        seen.memory_got_bytes += size;
-        Trace(Event::Got, Memory, place, place + size);
-        The().Copied(Lost, Memory, {place, place + size});
-    });
-}
-
 bool WordOnSavePage(u64 page) noexcept {
     return !Running() || page >= Common::PageGate::g_pages || words_on[page].load() != 0;
 }
@@ -2300,11 +2248,19 @@ void SaveEnds(const void* ticket) noexcept {
 #endif
             decided.bare_named_bytes += The().LandedWithout(save, nobody);
         }
-        if (Counting) CountEnd(t.image ? "image" : "buffer", t.saves[i].first, StillDue(save, t.where[i], t.why == Unlanded::Planted), t.why, t.picture);
         u64 size = 0;
         for (const Range& r : t.where[i]) size += r.hi - r.lo;
+        u64 no_texel = 0, lost = ~u64{0};
+        if (Counting || (!t.no_texel.empty() && !The().Done(save))) { // (the normal build asks only where an image with such bytes still owes some)
+            // (an image that shows a place twice can have a texel there all the same: then nothing counts as bare)
+            const bool twice = std::ranges::adjacent_find(t.shown[i], [](const Part& a, const Part& b) { return b.lo < a.hi; }) != t.shown[i].end();
+            const auto still = StillDue(save, t.where[i], t.why == Unlanded::Planted, twice ? std::span<const Range>{} : std::span<const Range>{t.no_texel}, no_texel);
+            if (Counting) CountEnd(t.image ? "image" : "buffer", t.saves[i].first, still, t.why, t.picture, no_texel);
+            lost = still.first;
+        }
         const u64 left = The().EndSave(save, t.where[i]);
-        ended[t.image].Add(size, left);
+        ended[t.image].Add(size, (std::min)(left, lost));
+        ended_no_texel.fetch_add(no_texel, std::memory_order_relaxed);
 #ifdef NX2_COH_DIAG
         if (left != 0) Common::EarlyDone::g_saves.landed_short.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -2323,7 +2279,7 @@ static void RunDrill() {
 }
 #endif
 
-/// The book's own test, at its own start: it runs with the old rules and with `decide`. A fixed number of steps on small books of its own, no wait.
+/// The book's own test, at its own start. A fixed number of steps on small books of its own, no wait.
 static void RunSelfTest() {
     const auto from = std::chrono::steady_clock::now();
     u32 checks = 0;

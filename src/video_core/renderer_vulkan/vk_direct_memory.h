@@ -57,7 +57,7 @@ class Scheduler;
 /// guest sees); completed GPU-written ranges are unprotected by the releaser thread, read-only
 /// ones stay armed (sticky, up to EDEN_NX2_DIRECT_STICKY_MB) until a guest write lifts its page.
 ///
-/// Bookkeeping (D3.4): lock-free max-tick trees (pending writes by device
+/// Bookkeeping: lock-free max-tick trees (pending writes by device
 /// address; GPU reads and writes by backing page) and the protection state per backing page
 /// under owned_mutex, which the recording thread takes only for ranges not known to be armed.
 class DirectMemory {
@@ -76,10 +76,6 @@ public:
     };
 
     /// Where a direct range is in its window.
-    /// Before a transfer into a window recorded elsewhere (an image readback): earlier reads and
-    /// writes of window memory (shaders, slice copies) are done.
-    void RecordTransferBarrier();
-
     struct Slice {
         VkBuffer buffer{};
         VkDeviceAddress address{}; ///< Of the window (offset 0)
@@ -235,30 +231,26 @@ public:
     /// Retires and destroys windows, forgets finished writes, samples the gauges.
     void TickFrame();
 
-    /// Records a copy of `size` bytes from `src` (offset `src_offset`) into a slice, with full
-    /// barriers around it: a GPU-timeline write into direct memory (inline data, DMA).
-    void RecordCopyToSlice(VkBuffer src, u64 src_offset, const Slice& dst, u64 size);
-
     /// Records a copy of `size` bytes from a slice into `dst` (offset `dst_offset`), barriered
-    /// like RecordCopyToSlice: a GPU-timeline read of direct memory after its writers.
+    /// with full barriers around it: a GPU-timeline read of direct memory after its writers.
     void RecordCopyFromSlice(const Slice& src, u64 size, VkBuffer dst, u64 dst_offset);
 
-    /// Records a 32-bit fill of a slice (DMA clears), barriered like RecordCopyToSlice.
+    /// Records a 32-bit fill of a slice (DMA clears), with full barriers around it.
     void RecordFillSlice(const Slice& dst, u64 size, u32 value);
 
     /// Demand ownership: GPU work recorded now writes (class G) or reads (class R) device memory
     /// [addr, addr + size), one host range. Protects its pages until that work completed; the
     /// revocation counts once AcknowledgeProtection ran. `exact`: the GPU may access every byte
-    /// (a known reach); false for a native binding's guessed size (SDR: a fault there does not
+    /// (a known reach); false for a native binding's guessed size (a fault there does not
     /// prove the GPU reads the byte).
-    /// Who asked for a lease (D3.3 S0 lease-origin counters lease_{r,g}_kib_<origin>).
+    /// Who asked for a lease (the counters lease_{r,g}_kib_<origin>).
     enum class LeaseOrigin : u8 {
         Storage,      ///< Direct storage bindings
         Uniform,      ///< Direct uniform buffers
         Geometry,     ///< Direct vertex/index/indirect ranges
         UniformPatch, ///< Uniform snapshots' GPU patches (pending direct writes read)
         ObtainRead,   ///< ObtainDirectRead users (native indirect reads, DMA image uploads)
-        GuestWrite,   ///< WriteGuest/CommitGuestWrite: inline data and others
+        GuestWrite,   ///< CommitGuestWrite: inline data and others
         DmaSource,    ///< DMA copy sources
         DmaDest,      ///< ... DMA copy/clear and image-to-buffer destinations
         Query,        ///< ... query values
@@ -313,7 +305,7 @@ public:
     /// true during normal shutdown, false on cancellation (no publication).
     [[nodiscard]] bool WaitBacking(u64 offset, u64 size, u64 tick);
 
-    /// D3.3: CPU-hot pages, from real conflict events only (a guest or kernel/HLE write into a
+    /// CPU-hot pages, from real conflict events only (a guest or kernel/HLE write into a
     /// range a GPU read was still pending on), by device address (the routers' key: no backing
     /// translation): a table of 64 KiB granules with a page mask, each hot until 8 << level
     /// frames after its last event (level: how often it came back from cold), at most 256
@@ -345,6 +337,14 @@ public:
     /// A CPU write by this (the recording) thread into device memory [addr, addr + size): waits
     /// for the GPU work that reads or writes it there.
     [[nodiscard]] bool WaitOwnedWrite(DAddr addr, u64 size);
+    /// The tick it would wait for, 0 if none.
+    [[nodiscard]] u64 AccessTick(DAddr addr, u64 size);
+    /// Whether the chip still writes on a page of this memory, under any device address.
+    [[nodiscard]] bool ChipWrites(const u8* host, u64 size);
+#ifdef NX2_COH_DIAG
+    /// Whether each page of the range carries a write of the open tick.
+    [[nodiscard]] bool WriteLeased(u64 host, u64 size) const;
+#endif
     /// Whether GPU work that is not done reads the range there (Common::Nx2Direct::g_gpu_reads).
     [[nodiscard]] bool GpuReads(DAddr addr, u64 size);
     [[nodiscard]] bool GpuReadsHost(const u8* host, u64 size, u64& offset);
@@ -661,8 +661,8 @@ private:
     u64 nolease_bind_every{};
     std::atomic<u64> nolease_bind_count{};
     /// Lifts or narrows the protection of queued pages whose GPU work completed (all: every owned
-    /// page, at shutdown). Read-only pages stay armed once their reads ran (sticky R leases, SDR
-    /// N1): a guest write into one faults and lifts only its page (WaitOwnership); over the cap
+    /// page, at shutdown). Read-only pages stay armed once their reads ran (sticky R leases):
+    /// a guest write into one faults and lifts only its page (WaitOwnership); over the cap
     /// the least recently read go.
     void ProcessReleases(bool all);
     /// Applies the completion rules to backing pages [first, first + count): 0 when nothing is
@@ -684,7 +684,7 @@ private:
     void SetKept(u64 p);
     /// Hands written (or, without sticky leases, any) backing pages to the releaser.
     void QueueRelease(u64 first, u64 count, u64 tick);
-    /// NoteGpuAccess's QueueRelease of an admitted GPU access. EDEN_NX2_DIRECT_LAZY_DONE: with
+    /// NoteGpuAccess's QueueRelease of an admitted GPU access. Lazy completion: with
     /// sticky leases and guest reads not waiting (every write arms mode 1), a write's entry is
     /// not queued: its completion would only keep the page as it is (Keep/LazyKeep), which a
     /// guest fault on the page does itself (WaitOwnership's ReleaseRange). Every orphan-producing
@@ -1021,6 +1021,7 @@ public:
         enum Lack : u32 { Image = 1, Window = 2, Copy = 4, Index = 8 }; ///< A word an image has / out of a window / of a buffer copy; the index list
         u64 program{};
         u32 stage{}, index{}, size{}, why{}, cbuf{}, offset{}, lacks{};
+        bool record{}; ///< The end is a number in a record (BufferCache::SettleRecordEnd): counted apart
     };
 
 private:
@@ -1032,11 +1033,14 @@ private:
         u64 asked{}, looked{}, looked_unread{}, spoiled{}, wrong{}, planted{}, found{};
         u64 own_only{}, own_changed{}; ///< Of those given up: only our own hands stored there / and the bytes are others now
         std::array<u64, 4> lacks{};    ///< Looked at, by Lack bit
+        struct {
+            u64 asked{}, looked{}, spoiled{}, wrong{}, found{};
+        } records; ///< Of all these, BehindName::record
     } behind;
     void LookBehind();
 
 public:
-    /// One whose end rests on something nobody could look at twice (`name.lacks`) goes before the others.
+    /// One whose end rests on something nobody could look at twice (`name.lacks`), or on a number in a record, goes before the others.
     void WatchBehind(DAddr addr, u32 written, u64 host_addr, const BehindName& name);
 
 private:
@@ -1067,12 +1071,9 @@ private:
     std::atomic<u64> lost_revalidated{};
     /// Mode-1 bytes before EvictSticky lifts settled ones (EDEN_NX2_DIRECT_STICKY_MB, 1024).
     u64 sticky_cap{};
-    /// EDEN_NX2_DIRECT_LAZY_DONE (default on since gate 6; =off: a release entry for every
-    /// write, as before): no release entry for ordinary sticky writes (QueueWriteRelease).
-    bool lazy_done{true};
     /// ReleaseRange: a read-only page (no write since it was owned or kept) is left as it is
     /// when bit (flags & STALE) is set: bit 0 for a page not stale, bit STALE for a stale one.
-    /// With sticky leases, both; with lazy_done, not a STALE one (an orphan re-armed by a read:
+    /// With sticky leases, both; with lazy completion (QueueWriteRelease), not a STALE one (an orphan re-armed by a read:
     /// possibly uncertain installed protection, released at its orphan entry's completion).
     u64 skip_read_only{};
     /// With sticky leases a written page stays armed as it is when its write completes (no

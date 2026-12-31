@@ -110,7 +110,7 @@ std::pair<s32, Errno> ProxySocket::Recv(int flags, std::span<u8> message) {
 }
 
 std::pair<s32, Errno> ProxySocket::RecvFrom(int flags, std::span<u8> message, SockAddrIn* addr) {
-    ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
+    ASSERT((flags & ~(FLAG_MSG_DONTWAIT | FLAG_MSG_PEEK)) == 0);
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
 
     // TODO (flTobi): Verify the timeout behavior and break when connection is lost
@@ -200,7 +200,7 @@ void ProxySocket::SendPacket(ProxyPacket& packet) {
 
 std::pair<s32, Errno> ProxySocket::SendTo(u32 flags, std::span<const u8> message,
                                           const SockAddrIn* addr) {
-    ASSERT(flags == 0);
+    ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0); // a room never makes a send wait
 
     if (!is_bound) {
         LOG_ERROR(Network, "ProxySocket is not bound!");

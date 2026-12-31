@@ -9,7 +9,9 @@ namespace Shader::Backend {
 [[nodiscard]] inline bool UsesNvnStorageDescriptor(const Info& info,
                                                     const StorageBufferDescriptor& descriptor) {
     constexpr u32 descriptor_size = 0x10;
-    if (descriptor.cbuf_index != 0 || descriptor.cbuf_offset < info.nvn_buffer_base) {
+    // (a word that names a constant buffer by a descriptor holds no pointer)
+    if (descriptor.cbuf_index != 0 || descriptor.cbuf_offset < info.nvn_buffer_base ||
+        descriptor.indirect_offset == INDIRECT_CBUF_DESCRIPTOR) {
         return false;
     }
     const u32 offset = descriptor.cbuf_offset - info.nvn_buffer_base;

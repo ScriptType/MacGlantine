@@ -243,7 +243,7 @@ static std::string WhyText(u32 why) {
 }
 /// Each written storage binding whose size is a guess and which nothing bounds; the most used first.
 static void ReportBindings(u64 count) {
-    if (BookDoor::decide) {
+    {
         constexpr std::array names{"other", "policy", "hot", "demoted", "mapping", "slice", "alias", "output", "book", "lease", "copy", "targets", "feedback"};
         static_assert(names.size() == beside_bytes.size());
         std::string reasons, bindings;

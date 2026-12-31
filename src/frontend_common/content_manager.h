@@ -34,6 +34,7 @@ enum class GameVerificationResult {
     Success,
     Failed,
     NotImplemented,
+    MissingKeys, ///< Nothing is said about the file: it could not be read without them
 };
 
 /**
@@ -369,10 +370,13 @@ inline GameVerificationResult VerifyGameContents(
         return GameVerificationResult::NotImplemented;
     }
 
-    if (status == Loader::ResultStatus::ErrorIntegrityVerificationFailed) {
-        return GameVerificationResult::Failed;
+    if (Loader::IsMissingKey(status)) {
+        return GameVerificationResult::MissingKeys;
     }
-    return GameVerificationResult::Success;
+    // Every other status is a file that could not be read as a game (ErrorNUPBadFormat: a damaged
+    // table of contents), not one that passed.
+    return status == Loader::ResultStatus::Success ? GameVerificationResult::Success
+                                                   : GameVerificationResult::Failed;
 }
 
 /**

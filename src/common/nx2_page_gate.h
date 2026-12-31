@@ -16,7 +16,7 @@
 #include "common/common_types.h"
 #include "common/nx2_direct_hook.h"
 
-/// The gate (sealed rules: formal-v3/gate-rule.txt). A memory page is closed to guest stores at every guest
+/// The gate (its rules are checked with models). A memory page is closed to guest stores at every guest
 /// address that maps it while a cache watches it, a buffer mark lies on it, or a download owes it bytes.
 /// Watched is not stored here: any device page of the memory page has a cached count (DeviceMemoryManager).
 /// A buffer mark keeps such a count (the tracker rule). So one word per 4 KiB page of the DRAM backing holds
@@ -29,12 +29,12 @@
 /// Not covered:
 /// - DMA into guest memory on a page no cache counts (a target not contiguous in device addresses, or its first
 ///   address unmapped) lands as before the gate and can overwrite a guest store.
-/// - A guest store into an image with a download under way does not make the image read it again
-///   (coh_deferred_marks), and any later GPU write of the image makes the store's cut void, whatever bytes it
-///   reached. The store's old bytes can then land over it, as before the gate (void_differ counts them).
-/// - A device unmap of a part of an image that is marked as a whole, with a download of it under way: read again
-///   before that download has landed, the image loses the GPU bytes of its other parts, for good (reread_underway
-///   counts such reads). Letting its own download land first would cure it, for a wait on the recorder.
+///
+/// A guest store into an image or a buffer copy with a download under way needs nothing from the gate. The book
+/// (video_core/nx2_coh_book.h) hears of the store and takes its bytes out of every save under way.
+/// A landing asks the book, page by page and under the page's stripe, which bytes are still due, and writes
+/// no others. So the old bytes of a download do not land over a newer store, whether or not the GPU has
+/// written the image again.
 namespace Common::PageGate {
 
 struct Word {
@@ -47,7 +47,7 @@ struct Word {
     static constexpr u64 OwedOne = u64{1} << OwedShift;
     static constexpr u64 OwedMask = u64{0x3ff} << OwedShift;
     /// Counts up each time an address is put into the word, also the one that stands there: a RemoveAddress that began
-    /// before must not find the word as it was (formal-v3/f7-gone). It only has to differ, so it wraps.
+    /// before must not find the word as it was. It only has to differ, so it wraps.
     static constexpr u64 StoredOne = u64{1} << 53;
     /// Somebody reads the page round the protection of its guest addresses (Common::EarlyDone::AskRound). Both stay for the session.
     static constexpr u64 Marked = u64{1} << 40;
@@ -246,7 +246,7 @@ template <typename F>
     {
         const ListLock lock{g_list_guard};
         // The word again, before the list and after the look: AddAddress can have dropped the others meanwhile and put
-        // its own address back into it, and then there is no list (formal-v3/f8-glist, rule 3).
+        // its own address back into it, and then there is no list.
         if (const auto it = g_lists.find(page); it != g_lists.end()) {
             Prune(page, it->second, nullptr);
         }

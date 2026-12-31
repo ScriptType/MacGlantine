@@ -42,7 +42,7 @@ void IAsyncContext::Cancel(HLERequestContext& ctx) {
     LOG_DEBUG(Service_ACC, "called");
 
     Cancel();
-    MarkComplete();
+    SignalCompletion();
 
     IPC::ResponseBuilder rb{ctx, 2};
     rb.Push(ResultSuccess);
@@ -51,11 +51,9 @@ void IAsyncContext::Cancel(HLERequestContext& ctx) {
 void IAsyncContext::HasDone(HLERequestContext& ctx) {
     LOG_DEBUG(Service_ACC, "called");
 
-    is_complete.store(IsComplete());
-
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
-    rb.Push(is_complete.load());
+    rb.Push(IsComplete());
 }
 
 void IAsyncContext::GetResult(HLERequestContext& ctx) {
@@ -65,8 +63,7 @@ void IAsyncContext::GetResult(HLERequestContext& ctx) {
     rb.Push(GetResult());
 }
 
-void IAsyncContext::MarkComplete() {
-    is_complete.store(true);
+void IAsyncContext::SignalCompletion() {
     completion_event->Signal(system.Kernel());
 }
 

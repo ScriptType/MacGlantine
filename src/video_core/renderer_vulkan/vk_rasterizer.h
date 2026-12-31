@@ -29,13 +29,11 @@
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
-#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
-#include "video_core/renderer_vulkan/vk_cover_check.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
@@ -80,6 +78,8 @@ public:
 
     Tegra::DMA::CopyResult BufferCopy(GPUVAddr start_address, GPUVAddr end_address, u64 amount) override;
 
+    bool BufferCopyInPlace(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) override;
+
     bool WaitForRead(DAddr address, u64 size) override;
 
     bool BufferClear(GPUVAddr src_address, u64 amount, u32 value) override;
@@ -91,8 +91,6 @@ public:
 
     bool BufferToImage(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& src,
                        const Tegra::DMA::ImageOperand& dst) override;
-
-    bool MaxwellOrderAt(GPUVAddr address, u64 size) override;
 
 private:
     template <bool IS_IMAGE_UPLOAD>
@@ -180,6 +178,7 @@ public:
     void GateSelfTestMarked(Core::Memory::Memory& memory, u64 address, bool control) override;
     void GateSelfTestForced(Core::Memory::Memory& memory, u64 address, bool control) override;
     void GateSelfTestRescue(Core::Memory::Memory& memory, u64 address, u32 mode) override;
+    void MmeStoreSelfTest(Core::Memory::Memory& memory, u64 address) override;
 #endif
     void OnCachedWrite(DAddr addr, u64 size) override;
     bool TryCacheInvalidation(DAddr addr, u64 size) override;
@@ -236,11 +235,6 @@ public:
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;
     void ServiceSubmitRequest() override {
         buffer_cache_runtime.Direct().ServiceSubmitRequest();
-        // The back services each packet. A busy stream cannot renew the age.
-        if (scheduler.FenceOwed() && std::chrono::steady_clock::now() - scheduler.SubmitOwedSince() >=
-                                         std::chrono::milliseconds{1}) {
-            scheduler.HandOverFence();
-        }
     }
 
     void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
@@ -260,7 +254,7 @@ public:
 private:
     /// Whether a page of the range holds GPU-modified buffer bytes. Under the buffer cache lock.
     [[nodiscard]] bool HasMarkedPages(DAddr addr, u64 size);
-    /// EDEN_NX2_BOOK=decide (Feed::OpenPage). `striped`: the caller holds the pages' stripe; `hands`: an idle buffer copy may hand its bytes over.
+    /// Opens the pages by the book (Feed::OpenPage). `striped`: the caller holds the pages' stripe; `hands`: an idle buffer copy may hand its bytes over.
     bool OpenForBook(DAddr addr, u64 size, bool force, bool striped, const std::function<bool()>& hands);
     /// Early query read: what a read of a page with query results still to land may do
     /// (ClassifyQueryPage): the ordered read, or pass the query results, after waiting for
@@ -309,11 +303,6 @@ private:
     /// source's history each follower's wasted prefetches in a row).
     void ReleaseArrayGroup();
 
-    /// EDEN_NX2_ARRAY_CAPTURE_GROUP=verify, at a hit (under buffer_cache.mutex): an ungrouped
-    /// copy of `source` into a scratch snapshot, compared with `grouped` once both are readable.
-    void RecordArrayGroupCheck(const std::shared_ptr<NativeIndirectBufferVulkan>& grouped,
-                               GPUVAddr source, DAddr device);
-
     /// Compares the checks whose copies are done, in capture order, without waiting.
     void PollArrayGroupChecks();
 
@@ -322,7 +311,7 @@ private:
 
     void HandleTransformFeedback();
 
-    /// A draw, clear or dispatch is accepted (EDEN_NX2_COH), and over. Out of line and called without a condition: the control flow
+    /// A draw, clear or dispatch is accepted, and over. Out of line and called without a condition: the control flow
     /// of their hot callers (and with it their PGO profile) stays as it is.
     [[gnu::noinline]] void CommitDrawWrites() noexcept;
     /// A guest clear of colour slot `slot` (`color`: all channels) and of depth/stencil (each
@@ -350,6 +339,9 @@ private:
     void UpdateDepthWriteEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateDepthCompareOp(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdatePrimitiveRestartEnable(Tegra::Engines::Maxwell3D::Regs& regs);
+#ifdef NX2_COH_DIAG
+    void CheckStripAgain(); ///< a strip drawn with strip_restart, after its draw
+#endif
     void UpdateRasterizerDiscardEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateConservativeRasterizationMode(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateLineStippleEnable(Tegra::Engines::Maxwell3D::Regs& regs);
@@ -374,6 +366,9 @@ private:
     bool nx2_reset_words_unread{};
     /// Index count of the CPU-rotated flat-shading list bound for the current draw.
     std::optional<u32> flat_rotated_count;
+    /// The draw being prepared is a 16-bit strip with guest restart off and no 0xFFFF among its
+    /// indices: the host draws it with restart on (UpdatePrimitiveRestartEnable).
+    bool strip_restart{};
     bool mesh_draw{}; ///< the draw being prepared uses a task/mesh pipeline
     /// Hoisted GPU predicates: the draw being prepared is direct with one instance (Draw), and so
     /// it takes a hoisted predicate as its instance count when not mesh (hoist_args).
@@ -396,16 +391,20 @@ private:
                             bool split);
     void ProvPollArgs();
 
-    /// Plan Stage 2C step 1 (EDEN_NX2_COH_XFER; once, at the first channel): the private
+#ifdef NX2_COH_DIAG
+    /// EDEN_NX2_COH_XFER, once, at the first channel: the
     /// guest-layout legs (VideoCommon::SwizzleImageToSpan / UnswizzleImageFromSpan) round-trip a
     /// host layout.
     void XferSelfTest() noexcept;
     /// ... and the upload path's 3D BCn unswizzle pass with this tiling.
     void XferBcnSelfTest(bool native) noexcept;
     bool xfer_selftest_done = false;
+    /// Failed cases of the self-tests above, for the boot's one summary line.
+    u32 xfer_selftest_failures = 0;
+    bool move_selftest_done = false; ///< EDEN_NX2_MOVE=test
+#endif
     // Geometry only; active state and real attachment size are checked on every draw.
     std::map<std::array<u32, 27>, bool> paper_geometry;
-    bool move_selftest_done = false; ///< EDEN_NX2_MOVE=test
     /// What the operation's registers and program prove about its targets. `emitted`: the draw is recorded, or will be.
     [[gnu::noinline]] VideoCommon::CohBook::Feed::Coverage PaperDraw(const GraphicsPipeline* pipeline, bool emitted) noexcept;
     [[nodiscard]] VideoCommon::CohBook::Feed::Coverage PaperDispatch(const ComputePipeline& pipeline, const std::array<u32, 3>& dim) noexcept;
@@ -416,58 +415,38 @@ private:
         const void* pipeline{};
         VideoCommon::CohBook::Feed::Coverage coverage;
     } proof;
-    [[nodiscard]] std::vector<CoverCheck::Output> CoverOutputs(bool draw);
-    /// EDEN_NX2_BOOK=paper+cover=: the draw PrepareDraw configured, right before it is recorded.
-    void CoverBeforeDraw(GraphicsPipeline& pipeline);
-    /// Failed cases of the self-tests above, for the boot's one summary line.
-    u32 xfer_selftest_failures = 0;
 
     /// A clr record per 3D clear (render target, zeta, mask, values, scissor). Out of line and
     /// called unconditionally: Clear keeps its PGO profile.
     [[gnu::noinline]] void ProvRecordClear(u32 layer_count) noexcept;
 
-    // EDEN_NX2_COH_CENSUS (nx2_coh_census.h). Out of line and called unconditionally (no
-    // branch in the callers); no-ops when the variable is unset.
-    /// Before a draw (`graphics`: its pipeline's program hashes) or dispatch (`compute`: its
-    /// shader hash) is configured, no cache lock held: names it for the oracle's loggers,
-    /// records the events noted so far and runs a content probe that waits for this reader.
-    [[gnu::noinline]] void CohBeforeOp(const GraphicsPipeline* graphics, u64 compute) noexcept;
-    /// EDEN_NX2_COH_CENSUS: the indirect dimensions copy begins (CopyNativeIndirectDimensions):
-    /// a guest operation of its own, whose copy out of the snapshot writes 12 guest bytes.
-    [[gnu::noinline]] void CohSnapshotCopy(
-        const std::shared_ptr<VideoCore::NativeIndirectBuffer>& snapshot,
-        GPUVAddr destination) noexcept;
-    /// Records the events noted so far (before other recorded work: clears, DMA, blits).
-    [[gnu::noinline]] void CohDrain() noexcept;
-    /// EDEN_NX2_COH (plan, amendment 3): the image emits of an accepted draw, clear or dispatch,
+    [[gnu::noinline]] void CohBeforeOp() noexcept;
+    /// Coh: the image emits of an accepted draw, clear or dispatch,
     /// at its commit (the first statement of Commit*Writes), and the end of the operation.
     [[gnu::noinline]] void CohCommitDraw() noexcept;
     [[gnu::noinline]] void CohCommitClear(const Framebuffer& framebuffer, u32 slot, bool color,
                                           bool depth, bool stencil, bool covers) noexcept;
     [[gnu::noinline]] void CohCommitDispatch(const ComputePipeline* pipeline,
                                              const u32* dim) noexcept;
-    [[gnu::noinline]] void CohResolveReservations(bool mint, bool defer = false, const ComputePipeline* dispatch = nullptr) noexcept;
-    /// Coh::image_end_query: TextureCache::CohImageEndAt, answered only while this thread holds
-    /// the texture cache's lock (else 0, counted).
-    [[gnu::noinline]] u64 CohImageEnd(DAddr device_addr) noexcept;
+    [[gnu::noinline]] void CohResolveReservations(bool mint, const ComputePipeline* dispatch = nullptr) noexcept;
     [[gnu::noinline]] void CohDrawTexture() noexcept;
-    /// EDEN_NX2_COH: the hypervisor's ownership transfer of a page to the CPU (a store or a
-    /// read fault that is retried natively).
-    [[gnu::noinline]] void CohOwnershipTransfer(DAddr addr, u64 size, bool cpu_read) noexcept;
-    /// EDEN_NX2_COH: the draw being set up may write although draw_emitted is false (its count
+    /// Coh: the draw being set up may write although draw_emitted is false (its count
     /// is the GPU's); and what the clear being committed was accepted for (bit 0 colour, 1
     /// depth, 2 stencil).
     bool coh_draw_possible{};
     u8 coh_clear_accepted{};
     [[gnu::noinline]] void CohBeforeClear() noexcept;
-    /// The content probe: waits for the GPU, reads the image at the request's address, the
-    /// buffer cache copy and guest memory of its range, and writes their comparison.
-    void CohProbe(const VideoCommon::CohCensus::ProbeRequest& request) noexcept;
 
     // Host readback (EDEN_NX2_HOSTDUMP, diagnostic; see HostDumpDispatch in vk_rasterizer.cpp):
     // copies the host image or buffer behind GPU addresses to files around chosen dispatches.
     // Out of line and called unconditionally (no branch in DispatchCompute); no-ops when unset.
+#ifdef NX2_COH_DIAG
+    /// `window_depth`: the record windows open before the dispatch (its own are closed for the read after it).
+    [[gnu::noinline]] void HostDumpDispatch(u64 shader_hash, bool after, u32 window_depth = 0) noexcept;
+#else
     [[gnu::noinline]] void HostDumpDispatch(u64 shader_hash, bool after) noexcept;
+    void HostDumpDispatch(u64 shader_hash, bool after, u32) noexcept { HostDumpDispatch(shader_hash, after); }
+#endif
     /// Reads the host bytes behind `va`: kind 'i' the image starting there (level 0, linear),
     /// 'b' the buffer cache copies of [va, va + size) (guest memory where no buffer covers a
     /// page), 'g' guest memory, 'a' the image if one starts there, else 'b'. Waits for the GPU
@@ -556,14 +535,12 @@ private:
         ArrayGroupHistory* history{}; ///< The first source's history, being recorded
     } array_group;
     std::unordered_map<ArrayGroupKey, ArrayGroupHistory, ArrayGroupKeyHash> array_group_history;
-    /// EDEN_NX2_ARRAY_CAPTURE_GROUP=verify: hits whose check copy is not compared yet (and
-    /// EDEN_NX2_ARRAY_CAPTURE_HOIST=verify: hoisted snapshots).
+    /// EDEN_NX2_ARRAY_CAPTURE_HOIST=verify: hoisted snapshots whose check copy is not compared yet.
     struct ArrayGroupCheck {
         std::shared_ptr<NativeIndirectBufferVulkan> grouped;
         std::shared_ptr<NativeIndirectBufferVulkan> check;
         GPUVAddr source;
         DAddr device;
-        bool hoist{}; ///< EDEN_NX2_ARRAY_CAPTURE_HOIST=verify: a hoisted copy and an in-place one
     };
     std::vector<ArrayGroupCheck> array_group_checks;
     DescriptorBufferRing descriptor_buffer_ring;
@@ -571,7 +548,6 @@ private:
     RenderPassCache render_pass_cache;
 
     TextureCacheRuntime texture_cache_runtime;
-    CoverCheck cover_check{texture_cache_runtime};
     TextureCache texture_cache;
     BufferCacheRuntime buffer_cache_runtime;
     VideoCommon::WriteReachTable write_reach_table;

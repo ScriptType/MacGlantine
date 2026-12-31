@@ -124,7 +124,7 @@ public:
     /// too: a CPU write must not change bytes a recorded or running command still reads. So do
     /// uses without may_write: storage and transform feedback writers are not tracked by it
     /// (they mark GPU-modified instead), so only every use (writes_only false) covers them.
-    /// Grouped array captures (EDEN_NX2_ARRAY_CAPTURE_GROUP) rely on it for correctness: their
+    /// Grouped array captures (RasterizerVulkan::CaptureNativeArrayGrouped) rely on it for correctness: their
     /// copies ahead from cache buffers are fenced against uploads only by MarkUsage and this.
     [[nodiscard]] bool IsRangeBusy(u64 offset, u64 size) noexcept {
         return IsRegionUsed(offset, size) && LiveUseTick(offset, size, false, true) != 0;
@@ -144,7 +144,7 @@ public:
         });
     }
 
-    /// Step 4c: the operation under way has bound its buffers, so its own uses are noted already, and nothing of it is recorded.
+    /// The operation under way has bound its buffers, so its own uses are noted already, and nothing of it is recorded.
     /// Whether [offset, offset + size) has a use from before it (`since`: at that use stamp or later) that may not have run, or one of its
     /// own that is recorded (a copy: may_write).
     [[nodiscard]] bool UsedBefore(u64 offset, u64 size, u64 since = 0) noexcept;
@@ -238,7 +238,7 @@ class QuadArrayIndexBuffer;
 class QuadStripIndexBuffer;
 
 /// Whether guest indices of `format` hold the index type's maximum, the index the host restarts
-/// on while restart is on (perf-v031 P1: a list draw without one draws the same with restart
+/// on while restart is on (a list draw without one draws the same with restart
 /// off). `indices` holds whole indices; NEON block compare on AArch64.
 [[nodiscard]] bool HasListRestartMarker(std::span<const u8> indices,
                                         Tegra::Engines::Maxwell3D::Regs::IndexFormat format);
@@ -311,8 +311,8 @@ public:
                        bool samples, bool samples_target);
 
     /// The same for a draw whose geometry program only reads: the driver used to end the pass at
-    /// every geometry draw, so it saw all that earlier draws wrote. Formal model:
-    /// formal-v3/f5-look.txt.
+    /// every geometry draw, so it saw all that earlier draws wrote. Checked
+    /// with a model.
     void OrderPassReader(bool samples_target);
 
     /// That draw's pass is active: it is recorded into it. `writes_image`: from a shader.
@@ -381,12 +381,6 @@ public:
     }
     void RestartDispatchCapture() {
         scheduler.BeginDispatchCapture();
-    }
-
-    /// A record window is open (Scheduler::OpenRecordWindow): work noted now counts for the
-    /// command buffer the window's work is recorded in.
-    [[nodiscard]] bool InRecordWindow() const noexcept {
-        return scheduler.RecordWindowDepth() != 0;
     }
 
     /// Scheduler::OpenRecordWindow and CloseRecordWindow (MappedUploadMemory).
@@ -503,6 +497,8 @@ public:
     void BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride);
 
     void BindVertexBuffers(VideoCommon::HostBindings<Buffer>& bindings);
+
+    [[nodiscard]] bool SupportsTransformFeedback() const;
 
     void BindTransformFeedbackBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size);
 
@@ -735,7 +731,7 @@ private:
     /// CanReorderUpload's verdict for the next CopyBuffer: its upload may go to the pass slot.
     bool upload_slot_ok{};
 public:
-    /// Step 4c: how memory's bytes get into a buffer copy right before an operation whose buffers are bound: by the upload ways above, and
+    /// For the book: how memory's bytes get into a buffer copy right before an operation whose buffers are bound: by the upload ways above, and
     /// never by ending a pass that is open at its door. A dispatch ends the pass itself: its door has none.
     enum class BookWay : u8 {
         Direct,   ///< Written into the mapped buffer

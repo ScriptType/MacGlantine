@@ -661,10 +661,12 @@ Result FSP_SRV::ExtendSaveDataFileSystem(FileSys::SaveDataSpaceId space_id, u64 
 }
 
 Result FSP_SRV::GetCacheStorageSize(s32 index, Out<s64> out_data_size, Out<s64> out_journal_size) {
-    LOG_WARNING(Service_FS, "(STUBBED) called with index={}", index);
+    const auto size = save_data_controller->GetCacheStorageSize(program_id);
+    LOG_INFO(Service_FS, "called with index={}, size={:#x}, journal_size={:#x}", index, size.normal,
+             size.journal);
 
-    *out_data_size = 0;
-    *out_journal_size = 0;
+    *out_data_size = static_cast<s64>(size.normal);
+    *out_journal_size = static_cast<s64>(size.journal);
 
     R_SUCCEED();
 }

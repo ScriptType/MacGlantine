@@ -9,6 +9,7 @@
 #include <iterator>
 #include <fstream>
 #include <vector>
+#include <csignal>
 #include <cstdlib>
 #include <chrono>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include "common/data_lock.h"
 #include "common/fs/path_util.h"
 #include "common/nx2_host_fault.h"
+#include "common/polyfill_thread.h"
 #include "common/settings_enums.h"
 #include "common/start_request.h"
 #include "core/launch_params.h"
@@ -195,6 +197,7 @@ struct SdlState {
 /// Loads and starts the one game of this process and joins the multiplayer room of `lp`.
 static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
                               const Core::LaunchParams& lp) {
+    std::signal(SIGPIPE, SIG_IGN); // As in the app (native_host/main.mm)
     Service::AM::FrontendAppletParameters load_parameters{
         .applet_id = Service::AM::AppletId::Application,
     };
@@ -258,7 +261,27 @@ static SDL_AppResult BootGame(SdlState* state, const std::string& filepath,
     // A host graphics fault (device lost, out of graphics memory) ends the run like a quit
     // request: the core has logged it. Set before the GPU starts (a fault while it starts or
     // loads its shaders counts too).
-    Common::HostFault::SetHandler([](Common::HostFault::Kind, const std::string&) {
+    // A chip that stands still only stops the guest and its sound (here, on the watchdog's
+    // thread: the pause may wait for a core). Nothing quits by itself then.
+    Common::HostFault::SetHandler([state](Common::HostFault::Kind kind, const std::string&) {
+        if (kind == Common::HostFault::Kind::Standstill) {
+            // The harness's quit file from now on here: the pause below may never end, and the
+            // main thread may wait for it.
+            if (const char* const quit = std::getenv("EDEN_NX2_QUIT_TRIGGER")) {
+                std::thread{[quit] {
+                    std::error_code error;
+                    while (!std::filesystem::exists(quit, error)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                    }
+                    std::_Exit(Common::HostFault::StandstillExitCode);
+                }}.detach();
+            }
+            state->system.SetShuttingDown(true); // silences the sound at once
+            state->system.Pause();
+            LOG_CRITICAL(Frontend, "The graphics chip stopped responding, the game is stopped. "
+                                   "Save your work in other apps, quit, then restart the Mac.");
+            return;
+        }
         SDL_Event event{};
         event.type = SDL_EVENT_QUIT;
         SDL_PushEvent(&event);
@@ -452,6 +475,22 @@ extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     if (!state) {
         return;
     }
+    // With a chip that stands still the process ends here, without a word (a log may block) and
+    // without tearing the emulator down: at once, or when the verdict comes while this shuts down.
+    const auto end_if_chip_stands = [] {
+        if (Common::HostFault::Standstill()) {
+            std::_Exit(Common::HostFault::StandstillExitCode);
+        }
+    };
+    // First: the handler pauses the state, which is taken down below. One that already runs was
+    // called after a verdict, which the next line sees.
+    Common::HostFault::SetHandler({});
+    end_if_chip_stands();
+    const std::jthread chip_guard{[&end_if_chip_stands](std::stop_token stop) {
+        while (Common::StoppableTimedWait(stop, std::chrono::milliseconds{100})) {
+            end_if_chip_stands();
+        }
+    }};
     state->system.DetachDebugger();
     // SDL calls this even when SDL_AppInit never powered the system on (no ROM given, --help or
     // --version): the kernel is uninitialised then, and Pause()/ShutdownMainProcess() would
@@ -461,6 +500,7 @@ extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
         void(state->system.Pause());
         state->system.ShutdownMainProcess();
     }
+    end_if_chip_stands(); // the shutdown above has left the session as it was
     const bool network_initialized = state->network_initialized;
     delete state;
     if (network_initialized) {

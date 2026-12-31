@@ -184,7 +184,6 @@ private:
     std::optional<std::size_t> FindStandIn(std::size_t damaged,
                                            std::span<const std::size_t> siblings) const;
     VirtualDir BuildPackageDir(u32 dir_index, bool serve_stand_ins);
-    std::vector<u8> ReadExtentRaw(const FileNode& node) const;
 
     VirtualFile file;
     Loader::ResultStatus status{Loader::ResultStatus::ErrorNullFile};

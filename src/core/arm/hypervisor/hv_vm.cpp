@@ -28,7 +28,6 @@
 #include "core/device_memory.h"
 #include "video_core/nx2_gate_diag.h"
 #include "video_core/nx2_coh.h"
-#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_perf_counters.h"
 
 namespace Core::Hv {
@@ -656,12 +655,6 @@ u64 Vm::AllocateTable() {
 }
 
 void Vm::StoreEntry(u64* entry, u64 value) {
-    // EDEN_NX2_COH_CENSUS: the one place where a page becomes writable to the guest, whatever closed
-    // it (a cache, a lease, a trace, the kernel's permissions, another mapping); before it can store
-    if (VideoCommon::CohCensus::on && Writable(value) &&
-        (!Writable(*entry) || ((*entry ^ value) & DescAddressMask) != 0)) {
-        VideoCommon::CohCensus::NoteWritable((value & DescAddressMask) - DramMemoryMap::Base);
-    }
     __atomic_store_n(entry, value, __ATOMIC_RELEASE);
 }
 

@@ -76,19 +76,30 @@ void IScreenShotApplicationService::CaptureAndSaveScreenshot(AlbumReportOption r
     Capture::ScreenShotAttribute attribute{};
     attribute.orientation = Capture::AlbumImageOrientation::None;
 
+    // The callback runs on a thread of its own, after which the game may ask for the next picture
+    // or end its session: it owns what it works on.
+    auto image =
+        std::make_shared<std::vector<u8>>(screenshot_width * screenshot_height * bytes_per_pixel);
     renderer.RequestScreenshot(
-        image_data.data(),
-        [attribute, report_option, this](bool invert_y) {
+        image->data(),
+        [attribute, report_option, image, manager_ = manager](bool invert_y) {
+            auto& image_data = *image;
             // Convert from BGRA to RGBA
             for (std::size_t i = 0; i < image_data.size(); i += bytes_per_pixel) {
-                const u8 temp = image_data[i];
-                image_data[i] = image_data[i + 2];
-                image_data[i + 2] = temp;
+                std::swap(image_data[i], image_data[i + 2]);
             }
 
-            Capture::ApplicationAlbumEntry entry{};
-            manager->FlipVerticallyOnWrite(invert_y);
-            manager->SaveScreenShot(entry, attribute, report_option, image_data, {});
+            // An exception that leaves the thread would end the app.
+            try {
+                Capture::ApplicationAlbumEntry entry{};
+                manager_->FlipVerticallyOnWrite(invert_y);
+                if (manager_->SaveScreenShot(entry, attribute, report_option, image_data, {})
+                        .IsError()) {
+                    LOG_ERROR(Service_Capture, "The game's picture was not saved");
+                }
+            } catch (const std::exception& error) {
+                LOG_ERROR(Service_Capture, "The game's picture was not saved: {}", error.what());
+            }
         },
         layout,
         Nvnflinger::LayerStackId::Screenshot);

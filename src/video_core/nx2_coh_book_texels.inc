@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Rule 3.7e (RULES-BOOK.md, section 1): an image is entered for the bytes of its texels and no others. The book still names it for whole GOBs.
+// Rule 3.7e: an image is entered for the bytes of its texels and no others. The book still names it for whole GOBs.
 // This only COUNTS what that does: how many GOBs would have to be split, and how often a holder of such bytes is lost or not asked.
 // Included by the feed. Nothing here changes the book. (PlacesBare and NobodyShows are also asked by a save, which owes such bytes to nobody: SaveEnds.)
 

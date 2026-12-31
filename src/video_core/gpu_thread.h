@@ -7,6 +7,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -100,7 +101,8 @@ struct CpuReadCommand final {
 struct RunCommand final {
     std::function<void()> func;
     /// A change to these page tables over [page_addr, page_addr + page_size) (null: none).
-    Tegra::MemoryManager* page_table{};
+    /// Own the table through both IsRangeFree and func, which borrows the same table.
+    std::shared_ptr<Tegra::MemoryManager> page_table;
     GPUVAddr page_addr{};
     u64 page_size{};
 };

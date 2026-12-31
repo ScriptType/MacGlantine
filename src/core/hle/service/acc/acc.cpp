@@ -6,6 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
 
 #include "common/common_types.h"
 #include "common/fs/file.h"
@@ -27,6 +31,8 @@
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/glue/glue_manager.h"
 #include "core/hle/service/server_manager.h"
+#include "core/internal_network/closed_network.h"
+#include "core/internal_network/closed_network_answers.h"
 #include "core/loader/loader.h"
 
 namespace Service::Account {
@@ -653,31 +659,62 @@ public:
     }
 };
 
-class EnsureTokenIdCacheAsyncInterface final : public IAsyncContext {
+/// One request to have the ID token ready. There is nothing to fetch, but it ends a little later, as on a console: The
+/// Duskbloods asks HasDone in the same pass in which it made the request, and a "yes" there runs into a fault of its own.
+class EnsureIdTokenCacheContext final : public IAsyncContext {
 public:
-    explicit EnsureTokenIdCacheAsyncInterface(Core::System& system_) : IAsyncContext{system_} {
-        MarkComplete();
+    explicit EnsureIdTokenCacheContext(Core::System& system_) : IAsyncContext{system_} {
+        end_event = Core::Timing::CreateEvent(
+            "Account::EnsureIdTokenCache",
+            [this](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
+                if (End(State::Done)) {
+                    SignalCompletion();
+                }
+                return std::nullopt;
+            });
+        system.CoreTiming().ScheduleEvent(Duration, end_event);
     }
-    ~EnsureTokenIdCacheAsyncInterface() = default;
 
-    void LoadIdTokenCache(HLERequestContext& ctx) {
-        LOG_WARNING(Service_ACC, "(STUBBED) called");
-
-        IPC::ResponseBuilder rb{ctx, 3};
-        rb.Push(ResultSuccess);
-        rb.Push(0);
+    ~EnsureIdTokenCacheContext() override {
+        // Returns only once the callback is over, which uses the event the base closes.
+        system.CoreTiming().UnscheduleEvent(end_event);
     }
 
 protected:
     bool IsComplete() const override {
-        return true;
+        return state != State::Pending;
     }
 
-    void Cancel() override {}
+    void Cancel() override {
+        End(State::Cancelled);
+    }
 
     Result GetResult() const override {
-        return ResultSuccess;
+        switch (state) {
+        case State::Done:
+            R_SUCCEED();
+        case State::Cancelled:
+            R_THROW(ResultCancelledByUser);
+        default:
+            LOG_WARNING(Service_ACC, "asked for the result of a request that is not done");
+            R_THROW(ResultUnknown);
+        }
     }
+
+private:
+    enum class State { Pending, Done, Cancelled };
+
+    /// Longer than a picture, so no program sees the end in the pass in which it began.
+    static constexpr std::chrono::milliseconds Duration{20};
+
+    /// The first end counts. Returns whether it was this one.
+    bool End(State how) {
+        State pending = State::Pending;
+        return state.compare_exchange_strong(pending, how);
+    }
+
+    std::atomic<State> state = State::Pending;
+    std::shared_ptr<Core::Timing::EventType> end_event;
 };
 
 class IManagerForApplication final : public ServiceFramework<IManagerForApplication> {
@@ -685,7 +722,6 @@ public:
     explicit IManagerForApplication(Core::System& system_,
                                     const std::shared_ptr<ProfileManager>& profile_manager_)
         : ServiceFramework{system_, "IManagerForApplication"},
-          ensure_token_id{std::make_shared<EnsureTokenIdCacheAsyncInterface>(system)},
           profile_manager{profile_manager_} {
         // clang-format off
         static const FunctionInfo functions[] = {
@@ -721,17 +757,19 @@ private:
     }
 
     void EnsureIdTokenCacheAsync(HLERequestContext& ctx) {
-        LOG_WARNING(Service_ACC, "(STUBBED) called");
+        LOG_DEBUG(Service_ACC, "called");
 
         IPC::ResponseBuilder rb{ctx, 2, 0, 1};
         rb.Push(ResultSuccess);
-        rb.PushIpcInterface(ctx, ensure_token_id);
+        rb.PushIpcInterface<EnsureIdTokenCacheContext>(ctx, system);
     }
 
     void LoadIdTokenCacheDeprecated(HLERequestContext& ctx) {
         LOG_WARNING(Service_ACC, "(STUBBED) called");
 
-        ensure_token_id->LoadIdTokenCache(ctx);
+        IPC::ResponseBuilder rb{ctx, 3};
+        rb.Push(ResultSuccess);
+        rb.Push(0);
     }
 
     void LoadIdTokenCache(HLERequestContext& ctx) {
@@ -739,6 +777,12 @@ private:
 
         std::vector<u8> token_data(0x100);
         std::fill(token_data.begin(), token_data.end(), u8(0));
+        if (Network::ClosedNetwork::Active()) {
+            // The game passes it on as text, and the servers know the user by it.
+            const std::string token =
+                Network::ClosedNetwork::MakeIdToken(profile_manager->GetLastOpenedUser().Hash());
+            token_data.assign(token.begin(), token.end());
+        }
 
         ctx.WriteBuffer(token_data);
 
@@ -772,7 +816,6 @@ private:
         rb.Push(ResultSuccess);
     }
 
-    std::shared_ptr<EnsureTokenIdCacheAsyncInterface> ensure_token_id{};
     std::shared_ptr<ProfileManager> profile_manager;
 };
 

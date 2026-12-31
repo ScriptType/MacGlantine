@@ -282,6 +282,8 @@ public:
     [[nodiscard]] std::string GetVersionString() const;
     [[nodiscard]] u64 GetDefaultNormalSaveSize() const;
     [[nodiscard]] u64 GetDefaultJournalSaveSize() const;
+    [[nodiscard]] u64 GetCacheStorageSize() const;
+    [[nodiscard]] u64 GetCacheStorageJournalSize() const;
     [[nodiscard]] u32 GetSupportedLanguages() const;
     [[nodiscard]] std::vector<std::string> GetApplicationNames() const;
     [[nodiscard]] std::vector<u8> GetRawBytes() const;

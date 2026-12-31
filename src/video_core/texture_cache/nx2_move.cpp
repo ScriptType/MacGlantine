@@ -183,7 +183,7 @@ Shape ShapeOf(const ImageInfo& info, u64 guest_size, const Settings::ResolutionS
     shape.layer_stride = info.layer_stride != 0 ? info.layer_stride : guest_size / shape.layers;
     shape.total = guest_size;
     shape.format = info.format;
-    shape.native = info.native_tiling && !info.maxwell_order;
+    shape.native = info.native_tiling;
     shape.scaled = scale != nullptr;
     shape.scale = scale;
     shape.shrunk = scale != nullptr && scale->up_scale < 1U << scale->down_shift;
@@ -452,8 +452,11 @@ Refusal Plan::One(std::span<const Shape> shapes, const Run& run, u32 index, Resu
         result.coarse = from.scaled && !KeepsDetail(from, to);
         return Walk(from, to, run, index, result, true);
     }
-    if (from.kind == Kind::Bytes && to.kind == Kind::Image && to.pitch != 0 && !to.scaled && !to.planes && from.total >> 32 == 0) {
-        return Walk(from, to, run, index, result, false); // (the compute way knows no pitch image: row by row, through the temporary buffer)
+    // The compute way knows no pitch image: its rows go through the temporary buffer, out of guest bytes or out of a save.
+    if (to.kind == Kind::Image && !to.scaled &&
+        ((from.kind == Kind::Bytes && to.pitch != 0 && from.total >> 32 == 0) ||
+         (from.kind == Kind::Rows && (from.pitch != 0 || to.pitch != 0)))) {
+        return Walk(from, to, run, index, result, false);
     }
     if (from.kind != Kind::Image || to.kind != Kind::Image) {
         return Refusal::Kind;

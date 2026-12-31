@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/scope_exit.h"
+#include "common/steady_clock.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/service/glue/time/file_timestamp_worker.h"
@@ -28,6 +29,7 @@ TimeWorker::TimeWorker(Core::System& system, StandardSteadyClockResource& steady
       m_file_timestamp_worker{file_timestamp_worker}, m_timer_steady_clock{m_ctx.CreateEvent(
                                                           "Glue:TimeWorker:SteadyClockTimerEvent")},
       m_timer_file_system{m_ctx.CreateEvent("Glue:TimeWorker:FileTimeTimerEvent")},
+      m_host_suspended_time{Common::HostSuspendedTime()},
       m_alarm_worker{m_system, m_steady_clock_resource}, m_pm_state_change_handler{m_alarm_worker} {
     m_timer_steady_clock_timing_event = Core::Timing::CreateEvent(
         "Time::SteadyClockEvent",
@@ -44,6 +46,18 @@ TimeWorker::TimeWorker(Core::System& system, StandardSteadyClockResource& steady
             m_timer_file_system->Signal(m_system.Kernel());
             return std::nullopt;
         });
+
+    m_host_sleep_timing_event = Core::Timing::CreateEvent(
+        "Time::HostSleepEvent",
+        [this](s64 time,
+               std::chrono::nanoseconds ns_late) -> std::optional<std::chrono::nanoseconds> {
+            const auto suspended_time = Common::HostSuspendedTime();
+            if (suspended_time - m_host_suspended_time >= std::chrono::seconds{1}) {
+                m_host_suspended_time = suspended_time;
+                m_timer_steady_clock->Signal(m_system.Kernel());
+            }
+            return std::nullopt;
+        });
 }
 
 TimeWorker::~TimeWorker() {
@@ -57,6 +71,7 @@ TimeWorker::~TimeWorker() {
     m_thread.join();
 
     m_ctx.CloseEvent(m_event);
+    m_system.CoreTiming().UnscheduleEvent(m_host_sleep_timing_event);
     m_system.CoreTiming().UnscheduleEvent(m_timer_steady_clock_timing_event);
     m_ctx.CloseEvent(m_timer_steady_clock);
     m_system.CoreTiming().UnscheduleEvent(m_timer_file_system_timing_event);
@@ -99,6 +114,8 @@ void TimeWorker::Initialize(std::shared_ptr<Service::PSC::Time::StaticService> t
     m_system.CoreTiming().ScheduleLoopingEvent(std::chrono::nanoseconds(0),
                                                std::chrono::nanoseconds(fs_notify_time_ns),
                                                m_timer_file_system_timing_event);
+    m_system.CoreTiming().ScheduleLoopingEvent(std::chrono::seconds(1), std::chrono::seconds(1),
+                                               m_host_sleep_timing_event);
 
     auto res = m_time_sm->GetStandardLocalSystemClock(&m_local_clock);
     ASSERT(res == ResultSuccess);
@@ -252,8 +269,7 @@ void TimeWorker::ThreadFunc(std::stop_token stop_token) {
         case EventType::UpdateSteadyClock:
             m_timer_steady_clock->Clear(m_system.Kernel());
 
-            m_steady_clock_resource.UpdateTime();
-            m_time_m->SetStandardSteadyClockBaseTime(m_steady_clock_resource.GetTime());
+            m_steady_clock_resource.Publish(*m_time_m);
             break;
 
         case EventType::UpdateFileTimestamp:

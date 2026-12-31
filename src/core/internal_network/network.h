@@ -50,7 +50,24 @@ enum class Errno {
     MSGSIZE,
     INPROGRESS,
     ISCONN,
-    OTHER,
+    INTR,
+    PERM,
+    ACCES,
+    NOMEM,
+    NFILE,
+    DOM,
+    DESTADDRREQ,
+    PROTOTYPE,
+    NOPROTOOPT,
+    PROTONOSUPPORT,
+    OPNOTSUPP,
+    AFNOSUPPORT,
+    ADDRINUSE,
+    ADDRNOTAVAIL,
+    NOBUFS,
+    HOSTDOWN,
+    ALREADY,
+    OTHER, ///< One we have no name for
 };
 
 enum class GetAddrInfoError {

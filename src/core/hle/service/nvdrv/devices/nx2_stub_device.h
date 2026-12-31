@@ -90,34 +90,20 @@ public:
     /// reuses it as ordinary heap right after, and a draw through such a range read whatever the
     /// heap put there (upstream bcb37c49f7: an index buffer holding a heap header). Where such a
     /// range lay over a sparse region, the region's own memory shows again. `others` gets those
-    /// ranges as (GPU address, size). EDEN_NX2_DESTROY_UNMAPS=0: they are reported but stay
-    /// mapped, as before.
+    /// ranges as (GPU address, size).
     void Unregister(u64 address, u64 size, std::vector<std::pair<u64, u64>>* others = nullptr) {
-        static const bool unmap_others = [] {
-            const char* const value = std::getenv("EDEN_NX2_DESTROY_UNMAPS");
-            return value == nullptr || !Common::Nx2EnvOff(value);
-        }();
         Ordered([&](Calls& todo) {
             if (!Nx2GpuMappingTable::Valid(address, size)) {
                 return;
             }
             pending_releases.try_emplace(std::pair{address, size});
-            if (!unmap_others) {
-                // As before: what is mapped at the memory's own address.
-                Apply(mappings.Unmap(address, size), todo);
-            }
             // By backing, not by GPU address: a later map of other memory over the memory's own
             // address stays (only the mapping at GPU address == CPU address is the one 101 made).
             for (const auto& range : mappings.MappedInto(address, size)) {
                 if (others != nullptr && range.gpu != range.cpu) {
                     others->emplace_back(range.gpu, range.size);
                 }
-                if (unmap_others) {
-                    Apply(mappings.Unmap(range.gpu, range.size), todo);
-                }
-            }
-            if (!unmap_others) {
-                return;
+                Apply(mappings.Unmap(range.gpu, range.size), todo);
             }
             // The sparse tiles 216 pointed at the memory are not among the mappings.
             const u64 end = address + size;

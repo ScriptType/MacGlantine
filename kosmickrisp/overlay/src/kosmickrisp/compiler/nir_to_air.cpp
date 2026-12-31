@@ -206,8 +206,7 @@ private:
    std::vector<loop_info> loops;
    std::map<unsigned, unsigned> loop_of_header; /* header block index -> loops[] */
    bool any_safe = false, any_relaxed = false;
-   /* nir_to_msl's type inference: decides which constant uses it writes as
-    * float literals (NaN payloads become NAN) */
+   /* Outlining excludes operations on float-typed sources. */
    struct hash_table *msl_types = nullptr;
 
    bool wa(unsigned n) const
@@ -273,7 +272,6 @@ private:
                decl_kind kind, FastMathFlags f = FastMathFlags());
 
    Value *as(Value *v, Type *t);
-   Value *canon_const_float(Value *v, Type *t);
 
    Value *src(nir_src *s, unsigned comp, Type *t = nullptr);
    Value *alu_src(nir_alu_instr *alu, unsigned i, unsigned comp, Type *t);
@@ -484,7 +482,7 @@ slot_name(unsigned loc, bool *user, bool *scalarized)
    switch (loc) {
    case VARYING_SLOT_POS: return "position";
    case VARYING_SLOT_PSIZ: return "point_size";
-   case VARYING_SLOT_PRIMITIVE_ID: return "primitive_id";
+   case VARYING_SLOT_PRIMITIVE_ID: *user = true; return "kk_patch_id";
    case VARYING_SLOT_LAYER: return "render_target_array_index";
    case VARYING_SLOT_VIEWPORT: return "viewport_array_index";
    default: break;
@@ -604,27 +602,6 @@ air_emitter::call(const std::string &name, Type *ret, ArrayRef<Value *> args,
    return ci;
 }
 
-/* MSL prints float constants: NaNs become NAN (the canonical quiet NaN) */
-Value *
-air_emitter::canon_const_float(Value *v, Type *t)
-{
-   auto *ci = dyn_cast<ConstantInt>(v);
-   if (!ci)
-      return nullptr;
-   uint64_t bits = ci->getZExtValue();
-   if (t == f32) {
-      if ((bits & 0x7fffffffu) > 0x7f800000u)
-         bits = 0x7fc00000u;
-      return ConstantExpr::getBitCast(ConstantInt::get(i32, bits), f32);
-   }
-   if (t == f16) {
-      if ((bits & 0x7fffu) > 0x7c00u)
-         bits = 0x7e00u;
-      return ConstantExpr::getBitCast(ConstantInt::get(i16, bits), f16);
-   }
-   return nullptr;
-}
-
 /* Bit-reinterprets v as t. The cast is placed right after v's definition
  * (which dominates every use) and shared by all uses. */
 Value *
@@ -635,10 +612,6 @@ air_emitter::as(Value *v, Type *t)
    if (v->getType()->getPrimitiveSizeInBits() != t->getPrimitiveSizeInBits() ||
        v->getType()->isPointerTy() || t->isPointerTy())
       fail("type mismatch");
-   if (t->isFloatingPointTy()) {
-      if (Value *c = canon_const_float(v, t))
-         return c;
-   }
    if (auto *c = dyn_cast<Constant>(v))
       return ConstantExpr::getBitCast(c, t);
 
@@ -669,12 +642,6 @@ air_emitter::src(nir_src *s, unsigned comp, Type *t)
        !defs[d->index][comp])
       fail("use before def");
    Value *v = defs[d->index][comp];
-   /* A constant nir_to_msl writes as a float literal: NaNs become NAN */
-   if (isa<ConstantInt>(v) && (d->bit_size == 16 || d->bit_size == 32) && msl_types &&
-       msl_types_src_is_float(msl_types, s)) {
-      Value *f = canon_const_float(v, d->bit_size == 16 ? f16 : f32);
-      v = ConstantExpr::getBitCast(cast<Constant>(f), v->getType());
-   }
    return as(v, t);
 }
 
@@ -708,13 +675,8 @@ fp_mode
 air_emitter::alu_mode(nir_alu_instr *alu)
 {
    unsigned ctrl = alu->fp_math_ctrl;
-   if (alu->op == nir_op_bcsel) {
-      for (unsigned i = 0; i < 3; i++) {
-         nir_instr *p = nir_def_instr(alu->src[i].src.ssa);
-         if (p->type == nir_instr_type_alu)
-            ctrl |= nir_instr_as_alu(p)->fp_math_ctrl;
-      }
-   }
+   if (alu->op == nir_op_bcsel)
+      return FP_SAFE;
    if (wa(14)) {
       bool min_max_sz = (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
                         (ctrl & nir_fp_preserve_signed_zero);
@@ -845,6 +807,9 @@ air_emitter::scan()
          }
          case nir_instr_type_intrinsic: {
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            /* A bounded load joins integer bits with zero. As on the text
+             * path, do not claim the whole function is free of NaNs. */
+            any_safe |= in->intrinsic == nir_intrinsic_load_global_constant_bounded;
             if (in->intrinsic == nir_intrinsic_hmma_f16_kk &&
                 !nir_intrinsic_flags(in))
                fail("hmma software form");
@@ -953,7 +918,7 @@ air_emitter::scan_gfx()
       u_foreach_bit64(loc, nir->info.outputs_written) {
          bool user, sc;
          std::string nm = slot_name(loc, &user, &sc);
-         if (nm.empty() || loc == VARYING_SLOT_PRIMITIVE_ID)
+         if (nm.empty())
             fail("vertex output slot", std::to_string(loc));
          const nir_to_air_io_slot &io = io_out[loc];
          const unsigned n = sc ? io.num_components : 1;
@@ -3398,9 +3363,8 @@ air_emitter::emit_alu_comp(nir_alu_instr *alu, unsigned c, fp_mode m)
       } else if (n->getType() != a->getType()) {
          n = B.CreateZExtOrTrunc(n, a->getType());
       }
-      /* Metal masks the count to the (promoted) width, as Apple's frontend
-       * writes it: and i32 n, 31 / and i64 n, 63 */
-      n = B.CreateAnd(n, ConstantInt::get(n->getType(), n->getType()->getIntegerBitWidth() - 1));
+      /* Promotion does not change the width of the NIR shift. */
+      n = B.CreateAnd(n, ConstantInt::get(n->getType(), dbits - 1));
       Value *r = alu->op == nir_op_ishl ? B.CreateShl(a, n)
                  : sgn                  ? B.CreateAShr(a, n)
                                         : B.CreateLShr(a, n);

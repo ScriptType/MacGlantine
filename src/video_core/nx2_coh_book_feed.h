@@ -49,15 +49,10 @@ struct Coverage {
     u64 width{}, height{};
     u64 area_width{}, area_height{}; ///< A draw's: the host pass, cut to its smallest attachment. 0: not known
     u64 vertex{}, fragment{};
-    u32 count{}, topology{}, indexed{}, blend{}, flags{}, first{}, instances{};
+    u32 count{}, topology{}, indexed{}, blend{}, first{}, instances{};
     std::array<u8, 8> masks{}, outputs{};
-    u64 vertex_address{};
-    u32 bound_size{}, stride{}, attribute_format{}, attribute_index{};
-    std::array<float, 4> viewport{};
-    std::array<u32, 4> scissor{};
     std::array<float, 16> matrix{};
-    u32 matrix_mask{}, matrix_cbuf{}, matrix_offset{};
-    const char* old_failure{};
+    u32 matrix_mask{};
     const char* state_failure{};
     const char* proof_failure{};
     const char* source{};
@@ -68,7 +63,7 @@ struct Coverage {
 using OpProofs = std::function<const Coverage&(const void* pipeline, bool draw)>;
 void SetProofs(OpProofs door) noexcept;
 [[nodiscard]] const Coverage& Proofs(const void* pipeline, bool draw) noexcept;
-/// Why an output is not proved to be written whole; null: it is. The one rule for both (PaperCovers asks it too).
+/// Why an output is not proved to be written whole; null: it is.
 [[nodiscard]] const char* Covers(const Coverage& coverage, const VideoCommon::Move::Shape& shape, bool attachment, u32 slot, u32 format) noexcept;
 /// Return only currently readable memory. Check the page and stripe for each read.
 [[nodiscard]] bool PaperInput(u64 address, u32 size, void* dest) noexcept;
@@ -76,13 +71,6 @@ void SetProofs(OpProofs door) noexcept;
 [[nodiscard]] bool WindowInput(u64 host, u32 size, void* dest, bool held) noexcept;
 /// ... read from the slice the host made for this draw: counted only.
 void SliceInput() noexcept;
-/// Why this output of the operation is not proved to cover the whole image; null: it is. (vk_cover_check.h asks before and at the
-/// commit; the book gets the same answer.) "read_too": the operation reads the image as well.
-[[nodiscard]] const char* PaperCovers(const Coverage& coverage, u64 handle, bool attachment, u32 slot, u32 format) noexcept;
-/// The channels an operation has to write to cover a target of this format, a bit each from red on.
-[[nodiscard]] u32 PaperChannels(u32 format) noexcept;
-/// EDEN_NX2_BOOK with +cover= requests the marker check of whole-write proofs.
-[[nodiscard]] std::string_view CoverOption() noexcept;
 /// What a gathered binding of a buffer is. `bound` (OpDemand): to the buffer copy; else to a snapshot of memory or a window, and it asks for nothing.
 enum class Demand : u8 { Vertex, Index, Indirect, Uniform, Storage, Texel, Count };
 /// One write, in guest levels and layers (slices for a volume). layers == -1: the whole depth.
@@ -102,7 +90,7 @@ struct Reaches {
     if (a.level >= b.level + b.levels || b.level >= a.level + a.levels) return false;
     return a.layers == -1 || b.layers == -1 || (a.layer < b.layer + b.layers && b.layer < a.layer + a.layers);
 }
-/// Step 4c, EDEN_NX2_BOOK=op[:N]: the operation the recorder is about to record (nx2_coh_book_op.inc).
+/// The operation the recorder is about to record (nx2_coh_book_op.inc).
 struct OpView {
     u64 handle{};         ///< The host image or buffer
     u64 begin{}, end{};   ///< Device range it uses; none: all of it
@@ -243,13 +231,9 @@ private:
     u64 begin, end, seq, entries{};
     bool on{};
 };
-struct GateHeard {
-    u64 stores{}, lost{}, raced{}; ///< Pages; ... of which the book did not hear (0 expected); ... a view came in meanwhile: nothing is said
-};
-[[nodiscard]] GateHeard GateStores() noexcept;
 /// Takes a debt on device pages (DeviceMemoryManager::TakeDebt).
 using OpOwe = std::function<void(u64 device, u64 size, Common::PageGate::Debt& debt)>;
-// ---- EDEN_NX2_BOOK=decide (nx2_coh_book_decide.inc)
+// ---- What the caches ask, and what they are told to bring (nx2_coh_book_decide.inc)
 enum class What : u8;
 /// How device pages are counted. Set once; from then on the feed closes pages by itself, on any thread.
 void SetGate(OpCount count, OpOwe owe = {}) noexcept;
@@ -342,22 +326,38 @@ void LoadPutOff(u64 handle, std::span<const std::pair<u64, u64>> due) noexcept;
 /// that never came.
 void WroteHeldLayers(u64 layers) noexcept;
 /// L: bytes [begin, end) in device addresses of what a ticket saves (SaveBegins). Returns their number: each has landed or is not awaited.
-u64 LandTicket(const void* ticket, u64 begin, u64 end, const u8* data, bool ingress = false, bool keep_x8 = false) noexcept;
+u64 LandTicket(const void* ticket, u64 begin, u64 end, const u8* data, bool keep_x8 = false) noexcept;
 /// D: read only source pieces that memory holds, then verify the source view still holds them.
 /// `mirrored` receives offsets in the original copy. A cancelled read cancels the command.
 [[nodiscard]] bool CaptureMirror(u64 buffer, u64 begin, u64 end,
                                  const std::function<bool(u64 device, u64 size)>& read,
                                  std::vector<std::pair<u64, u64>>& mirrored) noexcept;
 void MirrorLands(u64 buffer, u64 begin, u64 end, const u8* data) noexcept;
+/// Whether the buffer copy has every newest byte of [begin, end): asked behind CopyReads, which does nothing where no operation is audited.
+[[nodiscard]] bool BufferHolds(u64 handle, u64 begin, u64 end) noexcept;
+#ifdef NX2_COH_DIAG
+/// EDEN_NX2_BOOK_PLANT=dmalease (the target of a DMA copy by the chip gets no lease), dmatell (the copy is not told).
+[[nodiscard]] bool PlantsDma(bool tell) noexcept;
+/// Whether memory alone has these bytes and awaits none: so behind a write through a window that was told.
+[[nodiscard]] bool OnlyMemoryHas(u64 begin, u64 end) noexcept;
+#endif
 /// EDEN_NX2_BOOK_SAVE_READS: this part of a copy's target gets nothing at once. Between SaveReads::Listen and Owed.
 void CopyOwes(u64 begin, u64 end) noexcept;
 /// W1 by the place in the backing: memory that no device address shows any more can still be awaited by a save.
 [[nodiscard]] bool Running() noexcept;
+#ifdef NX2_COH_DIAG
+/// A self-test that stores for real: what the check behind each store (GateWatch, GATE_LOST) saw of this thread's.
+struct StoreDrill {
+    bool lose{}; ///< Planted: the book is not told
+    u32 looked{}, lost{};
+};
+inline constinit thread_local StoreDrill* t_store_drill = nullptr;
+[[nodiscard]] bool ChecksOn() noexcept; ///< (off: nobody looks behind a store)
+#endif
 void StoredAt(u64 place, u64 size, u64 device = 0) noexcept;
 /// Whether the book has nothing to do for these stores into the page of the backing at `page`: nobody stands on it. One look for all of them, behind their
 /// bytes and a full fence. Diagnosis builds say no: there each store is told by itself all the same, and the look is held against that.
 [[nodiscard]] bool RowUnheard(u64 page, u64 device, std::span<const StoreShort::Block> row) noexcept;
-void OrderAtDoor() noexcept; ///< Counts: the texel order of an image was decided although none of its bytes came from memory
 /// Whether a use needs nothing: the view has the newest bytes of all of its place, or nobody can name them (then its cache's own marks say it).
 [[nodiscard]] bool Current(u64 handle) noexcept;
 /// Whether nobody else has some of this view's bytes, not even a save.
@@ -370,7 +370,6 @@ void OrderAtDoor() noexcept; ///< Counts: the texel order of an image was decide
 /// so that it costs a collector neither work nor budget.
 [[nodiscard]] bool NeverSaved(u64 handle) noexcept;
 #ifdef NX2_COH_DIAG
-[[nodiscard]] u64 SoleBytes(u64 handle) noexcept; ///< How many bytes nobody else has
 [[nodiscard]] std::string SavesOwing(u64 page); ///< The serials of the saves of views that have left which owe this memory page
 [[nodiscard]] u64 NewestBytes(u64 handle) noexcept; ///< View::Newest by a walk over all of its rows, with the stores that only left a bit
 #endif
@@ -418,13 +417,11 @@ void SetSaver(OpSaver* now) noexcept;
 /// The view is about to leave, its count and its place are still there (nx2_coh_book_saves.inc). `image`: the cache's own; null: a buffer copy.
 /// `readable`: a copy out of it may still be recorded. If not, what only it has is lost with it, and counted.
 void Leaving(u64 handle, void* image, bool readable, const OpCount& count, const OpOwe& owe) noexcept;
-/// The save's bytes are here: they go into memory where they are still awaited. `native`: in the emulator's own texel order (Coh::Ingress). `mask`: where the view had texels; none: everywhere.
-void LandSave(u64 serial, std::span<const u8> guest, std::span<const u8> mask, bool native = false) noexcept;
+/// The save's bytes are here: they go into memory where they are still awaited. `mask`: where the view had texels; none: everywhere.
+void LandSave(u64 serial, std::span<const u8> guest, std::span<const u8> mask) noexcept;
 void EndSave(u64 serial) noexcept;
 /// Whether any of it is still to land.
 [[nodiscard]] bool SaveAwaited(u64 serial) noexcept;
-/// The page of the backing is to be opened by force.
-void SavesGiveUp(u64 page) noexcept;
 /// Whoever can move bytes (renderer_vulkan/vk_book_op.h).
 class OpCarrier {
 public:
@@ -461,9 +458,8 @@ void Operate(std::span<const OpView> views, OpCarrier& carrier, bool own = false
 /// proved at the door counts.
 void OpCovered(u64 handle, const char* why) noexcept;
 /// The same answer for whoever checks it; "not_asked": the operation under way said nothing of this output.
-[[nodiscard]] const char* OpCovers(u64 handle) noexcept;
-/// Diagnostic: which source/target geometry caused a layout refusal.
-void OpLayout(std::string shapes, u64 size, u64 place);
+/// Diagnostic: which source/target geometry caused a layout refusal, and `where`: what operation wanted the bytes, and both addresses.
+void OpLayout(std::string shapes, u64 size, u64 place, const std::string& where);
 void OpUncertain() noexcept;
 /// The operation is recorded and accepted, whatever came first: what has to stand behind it is recorded now.
 [[nodiscard]] bool OpHasMerge() noexcept;
@@ -616,6 +612,7 @@ struct Bound {
     bool storage{};      ///< A shader's storage binding: the members above say whose
     bool guessed{};      ///< Its size is a guess, and nothing proves how far it writes
     Dma dma{};
+    u64 host{}; ///< A window whose memory was leased by its host address: it is told there. 0: where the device address leads now
     u64 word_reach{}; ///< The descriptor's size word, from the binding's start on; no proof. A guessed write ends there
 };
 /// What this thread marks as written while one lives goes there.
@@ -705,11 +702,7 @@ void ReportOver(u64 begin, u64 id, u64 place) noexcept;
 void ReportDropped(u64 begin, u64 id, u64 place) noexcept;
 /// The image (`ranges`: offsets, from `image_begin` on) / the buffer copy reads memory there, from now on.
 void ImageLoads(u64 handle, u64 image_begin, std::span<const std::pair<u64, u64>> ranges) noexcept;
-/// ... and that load was put off: nothing came.
-void ImageLoadDropped(u64 handle, u64 image_begin, std::span<const std::pair<u64, u64>> ranges) noexcept;
 void BufferLoads(u64 begin, u64 end) noexcept;
-/// The image was filled with zeros: nobody's bytes.
-void ImageZeroed(u64 handle) noexcept;
 /// Between two images. `ranges`: device ranges that keep their address, `moved`: of the target, where texels from elsewhere went.
 /// None of both: nobody can name them. With `gpu`: the ranges use the GPU bases of the source and target;
 /// both entries must still name the same backing bytes there.
@@ -741,8 +734,6 @@ void SaveUnlanded(const void* ticket, Unlanded why) noexcept;
 [[nodiscard]] bool PlantUnmapped(const void* ticket) noexcept;
 /// The buffer copy's bytes went into memory in one step (W1b), or were found equal there.
 void BufferBrought(u64 begin, u64 end) noexcept;
-/// Bytes nobody can name were put into memory there: older than what the views have, if any has it.
-void MemoryGot(u64 begin, u64 end) noexcept;
 
 // ---- The comparison
 /// A piece of an image that the book names beside another view or memory (`older`: that it says is older than memory).

@@ -376,6 +376,11 @@ void Inst::ClearArgs() {
 }
 
 void Inst::ReplaceUsesWith(Value replacement) {
+    // What the replacement resolves to: an Identity of an Identity would grow into a chain as long
+    // as a run of folded instructions, which every later Resolve walks again.
+    while (replacement.IsIdentity()) {
+        replacement = replacement.Inst()->Arg(0);
+    }
     Invalidate();
     ReplaceOpcode(Opcode::Identity);
     if (!replacement.IsImmediate()) {

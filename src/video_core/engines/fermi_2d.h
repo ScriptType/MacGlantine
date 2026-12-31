@@ -321,6 +321,9 @@ private:
     /// registers.
     void Blit();
 
+    /// A blit that only moves bytes, in one piece on both sides, by the chip. False: nothing was done.
+    bool CopyPiece(const Surface& src, const Config& config);
+
     void ConsumeSinkImpl(Core::System& system) override;
 };
 

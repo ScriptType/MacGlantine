@@ -37,7 +37,6 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_bind_diag.h"
-#include "video_core/nx2_coh.h"
 #include "video_core/nx2_entry_check.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/shader_cache.h"
@@ -749,9 +748,6 @@ bool ShaderCache::SampleCounts(VAddr page, u32& shaders, u32& device) {
 #endif
 
 u64 ShaderCache::InvalidatePagesInRegion(VAddr addr, size_t size) {
-    // EDEN_NX2_COH: a hand-over funnel, as BufferCache::WriteMemory: the pages of the programs
-    // dropped below leave protection for a guest write (Coh::t_edge_reason, plain stores)
-    ++VideoCommon::Coh::t_edge_reason;
     const VAddr addr_end = addr + size;
     u64 hits = 0;
     // Rejected programs are few and in a few places: look at them only for writes that can
@@ -777,7 +773,6 @@ u64 ShaderCache::InvalidatePagesInRegion(VAddr addr, size_t size) {
         }
         hits += InvalidatePageEntries(it->second, addr, addr_end);
     }
-    --VideoCommon::Coh::t_edge_reason;
     return hits;
 }
 

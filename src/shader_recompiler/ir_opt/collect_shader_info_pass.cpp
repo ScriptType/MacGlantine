@@ -509,6 +509,13 @@ void VisitUsages(Info& info, IR::Inst& inst) {
         info.uses_global_memory = true;
         info.used_constant_buffer_types |= IR::Type::U32 | IR::Type::U32x2;
         info.used_storage_buffer_types |= IR::Type::U32 | IR::Type::U32x2 | IR::Type::U32x4;
+        if (inst.GetOpcode() == IR::Opcode::WriteGlobalU8 ||
+            inst.GetOpcode() == IR::Opcode::WriteGlobalS8) {
+            info.used_storage_buffer_types |= IR::Type::U8;
+        } else if (inst.GetOpcode() == IR::Opcode::WriteGlobalU16 ||
+                   inst.GetOpcode() == IR::Opcode::WriteGlobalS16) {
+            info.used_storage_buffer_types |= IR::Type::U16;
+        }
         break;
     case IR::Opcode::LoadLocal:
     case IR::Opcode::WriteLocal:
@@ -1142,6 +1149,18 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
             Visit(info, inst);
             if (inst.GetOpcode() == IR::Opcode::SetAttribute) {
                 direct_stores.Set(inst.Arg(0).Attribute());
+            }
+        }
+    }
+    if (info.uses_global_memory) {
+        // The backend's routes load the pointer of each buffer they choose from. A pass after the
+        // storage buffer pass may have removed the last read that declared or sized its constant
+        // buffer. (NVN slots are added later, only where such a read is left.)
+        for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
+            if (info.native_global_bounds || desc.paired_range) {
+                AddConstantBufferDescriptor(info, desc.cbuf_index, 1);
+                u32& size{info.constant_buffer_used_sizes[desc.cbuf_index]};
+                size = Common::AlignUp((std::max)(size, desc.cbuf_offset + 8), 16u);
             }
         }
     }

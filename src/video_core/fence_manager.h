@@ -488,16 +488,10 @@ private:
         return false;
     }
 
-    // 3.7j. For the timing control only: disable the window obligation,
-    // not the buffer saves, held reports or the existing high accuracy path.
+    // 3.7j. A window write is under way that a "done" must not come before.
     bool WindowOwed([[maybe_unused]] u64 covered = 0) {
         if constexpr (requires { buffer_cache.runtime.Direct().WindowWritePending(); }) {
-            static const bool enabled = [] {
-                const char* const value = std::getenv("EDEN_NX2_BOOK_WINDOW_FENCE");
-                return !value || value[0] != '0';
-            }();
-            // (the timing control never takes the guard of an early "done" away)
-            return (enabled || Common::EarlyDone::on) && buffer_cache.runtime.Direct().WindowWritePending(covered);
+            return buffer_cache.runtime.Direct().WindowWritePending(covered);
         }
         return false;
     }
@@ -518,7 +512,7 @@ private:
                                                    VideoCommon::GpuCensus::Key::FenceSignalNs};
         // A stubbed or immediate fence runs `func` now, before the work recorded so far is
         // submitted: the leases that work installed must already hold on every vCPU, or a guest
-        // that saw the fence writes bytes the work still reads through a stale TLB entry (SDR I3).
+        // that saw the fence writes bytes the work still reads through a stale TLB entry.
         rasterizer.AcknowledgeDirectLeases();
         const bool delay_fence = delayed || held || FencesDelay();
         if constexpr (!can_async_check) {
@@ -534,7 +528,6 @@ private:
 #ifdef NX2_COH_DIAG
         HeldWhy::saves = 0;
 #endif
-        const bool cache_download = should_flush; // an empty buffer slot does not count as a save
         // NextDone held the game-facing completion (or it already delays).
         // An internal reference with an immediate callback is not such a fence.
         // A held stub still queues behind the real fence that covers the write.
@@ -639,15 +632,6 @@ private:
             }
         }
         pending_flushes.push_back(committed_flushes | (std::exchange(held_word, false) ? HeldWord : u8{0}));
-        bool riding = false;
-        if constexpr (requires { new_fence->Ride(fence_thread.get_stop_token(), false); }) {
-            // No other reason for a real fence: S was recorded here, or an earlier
-            // window write needs this tick. The callback keeps its place even on a stub.
-            if (should_flush && !queries && !over_gpu_work &&
-                !(committed_flushes & TextureFlushes)) {
-                riding = new_fence->Ride(fence_thread.get_stop_token(), cache_download);
-            }
-        }
         QueueFence(new_fence);
         if constexpr (requires { new_fence->WaitTick(); }) {
             if (!stubbed) last_real_tick = new_fence->WaitTick();
@@ -661,7 +645,7 @@ private:
             func();
         }
         fences.push(std::move(new_fence));
-        if (should_flush && !riding) {
+        if (should_flush) {
             rasterizer.FlushCommands();
         }
         if constexpr (can_async_check) {
@@ -722,7 +706,7 @@ public:
         // the GPU reads host copies made when the commands were recorded. (Real fences, which
         // completed the increment only when the host GPU had, measured +3 ms in MKW and are gone.)
         // The guest-side increment runs registered actions and wakes waiters now: the leases of
-        // the work recorded so far hold first (SDR I3, as in SignalFence).
+        // the work recorded so far hold first (as in SignalFence).
 #ifdef NX2_COH_DIAG
         const auto done = std::make_shared<LastDone::Done>();
         done->reached = LastDone::Now();
@@ -1048,9 +1032,6 @@ private:
                 query_cache.PopAsyncFlushes();
                 for (auto& operation : released.operations) {
                     operation();
-                }
-                if constexpr (requires { released.fence->NoteReleased(); }) {
-                    released.fence->NoteReleased();
                 }
                 Tegra::UpCensus::FenceReleased(!released.fence->IsStubbed(), census_real_released);
                 if constexpr (requires { query_cache.NoteFenceReleased(); }) {

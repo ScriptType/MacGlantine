@@ -102,26 +102,26 @@ void Joycons::ScanThread(std::stop_token stop_token) {
 
 bool Joycons::IsDeviceNew(SDL_hid_device_info* device_info) const {
     Joycon::ControllerType type{};
-    Joycon::SerialNumber serial_number{};
+    Joycon::HandleId handle_id;
 
     const auto result = Joycon::JoyconDriver::GetDeviceType(device_info, type);
     if (result != Common::Input::DriverResult::Success) {
         return false;
     }
 
-    const auto result2 = Joycon::JoyconDriver::GetSerialNumber(device_info, serial_number);
+    const auto result2 = Joycon::JoyconDriver::GetHandleId(device_info, handle_id);
     if (result2 != Common::Input::DriverResult::Success) {
         return false;
     }
 
-    auto is_handle_identical = [serial_number](std::shared_ptr<Joycon::JoyconDriver> device) {
+    auto is_handle_identical = [&handle_id](std::shared_ptr<Joycon::JoyconDriver> device) {
         if (!device) {
             return false;
         }
         if (!device->IsConnected()) {
             return false;
         }
-        if (device->GetHandleSerialNumber() != serial_number) {
+        if (device->GetHandleId() != handle_id) {
             return false;
         }
         return true;
@@ -207,8 +207,8 @@ void Joycons::RegisterNewDevice(SDL_hid_device_info* device_info) {
             }},
         };
 
-        handle->InitializeDevice();
-        handle->SetCallbacks(callbacks);
+        // With the callbacks: the thread it starts calls them from its first report on.
+        handle->InitializeDevice(callbacks);
     }
 }
 

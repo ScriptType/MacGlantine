@@ -46,25 +46,25 @@ std::size_t CalculateSize(bool tiled, u32 bytes_per_pixel, u32 width, u32 height
 /// memcpy between two spans that leaves neither: what would go outside `output` is not written, what lies outside `input` is 0.
 void CopyInside(std::span<u8> output, std::size_t to, std::span<const u8> input, std::size_t from, std::size_t bytes);
 
-/// Copies an untiled subrectangle into a tiled surface.
+/// Copies an untiled subrectangle into a tiled surface. The lines begin in slice `origin_z` and go on in the next one. With a negative pitch the first
+/// line is the highest of `input`, which begins at the lowest; the lines are still copied first to last.
 void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
                     u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 extent_y,
-                    u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling = false);
+                    u32 block_height, u32 block_depth, s64 pitch_linear, bool native_tiling = false, u32 origin_z = 0);
 
-/// Whether SwizzledRuns can name such a copy, each byte once. Pixels of 3, 6, 9 or 12 bytes: over the end of its 16 bytes the swizzle puts one on another's
-/// place. Wider than the surface: it goes on in the next row of blocks.
+/// Whether SwizzledRuns can name such a copy, each byte once. Not wider than the surface: that goes on in the next row of blocks.
 [[nodiscard]] constexpr bool HasRuns(u32 bytes_per_pixel, u32 width, u32 origin_x, u32 extent_x) {
-    return std::has_single_bit(bytes_per_pixel) && (u64{origin_x} + extent_x) * bytes_per_pixel <= (u64{width} * bytes_per_pixel + GOB_SIZE_X - 1) / GOB_SIZE_X * GOB_SIZE_X;
+    return (u64{origin_x} + extent_x) * bytes_per_pixel <= (u64{width} * bytes_per_pixel + GOB_SIZE_X - 1) / GOB_SIZE_X * GOB_SIZE_X;
 }
 
 /// Appends what SwizzleSubrect with these arguments writes of `output`: offset and size of each contiguous piece. @pre HasRuns
 void SwizzledRuns(std::vector<std::pair<u32, u32>>& runs, u32 bytes_per_pixel, u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y,
-                  u32 extent_x, u32 extent_y, u32 block_height, u32 block_depth, bool native_tiling = false);
+                  u32 extent_x, u32 extent_y, u32 block_height, u32 block_depth, bool native_tiling = false, u32 origin_z = 0);
 
-/// Copies a tiled subrectangle into a linear surface.
+/// Copies a tiled subrectangle into a linear surface (slice and pitch as above).
 void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
                       u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
-                      u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling = false);
+                      u32 extent_y, u32 block_height, u32 block_depth, s64 pitch_linear, bool native_tiling = false, u32 origin_z = 0);
 
 /// Obtains the offset of the gob for positions 'dst_x' & 'dst_y'
 u64 GetGOBOffset(u32 width, u32 height, u32 dst_x, u32 dst_y, u32 block_height,

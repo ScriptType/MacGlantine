@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include "common/logging.h"
+#include "common/nx2_host_fault.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
@@ -155,10 +156,22 @@ void EmuThread::ReloadDiskShaderCache(u64 program_id, std::stop_token stop_token
     gpu.ReleaseContext();
 }
 
+std::unique_lock<std::mutex> EmuThread::LockRun() {
+    std::unique_lock lock{should_run_mutex, std::try_to_lock};
+    while (!lock.owns_lock() && !Common::HostFault::Standstill()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        void(lock.try_lock());
+    }
+    return lock;
+}
+
 void EmuThread::SetRunning(bool should_run_) {
     {
         // Notify the running thread to change state.
-        std::unique_lock run_lk{should_run_mutex};
+        const std::unique_lock run_lk{LockRun()};
+        if (!run_lk) {
+            return;
+        }
         should_run = should_run_;
         should_run_cv.notify_one();
     }
@@ -166,7 +179,7 @@ void EmuThread::SetRunning(bool should_run_) {
     // loop; one that was asked to stop leaves the loop without pausing.
     if (!should_run_ && in_loop) {
         while (!stopped.WaitFor(std::chrono::milliseconds{20})) {
-            if (stop_source.stop_requested()) {
+            if (stop_source.stop_requested() || Common::HostFault::Standstill()) {
                 return;
             }
         }
@@ -180,7 +193,10 @@ void EmuThread::ForceStop() {
 }
 
 void EmuThread::RequestDiskShaderCacheReload(u64 program_id) {
-    std::unique_lock run_lk{should_run_mutex};
+    const std::unique_lock run_lk{LockRun()};
+    if (!run_lk) {
+        return;
+    }
     pending_shader_cache_title = program_id;
     should_run_cv.notify_one();
 }

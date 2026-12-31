@@ -17,6 +17,8 @@ struct GeometryExitEnvelope {
     std::vector<Exit> exits;
     u32 handler{};
     bool has_returns{};
+    /// The body may read R3, where the setup leaves the handler's offset: the lowering writes it.
+    bool keeps_handler_offset{};
     u32 error_offset{};
     std::string_view error;
 
@@ -26,7 +28,7 @@ struct GeometryExitEnvelope {
 inline constexpr u32 GeometryExitSetupInstructions = 5;
 
 template <typename Code>
-GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
+GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool keep_handler_offset = false) {
     constexpr u32 ModeMask = 0xc00001ffU;
     constexpr size_t Setup = GeometryExitSetupInstructions;
     GeometryExitEnvelope result;
@@ -128,7 +130,16 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             return fail(index, "native branch leaves exit envelope body");
     }
 
-    u32 live_registers = 0b1011, live_predicates = 0b1;
+    // The setup writes R0, R1, R3 and P0. All but R3, a constant, depend on the program's address
+    // and must be dead before the body reads them.
+    u32 live_registers = keep_handler_offset ? 0b0011 : 0b1011, live_predicates = 0b1;
+    const auto setup_alive = [&](size_t index, std::string_view reason) {
+        if (!keep_handler_offset) {
+            // Kirby Air Riders overwrites R3 only behind branches.
+            if (auto kept = AnalyzeGeometryExit(code, true)) return kept;
+        }
+        return fail(index, reason);
+    };
     for (size_t index = Setup; live_registers || live_predicates; ++index) {
         const u32 opcode = bits(index, 0, 12), family = opcode & 0x1ff;
         const u32 form = (opcode >> 9) & 7, guard = bits(index, 12, 4);
@@ -143,7 +154,13 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             if (form == 2 || form == 3 || form == 7) read_register(bits(index, 64, 8));
             if (has_c && (form == 1 || form == 4 || form == 5 || form == 6)) read_register(bits(index, 64, 8));
         };
-        read_predicate(guard & 7);
+        // The uniform datapath instructions below (ULDC, UIADD3, ULEA, UIMAD, UPRMT, UMOV) are
+        // guarded by a uniform predicate UPn, not Pn (lower_to_maxwell swaps it in from R239).
+        const bool uniform_datapath = opcode == 0xab9 || opcode == 0x290 || opcode == 0x890 ||
+                                      opcode == 0x291 || opcode == 0x891 || opcode == 0x2a4 ||
+                                      opcode == 0x8a4 || opcode == 0x896 || opcode == 0x882 ||
+                                      opcode == 0xc82;
+        if (!uniform_datapath) read_predicate(guard & 7);
         if (is_exit(index)) {
             // The handler finalizes the output through R0; the rest of the setup state may stay
             // live when the body ends without reading it. A predicated exit gets the same check,
@@ -156,7 +173,40 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
         if (opcode == 0x919 || opcode == 0x920 || opcode == 0x923) {
             if (opcode != 0x919) read_register(bits(index, 24, 8));
             write_register(bits(index, 16, 8));
-        } else if (opcode == 0x805 || opcode == 0xab9 || opcode == 0x945) {
+        } else if (opcode == 0x805) {
+            // CS2R SRZ: the 64-bit form zeroes a register pair.
+            write_register(bits(index, 16, 8));
+            if (bits(index, 80, 1)) write_register(bits(index, 16, 8) + 1);
+        } else if (uniform_datapath || opcode == 0x945) {
+            // No general registers or P predicates.
+        } else if (opcode == 0x3c2) {
+            // R2UR: reads a into a uniform register.
+            read_register(bits(index, 24, 8));
+        } else if (opcode == 0xb66) {
+            // TLD.SCR: a 1D or 2D .LZ fetch reads x from a and y from b, a 2D one with a sample (.MS)
+            // or offsets x and y from a and the other from b, a 3D or 2D array .LZ one a pair from a
+            // and the rest from b; other forms count as a coordinate group and a pair.
+            const u32 dimension = bits(index, 61, 3), a = bits(index, 24, 8), b = bits(index, 32, 8);
+            const bool multisample = bits(index, 78, 1) != 0;
+            const bool level = bits(index, 87, 3) == 3, offsets = bits(index, 76, 1) != 0;
+            u32 in_a = 3, in_b = 2;
+            if (multisample || (offsets && !level) ? dimension == 1
+                                                   : !level && (dimension == 2 || dimension == 5)) {
+                in_a = 2;
+                in_b = 1;
+            } else if (!level && !offsets && !multisample && dimension <= 1) {
+                in_a = 1;
+                in_b = dimension;
+            }
+            for (u32 i = 0; i < in_a && a != 255; ++i) read_register(a + i);
+            for (u32 i = 0; i < in_b && b != 255; ++i) read_register(b + i);
+            // Without a second destination every channel goes from Rd up; with one, two (one packed
+            // register of half results) go to Rd and the rest to the second.
+            const u32 rd = bits(index, 16, 8), second = bits(index, 64, 8);
+            const u32 components = std::popcount(bits(index, 72, 4));
+            const u32 results = bits(index, 79, 1) ? (components + 1) / 2 : components;
+            const u32 in_rd = second == 255 ? results : bits(index, 79, 1) ? 1 : 2;
+            for (u32 i = 0; i < results; ++i) write_register(i < in_rd ? rd + i : second + i - in_rd);
         } else if ((family == 0x020 || family == 0x021 || family == 0x023) && form != 0) {
             // FMUL, FADD, FFMA.
             read_sources(family == 0x023);
@@ -167,7 +217,7 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             read_predicate(bits(index, 87, 3));
             write_predicate(bits(index, 81, 3));
             write_predicate(bits(index, 84, 3));
-        } else if (opcode == 0x381 || opcode == 0x981) {
+        } else if (opcode == 0x381 || opcode == 0x980 || opcode == 0x981) {
             const u32 address = bits(index, 24, 8), size = bits(index, 73, 3);
             if (opcode == 0x381) read_predicate(7 - bits(index, 64, 3));
             if (address != 255) {
@@ -259,16 +309,17 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             write_predicate(bits(index, 81, 3));
             write_predicate(bits(index, 84, 3));
         } else {
-            return fail(index, "native instruction before exit setup state is dead");
+            return setup_alive(index, "native instruction before exit setup state is dead");
         }
         if ((reads & live_registers) || (read_predicates & live_predicates))
-            return fail(index, "native body reads exit setup state");
+            return setup_alive(index, "native body reads exit setup state");
         if (guard == 7) {
             live_registers &= ~writes;
             live_predicates &= ~write_predicates;
         }
     }
     result.handler = target;
+    result.keeps_handler_offset = keep_handler_offset;
     return result;
 }
 

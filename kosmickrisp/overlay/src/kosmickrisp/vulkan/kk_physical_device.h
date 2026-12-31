@@ -111,11 +111,6 @@ struct kk_physical_device {
    /* Mesh and object (task) shaders as well, once the mesh self-test
     * passed */
    bool air_mesh;
-   /* MESA_KK_MESH_PARENT: mesh pipelines with native float color formats,
-    * no blending and no logic op compile as one unspecialized parent per
-    * shader set (color formats and write masks open); draws bind children
-    * specialized from it (kk_mesh_child). Default off. */
-   bool mesh_parent;
    /* macOS major the AIR is written for (26 or 27) */
    unsigned air_os_major;
    /* MESA_KK_PSO_HALVES (default on, 0 = off): vertex and fragment shaders

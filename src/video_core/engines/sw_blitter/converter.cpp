@@ -4,7 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <span>
 #include "common/container/unordered_map.h"
@@ -95,53 +97,54 @@ constexpr std::array<f32, 256> SRGB_TO_RGB_LUT = {
     9.215819e-01f, 9.301109e-01f, 9.386857e-01f, 9.473065e-01f, 9.559733e-01f, 9.646863e-01f,
     9.734453e-01f, 9.822506e-01f, 9.911021e-01f, 1.000000e+00f};
 
-constexpr std::array<f32, 256> RGB_TO_SRGB_LUT = {
-    0.000000e+00f, 4.984009e-02f, 8.494473e-02f, 1.107021e-01f, 1.318038e-01f, 1.500052e-01f,
-    1.661857e-01f, 1.808585e-01f, 1.943532e-01f, 2.068957e-01f, 2.186491e-01f, 2.297351e-01f,
-    2.402475e-01f, 2.502604e-01f, 2.598334e-01f, 2.690152e-01f, 2.778465e-01f, 2.863614e-01f,
-    2.945889e-01f, 3.025538e-01f, 3.102778e-01f, 3.177796e-01f, 3.250757e-01f, 3.321809e-01f,
-    3.391081e-01f, 3.458689e-01f, 3.524737e-01f, 3.589320e-01f, 3.652521e-01f, 3.714419e-01f,
-    3.775084e-01f, 3.834581e-01f, 3.892968e-01f, 3.950301e-01f, 4.006628e-01f, 4.061998e-01f,
-    4.116451e-01f, 4.170030e-01f, 4.222770e-01f, 4.274707e-01f, 4.325873e-01f, 4.376298e-01f,
-    4.426010e-01f, 4.475037e-01f, 4.523403e-01f, 4.571131e-01f, 4.618246e-01f, 4.664766e-01f,
-    4.710712e-01f, 4.756104e-01f, 4.800958e-01f, 4.845292e-01f, 4.889122e-01f, 4.932462e-01f,
-    4.975329e-01f, 5.017734e-01f, 5.059693e-01f, 5.101216e-01f, 5.142317e-01f, 5.183006e-01f,
-    5.223295e-01f, 5.263194e-01f, 5.302714e-01f, 5.341862e-01f, 5.380651e-01f, 5.419087e-01f,
-    5.457181e-01f, 5.494938e-01f, 5.532369e-01f, 5.569480e-01f, 5.606278e-01f, 5.642771e-01f,
-    5.678965e-01f, 5.714868e-01f, 5.750484e-01f, 5.785821e-01f, 5.820884e-01f, 5.855680e-01f,
-    5.890211e-01f, 5.924487e-01f, 5.958509e-01f, 5.992285e-01f, 6.025819e-01f, 6.059114e-01f,
-    6.092176e-01f, 6.125010e-01f, 6.157619e-01f, 6.190008e-01f, 6.222180e-01f, 6.254140e-01f,
-    6.285890e-01f, 6.317436e-01f, 6.348780e-01f, 6.379926e-01f, 6.410878e-01f, 6.441637e-01f,
-    6.472208e-01f, 6.502595e-01f, 6.532799e-01f, 6.562824e-01f, 6.592672e-01f, 6.622347e-01f,
-    6.651851e-01f, 6.681187e-01f, 6.710356e-01f, 6.739363e-01f, 6.768209e-01f, 6.796897e-01f,
-    6.825429e-01f, 6.853807e-01f, 6.882034e-01f, 6.910111e-01f, 6.938041e-01f, 6.965826e-01f,
-    6.993468e-01f, 7.020969e-01f, 7.048331e-01f, 7.075556e-01f, 7.102645e-01f, 7.129600e-01f,
-    7.156424e-01f, 7.183118e-01f, 7.209683e-01f, 7.236121e-01f, 7.262435e-01f, 7.288625e-01f,
-    7.314693e-01f, 7.340640e-01f, 7.366470e-01f, 7.392181e-01f, 7.417776e-01f, 7.443256e-01f,
-    7.468624e-01f, 7.493880e-01f, 7.519025e-01f, 7.544061e-01f, 7.568989e-01f, 7.593810e-01f,
-    7.618526e-01f, 7.643137e-01f, 7.667645e-01f, 7.692052e-01f, 7.716358e-01f, 7.740564e-01f,
-    7.764671e-01f, 7.788681e-01f, 7.812595e-01f, 7.836413e-01f, 7.860138e-01f, 7.883768e-01f,
-    7.907307e-01f, 7.930754e-01f, 7.954110e-01f, 7.977377e-01f, 8.000556e-01f, 8.023647e-01f,
-    8.046651e-01f, 8.069569e-01f, 8.092403e-01f, 8.115152e-01f, 8.137818e-01f, 8.160402e-01f,
-    8.182903e-01f, 8.205324e-01f, 8.227665e-01f, 8.249926e-01f, 8.272109e-01f, 8.294214e-01f,
-    8.316242e-01f, 8.338194e-01f, 8.360070e-01f, 8.381871e-01f, 8.403597e-01f, 8.425251e-01f,
-    8.446831e-01f, 8.468339e-01f, 8.489776e-01f, 8.511142e-01f, 8.532437e-01f, 8.553662e-01f,
-    8.574819e-01f, 8.595907e-01f, 8.616927e-01f, 8.637881e-01f, 8.658767e-01f, 8.679587e-01f,
-    8.700342e-01f, 8.721032e-01f, 8.741657e-01f, 8.762218e-01f, 8.782716e-01f, 8.803151e-01f,
-    8.823524e-01f, 8.843835e-01f, 8.864085e-01f, 8.884274e-01f, 8.904402e-01f, 8.924471e-01f,
-    8.944480e-01f, 8.964431e-01f, 8.984324e-01f, 9.004158e-01f, 9.023935e-01f, 9.043654e-01f,
-    9.063318e-01f, 9.082925e-01f, 9.102476e-01f, 9.121972e-01f, 9.141413e-01f, 9.160800e-01f,
-    9.180133e-01f, 9.199412e-01f, 9.218637e-01f, 9.237810e-01f, 9.256931e-01f, 9.276000e-01f,
-    9.295017e-01f, 9.313982e-01f, 9.332896e-01f, 9.351761e-01f, 9.370575e-01f, 9.389339e-01f,
-    9.408054e-01f, 9.426719e-01f, 9.445336e-01f, 9.463905e-01f, 9.482424e-01f, 9.500897e-01f,
-    9.519322e-01f, 9.537700e-01f, 9.556032e-01f, 9.574316e-01f, 9.592555e-01f, 9.610748e-01f,
-    9.628896e-01f, 9.646998e-01f, 9.665055e-01f, 9.683068e-01f, 9.701037e-01f, 9.718961e-01f,
-    9.736842e-01f, 9.754679e-01f, 9.772474e-01f, 9.790225e-01f, 9.807934e-01f, 9.825601e-01f,
-    9.843225e-01f, 9.860808e-01f, 9.878350e-01f, 9.895850e-01f, 9.913309e-01f, 9.930727e-01f,
-    9.948106e-01f, 9.965444e-01f, 9.982741e-01f, 1.000000e+00f};
+/// The code nearest to it: every one of them comes back as itself.
+[[nodiscard]] u32 EncodeSrgb(f32 linear) {
+    const auto above = std::ranges::upper_bound(SRGB_TO_RGB_LUT, linear);
+    const u32 high = static_cast<u32>((std::min)(above - SRGB_TO_RGB_LUT.begin(), std::ptrdiff_t{255}));
+    const u32 low = high != 0 ? high - 1 : 0;
+    return linear - SRGB_TO_RGB_LUT[low] < SRGB_TO_RGB_LUT[high] - linear ? low : high;
+}
+
+// The two conversions of half floats are those of Eglantine 556ca226d8add9dc40935aa10a35a006f0e283a5.
+[[nodiscard]] f32 DecodeHalf(u32 bits) {
+    const u32 sign = (bits & 0x8000) << 16;
+    const u32 exponent = (bits >> 10) & 0x1f;
+    const u32 mantissa = bits & 0x3ff;
+    if (exponent == 0) {
+        const f32 magnitude = std::ldexp(static_cast<f32>(mantissa), -24);
+        return sign != 0 ? -magnitude : magnitude;
+    }
+    const u32 biased_exponent = exponent == 31 ? 255 : exponent + 112;
+    return std::bit_cast<f32>(sign | (biased_exponent << 23) | (mantissa << 13));
+}
+
+[[nodiscard]] u32 EncodeHalf(f32 value) {
+    const u32 bits = std::bit_cast<u32>(value);
+    const u32 sign = (bits >> 16) & 0x8000;
+    const u32 exponent = (bits >> 23) & 0xff;
+    const u32 mantissa = bits & 0x7fffff;
+    if (exponent == 255) {
+        return sign | 0x7c00 | (mantissa != 0 ? (mantissa >> 13) | 0x200 : 0);
+    }
+    const s32 half_exponent = static_cast<s32>(exponent) - 112;
+    if (half_exponent >= 31) {
+        return sign | 0x7c00;
+    }
+    if (half_exponent < -10) {
+        return sign;
+    }
+    const auto round_even = [](u32 significand, u32 shift) {
+        return (significand + (1u << (shift - 1)) - 1 + ((significand >> shift) & 1)) >> shift;
+    };
+    if (half_exponent <= 0) {
+        return sign | round_even(mantissa | 0x800000, 14 - half_exponent);
+    }
+    return sign | ((static_cast<u32>(half_exponent) << 10) + round_even(mantissa, 13));
+}
 
 } // namespace
 
+/// What a render target format has in its bits, from the lowest one on (its name begins at the highest). None: alpha that is not stored, 1.
 struct R32G32B32A32_FLOATTraits {
     static constexpr size_t num_components = 4;
     static constexpr std::array<ComponentType, num_components> component_types = {
@@ -283,7 +286,7 @@ struct A8R8G8B8_UNORMTraits {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::A};
 };
 
 struct A8R8G8B8_SRGBTraits {
@@ -292,34 +295,34 @@ struct A8R8G8B8_SRGBTraits {
         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::A};
 };
 
 struct A2B10G10R10_UNORMTraits {
     static constexpr size_t num_components = 4;
     static constexpr std::array<ComponentType, num_components> component_types = {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
-    static constexpr std::array<size_t, num_components> component_sizes = {2, 10, 10, 10};
+    static constexpr std::array<size_t, num_components> component_sizes = {10, 10, 10, 2};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
 };
 
 struct A2B10G10R10_UINTTraits {
     static constexpr size_t num_components = 4;
     static constexpr std::array<ComponentType, num_components> component_types = {
         ComponentType::UINT, ComponentType::UINT, ComponentType::UINT, ComponentType::UINT};
-    static constexpr std::array<size_t, num_components> component_sizes = {2, 10, 10, 10};
+    static constexpr std::array<size_t, num_components> component_sizes = {10, 10, 10, 2};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
 };
 
 struct A2R10G10B10_UNORMTraits {
     static constexpr size_t num_components = 4;
     static constexpr std::array<ComponentType, num_components> component_types = {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
-    static constexpr std::array<size_t, num_components> component_sizes = {2, 10, 10, 10};
+    static constexpr std::array<size_t, num_components> component_sizes = {10, 10, 10, 2};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::A};
 };
 
 struct A8B8G8R8_UNORMTraits {
@@ -328,7 +331,7 @@ struct A8B8G8R8_UNORMTraits {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
 };
 
 struct A8B8G8R8_SRGBTraits {
@@ -337,7 +340,7 @@ struct A8B8G8R8_SRGBTraits {
         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
 };
 
 struct A8B8G8R8_SNORMTraits {
@@ -346,7 +349,7 @@ struct A8B8G8R8_SNORMTraits {
         ComponentType::SNORM, ComponentType::SNORM, ComponentType::SNORM, ComponentType::SNORM};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
 };
 
 struct A8B8G8R8_SINTTraits {
@@ -355,7 +358,7 @@ struct A8B8G8R8_SINTTraits {
         ComponentType::SINT, ComponentType::SINT, ComponentType::SINT, ComponentType::SINT};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
 };
 
 struct A8B8G8R8_UINTTraits {
@@ -364,7 +367,7 @@ struct A8B8G8R8_UINTTraits {
         ComponentType::UINT, ComponentType::UINT, ComponentType::UINT, ComponentType::UINT};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
 };
 
 struct R16G16_UNORMTraits {
@@ -416,9 +419,9 @@ struct B10G11R11_FLOATTraits {
     static constexpr size_t num_components = 3;
     static constexpr std::array<ComponentType, num_components> component_types = {
         ComponentType::FLOAT, ComponentType::FLOAT, ComponentType::FLOAT};
-    static constexpr std::array<size_t, num_components> component_sizes = {10, 11, 11};
+    static constexpr std::array<size_t, num_components> component_sizes = {11, 11, 10};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B};
 };
 
 struct R32_SINTTraits {
@@ -451,7 +454,7 @@ struct X8R8G8B8_UNORMTraits {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::None, Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::None};
 };
 
 struct X8R8G8B8_SRGBTraits {
@@ -460,7 +463,7 @@ struct X8R8G8B8_SRGBTraits {
         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::None, Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::None};
 };
 
 struct R5G6B5_UNORMTraits {
@@ -469,16 +472,16 @@ struct R5G6B5_UNORMTraits {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
     static constexpr std::array<size_t, num_components> component_sizes = {5, 6, 5};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R};
 };
 
 struct A1R5G5B5_UNORMTraits {
     static constexpr size_t num_components = 4;
     static constexpr std::array<ComponentType, num_components> component_types = {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
-    static constexpr std::array<size_t, num_components> component_sizes = {1, 5, 5, 5};
+    static constexpr std::array<size_t, num_components> component_sizes = {5, 5, 5, 1};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::A, Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::A};
 };
 
 struct R8G8_UNORMTraits {
@@ -593,9 +596,9 @@ struct X1R5G5B5_UNORMTraits {
     static constexpr size_t num_components = 4;
     static constexpr std::array<ComponentType, num_components> component_types = {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
-    static constexpr std::array<size_t, num_components> component_sizes = {1, 5, 5, 5};
+    static constexpr std::array<size_t, num_components> component_sizes = {5, 5, 5, 1};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::None, Swizzle::R, Swizzle::G, Swizzle::B};
+        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::None};
 };
 
 struct X8B8G8R8_UNORMTraits {
@@ -604,7 +607,7 @@ struct X8B8G8R8_UNORMTraits {
         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::None, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::None};
 };
 
 struct X8B8G8R8_SRGBTraits {
@@ -613,7 +616,7 @@ struct X8B8G8R8_SRGBTraits {
         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
     static constexpr std::array<Swizzle, num_components> component_swizzle = {
-        Swizzle::None, Swizzle::B, Swizzle::G, Swizzle::R};
+        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::None};
 };
 
 template <class ConverterTraits>
@@ -705,15 +708,8 @@ private:
             // TODO: force the exponent within the range of half float. Not needed in UNORM / SNORM
             return std::bit_cast<f32>(tmp);
         };
-        const auto from_fp_n = [&sign_extend](u32 base_value, size_t bits, size_t mantissa) {
-            constexpr size_t fp32_mantissa_bits = 23;
-            size_t shift_towards = fp32_mantissa_bits - mantissa;
-            const u32 new_value =
-                static_cast<u32>(sign_extend(base_value, bits) << shift_towards) & (~(1U << 31));
-            return std::bit_cast<f32>(new_value);
-        };
         const auto calculate_snorm = [&]() {
-            return static_cast<f32>(
+            return (std::max)(-1.0f,
                 static_cast<f32>(sign_extend(value, component_sizes[which_component])) /
                 static_cast<f32>((1ULL << (component_sizes[which_component] - 1ULL)) - 1ULL));
         };
@@ -730,8 +726,7 @@ private:
             out_component = static_cast<f32>(
                 static_cast<s32>(sign_extend(value, component_sizes[which_component])));
         } else if constexpr (component_types[which_component] == ComponentType::UINT) {
-            out_component = static_cast<f32>(
-                static_cast<s32>(sign_extend(value, component_sizes[which_component])));
+            out_component = static_cast<f32>(value);
         } else if constexpr (component_types[which_component] == ComponentType::SNORM_FORCE_FP16) {
             out_component = calculate_snorm();
             out_component = force_to_fp16(out_component);
@@ -742,14 +737,9 @@ private:
             if constexpr (component_sizes[which_component] == 32) {
                 out_component = std::bit_cast<f32>(value);
             } else if constexpr (component_sizes[which_component] == 16) {
-                static constexpr u32 sign_mask = 0x8000;
-                static constexpr u32 mantissa_mask = 0x8000;
-                out_component = std::bit_cast<f32>(((value & sign_mask) << 16) |
-                                                     (((value & 0x7c00) + 0x1C000) << 13) |
-                                                     ((value & mantissa_mask) << 13));
-            } else {
-                out_component = from_fp_n(value, component_sizes[which_component],
-                                          component_sizes[which_component] - 5);
+                out_component = DecodeHalf(value);
+            } else { // (10 or 11 bits: a half float without a sign and with a shorter mantissa)
+                out_component = DecodeHalf(value << (15 - component_sizes[which_component]));
             }
         } else if constexpr (component_types[which_component] == ComponentType::SRGB) {
             if constexpr (component_swizzle[which_component] == Swizzle::A) {
@@ -772,22 +762,15 @@ private:
             which_word |= (static_cast<u32>(new_word) << bound_offsets[which_component]) &
                           component_mask[which_component];
         };
-        const auto to_fp_n = [](f32 base_value, size_t bits, size_t mantissa) {
-            constexpr size_t fp32_mantissa_bits = 23;
-            u32 tmp_value = std::bit_cast<u32>((std::max)(base_value, 0.0f));
-            size_t shift_towards = fp32_mantissa_bits - mantissa;
-            return tmp_value >> shift_towards;
-        };
         const auto calculate_unorm = [&]() {
-            return static_cast<u32>(
-                static_cast<f32>(in_component) *
-                static_cast<f32>((1ULL << (component_sizes[which_component])) - 1ULL));
+            constexpr f32 most = static_cast<f32>((1ULL << component_sizes[which_component]) - 1ULL);
+            return static_cast<u32>((std::min)((std::max)(0.0f, in_component), 1.0f) * most + 0.5f);
         };
         if constexpr (component_types[which_component] == ComponentType::SNORM ||
                       component_types[which_component] == ComponentType::SNORM_FORCE_FP16) {
-            s32 tmp_word = static_cast<s32>(
-                static_cast<f32>(in_component) *
-                static_cast<f32>((1ULL << (component_sizes[which_component] - 1ULL)) - 1ULL));
+            constexpr f32 most = static_cast<f32>((1ULL << (component_sizes[which_component] - 1ULL)) - 1ULL);
+            const f32 inside = (std::min)((std::max)(-1.0f, in_component), 1.0f) * most;
+            s32 tmp_word = static_cast<s32>(inside < 0.0f ? inside - 0.5f : inside + 0.5f);
             insert_to_word(tmp_word);
 
         } else if constexpr (component_types[which_component] == ComponentType::UNORM ||
@@ -798,30 +781,22 @@ private:
             s32 tmp_word = static_cast<s32>(in_component);
             insert_to_word(tmp_word);
         } else if constexpr (component_types[which_component] == ComponentType::UINT) {
-            u32 tmp_word = static_cast<u32>(in_component);
+            u32 tmp_word = static_cast<u32>((std::max)(0.0f, in_component));
             insert_to_word(tmp_word);
         } else if constexpr (component_types[which_component] == ComponentType::FLOAT) {
             if constexpr (component_sizes[which_component] == 32) {
                 u32 tmp_word = std::bit_cast<u32>(in_component);
                 insert_to_word(tmp_word);
             } else if constexpr (component_sizes[which_component] == 16) {
-                static constexpr u32 sign_mask = 0x8000;
-                static constexpr u32 mantissa_mask = 0x03ff;
-                static constexpr u32 exponent_mask = 0x7c00;
-                const u32 tmp_word = std::bit_cast<u32>(in_component);
-                const u32 half = ((tmp_word >> 16) & sign_mask) |
-                                 ((((tmp_word & 0x7f800000) - 0x38000000) >> 13) & exponent_mask) |
-                                 ((tmp_word >> 13) & mantissa_mask);
-                insert_to_word(half);
+                insert_to_word(EncodeHalf(in_component));
             } else {
-                insert_to_word(to_fp_n(in_component, component_sizes[which_component],
-                                       component_sizes[which_component] - 5));
+                insert_to_word(EncodeHalf((std::max)(0.0f, in_component)) >> (15 - component_sizes[which_component]));
             }
         } else if constexpr (component_types[which_component] == ComponentType::SRGB) {
             if constexpr (component_swizzle[which_component] != Swizzle::A) {
                 if constexpr (component_sizes[which_component] == 8) {
-                    const u32 index = calculate_unorm();
-                    in_component = RGB_TO_SRGB_LUT[index];
+                    insert_to_word(EncodeSrgb((std::max)(0.0f, in_component)));
+                    return;
                 } else {
                     UNIMPLEMENTED_MSG("SRGB Conversion with component sizes of {} is unimplemented",
                                       component_sizes[which_component]);
@@ -875,10 +850,10 @@ public:
                         words[bound_words[3]],
                         new_components[static_cast<size_t>(component_swizzle[3])]);
                 } else {
-                    new_components[3] = 0.0f;
+                    new_components[3] = 1.0f;
                 }
             } else {
-                new_components[3] = 0.0f;
+                new_components[3] = 1.0f;
             }
         }
     }
@@ -912,6 +887,8 @@ public:
                     ConvertFromComponent<3>(
                         words[bound_words[3]],
                         old_components[static_cast<size_t>(component_swizzle[3])]);
+                } else {
+                    ConvertFromComponent<3>(words[bound_words[3]], 1.0f);
                 }
             }
             std::memcpy(&output[pixel * total_bytes_per_pixel], words.data(),

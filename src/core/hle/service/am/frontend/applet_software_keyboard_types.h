@@ -32,8 +32,6 @@ enum class SwkbdAppletVersion : u32_le {
     Version327689 = 0x50009,   // 5.0.0 - 5.1.0
     Version393227 = 0x6000B,   // 6.0.0 - 7.0.1
     Version524301 = 0x8000D,   // 8.0.0+
-    Version1310736 = 0x140010, // Switch 2 (Pokemon Pokopia): 0x530-byte config, UTF-8 text
-    Version1441810 = 0x160012, // Switch 2: native 0x530-byte config
 };
 
 enum class SwkbdType : u32 {
@@ -187,6 +185,8 @@ struct SwkbdConfigNew {
 };
 static_assert(sizeof(SwkbdConfigNew) == 0x4C8 - sizeof(SwkbdConfigCommon),
               "SwkbdConfigNew has incorrect size.");
+
+// The whole config of a Switch 2 library (nn::swkbd::KbdConfigForGen2 in the SDK), known by its size
 struct SwkbdConfigNative {
     std::array<u8, 0x3AA> common_prefix{};
     bool use_utf8{};

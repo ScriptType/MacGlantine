@@ -8,7 +8,8 @@ Source code: https://github.com/ScriptType/MacGlantine
 
 What a macOS build of this tree compiles in. A packaged app carries the licence
 texts of all of it, and of the libraries bundled with it, in
-Contents/Resources/Licenses. Written by tools/macos/licenses.py.
+Contents/Resources/Licenses. The build inventory comes from tools/macos/licenses.py.
+The package notes and the nghttp2 licence below supplement that inventory.
 
 Fetched by the build (CPM, see cpmfile.json)
 ============================================
@@ -64,6 +65,12 @@ httplib v0.46.0
     licence: MIT
     source:  https://github.com/yhirose/cpp-httplib
     texts:   LICENSE in its sources
+
+nghttp2 v1.72.0
+    licence: MIT
+    source:  https://github.com/nghttp2/nghttp2
+    texts:   COPYING in its sources and reproduced below
+    The HTTP/2 library is linked statically; there is no separate nghttp2 dylib.
 
 nlohmann_json v3.12.0
     licence: MIT
@@ -169,3 +176,67 @@ spirv-headers
 
 zstd
     licence: (BSD-3-Clause OR GPL-2.0-only) AND BSD-2-Clause AND MIT
+
+Additional components in the macOS release package
+==================================================
+
+The app's own THIRD_PARTY_NOTICES.txt lists the versions, source locations and
+bundled files for that particular build. In addition to the build dependencies
+above, the macOS package includes these libraries:
+
+Sparkle 2.10.1 (official builds with the updater)
+    licence: MIT
+    source:  https://github.com/sparkle-project/Sparkle
+    texts:   Sparkle/LICENSE in the app's licence folder
+
+Vulkan loader
+    licence: Apache-2.0
+    source:  https://github.com/KhronosGroup/Vulkan-Loader
+
+KosmicKrisp (Mesa)
+    source:  https://gitlab.freedesktop.org/mesa/mesa.git
+    The pinned revision and the changes to the driver are in kosmickrisp/.
+    See the Mesa licence texts supplied with the driver for the individual files.
+
+Libraries brought in by the linked Homebrew packages:
+
+    dav1d       BSD-2-Clause
+    lame        LGPL-2.0-or-later
+    libvmaf     BSD-2-Clause-Patent
+    libvpx      BSD-3-Clause
+    mpg123      LGPL-2.1-only
+    svt-av1     BSD-3-Clause
+    x264        GPL-2.0-or-later
+    x265        GPL-2.0-or-later
+    xz          0BSD AND GPL-2.0-or-later
+
+FFmpeg's libavcodec links x265 4.4 (libx265.224.dylib) in this release build.
+Source: https://github.com/Multicorewareinc/x265/releases/download/4.4/x265_4.4.tar.gz
+The x265 licence is in the x265 folder in the app's licence directory.
+
+nghttp2 v1.72.0 — COPYING
+=========================
+
+The MIT License
+
+Copyright (c) 2012, 2014, 2015, 2016 Tatsuhiro Tsujikawa
+Copyright (c) 2012, 2014, 2015, 2016 nghttp2 contributors
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

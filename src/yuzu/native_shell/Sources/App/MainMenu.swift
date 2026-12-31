@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The menu bar (design-fable.md "Menus"): MacGlantine, File, Edit, View, Game, Window, Help, and
+// The menu bar: MacGlantine, File, Edit, View, Game, Window, Help, and
 // the hidden Develop menu ("Show features for developers", ui.show_developer_features). Every
 // keyboard shortcut of the app is here and carries Cmd, so keys without Cmd always reach the game.
 

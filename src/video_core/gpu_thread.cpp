@@ -361,6 +361,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                         }
                         const Tegra::MemoryManager::DeferCacheNotices defer;
                         run->func();
+                        // Cache notices queued by func look the table up by ID on the back.
+                        // Release its owner there, after the last notice has run.
+                        split.DeferFunction([owner = std::move(run->page_table)] {});
                     } else {
                         split.DeferFunction(std::move(run->func));
                     }
@@ -371,7 +374,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                             *rasterizer_ptr, *this, state, command.addr, command.size, sequence,
                             command.timing, command.defer_wait);
                         if (command.invalidate && command.result->wait_tick == 0) {
-                            // EDEN_NX2_COH: as below, a read fault's unprotect
+                            // Coh: as below, a read fault's unprotect
                             VideoCommon::Coh::t_read_fault = command.addr;
                             rasterizer_ptr->OnCacheInvalidation(command.addr, command.size);
                         }
@@ -417,7 +420,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                                                     next.published_work_sequence, read->timing,
                                                     read->defer_wait);
                 if (read->invalidate && read->result->wait_tick == 0) {
-                    // EDEN_NX2_COH: a read fault's invalidation is an unprotect, not a write
+                    // Coh: a read fault's invalidation is an unprotect, not a write
                     // (OnCacheInvalidation takes the flag)
                     VideoCommon::Coh::t_read_fault = read->addr;
                     renderer.ReadRasterizer()->OnCacheInvalidation(read->addr, read->size);
@@ -566,7 +569,7 @@ bool ThreadManager::TryRun(std::function<void()>&& func) {
 
 void ThreadManager::RunPageTableChange(Tegra::MemoryManager& memory, GPUVAddr addr, u64 size,
                                        std::function<void()>&& func, bool is_async) {
-    PushCommand(RunCommand{std::move(func), &memory, addr, size}, false, is_async);
+    PushCommand(RunCommand{std::move(func), memory.shared_from_this(), addr, size}, false, is_async);
 }
 
 void ThreadManager::InvalidateRegion(DAddr addr, u64 size) {

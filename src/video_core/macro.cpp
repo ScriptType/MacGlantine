@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <optional>
+#include <mutex>
 #include <span>
 
 #include <fstream>
@@ -1349,15 +1350,53 @@ static void Dump(u64 hash, std::span<const u32> code, bool decompiled = false) {
     macro_file.write(reinterpret_cast<const char*>(code.data()), code.size_bytes());
 }
 
-YUZU_NO_INLINE void MacroEngine::ReadNativeMemory(Engines::Maxwell3D& maxwell3d, u32 method,
-                                                u32 address, u32 value) {
-    constexpr u32 MemAddressA = 0x154, MemAddressB = 0x155, DataRamAddress = 0x156;
-    constexpr u32 DmaReadFifoed = 0x158;
-    auto& fifo = native_fifo;
-    const GPUVAddr source = (GPUVAddr{maxwell3d.GetRegisterValue(MemAddressA) & 0x1ffffff} << 32) |
-                            maxwell3d.GetRegisterValue(MemAddressB);
+YUZU_NO_INLINE void MacroEngine::NativeDma(Engines::Maxwell3D& maxwell3d, u32 method,
+                                         u32 address, u32 value, std::span<const u32> regs,
+                                         std::vector<u32>& fifo) {
+    constexpr u32 DmaReadFifoed = 0x158, DmaWrite = 0x159, DmaReduction = 0x15a, DmaSync = 0x15c;
+    // NVC797/NVC7C0_SET_MME_MEM_ADDRESS_A_UPPER is bits 16:0 (clc797.h, clc7c0.h).
+    const GPUVAddr source = (GPUVAddr{regs[0x154] & 0x1ffff} << 32) | regs[0x155];
+    const u32 ram = regs[0x156];
     auto& memory = maxwell3d.GetMemoryManager();
-    const u32 ram = maxwell3d.GetRegisterValue(DataRamAddress);
+    auto& dram = *native_interpreter.active_dram;
+    maxwell3d.draw_manager.DrawDeferred(maxwell3d);
+    // A DMA may use the three words whose value still lives in an indirect grid snapshot.
+    const u32 count = address == DmaSync || address == DmaReduction ? 1 : value;
+    if (address != DmaReadFifoed && ram <= 0x22 && u64{ram} + count > 0x20 &&
+        !maxwell3d.MaterializeNativeIndirectDimensions()) {
+        native_execution_failed = true;
+        return;
+    }
+    if (address == DmaWrite || address == DmaReduction || address == DmaSync) {
+        LOG_DEBUG(HW_GPU, "Native MME DMA {:#x} RAM {:#x} words {}", address, ram, count);
+        if (ram >= dram.size() || count > dram.size() - ram) [[unlikely]] {
+            LOG_ERROR(HW_GPU, "MME DMA outside data RAM: {:#x}+{}", ram, count);
+            return;
+        }
+        if (address == DmaSync) {
+            // Local completion word, not a second store to the last GPU address.
+            dram[ram] = value;
+            return;
+        }
+        if (count == 0) {
+            return;
+        }
+        std::optional<u32> reduction;
+        if (address == DmaReduction) {
+            if ((value & 0x100) || (value & 0x20) || (source & 3)) [[unlikely]] {
+                static std::once_flag unsupported;
+                std::call_once(unsupported, [=] {
+                    LOG_WARNING(HW_GPU, "Unsupported MME reduction {:#x} at {:#x}", value, source);
+                });
+                return;
+            }
+            const u32 op = value & 7;
+            reduction = (value & 0x10) && (op == 1 || op == 2) ? op + 8 : op;
+        }
+        VideoCommon::PrepChannel::MmeStore(maxwell3d, source, std::span{dram}.subspan(ram, count),
+                                            reduction);
+        return;
+    }
     // The words may have just been written by the GPU (e.g. indirect draw arguments
     // from a culling dispatch) and still be only in host buffers: flush them first,
     // or the macro draws with an older frame's arguments (objects pop in and out).
@@ -1400,8 +1439,8 @@ YUZU_NO_INLINE void MacroEngine::ReadNativeMemory(Engines::Maxwell3D& maxwell3d,
         const u32 word = dma_words[i];
         if (address == DmaReadFifoed) {
             fifo.push_back(word);
-        } else if (ram + i < native_interpreter.active_dram->size()) {
-            (*native_interpreter.active_dram)[ram + i] = word;
+        } else if (u64{ram} + i < dram.size()) {
+            dram[ram + i] = word;
         }
     }
 }
@@ -1553,8 +1592,8 @@ struct MacroJitVerifyScratch {
 
 /// EDEN_NX2_MACRO_JIT_VERIFY=<n>: runs a call compiled and also interpreted, from the data RAM
 /// and FIFO the call started with and with the register values the JIT read, and compares the
-/// method writes, data RAM, FIFO use and result (3D calls with an MME_DMA_READ into the data RAM
-/// are not: the interpreter cannot redo it). The JIT drops no writes itself here (all are
+/// method writes, data RAM, FIFO use and result (data RAM changes from DMA reads and SYNC
+/// cannot be replayed by the verifier). The JIT drops no writes itself here (all are
 /// recorded). `kind` names the engine in the log.
 template <typename Read, typename Write>
 [[gnu::noinline]] void VerifyNativeJit(MacroEngine& engine, u32 method,
@@ -1578,7 +1617,7 @@ template <typename Read, typename Write>
         },
         [&](u32 address, u32 value) {
             v.jit_writes.emplace_back(address, value);
-            read_data_ram |= dma_reads && address == DmaRead;
+            read_data_ram |= dma_reads && (address == DmaRead || address == 0x15c);
             return write(address, value);
         });
     if (!result.success) {
@@ -1674,7 +1713,7 @@ void RunNativeJit(MacroEngine& engine, u32 method, std::span<const u32> paramete
 /// change nothing are dropped before CallMethod, as a memo replay drops them (most by the
 /// compiled code itself), and other state register writes are stored without it
 /// (Maxwell3D::MacroStateWrite). `parameters` (ProcessMacro's copy) is the call's FIFO: copied
-/// into native_fifo only when an MME_DMA_READ_FIFOED appends (ReadNativeMemory).
+/// into native_fifo only when an MME_DMA_READ_FIFOED appends (NativeDma).
 template <typename Emit>
 void ExecuteNativeJit(MacroEngine& engine, Core::System& system, Engines::Maxwell3D& maxwell3d,
                       u32 method, std::span<const u32> parameters, Emit& emit) {
@@ -1776,8 +1815,8 @@ bool MacroEngine::ExecuteComputeJit(u32 start, std::vector<u32>& parameters,
     const auto emit = [&](u32 address, u32 value) {
         return callbacks.emit(callbacks.emit_user, address, value);
     };
-    // Compute emits never append to the FIFO (no MME DMA reads): the parameters stay intact.
-    RunNativeJit(*this, start, std::span<const u32>{parameters}, parameters, read, emit, false,
+    // The JIT refreshes its FIFO pointer after each emit, including a FIFOed read.
+    RunNativeJit(*this, start, std::span<const u32>{parameters}, parameters, read, emit, true,
                  "compute");
     return true;
 #else
@@ -1834,16 +1873,9 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                 {
                     maxwell3d.CallMethod(system, address, value, true);
                 }
-                // Turing MME memory reads (methods 0x550 SET_MME_MEM_ADDRESS_A/B, 0x558 data RAM
-                // address, 0x55c MME_DMA_READ into data RAM, 0x560 MME_DMA_READ_FIFOED into
-                // the load FIFO, which the macro then reads after a load barrier).
-                constexpr u32 DmaRead = 0x157, DmaReadFifoed = 0x158;
-                if (address == DmaRead || address == DmaReadFifoed) {
-                    read_memory = true;
-                    // A waiting draw may write what is read (the same count written again above
-                    // did not draw it).
-                    maxwell3d.draw_manager.DrawDeferred(maxwell3d);
-                    ReadNativeMemory(maxwell3d, method, address, value);
+                if (IsDmaMethod(address)) {
+                    read_memory = true; // changed RAM and ordered guest effects cannot be memoized
+                    NativeDma(maxwell3d, method, address, value, maxwell3d.regs.reg_array, fifo);
                 }
                 return true;
             };

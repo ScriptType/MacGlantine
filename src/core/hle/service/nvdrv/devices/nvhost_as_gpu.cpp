@@ -33,6 +33,7 @@
 #include "core/hle/service/nvdrv/devices/nvhost_gpu.h"
 #include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_tile_order.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/draw_prep.h"
@@ -162,17 +163,13 @@ namespace {
 // new pages at the same address, a reused device range still shows the old pages, which the
 // kernel may already have given to other data (upstream 9d90f25bfe: Ocarina of Time meshes whose
 // index and vertex bytes were an actor pack, white areas after area changes). Points the range at
-// the pages the CPU range has now. EDEN_NX2_REFRESH_BACKING=0: not checked, as before.
+// the pages the CPU range has now.
 [[gnu::noinline]] bool Nx2RefreshBacking(Tegra::MaxwellDeviceMemoryManager& smmu,
                        Core::Memory::Memory& memory,
                        Core::Asid asid, DAddr device_address, u64 cpu_address, u64 size) {
-    static const bool enabled = [] {
-        const char* const value = std::getenv("EDEN_NX2_REFRESH_BACKING");
-        return value == nullptr || !Common::Nx2EnvOff(value);
-    }();
     constexpr u64 PageSize = Core::Memory::YUZU_PAGESIZE;
     constexpr uintptr_t PageMask = static_cast<uintptr_t>(Core::Memory::YUZU_PAGEMASK);
-    if (!enabled || (cpu_address & Core::Memory::YUZU_PAGEMASK) != 0 ||
+    if ((cpu_address & Core::Memory::YUZU_PAGEMASK) != 0 ||
         (device_address & Core::Memory::YUZU_PAGEMASK) != 0) {
         return true;
     }
@@ -229,7 +226,7 @@ namespace {
 void nvhost_as_gpu::Nx2GmmuChange(u64 gpu_address, u64 size, std::function<void()>&& func) {
     // Inline still records on the GPU thread, never the caller's ioctl lock.
     std::scoped_lock lock(nx2_legacy_mutex);
-    nx2_legacy_changes.push_back({gmmu.get(), gpu_address, size, std::move(func)});
+    nx2_legacy_changes.push_back({gmmu, gpu_address, size, std::move(func)});
 }
 
 DAddr nvhost_as_gpu::Nx2PinHandle(u32 handle) {
@@ -270,7 +267,8 @@ void nvhost_as_gpu::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {
 // (the page tables' with RunPageTableChange), which waits for room in the GPU thread's queue. So
 // they queue them after `mutex` is released: the GPU thread takes `mutex` to back a sparse block
 // (Nx2BackSparse), and a full queue with `mutex` held stopped both (Mario Kart World at its first
-// load screen).
+// load screen). RemoveListener keeps the address space alive during these calls. At enqueue
+// RunCommand takes ownership of the exact table the callback borrows, independent of the fd.
 void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size) {
     Tegra::MemoryManager* target = nullptr;
     DAddr device_address{};
@@ -825,6 +823,12 @@ NvResult nvhost_as_gpu::Remap(std::span<IoctlRemapEntry> entries) {
         GPUVAddr virtual_address{static_cast<u64>(entry.as_offset_big_pages)
                                  << vm.big_page_size_bits};
         u64 size{static_cast<u64>(entry.big_pages) << vm.big_page_size_bits};
+        if (Tegra::g_nx2_ampere && entry.flags != 0) [[unlikely]] {
+            static std::atomic<u32> lines{};
+            if (lines.fetch_add(1, std::memory_order_relaxed) < 4) { // (a mode of tiled pictures could come here: Tegra::TileOrder)
+                LOG_ERROR(Service_NVDRV, "coh_order: a remap entry at {:#x} has flags {:#x}, which nobody reads", virtual_address, entry.flags);
+            }
+        }
 
         auto alloc{allocation_map.upper_bound(virtual_address)};
 
@@ -883,6 +887,12 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
 
     // Remaps a subregion of an existing mapping to a different PA
     if ((params.flags & MappingFlags::Remap) != MappingFlags::None) {
+        if (Tegra::g_nx2_ampere && (params.flags & MappingFlags::Raw) != MappingFlags::None) [[unlikely]] {
+            static std::atomic<u32> lines{};
+            if (lines.fetch_add(1, std::memory_order_relaxed) < 4) {
+                LOG_ERROR(Service_NVDRV, "coh_order remap WRONG: {:#x} asks for the tiled view (flags {:#x}), which declares nothing here", params.offset, static_cast<u32>(params.flags));
+            }
+        }
         if (auto const it = mapping_map.find(params.offset); it != mapping_map.end()) {
             auto const mapping = it->second;
             if (mapping.size < params.mapping_size) {
@@ -924,6 +934,11 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         }
     }()};
 
+    const auto declare = [&](u64 gpu_address) { // (a Switch 2 program's)
+        if (Tegra::g_nx2_ampere) {
+            Tegra::TileOrder::Declare(Tegra::TileOrder::By::AddressSpace, (params.flags & MappingFlags::Raw) != MappingFlags::None ? 1 : 0, gpu_address, size);
+        }
+    };
     if ((params.flags & MappingFlags::Fixed) != MappingFlags::None) {
         auto alloc{allocation_map.upper_bound(params.offset)};
 
@@ -934,6 +949,7 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         }
 
         const bool use_big_pages = alloc->second.big_pages && big_page;
+        declare(params.offset);
         Tegra::Nx2SparseMarkWritten(params.offset, size);
         Nx2GmmuChange(params.offset, size,
                       [target = gmmu.get(), offset = static_cast<u64>(params.offset), device_address, size,
@@ -965,6 +981,7 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
             ASSERT_MSG(false, "Failed to allocate free space in the GPU AS!");
             return NvResult::InsufficientMemory;
         }
+        declare(params.offset);
         Tegra::Nx2SparseMarkWritten(params.offset, aligned_size);
         Nx2GmmuChange(params.offset, aligned_size,
                       [target = gmmu.get(), offset = static_cast<u64>(params.offset), device_address,

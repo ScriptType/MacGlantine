@@ -39,6 +39,9 @@ public:
     ~StagingBufferPool();
 
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
+    /// A copy needed by the operation being recorded. It cannot be put off, and this is not
+    /// a point at which to submit or wait. Stream first, otherwise charge even over budget.
+    StagingBufferRef RequestForOperation(size_t size);
     /// An upload slice that may be bound as a uniform buffer: Metal checks the shader's declared
     /// 64 KiB from the binding offset against the end of the buffer. The stream buffer has that
     /// tail; a staging buffer taken instead (ring busy, or too large) holds at least 64 KiB.
@@ -54,11 +57,12 @@ public:
     /// the oldest staging whose work is already submitted. With `may_flush` and only the tick
     /// being recorded holding staging, that tick is submitted first (the caller is at a point
     /// where a submit loses nothing: no draw or dispatch is being set up). Every request the
-    /// stream buffer does not serve does this with `may_flush` false; a request larger than the
+    /// stream buffer does not serve does this with `may_flush` false. Unless `may_wait` is false,
+    /// a request larger than the
     /// budget is served once nothing else is in flight. False when the request would still go
     /// over the budget (only staging of the tick being recorded is left, and it could not be
     /// submitted): a caller that can put the work off does.
-    [[gnu::noinline]] bool Reserve(size_t size, bool may_flush);
+    [[gnu::noinline]] bool Reserve(size_t size, bool may_flush, bool may_wait = true);
     /// Whether a request for `size` bytes would stay in the budget now. It waits for nothing.
     [[nodiscard]] bool HasRoom(size_t size);
 
@@ -128,11 +132,12 @@ private:
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
     /// `spill_min`: the least size of the staging buffer taken when the ring can't serve it.
-    StagingBufferRef GetStreamBuffer(size_t size, size_t spill_min = 0);
+    StagingBufferRef GetStreamBuffer(size_t size, size_t spill_min = 0, bool may_wait = true);
 
     bool AreRegionsActive(size_t region_begin, size_t region_end) const;
 
-    StagingBufferRef GetStagingBuffer(size_t size, MemoryUsage usage, bool deferred = false);
+    StagingBufferRef GetStagingBuffer(size_t size, MemoryUsage usage, bool deferred = false,
+                                      bool may_wait = true);
 
     std::optional<StagingBufferRef> TryGetReservedBuffer(size_t size, MemoryUsage usage,
                                                          bool deferred);

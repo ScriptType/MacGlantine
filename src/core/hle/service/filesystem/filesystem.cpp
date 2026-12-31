@@ -80,8 +80,11 @@ Result VfsDirectoryServiceWrapper::CreateFile(const std::string& path_, u64 size
         return ResultUnknown;
     }
     if (!file->Resize(size)) {
-        // TODO(DarkLordZach): Find a better error code for this
-        return ResultUnknown;
+        // The console creates no file it has no room for; an empty one would read as a save.
+        LOG_ERROR(Service_FS, "No room for {:#x} bytes in {}", size, file->GetName());
+        file.reset();
+        dir->DeleteFile(Common::FS::GetFilename(path));
+        return FileSys::ResultUsableSpaceNotEnough;
     }
     return ResultSuccess;
 }
@@ -215,7 +218,7 @@ Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
         LOG_ERROR(Service_FS, "Could not copy {} to {}: keeping the source", src_path, dest_path);
         dest.reset();
         DeleteFile(dest_path);
-        return ResultUnknown;
+        return FileSys::ResultUsableSpaceNotEnough;
     }
 
     if (!src->GetContainingDirectory()->DeleteFile(Common::FS::GetFilename(src_path))) {

@@ -128,9 +128,6 @@ struct kk_shader_info {
       /* The mesh shader's output primitive (enum mesa_prim: points, lines or
        * triangles) */
       uint8_t prim;
-      /* MESA_KK_MESH_PARENT: the pipeline is an unspecialized parent, draws
-       * bind kk_mesh_child() */
-      bool parent;
    } mesh;
 
    union {
@@ -214,21 +211,6 @@ kk_shader_holds_pipeline(const struct kk_shader_info *info)
 struct kk_device;
 struct kk_shader;
 
-/* The pipeline state to bind for a mesh parent (info.mesh.parent) with these
- * color attachment pixel formats (MTL_PIXEL_FORMAT_INVALID: none) and Vulkan
- * write masks, MAX_DRAW_BUFFERS of each: a child specialized from the parent
- * on first use (no compile), kept for the shader's life. NULL when Metal
- * refused the specialization (remembered, not tried again; *error
- * VK_ERROR_UNKNOWN) or the table could not grow (not remembered; *error
- * VK_ERROR_OUT_OF_HOST_MEMORY): the caller records *error on the command
- * buffer and must not draw with the parent, whose write masks would act as
- * all enabled. */
-mtl_render_pipeline_state *kk_mesh_child(struct kk_device *dev,
-                                         struct kk_shader *shader,
-                                         const enum mtl_pixel_format *formats,
-                                         const uint8_t *write_masks,
-                                         VkResult *error);
-
 /* Threadgroup size the VS, TES and GS compute passes are compiled for and
  * dispatched with */
 #define KK_POLY_WG_SIZE 64u
@@ -249,9 +231,6 @@ struct kk_pipeline_handles {
           * pipeline. */
          mtl_compute_pipeline_state *pre_render[4];
          uint32_t pre_render_count;
-         /* Children of an unspecialized mesh parent (render), see
-          * kk_mesh_child(); NULL otherwise */
-         struct kk_mesh_children *children;
       } gfx;
       mtl_compute_pipeline_state *cs;
    };

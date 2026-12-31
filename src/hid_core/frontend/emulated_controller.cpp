@@ -426,6 +426,14 @@ void EmulatedController::ReloadInput() {
         auto& motion = controller.motion_state[index];
         emulated_motion.ResetRotations();
         emulated_motion.ResetQuaternion();
+        // A keyboard or a pad without a sensor lies still. All zeros would be free fall, and a
+        // slot whose last pad had a sensor would keep its last reading.
+        const std::string engine = motion_params[index].Get("engine", "null");
+        if (engine.empty() || engine == "null" ||
+            emulated_motion.GetAcceleration().Length() == 0.0f) {
+            emulated_motion.SetAcceleration({0.0f, 0.0f, -1.0f});
+            emulated_motion.SetGyroscope({});
+        }
         motion.accel = emulated_motion.GetAcceleration();
         motion.gyro = emulated_motion.GetGyroscope();
         motion.rotation = emulated_motion.GetRotations();

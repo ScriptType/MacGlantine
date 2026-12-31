@@ -120,10 +120,6 @@ bool WindowInput(u64 host, u32 size, void* dest, bool held) noexcept {
     ++seen.proof_window;
     return true;
 }
-const char* PaperCovers(const Coverage&, u64 handle, bool, u32, u32) noexcept {
-    return OpCovers(handle);
-}
-u32 PaperChannels(u32 format) noexcept { return Channels(static_cast<VideoCore::Surface::PixelFormat>(format)); }
 OffRecorder::OffRecorder(u64, u64) noexcept : outer{off_recorder} {
     off_recorder = true;
 }

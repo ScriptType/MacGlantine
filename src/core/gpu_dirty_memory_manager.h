@@ -86,34 +86,12 @@ public:
         return true;
     }
 
-    /// ORs into `mask` the 64-byte chunks of the 4 KiB device page at `address` that hold
-    /// collected writes not known applied: pending ones, and those of a gather in progress
-    /// (applied or not, as it was before the gather started). Always answers: waits for the
-    /// lock, whose holders never wait for anything while holding it.
-    void CollectedChunks(PAddr address, u64& mask) {
-        std::scoped_lock lk{guard};
-        const auto add = [&](TransformAddress t) {
-            const PAddr half = static_cast<PAddr>(t.address) << page_bits;
-            if (IsValid(t.address) && (half & ~PAddr{page_mask | page_size}) == address) {
-                mask |= static_cast<u64>(t.mask) << ((half & page_size) != 0 ? 32 : 0);
-            }
-        };
-        add(current.load(std::memory_order_acquire));
-        for (const TransformAddress& t : back_buffer) {
-            add(t);
-        }
-        // A gather reads front_buffer without the lock but only changes it under it.
-        for (const TransformAddress& t : front_buffer) {
-            add(t);
-        }
-    }
-
     /// False only when nothing is collected: `current` is the reset sentinel and no gather is in
     /// progress (back_buffer holds entries only while `current` is not the sentinel: every
     /// Collect leaves a real transform there, and a Gather empties back_buffer as it resets
     /// `current`). Lock-free. Only conclusive for a caller holding the lock the page's stores and
     /// their collect run under (CachedWriteLock): it sees every collect of that page made before
-    /// it, so false means CollectedChunks would add nothing for the page. A gather's reset is
+    /// it, so false means nothing is collected for the page. A gather's reset is
     /// released after its `gathering` increment, so seeing the reset means seeing the gather (or
     /// its end, when its writes are applied). (IsValid can't tell the sentinel: a u32 address is
     /// always below 2^39.)
@@ -149,7 +127,7 @@ public:
             }
         }
         {
-            std::scoped_lock lk(guard); // CollectedChunks reads it under the lock
+            std::scoped_lock lk(guard);
             front_buffer.clear();
         }
         gathering.fetch_sub(1, std::memory_order_acq_rel);

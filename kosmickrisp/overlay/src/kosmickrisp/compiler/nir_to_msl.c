@@ -392,12 +392,20 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
       ALU_BINOP("%");
       break;
    case nir_op_ishl:
-      ALU_BINOP("<<");
-      break;
    case nir_op_ishr:
-   case nir_op_ushr:
-      ALU_BINOP(">>");
+   case nir_op_ushr: {
+      const char *op = instr->op == nir_op_ishl ? "<<" : ">>";
+      if (instr->def.bit_size >= 32) {
+         ALU_BINOP(op);
+      } else {
+         /* NIR masks before Metal promotes narrow operands to int. */
+         alu_src_to_msl(ctx, instr, 0);
+         P(ctx, " %s (", op);
+         alu_src_to_msl(ctx, instr, 1);
+         P(ctx, " & %uu)", instr->def.bit_size - 1);
+      }
       break;
+   }
    case nir_op_ige:
    case nir_op_uge:
       ALU_BINOP(">=");
@@ -2687,16 +2695,9 @@ alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
 {
    unsigned fp_math_ctrl = alu->fp_math_ctrl;
 
-   /* TODO_KOSMICKRISP Investigate why bcsel do not have inf nan preserve */
-   if (alu->op == nir_op_bcsel) {
-      for (unsigned i = 0; i < 3; i++) {
-         const nir_instr *parent = nir_def_instr(alu->src[i].src.ssa);
-         if (parent->type == nir_instr_type_alu) {
-            const nir_alu_instr *src_alu = nir_instr_as_alu(parent);
-            fp_math_ctrl |= src_alu->fp_math_ctrl;
-         }
-      }
-   }
+   /* Metal attaches fast math flags to ?: even though it just moves bits. */
+   if (alu->op == nir_op_bcsel)
+      return "safe";
 
    /* KK_WORKAROUND_14 Since comparison operations must always preserve NANs,
     * this is always applied */
@@ -2747,9 +2748,18 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
    case nir_instr_type_tex:
       tex_to_msl(ctx, nir_instr_as_tex(instr));
       break;
-   case nir_instr_type_intrinsic:
-      intrinsic_to_msl(ctx, nir_instr_as_intrinsic(instr));
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      /* The bounds check is also a select: offset < size ? load : 0. */
+      const bool bounded =
+         intr->intrinsic == nir_intrinsic_load_global_constant_bounded;
+      if (bounded)
+         P_IND(ctx, "{\n#pragma METAL fp math_mode(safe)\n");
+      intrinsic_to_msl(ctx, intr);
+      if (bounded)
+         P_IND(ctx, "}\n");
       break;
+   }
    case nir_instr_type_load_const:
       // consts get inlined into their uses
       break;

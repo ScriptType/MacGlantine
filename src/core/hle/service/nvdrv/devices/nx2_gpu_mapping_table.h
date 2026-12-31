@@ -76,7 +76,6 @@ public:
                 return {};
             }
         }
-        const auto full_before = VerifyBefore();
         const auto before = Capture(gpu, size);
         Trim(gpu, size);
         const auto position = std::upper_bound(mappings.begin(), mappings.end(), gpu,
@@ -84,17 +83,16 @@ public:
             return address < range.gpu;
         });
         mappings.insert(position, {gpu, cpu, size});
-        return {true, 0, Changes(before, gpu, size, full_before)};
+        return {true, 0, Changes(before, gpu, size)};
     }
 
     Update Unmap(u64 gpu, u64 size) {
         if (!Valid(gpu, size)) {
             return {};
         }
-        const auto full_before = VerifyBefore();
         const auto before = Capture(gpu, size);
         Trim(gpu, size);
-        return {true, 0, Changes(before, gpu, size, full_before)};
+        return {true, 0, Changes(before, gpu, size)};
     }
 
     Update Acquire(u64 address, u64 size) {
@@ -106,11 +104,10 @@ public:
                 return {};
             }
         }
-        const auto full_before = VerifyBefore();
         const auto before = Capture(address, size);
         const u64 id = next_lease++;
         leases.emplace(id, Range{address, address, size});
-        return {true, id, Changes(before, address, size, full_before)};
+        return {true, id, Changes(before, address, size)};
     }
 
     Update Release(u64 id) {
@@ -119,10 +116,9 @@ public:
             return {};
         }
         const Range lease = it->second;
-        const auto full_before = VerifyBefore();
         const auto before = Capture(lease.gpu, lease.size);
         leases.erase(it);
-        return {true, 0, Changes(before, lease.gpu, lease.size, full_before)};
+        return {true, 0, Changes(before, lease.gpu, lease.size)};
     }
 
     bool UsesBacking(u64 cpu, u64 size) const {
@@ -198,21 +194,6 @@ private:
         std::vector<Range> leases;   ///< Those overlapping the range
         bool any_leases{};           ///< Whether the table had any lease (Effective joins ranges)
     };
-
-    /// EDEN_NX2_GPUMAP_VERIFY=<n> also computes every n-th change list from the whole table, as
-    /// before the delta, and logs any difference.
-    std::optional<std::vector<Range>> VerifyBefore() const {
-        static const u64 verify_every = [] {
-            const char* value = std::getenv("EDEN_NX2_GPUMAP_VERIFY");
-            return value ? std::strtoull(value, nullptr, 10) : u64{0};
-        }();
-        static std::atomic<u64> calls{};
-        if (verify_every == 0 ||
-            calls.fetch_add(1, std::memory_order_relaxed) % verify_every != 0) [[likely]] {
-            return std::nullopt;
-        }
-        return Effective();
-    }
 
     Window Capture(u64 gpu, u64 size) const {
         Window window;
@@ -302,37 +283,8 @@ private:
         return changes;
     }
 
-    std::vector<Change> Changes(const Window& before, u64 gpu, u64 size,
-                                const std::optional<std::vector<Range>>& full_before) const {
-        auto changes = Difference(before, Capture(gpu, size), gpu, size);
-        if (full_before) [[unlikely]] {
-            static std::atomic<u64> checks{};
-            static std::atomic<u64> mismatches{};
-            const auto full = Difference(*full_before);
-            const bool same = std::ranges::equal(changes, full, [](const Change& a, const Change& b) {
-                return a.range.gpu == b.range.gpu && a.range.cpu == b.range.cpu &&
-                       a.range.size == b.range.size && a.map == b.map && a.native == b.native;
-            });
-            const u64 n = checks.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (!same && mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
-                LOG_ERROR(Service_NVDRV,
-                          "GPU mapping delta mismatch at {:#x}+{:#x}: {} changes, whole table {}",
-                          gpu, size, changes.size(), full.size());
-                const std::array<const std::vector<Change>*, 2> lists{&changes, &full};
-                for (const auto* list : lists) {
-                    for (const auto& c : *list) {
-                        LOG_ERROR(Service_NVDRV, "  {} gpu={:#x} cpu={:#x} size={:#x} map={} native={}",
-                                  list == &changes ? "delta" : "whole", c.range.gpu, c.range.cpu,
-                                  c.range.size, c.map, c.native);
-                    }
-                }
-            }
-            if ((n & 255) == 0 || n == 16) {
-                LOG_INFO(Service_NVDRV, "GPU mapping delta verify: {} checks {} mismatches", n,
-                         mismatches.load(std::memory_order_relaxed));
-            }
-        }
-        return changes;
+    std::vector<Change> Changes(const Window& before, u64 gpu, u64 size) const {
+        return Difference(before, Capture(gpu, size), gpu, size);
     }
 
     static bool Overlaps(u64 a, u64 size_a, u64 b, u64 size_b) {
@@ -369,41 +321,6 @@ private:
             return it->cpu + (gpu - it->gpu);
         }
         return std::nullopt;
-    }
-
-    /// The changes from `before` (an Effective()) to now over the whole table: what the windowed
-    /// Difference is checked against under EDEN_NX2_GPUMAP_VERIFY.
-    std::vector<Change> Difference(const std::vector<Range>& before) const {
-        const auto after = Effective();
-        std::vector<u64> boundaries;
-        for (const auto* ranges : {&before, &after}) {
-            for (const auto& range : *ranges) {
-                boundaries.push_back(range.gpu);
-                boundaries.push_back(range.gpu + range.size);
-            }
-        }
-        Sort(boundaries);
-        std::vector<Change> changes;
-        for (size_t i = 1; i < boundaries.size(); ++i) {
-            const u64 start = boundaries[i - 1];
-            const auto old_cpu = Lookup(before, start);
-            const auto new_cpu = Lookup(after, start);
-            if (old_cpu == new_cpu) {
-                continue;
-            }
-            const bool native = new_cpu && !Lookup(mappings, start);
-            const bool map = new_cpu.has_value();
-            const u64 cpu = new_cpu.value_or(old_cpu.value_or(0));
-            const u64 size = boundaries[i] - start;
-            if (!changes.empty() && changes.back().map == map && changes.back().native == native &&
-                changes.back().range.gpu + changes.back().range.size == start &&
-                changes.back().range.cpu + changes.back().range.size == cpu) {
-                changes.back().range.size += size;
-            } else {
-                changes.push_back({{start, cpu, size}, map, native});
-            }
-        }
-        return changes;
     }
 
     void Trim(u64 gpu, u64 size) {

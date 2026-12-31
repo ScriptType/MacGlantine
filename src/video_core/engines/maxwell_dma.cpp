@@ -20,7 +20,7 @@
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_store_rect.h"
-#include "video_core/nx2_coh_ingress.h"
+#include "video_core/nx2_tile_order.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/nx2_prov.h"
 #include "video_core/renderer_base.h"
@@ -45,9 +45,21 @@ void MaxwellDMA::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
 
 void MaxwellDMA::ConsumeSinkImpl(Core::System& system) {
     for (auto [method, value] : method_sink) {
-        regs.reg_array[method] = value;
+        StoreRegister(method, value);
     }
     method_sink.clear();
+}
+
+void MaxwellDMA::StoreRegister(u32 method, u32 value) {
+    regs.reg_array[method] = value;
+    // The packed origin and the two 32-bit ones are one state: the last write counts.
+    if (method == offsetof(Regs, src_params.origin) / sizeof(u32)) {
+        regs.src_origin_x = value & 0xffff;
+        regs.src_origin_y = value >> 16;
+    } else if (method == offsetof(Regs, dst_params.origin) / sizeof(u32)) {
+        regs.dst_origin_x = value & 0xffff;
+        regs.dst_origin_y = value >> 16;
+    }
 }
 
 void MaxwellDMA::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
@@ -63,7 +75,7 @@ void MaxwellDMA::CallMethod(Core::System& system, u32 method, u32 method_argumen
         return;
     }
 
-    regs.reg_array[method] = method_argument;
+    StoreRegister(method, method_argument);
 
     if (method == offsetof(Regs, launch_dma) / sizeof(u32)) {
         Launch();
@@ -91,39 +103,82 @@ bool MaxwellDMA::AdmitRead(GPUVAddr address, u64 size) {
     return true;
 }
 
+DmaLineOrder MaxwellDMA::FindLineOrder() const {
+    const LaunchDMA& launch = regs.launch_dma;
+    if (launch.multi_line_enable ||
+        (launch.remap_enable && regs.remap_const.dst_x == RemapConst::Swizzle::CONST_A)) {
+        return DmaLineOrder::Straight;
+    }
+    const bool is_src_pitch = IsPitchKind(memory_manager.GetPageKind(regs.offset_in));
+    const bool is_dst_pitch = IsPitchKind(memory_manager.GetPageKind(regs.offset_out));
+    return is_src_pitch == is_dst_pitch ? DmaLineOrder::Straight
+           : is_dst_pitch               ? DmaLineOrder::FromTiled
+                                        : DmaLineOrder::ToTiled;
+}
+
+MaxwellDMA::Bytes MaxwellDMA::RowBytes(bool target, DmaLineOrder order) const {
+    const LaunchDMA& launch = regs.launch_dma;
+    const auto& remap = regs.remap_const;
+    const u64 unit = launch.remap_enable
+                         ? u64{remap.component_size_minus_one + 1} *
+                               ((std::max)(remap.num_src_components_minus_one.Value(),
+                                           remap.num_dst_components_minus_one.Value()) + 1)
+                         : 1;
+    const u64 line = u64{regs.line_length_in} * unit;
+    const u64 rows = launch.multi_line_enable ? (std::max<u32>)(regs.line_count, 1) : 1;
+    const s64 pitch = target ? regs.pitch_out : regs.pitch_in;
+    const u64 step = static_cast<u64>(pitch < 0 ? -pitch : pitch);
+    GPUVAddr begin = target ? regs.offset_out : regs.offset_in;
+    u64 size = (rows - 1) * step + line;
+    if (pitch < 0) {
+        begin -= (rows - 1) * step;
+    }
+    const auto other = target ? launch.src_memory_layout : launch.dst_memory_layout;
+    if (launch.multi_line_enable && other == LaunchDMA::MemoryLayout::BLOCKLINEAR) {
+        size = (std::max)(size, rows * step); // the chip's way takes the last pitch whole
+    }
+    if (order == (target ? DmaLineOrder::ToTiled : DmaLineOrder::FromTiled)) {
+        // The order of a GOB puts a byte anywhere in it.
+        const GPUVAddr end = (begin + size + GOB_SIZE - 1) & ~u64{GOB_SIZE - 1};
+        begin &= ~u64{GOB_SIZE - 1};
+        size = end - begin;
+    }
+    return {begin, size};
+}
+
 void MaxwellDMA::Launch() {
+    const DmaLineOrder order = FindLineOrder();
     if (prep != nullptr) [[unlikely]] {
         // Draw prep: the copy runs on the back with these registers (a mirror engine).
-        prep->DmaLaunch(*this);
+        prep->DmaLaunch(*this, order);
         return;
     }
+    Execute(order);
+}
+
+void MaxwellDMA::Execute(DmaLineOrder order) {
     LOG_TRACE(Render_OpenGL, "DMA copy {:#x} -> {:#x}", static_cast<GPUVAddr>(regs.offset_in), GPUVAddr(regs.offset_out));
     // TODO(Subv): Perform more research and implement all features of this engine.
     const LaunchDMA& launch = regs.launch_dma;
     if (VideoCommon::HeldWords::count.load(std::memory_order_relaxed) != 0) [[unlikely]] {
-        // Source and target whole: pitch rows from the first to the last, a block linear surface by its size.
+        // Source and target whole: rows from the lowest to the highest, a block linear surface by its size.
         const u64 unit = launch.remap_enable
                              ? u64{regs.remap_const.component_size_minus_one + 1} *
                                    ((std::max)(regs.remap_const.num_src_components_minus_one.Value(),
                                                regs.remap_const.num_dst_components_minus_one.Value()) + 1)
                              : 1;
-        const u64 line = u64{regs.line_length_in} * unit;
-        const u64 rows = launch.multi_line_enable ? std::max<u32>(regs.line_count, 1) : 1;
-        const auto land = [&](GPUVAddr at, LaunchDMA::MemoryLayout layout, s64 pitch, const DMA::Parameters& params,
+        const auto land = [&](bool target, LaunchDMA::MemoryLayout layout, const DMA::Parameters& params,
                               VideoCommon::GateDiag::Key key) {
-            const s64 span = static_cast<s64>(rows - 1) * pitch;
-            const u64 back = span < 0 ? static_cast<u64>(-span) : 0;
-            const bool pitched = layout == LaunchDMA::MemoryLayout::PITCH || !launch.multi_line_enable;
-            VideoCommon::LandHeldIn(*rasterizer, memory_manager, pitched ? at - back : at,
-                                    pitched ? (span < 0 ? back : static_cast<u64>(span)) + line
-                                            : Tegra::Texture::CalculateSize(
-                                                  true, static_cast<u32>(unit), params.width, params.height,
-                                                  params.depth, params.block_size.height, params.block_size.depth),
-                                    key);
+            const bool rows = layout == LaunchDMA::MemoryLayout::PITCH || !launch.multi_line_enable;
+            const Bytes bytes = rows ? RowBytes(target, order)
+                                     : Bytes{target ? regs.offset_out : regs.offset_in,
+                                             CalculateSize(true, static_cast<u32>(unit), params.width, params.height,
+                                                           params.depth, params.block_size.height, params.block_size.depth)};
+            VideoCommon::LandHeldIn(*rasterizer, memory_manager, bytes.begin, bytes.size, key);
         };
-        land(regs.offset_in, launch.src_memory_layout, regs.pitch_in, regs.src_params,
+        land(false, launch.src_memory_layout, regs.src_params,
              VideoCommon::GateDiag::Key::HeldWaitSource);
-        land(regs.offset_out, launch.dst_memory_layout, regs.pitch_out, regs.dst_params,
+        land(true, launch.dst_memory_layout, regs.dst_params,
              VideoCommon::GateDiag::Key::HeldWaitTarget);
     }
     if (VideoCommon::g_prep_check_writes) [[unlikely]] {
@@ -151,7 +206,7 @@ void MaxwellDMA::Launch() {
         constexpr u64 MaxRows = 256;
         const bool dst_pitch = launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH;
         const u64 rows = launch.multi_line_enable ? std::max<u32>(regs.line_count, 1) : 1;
-        const bool packed = rows == 1 || regs.pitch_out == regs.line_length_in;
+        const bool packed = rows == 1 || static_cast<u32>(regs.pitch_out) == regs.line_length_in;
         const u64 lines = packed ? 1 : rows;
         const u64 line_length = packed ? rows * regs.line_length_in : regs.line_length_in;
         const auto& origin = VideoCommon::Prov::CurrentOrigin();
@@ -242,47 +297,35 @@ void MaxwellDMA::Launch() {
                 return (address & ~0x1f0ULL) | ((address & 0x40) >> 2) | ((address & 0x10) << 1) |
                        ((address & 0x180) >> 1) | ((address & 0x20) << 3);
             };
-            const auto src_kind = memory_manager.GetPageKind(regs.offset_in);
-            const auto dst_kind = memory_manager.GetPageKind(regs.offset_out);
-            const bool is_src_pitch = IsPitchKind(src_kind);
-            const bool is_dst_pitch = IsPitchKind(dst_kind);
-            if (!is_src_pitch && is_dst_pitch) {
-                // The permutation changes bits 4..8 only. Cover each touched GOB
-                // before creating any scoped write, including a partial first GOB.
-                const GPUVAddr src = regs.offset_in;
-                const GPUVAddr first = src & ~0x1ffULL;
-                const GPUVAddr end = (src + regs.line_length_in + 511) & ~0x1ffULL;
-                if (regs.line_length_in && !AdmitRead(first, end - first + (src & 15))) return;
-                UNIMPLEMENTED_IF(regs.line_length_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_out % 16 != 0);
+            // The order moves 16 bytes of the tiled side together: whole ones, and what is left at
+            // the two ends of the copy.
+            const auto by_unit = [&](GPUVAddr tiled, auto&& copy) {
+                for (u32 offset = 0; offset < regs.line_length_in;) {
+                    const u32 bytes = (std::min)(regs.line_length_in - offset, 16 - static_cast<u32>((tiled + offset) & 15));
+                    copy(convert_linear_2_blocklinear_addr(tiled + offset), offset, bytes);
+                    offset += bytes;
+                }
+            };
+            using Source = Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>;
+            if (order == DmaLineOrder::FromTiled) {
+                // Cover each touched GOB before the first write.
+                const Bytes tiled = RowBytes(false, order);
+                if (regs.line_length_in && !AdmitRead(tiled.begin, tiled.size)) return;
                 read_buffer.resize_destructive(16);
-                for (u32 offset = 0; offset < regs.line_length_in; offset += 16) {
-                    const Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
-                        source(memory_manager,
-                               convert_linear_2_blocklinear_addr(regs.offset_in + offset), 16,
-                               &read_buffer);
-                    memory_manager.WriteBlock(regs.offset_out + offset, source.data(), 16);
-                }
-            } else if (is_src_pitch && !is_dst_pitch) {
-                if (!AdmitRead(regs.offset_in, (u64{regs.line_length_in} + 15) & ~15ULL)) return;
-                UNIMPLEMENTED_IF(regs.line_length_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_out % 16 != 0);
-                // A software block-linear write: evidence over every GOB it reaches, again
-                // after the writes for GOBs they gave memory (Nx2BackSparseWrite).
-                const bool late = VideoCommon::Coh::Ingress::active &&
-                                  MarkGobs(regs.offset_out, regs.line_length_in);
+                by_unit(regs.offset_in, [&](GPUVAddr at, u32 offset, u32 bytes) {
+                    const Source source(memory_manager, at, bytes, &read_buffer);
+                    memory_manager.WriteBlock(regs.offset_out + offset, source.data(), bytes);
+                });
+            } else if (order == DmaLineOrder::ToTiled) {
+                if (!AdmitRead(regs.offset_in, regs.line_length_in)) return;
                 read_buffer.resize_destructive(16);
-                for (u32 offset = 0; offset < regs.line_length_in; offset += 16) {
-                    const Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
-                        source(memory_manager, regs.offset_in + offset, 16, &read_buffer);
-                    memory_manager.WriteBlock(
-                        convert_linear_2_blocklinear_addr(regs.offset_out + offset), source.data(), 16);
-                }
-                if (late) [[unlikely]] {
-                    (void)MarkGobs(regs.offset_out, regs.line_length_in);
-                }
+                by_unit(regs.offset_out, [&](GPUVAddr at, u32 offset, u32 bytes) {
+                    const Source source(memory_manager, regs.offset_in + offset, bytes, &read_buffer);
+                    memory_manager.WriteBlock(at, source.data(), bytes);
+                    if (VideoCommon::g_prep_check_writes) [[unlikely]] { // where the bytes really go
+                        VideoCommon::PrepBackWrite(VideoCommon::PrepWrite::Dma, at, bytes);
+                    }
+                });
             } else {
                 const auto result = accelerate.BufferCopy(regs.offset_in, regs.offset_out,
                                                           regs.line_length_in);
@@ -290,27 +333,10 @@ void MaxwellDMA::Launch() {
                     return;
                 }
                 if (result == DMA::CopyResult::Fallback) {
-                    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
-                        // Capture the source (a flushed private copy: a span is live memory),
-                        // then the fenced inheritance walk, then write the captured bytes;
-                        // again after the write for pages it gave memory.
-                        read_buffer.resize_destructive(regs.line_length_in);
-                        memory_manager.ReadBlock(regs.offset_in, read_buffer.data(), regs.line_length_in);
-                        const bool late = VideoCommon::Coh::Ingress::CopyGpu(
-                            memory_manager, regs.offset_out, regs.offset_in, regs.line_length_in);
-                        memory_manager.WriteBlock(regs.offset_out, read_buffer.data(),
-                                                        regs.line_length_in);
-                        if (late) [[unlikely]] {
-                            (void)VideoCommon::Coh::Ingress::CopyGpu(
-                                memory_manager, regs.offset_out, regs.offset_in, regs.line_length_in);
-                        }
-                    } else {
-                        const Tegra::Memory::GpuGuestMemory<
-                            u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
-                            source(memory_manager, regs.offset_in, regs.line_length_in, &read_buffer);
-                        memory_manager.WriteBlock(regs.offset_out, source.data(),
-                                                        regs.line_length_in);
-                    }
+                    // The source first, into a copy of its own (a span is live memory, and the two may overlap).
+                    read_buffer.resize_destructive(regs.line_length_in);
+                    memory_manager.ReadBlock(regs.offset_in, read_buffer.data(), regs.line_length_in);
+                    memory_manager.WriteBlock(regs.offset_out, read_buffer.data(), regs.line_length_in);
                 }
             }
         }
@@ -319,62 +345,41 @@ void MaxwellDMA::Launch() {
     ReleaseSemaphore();
 }
 
-[[gnu::noinline]] bool MaxwellDMA::MarkGobs(GPUVAddr address, u64 size) {
-    const GPUVAddr first = address & ~0x1ffULL;
-    const GPUVAddr end = (address + size + 511) & ~0x1ffULL;
-    return VideoCommon::Coh::Ingress::MarkGpu(memory_manager, first, end - first);
+namespace {
+/// The slice of a volume a copy begins in. A layer the surface does not have is ignored.
+u32 FirstSlice(const DMA::Parameters& params) {
+    return params.layer < params.depth ? params.layer : 0;
 }
 
-std::span<const u8> MaxwellDMA::OrderedSource(GPUVAddr address, std::span<const u8> bytes,
-                                              bool& maxwell, const SourceShape& shape) {
-    // A Maxwell source decode needs its bytes read, then a fenced walk: copy the (possibly
-    // live) span, then walk; the verdict is the one of a load.
-    if (!maxwell) {
-        return bytes;
-    }
-    order_buffer.assign(bytes.begin(), bytes.end());
-    maxwell = VideoCommon::Coh::Ingress::ContentMaxwell(memory_manager, address, bytes.size(),
-                                                        shape.bytes_per_pixel, shape.width,
-                                                        shape.height, shape.depth,
-                                                        shape.block_height, shape.block_depth,
-                                                        order_buffer);
-    return order_buffer;
+/// How many of `lines` lines, the first one at `y` of the first slice, the surface has: those behind
+/// the end of a slice go on in the next one.
+u32 LinesInside(const DMA::Parameters& params, u32 y, u32 lines) {
+    const u64 inside = y < params.height ? u64{params.height - y} * (params.depth - FirstSlice(params)) : 0;
+    return static_cast<u32>((std::min<u64>)(lines, inside));
 }
 
-bool MaxwellDMA::SourceOrder(GPUVAddr address, u64 size) {
-    return VideoCommon::Coh::Ingress::active &&
-           VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
-           rasterizer->AccessAccelerateDMA().MaxwellOrderAt(address, size);
-}
+/// Bytes from the lowest to the highest of `lines` lines, and the lowest one's place against the first.
+struct Lines {
+    u64 size;
+    u64 below;
 
-[[gnu::noinline]] bool MaxwellDMA::WriterOrder(GPUVAddr address, u64 size, bool& late) {
-    // mxw-prov MxwPartial: Maxwell only if every live image over the destination agrees;
-    // native otherwise, and a native write marks before its bytes.
-    if (!VideoCommon::Coh::Ingress::active) [[likely]] {
-        return false;
-    }
-    if (VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
-        rasterizer->AccessAccelerateDMA().MaxwellOrderAt(address, size)) {
-#ifdef NX2_COH_DIAG
-        VideoCommon::Coh::Ingress::NoteMaxwellWrite(memory_manager, address, size);
-#endif
-        return true;
-    }
-    late = VideoCommon::Coh::Ingress::MarkGpu(memory_manager, address, size);
-    return false;
-}
+    Lines(s64 pitch, u64 bytes, u32 lines)
+        : size{lines == 0 ? 0 : static_cast<u64>(pitch < 0 ? -pitch : pitch) * (lines - 1) + bytes},
+          below{pitch < 0 && lines != 0 ? size - bytes : 0} {}
+};
+} // Anonymous namespace
 
 bool MaxwellDMA::CopyBlockLinearToPitch() {
-   
-
     u32 bytes_per_pixel = 1;
     DMA::ImageOperand src_operand;
     src_operand.bytes_per_pixel = bytes_per_pixel;
     src_operand.params = regs.src_params;
+    src_operand.origin_x = regs.src_origin_x;
+    src_operand.origin_y = regs.src_origin_y;
     src_operand.address = regs.offset_in;
 
     DMA::BufferOperand dst_operand;
-    dst_operand.pitch = static_cast<u32>(std::abs(regs.pitch_out));
+    dst_operand.pitch = static_cast<u32>(regs.pitch_out);
     dst_operand.width = regs.line_length_in;
     dst_operand.height = regs.line_count;
     dst_operand.address = regs.offset_out;
@@ -383,13 +388,14 @@ bool MaxwellDMA::CopyBlockLinearToPitch() {
     copy_info.length_y = regs.line_count;
     copy_info.remapped = regs.launch_dma.remap_enable != 0;
     auto& accelerate = rasterizer->AccessAccelerateDMA();
-    if (accelerate.ImageToBuffer(copy_info, src_operand, dst_operand)) {
+    // (the chip's way knows the first slice and ascending lines only)
+    const u32 slice = FirstSlice(regs.src_params);
+    if (slice == 0 && regs.pitch_out >= 0 &&
+        accelerate.ImageToBuffer(copy_info, src_operand, dst_operand)) {
         return true;
     }
 
     UNIMPLEMENTED_IF(regs.src_params.block_size.width != 0);
-    UNIMPLEMENTED_IF(regs.src_params.block_size.depth != 0);
-    UNIMPLEMENTED_IF(regs.src_params.block_size.depth == 0 && regs.src_params.depth != 1);
 
     // Deswizzle the input and copy it over.
     const DMA::Parameters& src_params = regs.src_params;
@@ -403,7 +409,7 @@ bool MaxwellDMA::CopyBlockLinearToPitch() {
 
     u32 width = src_params.width;
     u32 x_elements = regs.line_length_in;
-    u32 x_offset = src_params.origin.x;
+    u32 x_offset = regs.src_origin_x;
     u32 bpp_shift = 0U;
     if (!is_remapping) {
         bpp_shift = Common::FoldRight(
@@ -422,37 +428,39 @@ bool MaxwellDMA::CopyBlockLinearToPitch() {
     const size_t src_size =
         CalculateSize(true, bytes_per_pixel, width, height, depth, block_height, block_depth);
 
-    // (one row can be longer than the pitch)
-    const size_t dst_size = regs.line_count == 0 ? 0 : size_t{dst_operand.pitch} * (regs.line_count - 1) + (std::max<size_t>)(dst_operand.pitch, size_t{x_elements} * bytes_per_pixel);
+    // Only the lines the source has are written.
+    const u32 y_offset = regs.src_origin_y;
+    const u32 lines = LinesInside(src_params, y_offset, regs.line_count);
+    if (lines == 0 || x_elements == 0) {
+        return true;
+    }
+    const s64 pitch = regs.pitch_out;
+    const u64 row_bytes = u64{x_elements} * bytes_per_pixel;
+    const Lines rows(pitch, row_bytes, lines);
+    const size_t dst_size = rows.size;
+    const GPUVAddr dst_addr = regs.offset_out - rows.below;
 
     // The destination is read-modify-write: padding and untouched bytes survive.
-    if (!AdmitRead(src_operand.address, src_size) || !AdmitRead(dst_operand.address, dst_size)) {
+    if (!AdmitRead(src_operand.address, src_size) || !AdmitRead(dst_addr, dst_size)) {
         return false;
     }
-    bool src_maxwell = SourceOrder(src_operand.address, src_size);
+    const bool native = memory_manager.NativeOrder();
+    Tegra::TileOrder::Check(Tegra::TileOrder::Use::Dma, src_operand.address, native);
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, src_operand.address, src_size, &read_buffer);
-    const auto source = OrderedSource(src_operand.address, tmp_read_buffer, src_maxwell,
-                                      {bytes_per_pixel, width, height, depth, block_height, block_depth});
     // Bytes the copy leaves alone may exist only on the GPU: flush them first. Not when nothing
-    // is left alone: rows that fill the pitch, all of them inside the source (UnswizzleSubrect
-    // stops at its height).
-    const bool packed = dst_operand.pitch == x_elements * bytes_per_pixel &&
-                        src_params.origin.y <= height &&
-                        regs.line_count <= height - src_params.origin.y;
+    // is left alone: rows that fill the pitch.
+    const u64 step = static_cast<u64>(pitch < 0 ? -pitch : pitch);
+    const bool packed = lines == 1 || step == row_bytes;
     const auto write = [&]<Tegra::Memory::GuestMemoryFlags Flags>() {
         VideoCommon::StoreRect::Store<Flags>(
-            memory_manager, dst_operand.address, dst_size, std::has_single_bit(bytes_per_pixel), write_buffer,
+            memory_manager, dst_addr, dst_size, true, write_buffer,
             [&](VideoCommon::StoreRect::Runs& runs) {
-                // (as UnswizzleSubrect: the lines behind the source's height come from its next slices)
-                const u64 rows = src_params.origin.y < height ? u64{height - src_params.origin.y} * depth : 0;
-                VideoCommon::StoreRect::Rows(runs, 0, dst_operand.pitch, u64{x_elements} * bytes_per_pixel, (std::min<u64>)(regs.line_count, rows),
-                                             dst_size);
+                VideoCommon::StoreRect::Rows(runs, 0, step, row_bytes, lines, dst_size);
             },
             [&](std::span<u8> surface) {
-                UnswizzleSubrect(surface, source, bytes_per_pixel, width, height, depth, x_offset, src_params.origin.y, x_elements,
-                                 regs.line_count, block_height, block_depth, dst_operand.pitch,
-                                 memory_manager.UsesNativeTiling() && !src_maxwell);
+                UnswizzleSubrect(surface, tmp_read_buffer, bytes_per_pixel, width, height, depth, x_offset, y_offset, x_elements,
+                                 lines, block_height, block_depth, pitch, native, slice);
             });
     };
     if (packed) {
@@ -465,7 +473,6 @@ bool MaxwellDMA::CopyBlockLinearToPitch() {
 
 bool MaxwellDMA::CopyPitchToBlockLinear() {
     UNIMPLEMENTED_IF_MSG(regs.dst_params.block_size.width != 0, "Block width is not one");
-    UNIMPLEMENTED_IF(regs.dst_params.layer != 0);
 
     const bool is_remapping = regs.launch_dma.remap_enable != 0;
     const u32 num_remap_components = regs.remap_const.num_dst_components_minus_one + 1;
@@ -475,6 +482,8 @@ bool MaxwellDMA::CopyPitchToBlockLinear() {
     DMA::ImageOperand dst_operand;
     dst_operand.bytes_per_pixel = bytes_per_pixel;
     dst_operand.params = regs.dst_params;
+    dst_operand.origin_x = regs.dst_origin_x;
+    dst_operand.origin_y = regs.dst_origin_y;
     dst_operand.address = regs.offset_out;
     DMA::BufferOperand src_operand;
     src_operand.pitch = regs.pitch_in;
@@ -486,7 +495,10 @@ bool MaxwellDMA::CopyPitchToBlockLinear() {
     copy_info.length_y = regs.line_count;
     copy_info.remapped = regs.launch_dma.remap_enable != 0;
     auto& accelerate = rasterizer->AccessAccelerateDMA();
-    if (accelerate.BufferToImage(copy_info, src_operand, dst_operand)) {
+    // (as in CopyBlockLinearToPitch)
+    const u32 slice = FirstSlice(regs.dst_params);
+    if (slice == 0 && regs.pitch_in >= 0 &&
+        accelerate.BufferToImage(copy_info, src_operand, dst_operand)) {
         return true;
     }
 
@@ -496,7 +508,7 @@ bool MaxwellDMA::CopyPitchToBlockLinear() {
 
     u32 width = dst_params.width;
     u32 x_elements = regs.line_length_in;
-    u32 x_offset = dst_params.origin.x;
+    u32 x_offset = regs.dst_origin_x;
     u32 bpp_shift = 0U;
     if (!is_remapping) {
         bpp_shift = Common::FoldRight(
@@ -514,39 +526,41 @@ bool MaxwellDMA::CopyPitchToBlockLinear() {
     const u32 block_depth = dst_params.block_size.depth;
     const size_t dst_size =
         CalculateSize(true, bytes_per_pixel, width, height, depth, block_height, block_depth);
-    const size_t src_pitch = static_cast<size_t>(regs.pitch_in);
-    const size_t src_size = regs.line_count == 0 ? 0 : src_pitch * (regs.line_count - 1) + (std::max)(src_pitch, size_t{x_elements} * bytes_per_pixel);
+    const u32 y_offset = regs.dst_origin_y;
+    const u32 lines = LinesInside(dst_params, y_offset, regs.line_count);
+    if (lines == 0 || x_elements == 0) {
+        return true;
+    }
+    const s64 pitch = regs.pitch_in;
+    const Lines rows(pitch, u64{x_elements} * bytes_per_pixel, lines);
+    const size_t src_size = rows.size;
 
-    GPUVAddr src_addr = regs.offset_in;
-    GPUVAddr dst_addr = regs.offset_out;
+    const GPUVAddr src_addr = regs.offset_in - rows.below;
+    const GPUVAddr dst_addr = regs.offset_out;
     // The destination is read-modify-write: padding and untouched bytes survive.
     if (!AdmitRead(src_addr, src_size) || !AdmitRead(dst_addr, dst_size)) {
         return false;
     }
-    bool late = false;
-    const bool maxwell = WriterOrder(dst_addr, dst_size, late);
-    SCOPE_EXIT { // after the destination write below: pages it gave memory
-        if (late) [[unlikely]] (void)VideoCommon::Coh::Ingress::MarkGpu(memory_manager, dst_addr, dst_size);
-    };
+    const bool native = memory_manager.NativeOrder();
+    Tegra::TileOrder::Check(Tegra::TileOrder::Use::Dma, dst_addr, native);
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, src_addr, src_size, &read_buffer);
     // As in CopyBlockLinearToPitch: no flush when the copy replaces the whole image (only the
     // alignment padding around it is left alone). OoT's video writes its planes like this, every
     // frame, over an image the GPU wrote.
-    const bool whole = x_offset == 0 && x_elements == width && dst_params.origin.y == 0 &&
-                       regs.line_count >= height && depth == 1 && dst_params.layer == 0;
+    const bool whole = x_offset == 0 && x_elements == width && y_offset == 0 &&
+                       lines >= height && depth == 1;
     const auto write = [&]<Tegra::Memory::GuestMemoryFlags Flags>() {
-        const bool native = memory_manager.UsesNativeTiling() && !maxwell;
         VideoCommon::StoreRect::Store<Flags>(
             memory_manager, dst_addr, dst_size, HasRuns(bytes_per_pixel, width, x_offset, x_elements), write_buffer,
             [&](VideoCommon::StoreRect::Runs& runs) {
-                SwizzledRuns(runs, bytes_per_pixel, width, height, depth, x_offset, dst_params.origin.y, x_elements, regs.line_count,
-                             block_height, block_depth, native);
+                SwizzledRuns(runs, bytes_per_pixel, width, height, depth, x_offset, y_offset, x_elements, lines,
+                             block_height, block_depth, native, slice);
             },
             [&](std::span<u8> surface) {
                 //  If the input is linear and the output is tiled, swizzle the input and copy it over.
-                SwizzleSubrect(surface, tmp_read_buffer, bytes_per_pixel, width, height, depth, x_offset, dst_params.origin.y, x_elements,
-                               regs.line_count, block_height, block_depth, regs.pitch_in, native);
+                SwizzleSubrect(surface, tmp_read_buffer, bytes_per_pixel, width, height, depth, x_offset, y_offset, x_elements,
+                               lines, block_height, block_depth, pitch, native, slice);
             });
     };
     if (whole) {
@@ -574,8 +588,8 @@ bool MaxwellDMA::CopyBlockLinearToBlockLinear() {
     u32 src_width = src.width;
     u32 dst_width = dst.width;
     u32 x_elements = regs.line_length_in;
-    u32 src_x_offset = src.origin.x;
-    u32 dst_x_offset = dst.origin.x;
+    u32 src_x_offset = regs.src_origin_x;
+    u32 dst_x_offset = regs.dst_origin_x;
     u32 bpp_shift = 0U;
     if (!is_remapping) {
         bpp_shift = Common::FoldRight(
@@ -596,7 +610,12 @@ bool MaxwellDMA::CopyBlockLinearToBlockLinear() {
                                           dst.block_size.height, dst.block_size.depth);
 
     const u32 pitch = x_elements * bytes_per_pixel;
-    const size_t mid_buffer_size = pitch * regs.line_count;
+    // The lines both surfaces have.
+    const u32 lines = LinesInside(dst, regs.dst_origin_y, LinesInside(src, regs.src_origin_y, regs.line_count));
+    if (lines == 0 || x_elements == 0) {
+        return true;
+    }
+    const size_t mid_buffer_size = size_t{pitch} * lines;
 
     intermediate_buffer.resize_destructive(mid_buffer_size);
 
@@ -604,32 +623,25 @@ bool MaxwellDMA::CopyBlockLinearToBlockLinear() {
     if (!AdmitRead(regs.offset_in, src_size) || !AdmitRead(regs.offset_out, dst_size)) {
         return false;
     }
-    bool src_maxwell = SourceOrder(regs.offset_in, src_size);
-    bool late = false;
-    const bool dst_maxwell = WriterOrder(regs.offset_out, dst_size, late);
-    SCOPE_EXIT { // after the destination write below: pages it gave memory
-        if (late) [[unlikely]] (void)VideoCommon::Coh::Ingress::MarkGpu(memory_manager, regs.offset_out, dst_size);
-    };
+    const bool native = memory_manager.NativeOrder();
+    Tegra::TileOrder::Check(Tegra::TileOrder::Use::Dma, regs.offset_in, native);
+    Tegra::TileOrder::Check(Tegra::TileOrder::Use::Dma, regs.offset_out, native);
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
         memory_manager, regs.offset_in, src_size, &read_buffer);
-    const auto source = OrderedSource(regs.offset_in, tmp_read_buffer, src_maxwell,
-                                      {bytes_per_pixel, src_width, src.height, src.depth,
-                                       src.block_size.height, src.block_size.depth});
-    UnswizzleSubrect(intermediate_buffer, source, bytes_per_pixel, src_width, src.height,
-                     src.depth, src_x_offset, src.origin.y, x_elements, regs.line_count,
+    UnswizzleSubrect(intermediate_buffer, tmp_read_buffer, bytes_per_pixel, src_width, src.height,
+                     src.depth, src_x_offset, regs.src_origin_y, x_elements, lines,
                      src.block_size.height, src.block_size.depth, pitch,
-                     memory_manager.UsesNativeTiling() && !src_maxwell);
+                     native, FirstSlice(src));
 
-    const bool native = memory_manager.UsesNativeTiling() && !dst_maxwell;
     VideoCommon::StoreRect::Store<Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>(
         memory_manager, regs.offset_out, dst_size, HasRuns(bytes_per_pixel, dst_width, dst_x_offset, x_elements), write_buffer,
         [&](VideoCommon::StoreRect::Runs& runs) {
-            SwizzledRuns(runs, bytes_per_pixel, dst_width, dst.height, dst.depth, dst_x_offset, dst.origin.y, x_elements, regs.line_count,
-                         dst.block_size.height, dst.block_size.depth, native);
+            SwizzledRuns(runs, bytes_per_pixel, dst_width, dst.height, dst.depth, dst_x_offset, regs.dst_origin_y, x_elements, lines,
+                         dst.block_size.height, dst.block_size.depth, native, FirstSlice(dst));
         },
         [&](std::span<u8> surface) {
-            SwizzleSubrect(surface, intermediate_buffer, bytes_per_pixel, dst_width, dst.height, dst.depth, dst_x_offset, dst.origin.y,
-                           x_elements, regs.line_count, dst.block_size.height, dst.block_size.depth, pitch, native);
+            SwizzleSubrect(surface, intermediate_buffer, bytes_per_pixel, dst_width, dst.height, dst.depth, dst_x_offset, regs.dst_origin_y,
+                           x_elements, lines, dst.block_size.height, dst.block_size.depth, pitch, native, FirstSlice(dst));
         });
     return true;
 }

@@ -326,7 +326,7 @@ inline std::atomic<u64> g_lease_domain{0};
 /// mapping lock: odd bump, store, even bump. Every lookup remembered by generation (DirectMemory's
 /// Resolve memo and HostRange cache, the storage binding memo) is then taken again under the new
 /// domain, and a conversion whose walk saw the old domain sees the generation move
-/// (BufferCache::EnsureDirect); the memo hits pay nothing. Registration and the write under
+/// (and starts over); the memo hits pay nothing. Registration and the write under
 /// g_lease_domain_mutex (the manager may be destroyed meanwhile). Lock order: Vm::attach_mutex,
 /// g_lease_domain_mutex, the manager's mapping lock; never with the VM's lock in hand, which is
 /// taken under the mapping lock.

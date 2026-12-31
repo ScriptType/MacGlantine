@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "common/logging.h"
+#include "core/internal_network/closed_network.h"
 #include "core/internal_network/emu_net_state.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
@@ -39,6 +40,21 @@ u8 QualityToBars(u8 q) {
 void RefreshFromHost() {
     auto& st = Network::EmuNetState::Get();
     std::scoped_lock lk{st.mtx};
+
+    if (ClosedNetwork::Active()) {
+        // A cable into a network of its own: nothing of the host's network shows.
+        st.connected = true;
+        st.via_wifi = false;
+        st.wifi_enabled = false;
+        st.ethernet_enabled = true;
+        std::memset(st.ssid, 0, sizeof(st.ssid));
+        st.secure = true;
+        st.bars = 3;
+        st.ip = ClosedNetwork::ConsoleAddress;
+        st.mask = {255, 0, 0, 0};
+        st.gw = ClosedNetwork::ConsoleAddress;
+        return;
+    }
 
     const auto sel = GetSelectedNetworkInterface();
 

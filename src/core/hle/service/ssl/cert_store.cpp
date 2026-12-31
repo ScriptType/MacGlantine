@@ -12,6 +12,8 @@
 #include "core/file_sys/romfs.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/ssl/cert_store.h"
+#include "core/internal_network/closed_network.h"
+#include "core/internal_network/closed_network_identity.h"
 
 namespace Service::SSL {
 
@@ -80,6 +82,17 @@ CertStore::~CertStore() = default;
 
 template <typename F>
 void CertStore::ForEachCertificate(std::span<const CaCertificateId> certificate_ids, F&& f) {
+    if (Network::ClosedNetwork::Active()) {
+        // The servers of a closed network show a certificate of ours. The first root the game asks for is enough, and it
+        // is there without a firmware too.
+        if (const auto& identity = Network::ClosedNetwork::GetIdentity()) {
+            m_certs.insert_or_assign(CaCertificateId::NintendoCAG3,
+                                     Certificate{
+                                         .status = TrustedCertStatus::EnabledTrusted,
+                                         .der_data = identity->authority,
+                                     });
+        }
+    }
     if (certificate_ids.size() == 1 && certificate_ids.front() == CaCertificateId::All) {
         for (const auto& entry : m_certs) {
             f(entry);

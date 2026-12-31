@@ -50,7 +50,7 @@ void Operation::WidenMemory(Book& book, Name v, std::span<const Part> all, u32 p
         if (move.lo >= move.hi || move.from != Memory || Book::NameOf(move.to) != v) continue; // (none left of it: Replace)
         const auto part = std::ranges::find_if(all, [&](const Part& p) { return p.edge == Book::EdgeOf(move.to) && p.lo <= move.lo && move.hi <= p.hi; });
         if (part == all.end()) continue;
-        const u64 lo = (std::max)(part->lo, move.lo >> page_bits << page_bits), hi = (std::min)(part->hi, ((move.hi - 1 >> page_bits) + 1) << page_bits);
+        const u64 lo = (std::max)(part->lo, move.lo >> page_bits << page_bits), hi = (std::min)(part->hi, (((move.hi - 1) >> page_bits) + 1) << page_bits);
         if ((lo == move.lo && hi == move.hi) || !may({move.lo, move.hi, part->edge})) continue;
         // A move can span pages. Never take more than one page extra, both ends together.
         u64 left = (u64{1} << page_bits) - 1;

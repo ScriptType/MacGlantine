@@ -11,7 +11,7 @@
 
 namespace Vulkan {
 
-/// The one door of an operation (step 4c, EDEN_NX2_BOOK=op): everything is bound, its pass has not begun, both cache locks are held.
+/// The one door of an operation: everything is bound, its pass has not begun, both cache locks are held.
 /// It says what the operation uses, the book says what of it lacks bytes (nx2_coh_book_op.inc), and this carries them there by MOVE.
 /// Memory's bytes go into buffer copies by the buffer cache's own upload ways and never end a pass; what MOVE has to bring does.
 /// `ends_pass`: the operation ends an open pass itself. `pipeline`: whose proof says what it writes whole (Feed::Proofs); none: a clear.

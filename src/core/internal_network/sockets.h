@@ -8,6 +8,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -47,6 +48,12 @@ public:
     virtual std::pair<AcceptResult, Errno> Accept() = 0;
 
     virtual Errno Connect(SockAddrIn addr_in) = 0;
+
+    /// Puts `connected` in the place of the host socket, as a connection from `local` to `peer`; the caller still owns the
+    /// one it gave. For a server inside this process (closed_network_host.h): the host has no such names for it.
+    virtual Errno Join(SOCKET connected, SockAddrIn local, SockAddrIn peer) {
+        return Errno::OTHER;
+    }
 
     virtual std::pair<SockAddrIn, Errno> GetPeerName() = 0;
 
@@ -116,6 +123,8 @@ public:
 
     Errno Connect(SockAddrIn addr_in) override;
 
+    Errno Join(SOCKET connected, SockAddrIn local, SockAddrIn peer) override;
+
     std::pair<SockAddrIn, Errno> GetPeerName() override;
 
     std::pair<SockAddrIn, Errno> GetSockName() override;
@@ -166,7 +175,13 @@ public:
     void HandleProxyPacket(const ProxyPacket& packet) override;
 
 private:
+    struct Names {
+        SockAddrIn local;
+        SockAddrIn peer;
+    };
+
     bool is_non_blocking = false;
+    std::optional<Names> joined; ///< Of a connection made by Join
 };
 
 std::pair<s32, Errno> Poll(std::vector<PollFD>& poll_fds, s32 timeout);

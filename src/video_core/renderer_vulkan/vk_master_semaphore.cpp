@@ -18,6 +18,7 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/gpu_split.h"
+#include "video_core/nx2_dma_way.h"
 #include "video_core/nx2_last_done.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -68,7 +69,7 @@ MasterSemaphore::MasterSemaphore(const Device& device_) : device(device_) {
         });
     }
 
-    // P1 wake: the tick waits sleep in an address wait (WaitSubmit, WaitGpu) on the current tick
+    // The tick waits sleep in an address wait (WaitSubmit, WaitGpu) on the current tick
     // or the GPU progress generation, which this pump raises at each completion.
     pump_thread = std::jthread([this](std::stop_token token) { PumpThread(token); });
 
@@ -236,21 +237,32 @@ void MasterSemaphore::Refresh() {
 }
 
 bool MasterSemaphore::ReleaseWaiters() noexcept {
+    // A submit holds the mutex across the driver call, which may never return when the chip
+    // stands still. Then there is nothing to drain: what that submit hands over is unknown.
+    constexpr auto SubmitBound = std::chrono::milliseconds{250};
+    released.store(true, std::memory_order_seq_cst);
     u64 last = 0;
-    {
-        std::scoped_lock lock{release_mutex};
-        released = true;
+    std::unique_lock lock{release_mutex, std::try_to_lock};
+    for (const auto until = std::chrono::steady_clock::now() + SubmitBound;
+         !lock.owns_lock() && std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        void(lock.try_lock());
+    }
+    const bool closed = lock.owns_lock();
+    if (closed) {
         last = submitted_tick;
+        lock.unlock();
     }
     // Cancel is not completion: older submissions may still run on a healthy GPU (the fault
     // was an allocation that failed, say), and the tick-based reuse and frees all over the
     // renderer trust a reached tick. So the real completion of the last submission comes
-    // first, bounded; nothing is submitted after it.
+    // first, bounded; nothing is submitted after it. (A chip that stands still has had its
+    // time already.)
     constexpr auto ReleaseBound = std::chrono::seconds{2};
     constexpr u64 SliceNs = 50'000'000;
     bool finished = false;
     try {
-        if (semaphore) {
+        if (semaphore && closed && !Common::HostFault::Standstill()) {
             const auto deadline = std::chrono::steady_clock::now() + ReleaseBound;
             do {
                 finished = last == 0 || semaphore.Wait(last, SliceNs);
@@ -319,6 +331,9 @@ bool MasterSemaphore::Wait(u64 tick, std::stop_token stop) try {
     VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SemWaits);
     VideoCommon::Nx2Perf::ScopedUs nx2_wait{VideoCommon::Nx2Perf::Counter::SemWaitUs};
     VideoCommon::Nx2Perf::BackHostWaitScope back_wait{&VideoCommon::GpuSplit::IsBackThread};
+#ifdef NX2_COH_DIAG
+    const VideoCommon::DmaWay::WaitTimer recorder_wait{VideoCommon::GpuSplit::IsBackThread() ? &VideoCommon::DmaWay::counts.waits : nullptr, &VideoCommon::DmaWay::counts.wait_us};
+#endif
     namespace Tl = Common::FrameTimeline;
     Tl::Record(Tl::Ev::HostBlockBegin, static_cast<u64>(Tl::HostBlock::VkWait), tick);
     // A Vulkan wait cannot be woken by a host store. Recheck between bounded slices.
@@ -397,7 +412,7 @@ VkResult MasterSemaphore::SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuff
     // (Against ReleaseWaiters: after a host graphics fault nothing more goes to the queue, so
     // what it waits for is all there is. The command buffers stay unsubmitted.)
     std::scoped_lock lock{release_mutex};
-    if (released) {
+    if (released.load(std::memory_order_seq_cst)) {
         return VK_SUCCESS;
     }
     submitted_tick = host_tick;

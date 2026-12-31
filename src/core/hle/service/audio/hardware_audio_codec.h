@@ -58,12 +58,23 @@ public:
     ~IClientSession() override;
     Result GetInstanceSize(Out<u32> bytes, InBuffer<BufferAttr_HipcPointer> parameters);
     Result GetManagerSize(Out<u32> bytes, u32 io_count);
+    // Commands 2, 3 and 11 are 0, 1 and 10 with a version, which the SDK sets to 1. What another
+    // version would change is unknown, so it is only logged.
+    Result GetInstanceSizeEx(Out<u32> bytes, InBuffer<BufferAttr_HipcPointer> parameters,
+                             u32 version);
+    Result GetManagerSizeEx(Out<u32> bytes, u32 io_count, u32 version);
     Result OpenManager(Out<u32> tag, OutCopyHandle<Kernel::KReadableEvent> event,
                        Out<SharedPointer<IHardwareAudioCodecManagerSession>> child,
                        Hwacod::SharedMemoryWire layout, u64 transfer_size, u64 process_address,
                        u64 process_size, u64 properties,
                        InCopyHandle<Kernel::KTransferMemory> transfer,
                        InCopyHandle<Kernel::KProcess> process);
+    Result OpenManagerEx(Out<u32> tag, OutCopyHandle<Kernel::KReadableEvent> event,
+                         Out<SharedPointer<IHardwareAudioCodecManagerSession>> child,
+                         Hwacod::SharedMemoryWire layout, u32 version, u64 transfer_size,
+                         u64 process_address, u64 process_size, u64 properties,
+                         ClientProcessId pid, InCopyHandle<Kernel::KTransferMemory> transfer,
+                         InCopyHandle<Kernel::KProcess> process);
 
 private:
     void Dispatch(HLERequestContext& ctx);

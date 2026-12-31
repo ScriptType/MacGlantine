@@ -16,6 +16,8 @@ struct kk_queue;
 struct kk_sync_timeline {
    struct vk_sync base;
    mtl_shared_event *mtl_handle;
+   /* Id in the commit record (kk_record_event_add) */
+   uint16_t record_event;
 };
 
 extern const struct vk_sync_type kk_sync_type;

@@ -221,15 +221,8 @@ void ApplyNx2Characteristics(GC& gc) {
     // NVGPU_GPU_FLAGS_SUPPORT_REMAP: without it NvRm fails every remap (nvnMemoryPoolMapVirtual)
     // before asking the server, so a title never maps or unmaps its sparse texture tiles (nx2:gpu
     // 216) and streams its terrain into unmapped sparse memory (Mario Kart World: every such
-    // write got a block of its own, about 2.5 GB in 10 minutes). EDEN_NX2_SPARSE_REMAP=0 leaves
-    // the flag out.
-    static const bool remap = [] {
-        const char* const value = std::getenv("EDEN_NX2_SPARSE_REMAP");
-        return value == nullptr || !Common::Nx2EnvOff(value);
-    }();
-    if (remap) {
-        gc.flags |= 1ULL << 35;
-    }
+    // write got a block of its own, about 2.5 GB in 10 minutes).
+    gc.flags |= 1ULL << 35;
     // Engine support bits 40-44 (2D, 3D, compute, inline-to-memory, ZBC). NvRm's newer device
     // path lists a class family in the device info only when its bit is set.
     gc.flags |= 0x1FULL << 40;
@@ -248,12 +241,22 @@ void ApplyNx2Characteristics(GC& gc) {
 // allocator from the u32 at 0xb4, but only when the TSG interface version (0x72) is above 0xa and
 // flags bits 8 and 22 are set; otherwise every TSG gets one subcontext and a second queue's
 // NvRmGpuTSGSubcontextCreate fails (0x11), leaving that NVN queue without command memory.
+// The u32s at 0xb8 and 0xbc name the preemption modes of graphics and compute: the console's Vulkan
+// driver checks SetPreemptionModes against them in vkCreateDevice and gives up without them.
 void ApplyNx2CharacteristicsTail(std::span<u8> block) {
-    constexpr size_t MaxSubcontextsOffset = 0xb4;
-    constexpr u32 MaxSubcontexts = 64; // Ampere VEIDs per TSG
-    if (block.size() >= MaxSubcontextsOffset + sizeof(MaxSubcontexts)) {
-        std::memcpy(block.data() + MaxSubcontextsOffset, &MaxSubcontexts, sizeof(MaxSubcontexts));
+    // The rest of the block holds the bytes of an earlier answer otherwise.
+    constexpr size_t Switch1Size = 0xa0;
+    if (block.size() > Switch1Size) {
+        std::ranges::fill(block.subspan(Switch1Size), u8{0});
     }
+    const auto put = [&](size_t offset, u32 value) {
+        if (block.size() >= offset + sizeof(value)) {
+            std::memcpy(block.data() + offset, &value, sizeof(value));
+        }
+    };
+    put(0xb4, 64);  // Ampere VEIDs per TSG
+    put(0xb8, 0x3); // Graphics: WFI, GFXP
+    put(0xbc, 0x7); // Compute: WFI, CTA, CILP
 }
 
 } // namespace

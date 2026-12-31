@@ -22,9 +22,7 @@ Host1x::Host1x(Core::System& system_)
 {
     syncpoint_manager.SetGuestStore([this](void* host, size_t size,
                                            const std::function<void()>& store) {
-        if (VideoCommon::BookDoor::decide
-                ? !VideoCommon::BookDoor::Active() || !system.ApplicationProcess()
-                : !memory_manager.HasDevicePage(static_cast<const u8*>(host) - memory_manager.PhysicalBase())) [[likely]] {
+        if (!VideoCommon::BookDoor::Active() || !system.ApplicationProcess()) [[likely]] {
             store();
             return;
         }

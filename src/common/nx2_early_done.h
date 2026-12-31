@@ -26,7 +26,7 @@
 ///   window write to a marked page counts as not closed, and its "done" is held as without the switch.
 /// - StoreScope, a store through a raw pointer. No "done" is told early while one is open, and it waits for the GPU work on
 ///   the page that a "done" told early left open: its fence would have covered the reads before it as well.
-/// Order: formal-v3/f10-book-round, f10-book-wait. Marked, then the bump of the lease memos, then open_tick, then told_tick; the sign for
+/// Order (checked with a TLA+ model): marked, then the bump of the lease memos, then open_tick, then told_tick; the sign for
 /// the quick way (Settled) only after the wait, else a second reader goes in while the first one still waits.
 namespace Common::EarlyDone {
 

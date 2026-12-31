@@ -119,12 +119,6 @@ void mtl_mesh_render_pipeline_descriptor_set_threads(
    mtl_render_pipeline_descriptor *descriptor, uint32_t object_threads,
    uint32_t mesh_threads, uint32_t payload_length);
 
-/* MESA_KK_MESH_PARENT: color attachment index of an unspecialized parent:
- * pixel format and write mask unspecialized, blending disabled. Children
- * (mtl_new_mesh_render_pipeline_specialized) fill both in. */
-void mtl_render_pipeline_descriptor_set_color_attachment_unspecialized(
-   mtl_render_pipeline_descriptor *descriptor, uint8_t index);
-
 /* Render pipeline */
 mtl_render_pipeline_state *
 mtl_new_render_pipeline(mtl_compiler *compiler,
@@ -148,17 +142,6 @@ void mtl_compile_set_stop_mark(const uint64_t *mark);
 const uint64_t *mtl_compile_stop_mark(void);
 /* Takes over what another thread's compile for this one ran into */
 void mtl_compile_note(bool interrupted, bool timed_out);
-
-/* A mesh render pipeline state specialized from an unspecialized parent
- * (newRenderPipelineStateBySpecialization, macOS 26): the color attachment
- * pixel formats (MTL_PIXEL_FORMAT_INVALID: no attachment) and Vulkan color
- * write masks (VK_COLOR_COMPONENT_*_BIT) of all MAX_DRAW_BUFFERS slots. No
- * compile and no archive: children are made again from the parent. NULL on
- * failure. */
-mtl_render_pipeline_state *mtl_new_mesh_render_pipeline_specialized(
-   mtl_compiler *compiler, mtl_render_pipeline_state *parent,
-   const enum mtl_pixel_format *formats, const uint8_t *write_masks,
-   uint32_t count, uint32_t sample_count);
 
 /* Compiled library binaries, for a cache that skips the MSL frontend */
 

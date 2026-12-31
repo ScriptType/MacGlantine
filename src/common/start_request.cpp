@@ -98,7 +98,7 @@ public:
 
 /// When the process began, in microseconds; 0: there is none, or only what its last thread left. From
 /// the kernel's list, which still has a process whose threads are ending: proc_pidinfo does not
-/// find it any more while they still write (host case "stuck").
+/// find it any more while they still write.
 /// `why`, when it is 0: the error, ESRCH when the kernel does not list it, 0 for what is left of an
 /// ended one.
 u64 ProcessBegan(s32 process, int* why = nullptr) {

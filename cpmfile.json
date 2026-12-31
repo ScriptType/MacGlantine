@@ -140,6 +140,19 @@
         "source_subdir": "build/cmake",
         "version": "ebb370ca83"
     },
+    "nghttp2": {
+        "bundled": true,
+        "hash": "cc4c928451c6a4efb1ad972249ee0926676c1bdc7a97eb119e5117c4ef0599bf28c550386bf40ffdb10176878d06057a1d57d039cb6c6acf90ef260d387880a4",
+        "options": [
+            "ENABLE_LIB_ONLY ON",
+            "BUILD_SHARED_LIBS OFF",
+            "BUILD_STATIC_LIBS ON",
+            "BUILD_TESTING OFF",
+            "ENABLE_DOC OFF"
+        ],
+        "repo": "nghttp2/nghttp2",
+        "version": "v1.72.0"
+    },
     "nlohmann": {
         "hash": "6cc1e86261f8fac21cc17a33da3b6b3c3cd5c116755651642af3c9e99bb3538fd42c1bd50397a77c8fb6821bc62d90e6b91bcdde77a78f58f2416c62fc53b97d",
         "min_version": "3.8",

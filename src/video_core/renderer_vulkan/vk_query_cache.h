@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -89,10 +90,6 @@ public:
     /// then waits for its unbuilt pipeline (RasterizerVulkan::PrepareDraw). False at level 2.
     bool CountedDrawWaitsForPredicate() const;
 
-    /// EDEN_NX2_COND_HOIST=verify: compares the checks whose command buffers are done (per frame,
-    /// and after the final Finish, which `report` logs the run's totals after).
-    void DrainHoistChecks(bool report = false);
-
     /// Hoisted GPU predicates: the set predicate was resolved ahead of the submission and is not
     /// running: a plain draw may take it as its instance count (HoistedDrawArgs).
     bool HoistedPredicateIdle() const;
@@ -111,6 +108,12 @@ public:
                                                 bool second_in_stream, bool equal);
 
     VideoCommon::StreamerInterface* GetStreamerInterface(VideoCommon::QueryType query_type);
+
+#ifdef NX2_COH_DIAG
+    /// Once a boot: does the count of an area of `samples` come back? `draw` records it in the
+    /// active pass (true), or one outside of the target (false).
+    void CheckKnownArea(u64 samples, const std::function<void(bool)>& draw);
+#endif
 
     void Bind3DEngine(Tegra::Engines::Maxwell3D* maxwell3d);
 

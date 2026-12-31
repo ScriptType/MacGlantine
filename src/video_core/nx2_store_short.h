@@ -11,7 +11,7 @@
 #include "common/common_types.h"
 #include "video_core/nx2_inval_skip.h"
 
-/// A small store of the recorder, EDEN_NX2_BOOK=decide: within one page where nobody but the book has to hear of it, it needs no
+/// A small store of the recorder: within one page where nobody but the book has to hear of it, it needs no
 /// MemoryManager::StoreScope around it. The order of its steps, apart from who carries them out.
 namespace VideoCommon::StoreShort {
 

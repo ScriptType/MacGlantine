@@ -91,7 +91,7 @@ bool OutsideTestHome() {
     }
     NativeShell::Bridge::Queue([app, paths] {
         if (NativeShell::Started()) {
-            app->AddGames(paths);
+            app->OpenFiles(paths);
         }
     });
 }
@@ -216,6 +216,9 @@ int main(int argc, char* argv[]) {
 
         // Ctrl-C ends at once; the first SIGTERM quits like the menu, a second one kills.
         std::signal(SIGINT, [](int) { _exit(1); });
+        // A write to a connection the other side has closed fails with EPIPE instead of ending the
+        // app. The game's own sends say so themselves (network.cpp); OpenSSL writes by itself.
+        std::signal(SIGPIPE, SIG_IGN);
         std::signal(SIGTERM, SIG_IGN);
         dispatch_source_t terminate =
             dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());

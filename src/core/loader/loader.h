@@ -165,6 +165,8 @@ enum class ResultStatus : u16 {
 };
 
 std::string GetResultStatusString(ResultStatus status);
+/// Nothing was read for want of a console key: says nothing about the file.
+bool IsMissingKey(ResultStatus status);
 std::ostream& operator<<(std::ostream& os, ResultStatus status);
 
 /// Interface for loading an application

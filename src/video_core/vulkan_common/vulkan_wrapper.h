@@ -1413,24 +1413,21 @@ public:
 
     void ClearAttachments(Span<VkClearAttachment> attachments,
                           Span<VkClearRect> rects) const noexcept {
-        NX2_DEP_CENSUS_HOOK(HookClearAttachments({attachments.data(), attachments.size()},
-                                                 {rects.data(), rects.size()}));
+        NX2_DEP_CENSUS_HOOK(HookClearAttachments());
         dld->vkCmdClearAttachments(handle, attachments.size(), attachments.data(), rects.size(),
                                    rects.data());
     }
 
     void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,
                          Span<VkImageSubresourceRange> ranges) {
-        NX2_DEP_CENSUS_HOOK(HookClearColorImage(image, {ranges.data(), ranges.size()}, color));
+        NX2_DEP_CENSUS_HOOK(HookClearColorImage(image, {ranges.data(), ranges.size()}));
         dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
     }
 
     void ClearDepthStencilImage(VkImage image, VkImageLayout layout,
                                 VkClearDepthStencilValue value,
                                 Span<VkImageSubresourceRange> ranges) {
-        // EDEN_NX2_COH_CENSUS only: a plain call (no branch in the callers this inlines into)
-        ::VideoCommon::DepCensus::HookCohClearDepthStencilImage(handle, image, ranges.data(),
-                                                                ranges.size());
+        // Dependency edges do not hook vkCmdClearDepthStencilImage.
         dld->vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
                                          ranges.data());
     }
@@ -1630,7 +1627,7 @@ public:
 
     void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
                     u32 data) const noexcept {
-        NX2_DEP_CENSUS_HOOK(HookFillBuffer(dst_buffer, dst_offset, size, data));
+        NX2_DEP_CENSUS_HOOK(HookFillBuffer(dst_buffer, dst_offset, size));
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
     }
 

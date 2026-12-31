@@ -17,7 +17,7 @@
 #include "common/nx2_page_gate.h"
 
 /// Counts of the page gate (common/nx2_page_gate.h), DIAG builds only: a "gate" line of totals every 300 frames.
-/// They change no decision. Expected 0: open_owed, uncollected_counted, store_under_lock.
+/// They change no decision. Expected 0: store_under_lock, and those that say so below.
 namespace VideoCommon::GateDiag {
 
 enum class Key : u8 {
@@ -27,7 +27,7 @@ enum class Key : u8 {
     DmaOwed,            ///< Pages of DMA downloads with a debt
     DmaOpen,            ///< ... and without one: they land as before the gate
     CutStore,           ///< Pages of a queued download with bytes guest stores took, in force at the commit
-    CutVoid,            ///< ... with stored bytes that a later GPU write of the image made void (page_gate.h, "Not covered")
+    CutVoid,            ///< ... with stored bytes that a later GPU write of the image made void
     VoidLanded,         ///< Bytes that landed over such a store
     VoidDiffer,         ///< ... and changed what was in guest memory: an upper limit of the harm
     Forced,             ///< Forced openings
@@ -44,8 +44,6 @@ enum class Key : u8 {
     LateOpened,         ///< Pages a store opened because it found no reason (rule 7)
     OtherClosed,        ///< Guest addresses closed beside the device page's own, when a count or a map closes the page
     ListLocksMet,       ///< A lock of a list of addresses taken with one in hand (0 expected)
-    MarkKept,           ///< Closed pages a partial write left GPU marks on: they stay closed (before the gate they
-                        ///< opened, the case of the black pipes in Orbitals)
     StoreBacking,       ///< Stores of Memory::StoreBacking the caches were asked about
     StoreUnderLock,     ///< ... by a thread that holds a cache lock: it can deadlock (0 expected)
     ForcedWaited,       ///< Forced openings that met a download on its way and changed nothing: the core slept
@@ -129,7 +127,7 @@ enum class Key : u8 {
     StoresRetold,       ///< Stores told a second time, because a cache counted pages meanwhile
     CountBelowZero,     ///< A page's count taken away that nobody held: must be 0
     StoresRetoldGather, ///< ... collected ones
-    InlineCached,       ///< Inline writes by MemoryManager::WriteBlockCached
+    InlineCached,       ///< Inline writes through the caches (nothing counts this any more)
     InlineAccelerated,  ///< ... by AccelerateInlineToMemory past its window way: they read the page flags once more
     InlineSeveral,      ///< ... of both, on a page with several device addresses: through StoreScope
     BatchPages,         ///< Pages besides the faulting one that a run of emulated stores (hv_store_batch) came to
@@ -168,7 +166,7 @@ inline constexpr std::array Names{"counts_looked", "counts_low", "counts_high",
                                   "debt_on_open", "debt_on_gone", "debt_elsewhere",
                                   "map_counted", "map_game_counted", "map_protects",
                                   "late_opened", "other_closed",
-                                  "list_locks_met", "mark_kept", "store_backing",
+                                  "list_locks_met", "store_backing",
                                   "store_under_lock",
                                   "forced_waited",
                                   "forced_turn_us", "forced_turn_max_us",
@@ -230,27 +228,9 @@ inline thread_local bool t_store_backing = false; ///< In Memory::StoreBacking
 [[nodiscard]] inline bool Control() noexcept {
     return t_control;
 }
-/// Rasterizer::GateSelfTestRescue's control: a forced opening on this thread cuts what is on its way, as before.
-inline thread_local bool t_cuts_again = false;
-[[nodiscard]] inline bool CutsAgain() noexcept {
-    return t_cuts_again;
-}
 
 inline std::atomic<bool> plants{false};  ///< Set by the test's own cases (nx2_gsv.h GateTest)
 inline std::atomic<u64> plant_page{0};   ///< Guest page of the plant under way
-/// `pages`: the closed pages from `base` on that keep their count for a GPU mark. The first ones by name.
-inline void NoteKept(u64 base, u64 pages) {
-    if (pages == 0) [[likely]] {
-        return;
-    }
-    Add(Key::MarkKept, static_cast<u64>(std::popcount(pages)));
-    static std::atomic<u32> lines{0};
-    if (lines.load(std::memory_order_relaxed) < 200) {
-        lines.fetch_add(1, std::memory_order_relaxed);
-        LOG_INFO(HW_GPU, "gate mark_kept frame={} device page {:#x} pages={}", frames.load(std::memory_order_relaxed),
-                 base + (static_cast<u64>(std::countr_zero(pages)) << 12), std::popcount(pages));
-    }
-}
 [[nodiscard]] inline u64 Get(Key key) noexcept {
     return counts[static_cast<size_t>(key)].load(std::memory_order_relaxed);
 }
@@ -377,13 +357,9 @@ inline constexpr bool On = false;
 inline void Add(Key, u64 = 1) noexcept {}
 inline void Max(Key, u64) noexcept {}
 inline void Frame() noexcept {}
-[[nodiscard]] constexpr bool CutsAgain() noexcept {
-    return false;
-}
 [[nodiscard]] constexpr bool Control() noexcept {
     return false;
 }
-constexpr void NoteKept(u64, u64) noexcept {}
 constexpr void FreePlant(u64) noexcept {}
 constexpr void Turn(u64) noexcept {}
 constexpr void Slept(u64, u64) noexcept {}

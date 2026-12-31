@@ -187,6 +187,10 @@ ResultStatus AppLoader_NCA::VerifyIntegrity(std::function<bool(size_t, size_t)> 
         // Refill the buffer.
         const size_t intended_read_size = (std::min)(buffer.size(), total_size - processed_size);
         const size_t read_size = file->Read(buffer.data(), intended_read_size, processed_size);
+        if (read_size == 0) {
+            LOG_ERROR(Loader, "{} ends at {:#x} of {:#x} bytes", name, processed_size, total_size);
+            return ResultStatus::ErrorIntegrityVerificationFailed;
+        }
 
         // Update the hash function with the buffer contents.
         if (!EVP_DigestUpdate(ctx, buffer.data(), read_size)) {

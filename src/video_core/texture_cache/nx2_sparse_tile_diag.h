@@ -2,12 +2,15 @@
 #pragma once
 
 #ifdef NX2_COH_DIAG
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <fmt/format.h>
 #include "common/nx2_direct_hook.h"
 
 namespace VideoCommon::RemapDiag {
@@ -53,11 +56,6 @@ inline void DeviceNote(u64 address, u64 size, bool mapped) {
         ++retires;
     }
 }
-inline bool TakeDevice(u64 address, u64 size) {
-    if (std::exchange(retiring, {}) != std::pair{address, size} || !address || !size) return false;
-    ++matched;
-    return true;
-}
 inline void Report() {
     for (unsigned r = 0; r < Routes; ++r) {
         const auto& c = counts[r];
@@ -81,5 +79,43 @@ inline void Install() {
     decltype(&DeviceNote) empty = nullptr;
     Common::Nx2Direct::g_device_map_note.compare_exchange_strong(empty, DeviceNote);
 }
+/// Images that are looked up anew because other memory came under them (UnmapGPUMemory), without a switch: how many and how much, and the most in one picture.
+/// Each is loaded whole at its next use. Under the texture cache's lock.
+struct Anew {
+    struct Sum {
+        u64 images, bytes;
+    };
+    struct Largest {
+        u64 bytes, address;
+        u32 width, height, layers, format;
+    };
+    Sum now{}, all{}, most{}, not_saved{}; ///< `now`: of this picture. `most`: each the most of any picture. `not_saved`: had bytes nobody else had, and no save took them
+    Largest largest{};
+    u64 pictures{}, with{};
+    void Add(const Largest& image, bool lost) noexcept {
+        ++now.images;
+        now.bytes += image.bytes;
+        if (lost) ++not_saved.images, not_saved.bytes += image.bytes;
+        if (image.bytes > largest.bytes) largest = image;
+    }
+    /// At the end of a picture. True: time for the line.
+    [[nodiscard]] bool Frame() noexcept {
+        all.images += now.images;
+        all.bytes += now.bytes;
+        most.images = (std::max)(most.images, now.images);
+        most.bytes = (std::max)(most.bytes, now.bytes);
+        with += now.images != 0;
+        now = {};
+        return ++pictures % 600 == 0;
+    }
+    [[nodiscard]] std::string Text() const {
+        const auto mib = [](u64 bytes) { return static_cast<double>(bytes) / (1 << 20); };
+        if (all.images == 0) return fmt::format("nx2remap anew NOT_EXERCISED: pictures={}", pictures);
+        return fmt::format("nx2remap anew: pictures={} with={} images={} mib={:.1f}; a picture of those: images={:.1f} mib={:.1f}, most images={} mib={:.1f}; not saved images={} mib={:.1f}; largest {:#x} {}x{} layers {} format {} mib={:.1f}",
+                           pictures, with, all.images, mib(all.bytes), static_cast<double>(all.images) / with, mib(all.bytes) / with, most.images, mib(most.bytes), not_saved.images, mib(not_saved.bytes),
+                           largest.address, largest.width, largest.height, largest.layers, largest.format, mib(largest.bytes));
+    }
+};
+inline Anew anew;
 } // namespace VideoCommon::RemapDiag
 #endif

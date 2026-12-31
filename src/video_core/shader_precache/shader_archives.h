@@ -21,9 +21,9 @@ struct ZSTD_DDict_s;
 
 namespace VideoCommon::ShaderPrecache {
 
-/// Readers for the NVN2 shader containers found in Switch 2 game files. Port of the PR #214
-/// Python extractor (tools/nx2/extract_static_shaders.py, shader_archive.py,
-/// shader_containers.py): every check and every error case is kept, so both find the same
+/// Readers for the NVN2 shader containers found in Switch 2 game files. Port of the
+/// Python extractor of the upstream project
+/// (its PR #214): every check and every error case is kept, so both find the same
 /// programs.
 
 class ArchiveError : public std::runtime_error {
@@ -51,6 +51,8 @@ struct ShaderRecord {
     /// The program's constant block where the container keeps it outside `code` (BAHS: `code`
     /// ends with the instructions), else empty (it is the end of `code`).
     std::span<const u8> constants;
+    /// The container holds one stage only (CGSB): what other programs it is used with is not told.
+    bool single_stage{};
 };
 
 /// The game's Zstandard dictionaries (Pack/ZsDic.pack.zs), by dictionary ID.
@@ -77,6 +79,7 @@ private:
 enum class GameFileKind : u8 {
     Other,            ///< Not read
     ShaderArchive,    ///< *.bfsha, *.sarc, *.bnsh, *.cgsb, *.shn or *.sharcb, raw or zstd (.zs);
+                      ///< *.shaderbnd.dcx and *.shaderbdlebnd.dcx;
                       ///< *.szs in ShaderData, EffectData and SystemData
     Effect,           ///< Effect/*.vsetb.byml.zs or *.esetb.byml.zs and *.ptcl (raw or zstd), read
                       ///< after every shader archive
@@ -87,7 +90,7 @@ enum class GameFileKind : u8 {
 [[nodiscard]] GameFileKind ClassifyGameFile(std::string_view path);
 
 /// Walks one archive file (zstd, Yaz0, DCX, SARC, BND4, BFSHA, BNSH, effect bundles, CGSB, SHN,
-/// BAHS) and calls `on_record` for every shader program found. Errors inside a SARC or BND4
+/// BAHS, NDSR) and calls `on_record` for every shader program found. Errors inside a SARC or BND4
 /// member go to `on_member_error` (its name, the reason) and the walk goes on; other errors throw
 /// ArchiveError (programs already reported stay valid, like the Python generator). Data of an
 /// unknown format is an error only when it holds a native shader control section. `poll` is called

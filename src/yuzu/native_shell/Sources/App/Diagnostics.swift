@@ -159,22 +159,33 @@ enum Diagnostics {
             }
             try redacted(switches).write(to: dir.appendingPathComponent("switches.json"))
             try redacted(Data(build.utf8)).write(to: dir.appendingPathComponent("build-info.txt"))
-            if manager.fileExists(atPath: url.path) {
-                try manager.removeItem(at: url)
-            }
         } catch {
             return error.localizedDescription
         }
         // ditto is part of macOS (no developer tools needed).
+        // Made beside the copies first: an earlier export is replaced only by a finished one.
+        let packed = root.appendingPathComponent("export.zip")
         let zip = Process()
         zip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        zip.arguments = ["-c", "-k", "--norsrc", "--keepParent", dir.path, url.path]
+        zip.arguments = ["-c", "-k", "--norsrc", "--keepParent", dir.path, packed.path]
         do {
             try zip.run()
             zip.waitUntilExit()
+            guard zip.terminationStatus == 0 else {
+                return "ditto exited with \(zip.terminationStatus)"
+            }
+            // First to the disk it goes to (that one may be full), then over the earlier export.
+            // The system names the folder for that: none beside the target, for which macOS could
+            // ask in Desktop, Documents and Downloads.
+            let stage = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                        appropriateFor: url, create: true)
+            defer { try? manager.removeItem(at: stage) }
+            let staged = stage.appendingPathComponent(url.lastPathComponent)
+            try manager.moveItem(at: packed, to: staged)
+            _ = try manager.replaceItemAt(url, withItemAt: staged)
         } catch {
             return error.localizedDescription
         }
-        return zip.terminationStatus == 0 ? nil : "ditto exited with \(zip.terminationStatus)"
+        return nil
     }
 }

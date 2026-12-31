@@ -12,6 +12,7 @@
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/glue/time/standard_steady_clock_resource.h"
 #include "core/hle/service/psc/time/errors.h"
+#include "core/hle/service/psc/time/service_manager.h"
 
 namespace Service::Glue::Time {
 namespace {
@@ -107,7 +108,7 @@ Result StandardSteadyClockResource::GetRtcTimeInSeconds(s64& out_time) {
     R_RETURN(GetTimeInSeconds(m_system, out_time));
 }
 
-void StandardSteadyClockResource::UpdateTime() {
+Result StandardSteadyClockResource::UpdateTime() {
     constexpr size_t NUM_TRIES{3};
 
     size_t i{0};
@@ -121,6 +122,25 @@ void StandardSteadyClockResource::UpdateTime() {
                                                std::chrono::milliseconds(1))
                                                .count());
     }
+    R_RETURN(res);
+}
+
+void StandardSteadyClockResource::Publish(Service::PSC::Time::ServiceManager& time_m) {
+    std::scoped_lock l{m_publish_mutex};
+    const s64 previous{m_time};
+    if (UpdateTime().IsError()) {
+        return;
+    }
+    // Below a second it is the rounding of two readings. More: the host slept, during which the
+    // guest's counter stands still, or its clock or the player's offset moved.
+    const s64 behind{m_time - previous};
+    if (behind < std::chrono::nanoseconds{std::chrono::seconds{1}}.count()) {
+        time_m.SetStandardSteadyClockBaseTime(m_time);
+        return;
+    }
+    LOG_INFO(Service_Time, "The console's clock was {} s behind the host's",
+             behind / 1'000'000'000);
+    time_m.StepStandardSteadyClockBaseTime(m_time);
 }
 
 } // namespace Service::Glue::Time

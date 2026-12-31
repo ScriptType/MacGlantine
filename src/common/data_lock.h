@@ -3,7 +3,7 @@
 
 // Only one process at a time may write the saves of a data folder. A session that did not stop is
 // left behind in its process while another instance of the program goes on, and a second instance
-// can be opened by hand. Model: formal-v3/next-game (formal5); its rules are named below.
+// can be opened by hand. Checked with a TLA+ model; its rules are named below.
 
 #pragma once
 

@@ -127,6 +127,10 @@ struct KernelCore::Impl {
             std::scoped_lock lk{server_lock};
             services_closed = false;
         }
+        {
+            std::scoped_lock lk{startup_mutex};
+            guest_services.clear();
+        }
 
         hardware_timer.emplace(kernel);
         hardware_timer->Initialize();
@@ -930,6 +934,8 @@ struct KernelCore::Impl {
     std::mutex startup_mutex;
     std::condition_variable startup_cv;
     u32 host_startups{};
+    /// Threads of the services on the guest cores that have not exited (under startup_mutex).
+    ::Common::unordered_set<const KThread*> guest_services;
     bool services_closed{}; ///< Set once CloseServices ran, guarded by server_lock
     /// Servers refused while services close, kept until DestroyServices: their handlers stay
     /// reachable through sm (glue's time manager calls psc's time:m, which registers services on
@@ -1058,6 +1064,25 @@ void KernelCore::AbandonHostServiceStartupIfClosed() {
 void KernelCore::WaitHostServiceStartups() {
     std::unique_lock lk{impl->startup_mutex};
     impl->startup_cv.wait(lk, [this] { return impl->host_startups == 0; });
+}
+
+void KernelCore::WaitGuestServiceExits() {
+    std::unique_lock lk{impl->startup_mutex};
+    if (!impl->startup_cv.wait_for(lk, std::chrono::seconds{2},
+                                   [this] { return impl->guest_services.empty(); })) {
+        LOG_WARNING(Kernel, "{} services on the guest cores have not ended after 2 s",
+                    impl->guest_services.size());
+    }
+}
+
+void KernelCore::NoteThreadExited(const KThread* thread) {
+    {
+        std::scoped_lock lk{impl->startup_mutex};
+        if (impl->guest_services.erase(thread) == 0) {
+            return;
+        }
+    }
+    impl->startup_cv.notify_all();
 }
 
 const KResourceLimit* KernelCore::GetSystemResourceLimit() const {
@@ -1342,6 +1367,10 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
 
     // Register the new thread.
     KThread::Register(*this, thread);
+    {
+        std::scoped_lock lk{impl->startup_mutex};
+        impl->guest_services.insert(thread);
+    }
 
     // Begin running the thread.
     ASSERT(R_SUCCEEDED(thread->Run(*this)));

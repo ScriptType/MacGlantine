@@ -12,6 +12,7 @@
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/nifm/nifm.h"
 #include "core/hle/service/server_manager.h"
+#include "core/internal_network/closed_network.h"
 #include "core/internal_network/emu_net_state.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
@@ -44,6 +45,12 @@ namespace {
 [[nodiscard]] Kernel::KEvent* CreateKEvent(Service::KernelHelpers::ServiceContext& service_context,
                                            std::string&& name) {
     return service_context.CreateEvent(std::move(name));
+}
+
+/// Whether the console says it is online.
+[[nodiscard]] bool HasConnection() {
+    return Network::ClosedNetwork::Active() ||
+           (Network::GetHostIPv4Address().has_value() && !Settings::values.airplane_mode.GetValue());
 }
 
 } // Anonymous namespace
@@ -430,8 +437,7 @@ private:
         LOG_DEBUG(Service_NIFM, "(STUBBED) called");
 
         const auto result = [this] {
-            const auto has_connection = Network::GetHostIPv4Address().has_value() &&
-                                        !Settings::values.airplane_mode.GetValue();
+            const bool has_connection = HasConnection();
             switch (state) {
             case RequestState::NotSubmitted:
                 return has_connection ? ResultSuccess : ResultNetworkCommunicationDisabled;
@@ -857,6 +863,9 @@ void IGeneralService::GetCurrentIpAddress(HLERequestContext& ctx) {
             ipv4 = room_member->GetFakeIpAddress();
         }
     }
+    if (Network::ClosedNetwork::Active()) {
+        ipv4 = Network::ClosedNetwork::ConsoleAddress;
+    }
 
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
@@ -972,7 +981,7 @@ void IGeneralService::IsEthernetCommunicationEnabled(HLERequestContext& ctx) {
 
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
-    if (Network::GetHostIPv4Address().has_value() && !Settings::values.airplane_mode.GetValue()) {
+    if (HasConnection()) {
         rb.Push<u8>(1);
     } else {
         rb.Push<u8>(0);
@@ -984,7 +993,7 @@ void IGeneralService::IsAnyInternetRequestAccepted(HLERequestContext& ctx) {
 
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
-    if (Network::GetHostIPv4Address().has_value() && !Settings::values.airplane_mode.GetValue()) {
+    if (HasConnection()) {
         rb.Push<u8>(1);
     } else {
         rb.Push<u8>(0);

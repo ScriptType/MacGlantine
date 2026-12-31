@@ -803,7 +803,15 @@ emit_src_component(struct nir_to_msl_ctx *ctx, nir_src *src, unsigned comp)
       } else if (v == -INFINITY) {
          P(ctx, "(-INFINITY");
       } else if (isnan(v)) {
-         P(ctx, "(NAN");
+         /* The source can be an integer sentinel carried through a float.
+          * Reinterpret its original bits, not the converted double above. */
+         const uint32_t bits = nir_src_comp_as_uint(*src, comp);
+         assert(src->ssa->bit_size == 16 || src->ssa->bit_size == 32);
+         if (src->ssa->bit_size == 16) {
+            P(ctx, "as_type<half>(ushort(0x%04xu)", bits);
+         } else {
+            P(ctx, "as_type<float>(uint(0x%08xu)", bits);
+         }
       } else {
          /* Building the types explicitly is required since the MSL compiler is
           * too dumb to understand that "max(as_type<int>(t53), -2147483648)" is

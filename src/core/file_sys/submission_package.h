@@ -46,6 +46,12 @@ public:
 
     // Type 0 Only (Collection of NCAs + Certificate + Ticket + Meta XML)
     std::vector<std::shared_ptr<NCA>> GetNCAsCollapsed() const;
+    /// For checking the file. Every content that the package lists and that could be read, without
+    /// the lists themselves: GetNCAs keeps one for each title and type, for playing.
+    const std::vector<std::shared_ptr<NCA>>& GetListedContents() const;
+    /// Why a listed content is not among them (Success: all are). Damage before missing keys before
+    /// a form that cannot be read (ErrorIntegrityVerificationNotImplemented).
+    Loader::ResultStatus GetUnreadStatus() const;
     std::multimap<u64, std::shared_ptr<NCA>> GetNCAsByTitleID() const;
     std::map<u64, std::map<std::pair<TitleType, ContentRecordType>, std::shared_ptr<NCA>>> GetNCAs()
         const;
@@ -66,6 +72,7 @@ private:
     void SetTicketKeys(const std::vector<VirtualFile>& files);
     void InitializeExeFSAndRomFS(const std::vector<VirtualFile>& files);
     void ReadNCAs(const std::vector<VirtualFile>& files);
+    void NoteUnread(Loader::ResultStatus why);
 
     VirtualFile file;
 
@@ -79,6 +86,8 @@ private:
     std::shared_ptr<PartitionFilesystem> pfs;
     // Map title id -> {map type -> NCA}
     std::map<u64, std::map<std::pair<TitleType, ContentRecordType>, std::shared_ptr<NCA>>> ncas;
+    std::vector<std::shared_ptr<NCA>> listed_contents;
+    Loader::ResultStatus unread_status{};
     std::set<u64> program_ids;
     std::vector<VirtualFile> ticket_files;
 

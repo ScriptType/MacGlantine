@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <atomic>
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/service.h"
 
@@ -31,11 +30,11 @@ protected:
     virtual void Cancel() = 0;
     virtual Result GetResult() const = 0;
 
-    void MarkComplete();
+    /// Tells the guest. IsComplete has to say so already.
+    void SignalCompletion();
 
     KernelHelpers::ServiceContext service_context;
 
-    std::atomic<bool> is_complete{false};
     Kernel::KEvent* completion_event;
 };
 

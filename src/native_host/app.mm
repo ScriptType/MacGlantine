@@ -22,6 +22,7 @@
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
+#include "common/memory_pressure.h"
 #include "common/nx2_switches.h"
 #include "common/param_package.h"
 #include "common/scm_rev.h"
@@ -353,9 +354,18 @@ App::App(bool has_broken_vulkan_, const std::string& vulkan_report, bool continu
                                    detail.find("OutOfMemory") != std::string::npos ||
                                    detail.find("Insufficient Memory") != std::string::npos ||
                                    detail.find("out of memory") != std::string::npos;
-        OnMain([this, token = std::weak_ptr<bool>{alive}, seen, kind, out_of_memory] {
+        const int fault = kind == Common::HostFault::Kind::Standstill ? 3 : out_of_memory ? 2 : 1;
+        OnMain([this, token = std::weak_ptr<bool>{alive}, seen, kind, fault] {
             const auto here = token.lock();
             if (!here || !*here) {
+                return;
+            }
+            if (kind == Common::HostFault::Kind::Standstill) {
+                // Also while the player stops the game, or once it was given up.
+                if (NativeShell::Started()) {
+                    NativeShell::GraphicsFault(fault);
+                }
+                ShutdownGame();
                 return;
             }
             const bool stopping = NativeShell::Started() && NativeShell::GetHost().stopping;
@@ -368,9 +378,9 @@ App::App(bool has_broken_vulkan_, const std::string& vulkan_report, bool continu
             if (NativeShell::Started()) {
                 // Its sheet, once the game is gone: 2 = out of graphics memory, 1 = the
                 // device was lost for another reason.
-                NativeShell::GraphicsFault(out_of_memory ? 2 : 1);
+                NativeShell::GraphicsFault(fault);
             }
-            graphics_fault = out_of_memory ? 2 : 1;
+            graphics_fault = static_cast<u32>(fault);
             SCOPE_EXIT {
                 graphics_fault = 0;
             };
@@ -962,7 +972,18 @@ bool App::LoadROM(const std::string& filename, Service::AM::FrontendAppletParame
         return false;
     }
 
-    const Core::SystemResultStatus result{system->Load(*game_window, filename, params)};
+    Core::SystemResultStatus result{};
+    try {
+        result = system->Load(*game_window, filename, params);
+    } catch (const std::exception& error) {
+        // A size read from a damaged file (length_error, bad_alloc), for the most part. `used` is
+        // set: the next game starts in a fresh instance.
+        LOG_CRITICAL(Frontend, "Loading {} ended with an exception: {}", filename, error.what());
+        load_threw = true;
+        load_failure = {"Could not load the game files. They may be incomplete or corrupted.",
+                        "Exception", error.what(), "file"};
+        return false;
+    }
 
     if (result != Core::SystemResultStatus::Success) {
         switch (result) {
@@ -1250,10 +1271,17 @@ void App::BootGame(const std::string& filename, Service::AM::FrontendAppletParam
 
     last_filename_booted = filename;
 
-    ConfigureFilesystemProvider(*system, *vfs, *provider, filename);
-    const auto v_file = Core::GetGameFileFromPath(vfs, filename);
-    const auto loader =
-        Loader::GetLoader(*system, v_file, params.program_id, params.program_index);
+    std::unique_ptr<Loader::AppLoader> loader;
+    try {
+        ConfigureFilesystemProvider(*system, *vfs, *provider, filename);
+        const auto v_file = Core::GetGameFileFromPath(vfs, filename);
+        loader = Loader::GetLoader(*system, v_file, params.program_id, params.program_index);
+    } catch (const std::exception& error) {
+        LOG_CRITICAL(Frontend, "Reading {} ended with an exception: {}", filename, error.what());
+        load_failure = {"Could not read the game files. They may be incomplete or corrupted.",
+                        "Exception", error.what(), "file"};
+        return;
+    }
 
     if (loader != nullptr && loader->ReadProgramId(title_id) == Loader::ResultStatus::Success &&
         type == StartGameType::Normal) {
@@ -1640,7 +1668,9 @@ bool App::OnShutdownBegin() {
 
     system->SetShuttingDown(true);
 
-    RequestGameExit();
+    if (!Common::HostFault::Standstill()) {
+        RequestGameExit(); // (takes a lock a stuck service may hold)
+    }
     // Still loading: no guest runs yet to take the exit request, so no grace period. The load
     // ends on the stop and the guest is not left to start into a session that is closing.
     if (emu_thread->Loading()) {
@@ -1695,7 +1725,7 @@ void App::ResumeForceStop(u64 of_session) {
           emu_thread->Finished()) {
           return; // Cleaned up, or the thread's `finished` call is on its way.
       }
-      if (emu_thread->Loading()) {
+      if (emu_thread->Loading() && !Common::HostFault::Standstill()) {
           ResumeForceStop(of_session);
           return;
       }
@@ -1721,7 +1751,7 @@ void App::OnEmulationStopped() {
         emu_thread->ForceStop();
     }
     if (emu_thread && emu_thread->Loading() && !emu_thread->Finished()) {
-        if (force_stop) {
+        if (force_stop && !Common::HostFault::Standstill()) {
             // The closing sheet stays up. The thread's `finished` call ends the stop; if the
             // teardown after the load hangs, the bounded Force Stop resumes (ResumeForceStop).
             LOG_INFO(Frontend, "Force Stop during loading: waiting for the loading step to end");
@@ -1737,12 +1767,16 @@ void App::OnEmulationStopped() {
             // A driver call that never returns: the process ends without tearing the session
             // down; it is not cancelled. Sooner when the player quits; a restart or another game
             // leaves a slow Mac more time.
-            if (waited >= (closing ? 300 : 600)) {
+            if (waited >= (Common::HostFault::Standstill() ? 20 : closing ? 300 : 600)) {
                 LOG_ERROR(Frontend, "The loading step did not end; the session is abandoned");
                 abandon = true;
                 break;
             }
         }
+    }
+    if (emu_thread && !abandon && Common::HostFault::Standstill()) {
+        // Its pause may wait for a core that waits for the chip: not cancelled, only left.
+        abandon = !emu_thread->WaitFinished(2'000);
     }
     stop_pending = false;
     ++generation;
@@ -1773,6 +1807,11 @@ void App::OnEmulationStopped() {
                 // thread object. It is never destroyed.
                 (void)emu_thread.release();
             }
+        }
+        if (emu_thread && Common::HostFault::Standstill()) {
+            // It ended, but left the session as it is (System::ShutdownMainProcess).
+            clean_stop = false;
+            (void)emu_thread.release();
         }
         emu_thread.reset();
     }
@@ -1832,6 +1871,9 @@ void App::OnEmulationStopped() {
         session_orphaned = true;
         if (!closing) {
             library->OnBootOrphaned(thread_gone);
+        }
+        // (With a chip that stands still the shell has said so: GraphicsFault.)
+        if (!closing && !Common::HostFault::Standstill()) {
             OpenNext({.notice = "The game did not stop and had to be ended. It can take a moment "
                                 "until the next game can start.",
                       .graphics_fault = graphics_fault});
@@ -1956,6 +1998,11 @@ void App::StatsTick() {
         running = true;
         stats = StatsText(fps, frame_ms);
     }
+    if (running) {
+        LogPictures(fps, shaders_building);
+    } else {
+        pictures.Reset();
+    }
     game_window->SetTitle(stats.empty() ? game_title : game_title + " — " + stats);
     if (shaders_building != shaders) {
         shaders = shaders_building;
@@ -1973,6 +2020,30 @@ void App::StatsTick() {
     }
 }
 
+void App::LogPictures(double fps, int shaders_building) {
+    using Event = PictureWatch::Event;
+    const auto result = pictures.Tick(PictureWatch::Clock::now(), fps);
+    switch (result.event) {
+    case Event::None:
+        break;
+    case Event::StoodStill:
+        LOG_WARNING(Frontend,
+                    "The game stands still: no new picture for {} s ({} shaders in build, {} "
+                    "pictures handed over since the start, memory pressure {})",
+                    result.seconds, shaders_building,
+                    Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                    static_cast<u32>(Common::MemoryPressure::Current()));
+        break;
+    case Event::GoesOn:
+        LOG_INFO(Frontend, "The game goes on after {} s without a new picture", result.seconds);
+        break;
+    case Event::Minute:
+        LOG_INFO(Frontend, "Last minute: {:.1f} pictures a second, at the slowest {:.1f}",
+                 result.average, result.lowest);
+        break;
+    }
+}
+
 void App::SessionSettingsChanged() {
     game_window->UpdatePointer();
     NativeShell::SessionChanged();
@@ -1986,6 +2057,8 @@ void App::OnCaptureScreenshot() {
     const u64 title_id = system->GetHostProgramId();
     const std::string dir = Common::FS::GetEdenPathString(Common::FS::EdenPath::ScreenshotsDir);
     if (!Common::FS::CreateDir(Common::FS::ToU8String(dir))) {
+        LOG_ERROR(Frontend, "Could not make the folder for screenshots, \"{}\"", dir);
+        NativeShell::ScreenshotSaved("");
         return;
     }
     const auto now = std::chrono::system_clock::now();
@@ -2213,7 +2286,7 @@ bool App::Quit(bool relaunch) {
     HistorySync([] {}); // The session's save copy is kept before the process ends.
 
     game_window->Hide();
-    if (session_orphaned) {
+    if (session_orphaned || load_threw) {
         return true; // Nothing is unloaded under a session that may still run (ExitAbandoned).
     }
     system->HIDCore().UnloadInputDevices();
@@ -2296,6 +2369,15 @@ void App::OpenNow() {
     next_ask_at = next_asked + std::chrono::seconds{10};
     HoldActivity(true);
     const u64 number = next->number;
+    if (Common::HostFault::Standstill()) { // The last look: what is above can take a while
+        GiveUp(chip_stands);
+        if (opening == NextInstance::Asked) { // Not written: WatchNext tries again
+            next_facts.system_error = true;
+            next_error = chip_stands;
+            WatchNext(number);
+        }
+        return;
+    }
     const std::weak_ptr<bool> token{alive};
     OpenInstance(*next, NSApp.active && !NativeShell::Host::Quiet(),
                  [this, token, number](const std::string& error, int process) {
@@ -2473,6 +2555,20 @@ void App::AddGames(const std::vector<std::string>& paths) {
                                 "added.");
     }
     NativeShell::LibraryChanged();
+}
+
+void App::OpenFiles(const std::vector<std::string>& paths) {
+    AddGames(paths);
+    if (paths.size() != 1) {
+        return;
+    }
+    const std::filesystem::path file{Common::FS::ToU8String(paths.front())};
+    const std::string extension = Common::FS::PathToUTF8String(file.extension());
+    if (std::error_code error; !extension.empty() &&
+                               GameLibrary::IsGameFileExtension(extension.substr(1)) &&
+                               std::filesystem::is_regular_file(file, error)) {
+        NativeShell::OpenGame(paths.front());
+    }
 }
 
 void App::ActiveChanged(bool active) {

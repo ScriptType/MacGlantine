@@ -79,10 +79,10 @@ public:
         /* Do Nothing */
     }
 
-    /// `count` samples the host did not count (a draw async shader building dropped): every
-    /// later report until the guest's reset includes them (QueryBase::phantom; at most `count`
-    /// per epoch, or with `additive` `count` more for each call).
-    virtual void AddPhantomSamples([[maybe_unused]] u64 count,
+    /// `draws` the host did not count (async shader building dropped them): every later report
+    /// until the guest's reset shows them as visible (QueryBase::phantom; `draws` at most once
+    /// per epoch, or with `additive` `draws` more for each call).
+    virtual void AddPhantomSamples([[maybe_unused]] u64 draws,
                                    [[maybe_unused]] bool additive) {
         /* Do Nothing */
     }

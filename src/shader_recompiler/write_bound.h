@@ -51,6 +51,13 @@ namespace Shader {
     return found;
 }
 
+/// The binding's pointer stands in a constant buffer.
+struct NoRecord {
+    std::optional<u32> operator()(u32) const noexcept {
+        return std::nullopt;
+    }
+};
+
 /// Evaluates a StorageBufferDescriptor::written_bound program (WriteBoundOp) for one dispatch.
 ///  - pointer: low word of the pointer the binding was made from (WriteBoundOp::Base)
 ///  - aligned: low word of the binding's aligned base, which the shader's offsets start from
@@ -59,13 +66,16 @@ namespace Shader {
 ///  - draw(kind) -> std::optional<std::pair<u32, u32>>: the [lo, hi] of the draw's vertex index
 ///    (kind 0, WriteBoundOp::Vertex), instance id (kind 1) or input primitive id (kind 2),
 ///    nothing when unknown
+///  - record(offset) -> std::optional<u32>: the word `offset` bytes behind the place in guest memory
+///    the binding's pointer was read from (WriteBoundOp::Record), nothing when that is not known;
+///    where it also takes (index, offset, bytes): the word of WriteBoundOp::Behind
 /// Returns the bytes from the aligned base past every write, 0 when the dispatch launches no
 /// workgroup, and nothing when a write can land anywhere. Read bounds
 /// (StorageBufferDescriptor::read_bound) evaluate the same way.
-template <typename CbufFn, typename GridFn, typename DrawFn>
+template <typename CbufFn, typename GridFn, typename DrawFn, typename RecordFn = NoRecord>
 [[nodiscard]] std::optional<u64> EvaluateBound(std::span<const u32> program, u32 pointer,
                                                u32 aligned, CbufFn&& cbuf, GridFn&& grid,
-                                               DrawFn&& draw) {
+                                               DrawFn&& draw, RecordFn&& record = {}) {
     using Op = WriteBoundOp;
     constexpr u64 MAX = 0xffffffffULL;
     struct Interval {
@@ -123,6 +133,29 @@ template <typename CbufFn, typename GridFn, typename DrawFn>
                 return std::nullopt;
             }
             result = {pointer, pointer};
+            break;
+        }
+        case Op::Record: {
+            const u32 offset = word();
+            const std::optional<u32> value = record(offset);
+            if (offset == 0 && value != pointer) {
+                return std::nullopt; // offsets count from another pointer
+            }
+            // (a number of 0 would mean that nothing is written: not believed, the whole binding counts)
+            if (value && *value != 0) {
+                result = {*value, *value};
+            }
+            break;
+        }
+        case Op::Behind: {
+            const u32 index = word();
+            const u32 offset = word();
+            const u32 bytes = word();
+            if constexpr (requires { record(index, offset, bytes); }) {
+                if (const std::optional<u32> value = record(index, offset, bytes)) {
+                    result = {*value, *value};
+                }
+            }
             break;
         }
         case Op::Grid: {
@@ -306,14 +339,15 @@ template <typename CbufFn, typename GridFn, typename DrawFn>
 }
 
 /// EvaluateBound for a dispatch (a compute program has no Vertex, Instance or Primitive).
-template <typename CbufFn, typename GridFn>
+template <typename CbufFn, typename GridFn, typename RecordFn = NoRecord>
 [[nodiscard]] std::optional<u64> EvaluateWriteBound(std::span<const u32> program, u32 pointer,
-                                                    u32 aligned, CbufFn&& cbuf, GridFn&& grid) {
+                                                    u32 aligned, CbufFn&& cbuf, GridFn&& grid,
+                                                    RecordFn&& record = {}) {
     return EvaluateBound(program, pointer, aligned, cbuf, grid,
-                         [](u32) { return std::optional<std::pair<u32, u32>>{}; });
+                         [](u32) { return std::optional<std::pair<u32, u32>>{}; }, record);
 }
 
-/// Coarse class of a storage buffer's read reach (the SDR runtime-weighted gate counters):
+/// Coarse class of a storage buffer's read reach (the s_gate_* counters):
 /// bounded (constant offsets, a read_bound program) or why not.
 enum class ReadBoundClass : u8 {
     Static,   ///< Every access at a constant offset (access_size)

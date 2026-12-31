@@ -59,6 +59,11 @@ using Tegra::Engines::Maxwell3D;
 using VideoCommon::QueryType;
 
 namespace {
+/// What a counted draw stands for when the host did not count it: visible, how much is unknown.
+/// Games compare the count with a threshold, also with a part of what they tested, so it is as
+/// much as a draw can show at once: every pixel of the largest picture of the console.
+constexpr u64 UnknownSamples = 3840 * 2160;
+
 /// The destinations of one vkCmdCopyBuffer must not overlap (the KK fork copies more than 8
 /// small regions with one unordered dispatch), but two query values of one SyncValues can go to
 /// the same address. The values are in submission order, so the last one to a byte wins.
@@ -261,8 +266,7 @@ using BaseStreamer = VideoCommon::SimpleStreamer<VideoCommon::HostQueryBase>;
 
 /// EDEN_NX2_OCCL_CARRY_BOUND=<slots> (default 1024, four banks; diagnostic: a small bound drives
 /// carries inside report windows): the running query's size past which a submit carries it. It
-/// is carried past occl_carry_bound_banks banks too: each fence with unsynced queries closes the
-/// current bank (PushUnsyncedQueries), so its slots may lie in many partly used banks.
+/// is carried past occl_carry_bound_banks banks too.
 const size_t occl_carry_bound = [] {
     const char* value = std::getenv("EDEN_NX2_OCCL_CARRY_BOUND");
     const unsigned long long slots = value != nullptr ? std::strtoull(value, nullptr, 0) : 0;
@@ -339,24 +343,72 @@ public:
         });
     }
 
-    ~SamplesStreamer() = default;
+    ~SamplesStreamer() override {
+        if (occl_check != 0) {
+            ReleaseCheckEpoch();
+            for (const auto& [id, record] : check_records) {
+                for (const auto& slot : record.slots) {
+                    bank_pool.GetBank(slot.bank).CloseReference(1);
+                }
+            }
+            LOG_INFO(Render_Vulkan, "occl check: {} checked={} resyncs={} given_up={} warnings={}",
+                     check_checked == 0 ? "NOT_EXERCISED" : check_mismatch_logs.load() ? "WRONG" : "EXERCISED",
+                     check_checked, check_resyncs, check_given_up + check_records.size(),
+                     check_mismatch_logs.load());
+        }
+#ifdef NX2_COH_DIAG
+        if (!known_done) LOG_INFO(Render_Vulkan, "coh_occlusion known area NOT_EXERCISED");
+#endif
+    }
+
+#ifdef NX2_COH_DIAG
+    /// EDEN_NX2_OCCL_CHECK compares our answers with each other; this one knows the answer. With
+    /// the counter's own begin and end, in a bank of its own (no sum of the guest's sees it).
+    /// Control: the area without the exact bit. Counted as well, it says the check is BLIND.
+    void CheckKnownArea(u64 samples, const std::function<void(bool)>& draw) {
+        if (known_done || (known_bank && !scheduler.IsFree(known_tick))) {
+            return;
+        }
+        if (known_bank) {
+            std::array<u64, 3> seen;
+            for (size_t slot = 0; slot < 3; ++slot) {
+                seen[slot] = known_bank->SumResults(slot, 1).value_or(~u64{0});
+            }
+            LOG_INFO(Render_Vulkan, "coh_occlusion known area {}: {} samples read {}, outside {}, not exact {}",
+                     seen[0] != known_samples || seen[1] != 0 ? "WRONG" : seen[2] == seen[0] ? "BLIND" : "RIGHT",
+                     known_samples, seen[0], seen[1], seen[2]);
+            known_done = true;
+            known_bank.reset();
+            return;
+        }
+        PauseCounter();
+        known_bank.emplace(device, scheduler, 0);
+        known_samples = samples;
+        known_tick = scheduler.CurrentTick();
+        for (size_t slot = 0; slot < 3; ++slot) {
+            RecordBegin(known_bank->GetInnerPool(), slot, slot == 2 ? 0 : CountControl);
+            draw(slot != 1);
+            RecordEnd(known_bank->GetInnerPool(), slot);
+        }
+    }
+#endif
 
     void StartCounter() override {
         if (has_started) {
             return;
         }
 
-        ReserveHostQuery();
+        samples_since_reset = true;
+        if (!ReserveHostQuery()) [[unlikely]] {
+            // No host query is free: this draw is not counted. It stands as visible
+            // (UnknownSamples) in every report as its fence writes it, until the game's reset.
+            phantom_samples += UnknownSamples;
+            return;
+        }
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::QueryBegin);
         scheduler.MarkRenderPassQuery();
-        samples_since_reset = true;
 
-        scheduler.Record([query_pool = current_query_pool,
-                                 query_index = current_bank_slot](vk::CommandBuffer cmdbuf) {
-            const bool use_precise = Settings::IsGPULevelHigh();
-            cmdbuf.BeginQuery(query_pool, static_cast<u32>(query_index),
-                              use_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-        });
+        RecordBegin(current_query_pool, current_bank_slot, CountControl);
 
         has_started = true;
     }
@@ -366,10 +418,7 @@ public:
             return;
         }
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::QueryEnd);
-        scheduler.Record([query_pool = current_query_pool,
-                          query_index = current_bank_slot](vk::CommandBuffer cmdbuf) {
-            cmdbuf.EndQuery(query_pool, static_cast<u32>(query_index));
-        });
+        RecordEnd(current_query_pool, current_bank_slot);
         has_started = false;
     }
 
@@ -379,6 +428,7 @@ public:
         }
         if (occl_check != 0) {
             ReleaseCheckEpoch();
+            check_first = true;
         }
         phantom_samples = 0;
         additive_phantoms = 0;
@@ -396,24 +446,25 @@ public:
         last_accumulation_checkpoint = (std::max)(last_accumulation_checkpoint, num_slots_used);
     }
 
-    /// At most `count` per epoch (skip level 1: the rasterizer drops counted draws only before
-    /// the epoch's first report, so every report carries them), or `additive` (skip level 2:
-    /// draws are dropped between reports too, and each must show in the next report: the
-    /// difference of the reports around it is then at least `count`). Every report until the
-    /// guest's reset carries them in QueryBase::phantom (WriteCounter), added only to the value
-    /// written for the guest (WriteReport), whatever the fence timeline does meanwhile (an
-    /// inline fence report, a sync's amend value).
-    void AddPhantomSamples(u64 count, bool additive) override {
-        // QueryBase::phantom is 32 bits.
-        phantom_samples = additive ? (std::min<u64>)(phantom_samples + count, 0xffff'ffffULL)
-                                   : (std::max)(phantom_samples, count);
+    /// UnknownSamples for each of `draws`, at most once per epoch (skip level 1: the rasterizer
+    /// drops counted draws only before the epoch's first report, so every report carries them),
+    /// or `additive` (skip level 2: draws are dropped between reports too, and each must show in
+    /// the next report: the difference of the reports around it is then at least UnknownSamples).
+    /// Every report until the guest's reset carries them in QueryBase::phantom (WriteCounter),
+    /// added only to the value written for the guest (WriteReport), whatever the fence timeline
+    /// does meanwhile (an inline fence report, a sync's amend value). Never held at a limit: the
+    /// reports around the next dropped draw would be equal, which is hidden.
+    void AddPhantomSamples(u64 draws, bool additive) override {
+        const u64 samples = draws * UnknownSamples;
+        phantom_samples = additive ? phantom_samples + samples
+                                   : (std::max)(phantom_samples, samples);
         if (additive) {
-            additive_phantoms += count;
-            NoteAdditivePhantoms(count, additive_phantoms);
+            additive_phantoms += draws;
+            NoteAdditivePhantoms(draws, additive_phantoms);
         }
-        VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::UnbuiltSkipPhantom, [count] {
-            return fmt::format("{} phantom Z-pass sample(s) for a draw async shader building "
-                               "dropped", count);
+        VideoCommon::Nx2Diag::Note(VideoCommon::Nx2Diag::Counter::UnbuiltSkipPhantom, [draws] {
+            return fmt::format("{} Z-pass counted draw(s) async shader building dropped stand as "
+                               "visible", draws);
         });
     }
 
@@ -557,6 +608,9 @@ public:
             if (query->guest_address == 0) {
                 continue; // a carry (CarryRunningQuery) syncs only the accumulated count
             }
+            if (True(query->flags & VideoCommon::QueryFlagBits::IsPayloadFirst)) {
+                continue; // written at its fence, as a report without a host query
+            }
             // The value copied into the cache buffer is the one its fence writes only from a
             // single slot and with no amend value added to it (the count carried over from
             // earlier syncs, which the copy leaves out): those a host compare may use. Reports
@@ -634,7 +688,7 @@ public:
         if (has_timestamp) {
             new_query->flags |= VideoCommon::QueryFlagBits::HasTimestamp;
         }
-        new_query->phantom = static_cast<u32>(phantom_samples);
+        new_query->phantom = phantom_samples;
         if (occl_check != 0) {
             RecordCheck(index);
         }
@@ -686,7 +740,8 @@ public:
 
     void PushUnsyncedQueries() override {
         PauseCounter();
-        current_bank->Close();
+        // The bank stays open: this flush reads slots before here, the next ones follow behind. (Closed
+        // at each fence, a game with 60 occlusion fences a picture took 60 banks for 300 queries.)
         {
             std::scoped_lock lk(flush_guard);
             pending_flush_sets.emplace_back(std::move(pending_flush_queries));
@@ -721,6 +776,22 @@ public:
     }
 
 private:
+    /// Always the number of samples, as the console reports it: games compare it with a
+    /// threshold, and a query without the bit may say 1 for any number.
+    static constexpr VkQueryControlFlags CountControl = VK_QUERY_CONTROL_PRECISE_BIT;
+
+    void RecordBegin(VkQueryPool pool, size_t slot, VkQueryControlFlags control) {
+        scheduler.Record([pool, slot, control](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BeginQuery(pool, static_cast<u32>(slot), control);
+        });
+    }
+
+    void RecordEnd(VkQueryPool pool, size_t slot) {
+        scheduler.Record([pool, slot](vk::CommandBuffer cmdbuf) {
+            cmdbuf.EndQuery(pool, static_cast<u32>(slot));
+        });
+    }
+
     template <typename Func>
     void ApplyBankOp(VideoCommon::HostQueryBase* query, Func&& func) {
         bank_pool.ForEachBankOf(*query, std::forward<Func>(func));
@@ -755,33 +826,61 @@ private:
         }
     }
 
-    void ReserveBank() {
-        current_bank_id =
-            bank_pool.ReserveBank([this](auto& queue, size_t index) {
-                queue.emplace_back(device, scheduler, index);
-                if (index + 1 >= 16 && std::has_single_bit(index + 1)) {
-                    LOG_INFO(Render_Vulkan, "occl: {} sample query banks", index + 1);
+    /// The next bank: used again, or a new one. None: the driver has no more queries (KosmicKrisp:
+    /// 32768 for the device) and every bank is still needed.
+    std::optional<size_t> NextBank() {
+        if (!out_of_queries) {
+            try {
+                return bank_pool.ReserveBank([this](auto& queue, size_t index) {
+                    queue.emplace_back(device, scheduler, index);
+                    if (index + 1 >= 16 && std::has_single_bit(index + 1)) {
+                        LOG_INFO(Render_Vulkan, "occl: {} sample query banks", index + 1);
+                    }
+                });
+            } catch (const vk::Exception& exception) {
+                if (exception.GetResult() != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+                    exception.GetResult() != VK_ERROR_OUT_OF_HOST_MEMORY) {
+                    throw;
                 }
-            });
+                out_of_queries = true;
+                LOG_WARNING(Render_Vulkan, "occl: no more host queries after {} banks; draws without one "
+                                           "count as visible", bank_pool.BankCount());
+            }
+        }
+        return bank_pool.ReuseAnyBank();
+    }
+
+    bool ReserveBank() {
+        const std::optional<size_t> next = NextBank();
+        if (!next) [[unlikely]] {
+            return false;
+        }
+        current_bank_id = *next;
         if (current_bank) {
             current_bank->next_bank = current_bank_id + 1;
         }
         current_bank = &bank_pool.GetBank(current_bank_id);
         current_bank->sequence = ++bank_sequence;
         current_query_pool = current_bank->GetInnerPool();
+        return true;
     }
 
-    size_t ReserveBankSlot() {
-        if (!current_bank || current_bank->IsClosed()) {
-            ReserveBank();
+    std::optional<size_t> ReserveBankSlot() {
+        if ((!current_bank || current_bank->IsClosed()) && !ReserveBank()) {
+            return std::nullopt;
         }
         auto [built, index] = current_bank->Reserve();
         current_bank_slot = index;
         return index;
     }
 
-    void ReserveHostQuery() {
-        size_t new_slot = ReserveBankSlot();
+    /// False: there is none to have.
+    bool ReserveHostQuery() {
+        const std::optional<size_t> reserved = ReserveBankSlot();
+        if (!reserved) [[unlikely]] {
+            return false;
+        }
+        const size_t new_slot = *reserved;
         current_bank->AddReference(1);
         num_slots_used++;
         if (occl_check != 0) {
@@ -809,6 +908,7 @@ private:
             current_query->start_slot = new_slot;
             current_query->size_slots = 1;
         }
+        return true;
     }
 
     void Free(size_t query_id) override {
@@ -910,10 +1010,8 @@ private:
         Free(carry);
     }
 
-    /// EDEN_NX2_OCCL_CHECK ledger (recording thread): a slot begun in the guest's epoch, its bank
-    /// kept alive by a reference until the epoch ends. Past 4096 slots or 16 banks the epoch goes
-    /// unchecked: KosmicKrisp has 32768 occlusion queries (128 banks) in all, and fences close
-    /// banks early, so a long epoch's slots may lie in many banks.
+    /// One reference per slot since the preceding report or reset. Both limits are per
+    /// interval: a game that never resets must not pin its banks for the whole session.
     void NoteCheckSlot(size_t slot) {
         if (check_epoch_overflow) {
             return;
@@ -939,17 +1037,16 @@ private:
         check_epoch_overflow = false;
     }
 
-    /// A report (WriteCounter): its expected value is the sum of the epoch's slots so far.
+    /// Transfer the interval and its bank references to this report. Even an overflow
+    /// leaves a record, so the checker knows where the running sum was lost.
     void RecordCheck(size_t query_id) {
-        if (check_epoch_overflow) {
-            return;
-        }
-        for (const CheckSlot& slot : check_epoch) {
-            bank_pool.GetBank(slot.bank).AddReference(1);
-        }
+        CheckRecord record{scheduler.CurrentTick(), std::move(check_epoch), GetQuery(query_id)->phantom,
+                           check_sequence++, std::exchange(check_first, false),
+                           std::exchange(check_epoch_overflow, false)};
+        check_epoch.clear();
+        check_epoch_banks = 0;
         std::scoped_lock lock{check_mutex};
-        check_records.insert_or_assign(
-            query_id, CheckRecord{scheduler.CurrentTick(), check_epoch, GetQuery(query_id)->phantom});
+        check_records.emplace(query_id, std::move(record));
     }
 
     /// At the report's free (the fencing thread, after its fence wrote the value): the value
@@ -980,12 +1077,11 @@ private:
         auto* const query = GetQuery(query_id);
         const auto flags = std::atomic_ref<VideoCommon::QueryFlagBits>{query->flags}.load(
             std::memory_order_acquire);
-        if (!scheduler.IsFree(record.tick) || True(flags & VideoCommon::QueryFlagBits::IsInvalidated) ||
-            False(flags & VideoCommon::QueryFlagBits::IsFinalValueSynced)) {
-            return;
-        }
-        u64 expected = 0;
-        for (size_t i = 0; i < record.slots.size();) {
+        bool readable = !record.overflow && scheduler.IsFree(record.tick) &&
+                        False(flags & VideoCommon::QueryFlagBits::IsInvalidated) &&
+                        True(flags & VideoCommon::QueryFlagBits::IsFinalValueSynced);
+        u64 interval = 0;
+        for (size_t i = 0; readable && i < record.slots.size();) {
             const CheckSlot first = record.slots[i];
             size_t run = 1;
             while (i + run < record.slots.size() && record.slots[i + run].bank == first.bank &&
@@ -994,10 +1090,39 @@ private:
             }
             const auto sum = bank_pool.GetBank(first.bank).SumResults(first.slot, run);
             if (!sum) {
+                readable = false;
+                break;
+            }
+            interval += *sum;
+            i += run;
+        }
+        u64 expected;
+        {
+            // A synchronous free can overtake a pending fence. Never add a late interval to
+            // a newer total, nor trust an interval across a gap in report order.
+            std::scoped_lock lock{check_mutex};
+            if (record.sequence < check_next) {
+                ++check_given_up;
                 return;
             }
-            expected += *sum;
-            i += run;
+            if (record.sequence != check_next) check_synced = false;
+            check_next = record.sequence + 1;
+            if (!readable) {
+                check_synced = false;
+                ++check_given_up;
+                return;
+            }
+            if (record.first) {
+                check_total = 0;
+                check_synced = true;
+            } else if (!check_synced) {
+                check_total = query->value;
+                check_synced = true;
+                ++check_resyncs;
+                return; // the report that seeds the new sum is not independent evidence
+            }
+            expected = check_total += interval;
+            ++check_checked;
         }
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::OcclCheckReports);
         // The GPU's copy of the value (the bytes a host compare or a shader read before the
@@ -1019,7 +1144,8 @@ private:
         // CPU): its low word, unless a newer report to the address took over.
         if (query->guest_address != 0 && False(flags & VideoCommon::QueryFlagBits::IsRewritten)) {
             u32 deposited{};
-            if (const u8* const pointer = device_memory.GetPointer<u8>(query->guest_address)) {
+            const u32 at = True(flags & VideoCommon::QueryFlagBits::IsPayloadFirst) ? 4 : 0;
+            if (const u8* const pointer = device_memory.GetPointer<u8>(query->guest_address + at)) {
                 std::memcpy(&deposited, pointer, sizeof(deposited));
                 if (deposited != static_cast<u32>(expected + record.phantom)) {
                     if (check_mismatch_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1038,8 +1164,7 @@ private:
         }
         if (check_mismatch_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
             LOG_WARNING(Render_Vulkan,
-                        "occl check: report {:#x} value {} expected {} ({} slots since the guest "
-                        "reset, flags {:#x})",
+                        "occl check: report {:#x} value {} expected {} ({} new slots, flags {:#x})",
                         query->guest_address, query->value, expected, record.slots.size(),
                         static_cast<u32>(flags));
         }
@@ -1110,7 +1235,7 @@ private:
     bool samples_since_reset{};
     /// AddPhantomSamples since the guest's last reset: later reports include them.
     u64 phantom_samples{};
-    u64 additive_phantoms{}; ///< this epoch's additive phantom samples (NoteAdditivePhantoms)
+    u64 additive_phantoms{}; ///< this epoch's additively counted draws (NoteAdditivePhantoms)
     bool accumulation_since_last_sync{};
     /// The fence timeline's accumulation_value / amend_value as of the newest operation queued
     /// (in queue order, on this thread): false only while surely zero. Report operations add
@@ -1121,6 +1246,7 @@ private:
     bool has_started{};
     std::mutex flush_guard;
     std::optional<QueriesPrefixScanPass> queries_prefix_scan_pass;
+    bool out_of_queries{};         ///< The driver refused a bank: from then on only used ones
     u64 bank_sequence{};           ///< The last bank's SamplesQueryBank::sequence
     size_t running_banks_max{};    ///< Most banks a running query held at a submit (logged)
 
@@ -1133,13 +1259,25 @@ private:
         u64 tick{}; ///< The report was recorded in this tick
         std::vector<CheckSlot> slots;
         u64 phantom{}; ///< The report's phantom samples (QueryBase::phantom)
+        u64 sequence{};
+        bool first{}, overflow{};
     };
-    std::vector<CheckSlot> check_epoch; ///< Slots since the guest's last reset (recording thread)
+    std::vector<CheckSlot> check_epoch; ///< Slots since the last report or reset (recording thread)
     size_t check_epoch_banks{}; ///< Bank changes along check_epoch
     bool check_epoch_overflow{};
-    std::mutex check_mutex; ///< check_records: recorded here, checked by the fencing thread
+    bool check_first{true};
+    u64 check_sequence{};
+    std::mutex check_mutex; ///< records and running sum; the recording thread can also free a query
+    u64 check_next{}, check_total{}, check_checked{}, check_resyncs{}, check_given_up{};
+    bool check_synced{};
     ::Common::unordered_map<size_t, CheckRecord> check_records;
     std::atomic<u32> check_mismatch_logs{};
+
+#ifdef NX2_COH_DIAG
+    std::optional<SamplesQueryBank> known_bank; ///< Recorded, not read yet
+    u64 known_samples{}, known_tick{};
+    bool known_done{};
+#endif
 };
 
 // Transform feedback queries
@@ -1833,23 +1971,6 @@ bool OcclCheckStressSubmit() {
     return ++count % occl_check == 0;
 }
 
-namespace {
-/// Hoisted GPU predicates: a GPU predicate whose operands no command of the current command
-/// buffer writes (and no CPU write is to sync: the capture-hoist rule) is resolved in the upload
-/// command buffer into a slot of its own, without a pass break; plain draws (direct, one
-/// instance, not mesh) under it draw indirectly with its flag copied into their instance count,
-/// the rest take the slot as the predicate. Refused ones (or a full ring) resolve in place.
-/// EDEN_NX2_COND_HOIST=verify (diagnostic): also the in-place resolve into a check slot,
-/// compared on the host once done.
-bool CondHoistVerify() {
-    static const bool verify = [] {
-        const char* const value = std::getenv("EDEN_NX2_COND_HOIST");
-        return value != nullptr && std::string_view{value} == "verify";
-    }();
-    return verify;
-}
-} // namespace
-
 struct QueryCacheRuntimeImpl {
     QueryCacheRuntimeImpl(QueryCacheRuntime& runtime, VideoCore::RasterizerInterface* rasterizer_, Tegra::MaxwellDeviceMemoryManager& device_memory_, Vulkan::BufferCache& buffer_cache_, const Device& device_, const MemoryAllocator& memory_allocator_, Scheduler& scheduler_, StagingBufferPool& staging_pool_, ComputePassDescriptorQueue& compute_pass_descriptor_queue, DescriptorPool& descriptor_pool, TextureCache& texture_cache_)
         : rasterizer{rasterizer_}, device_memory{device_memory_}, buffer_cache{buffer_cache_}
@@ -1904,47 +2025,19 @@ struct QueryCacheRuntimeImpl {
 
     /// A free slot of the hoist ring (its tick done, not the set predicate's flag), or none.
     std::optional<u32> TakeHoistSlot() {
-        DrainHoistChecks();
         for (u32 tries = 0; tries < 2; ++tries) {
             const u32 slot = hoist_next;
             hoist_next = (hoist_next + 1) % HoistSlots;
             if (hcr_is_set && hcr_hoisted && slot == hcr_slot) {
                 continue;
             }
-            // verify: not a slot of a check still to compare (the GPU may have finished its
-            // tick since the drain): those are at or past the oldest pending check's tick.
-            if (!scheduler.IsFree(hoist_slot_tick[slot]) ||
-                (!hoist_checks.empty() && hoist_slot_tick[slot] >= hoist_checks.front().tick)) {
+            if (!scheduler.IsFree(hoist_slot_tick[slot])) {
                 return std::nullopt;
             }
             hoist_slot_tick[slot] = scheduler.CurrentTick();
             return slot;
         }
         return std::nullopt;
-    }
-
-    /// verify: compares the done checks (before their slots are taken again).
-    void DrainHoistChecks() {
-        while (!hoist_checks.empty() && scheduler.IsFree(hoist_checks.front().tick)) {
-            const HoistCheck check = hoist_checks.front();
-            hoist_checks.pop_front();
-            const u8* const base = hoist_ring.Mapped().data();
-            u32 hoisted;
-            u32 in_place;
-            std::memcpy(&hoisted, base + size_t{check.slot} * hoist_stride, sizeof(u32));
-            std::memcpy(&in_place, base + size_t{check.check} * hoist_stride, sizeof(u32));
-            ++hoist_verify_totals[0];
-            if (hoisted != in_place) {
-                ++hoist_verify_totals[1];
-                static u32 logged{};
-                if (logged < 32) {
-                    ++logged;
-                    LOG_WARNING(Render_Vulkan,
-                                "cond hoist verify: hoisted {} in place {} (slot {}, tick {})",
-                                hoisted, in_place, check.slot, check.tick);
-                }
-            }
-        }
     }
 
     VideoCore::RasterizerInterface* rasterizer;
@@ -1969,7 +2062,7 @@ struct QueryCacheRuntimeImpl {
     std::vector<std::vector<VkBufferCopy>> copies_setup;
     std::vector<u32> copy_order; ///< KeepLastQueryCopies' scratch
     /// Guest 4-byte words SyncValues copied since the last barrier of command buffer
-    /// `copied_tick` (OrderQueryCopies; Barriers clears it).
+    /// `copied_tick` (Barriers clears it).
     ::Common::unordered_set<u64> copied_words;
     u64 copied_tick{};
 
@@ -1982,7 +2075,12 @@ struct QueryCacheRuntimeImpl {
     bool hcr_is_set;
     bool is_hcr_running;
 
-    // Hoisted GPU predicates: predicate flags and draw arguments in slots of hoist_stride bytes.
+    // Hoisted GPU predicates: a GPU predicate whose operands no command of the current command
+    // buffer writes (and no CPU write is to sync: the capture-hoist rule) is resolved in the upload
+    // command buffer into a slot of its own, without a pass break; plain draws (direct, one
+    // instance, not mesh) under it draw indirectly with its flag copied into their instance count,
+    // the rest take the slot as the predicate. Refused ones (or a full ring) resolve in place.
+    // The ring: predicate flags and draw arguments in slots of hoist_stride bytes.
     static constexpr u32 HoistSlots = 4096;
     vk::Buffer hoist_ring;
     u32 hoist_stride{};
@@ -1990,13 +2088,6 @@ struct QueryCacheRuntimeImpl {
     u32 hoist_next{};
     bool hcr_hoisted{}; ///< The set predicate's flag is hoist slot hcr_slot (1 = draw)
     u32 hcr_slot{};
-    struct HoistCheck {
-        u32 slot;
-        u32 check;
-        u64 tick;
-    };
-    std::deque<HoistCheck> hoist_checks; ///< verify: hoisted and in-place flags to compare
-    std::array<u64, 2> hoist_verify_totals{}; ///< verify: checks, mismatches (whole run)
 
     // EDEN_NX2_OCCL_CHECK: the GPU copies of query values in this WFI (SyncValues, every
     // streamer), and the readback ring of the Z-pass ones checked (SnapshotQueryCopies,
@@ -2248,14 +2339,6 @@ void QueryCacheRuntime::HostConditionalRenderingCompareBCImpl(DAddr address, boo
         impl->conditional_resolve_pass->Resolve(*impl->hoist_ring, slot_offset, to_resolve,
                                                 to_resolve_offset, compare_to_zero, compare_value,
                                                 !is_equal, true);
-        if (CondHoistVerify()) {
-            if (const std::optional<u32> check = impl->TakeHoistSlot()) {
-                impl->conditional_resolve_pass->Resolve(
-                    *impl->hoist_ring, *check * impl->hoist_stride, to_resolve, to_resolve_offset,
-                    compare_to_zero, compare_value, !is_equal, false);
-                impl->hoist_checks.push_back({*slot, *check, impl->scheduler.CurrentTick()});
-            }
-        }
         impl->hcr_setup.buffer = *impl->hoist_ring;
         impl->hcr_setup.offset = slot_offset;
         impl->hcr_setup.flags = 0;
@@ -2273,15 +2356,6 @@ void QueryCacheRuntime::HostConditionalRenderingCompareBCImpl(DAddr address, boo
     }
     impl->hcr_is_set = true;
     impl->is_hcr_running = false;
-}
-
-void QueryCacheRuntime::DrainHoistChecks(bool report) {
-    impl->DrainHoistChecks();
-    if (report && CondHoistVerify()) {
-        LOG_INFO(Render_Vulkan, "cond hoist verify total: {} checks, {} mismatches, {} unread",
-                 impl->hoist_verify_totals[0], impl->hoist_verify_totals[1],
-                 impl->hoist_checks.size());
-    }
 }
 
 bool QueryCacheRuntime::HoistedPredicateIdle() const {
@@ -2401,6 +2475,12 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareReports(DAddr first, DAdd
 
 QueryCacheRuntime::~QueryCacheRuntime() = default;
 
+#ifdef NX2_COH_DIAG
+void QueryCacheRuntime::CheckKnownArea(u64 samples, const std::function<void(bool)>& draw) {
+    impl->sample_streamer.CheckKnownArea(samples, draw);
+}
+#endif
+
 VideoCommon::StreamerInterface* QueryCacheRuntime::GetStreamerInterface(QueryType query_type) {
     switch (query_type) {
     case QueryType::Payload:
@@ -2481,8 +2561,8 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     // Values into direct pages (all direct, none class S) are copied into their window, not into
     // a cache buffer guest memory never sees; their timestamps too, so the CPU writes neither
     // (IsDirectWritten). A little_cache entry never mixes direct and other pages. Plain pages
-    // are not made direct for them (D3.2 E45A1/A2: report/semaphore pages the CPU writes became
-    // GPU-owned, OoT p50 40-42 ms and 'written unreserved' criticals).
+    // are not made direct for them (tried: report/semaphore pages the CPU writes became
+    // GPU-owned, Ocarina at 40-42 ms a frame, with 'written unreserved' criticals).
     const bool any_direct = Direct::Pages::Any();
     // The guest layout the CPU writes (CounterReport): a u32 value, or a u64 value and a u64
     // timestamp. A source slot may be wider (samples are 8 bytes either way).
@@ -2620,8 +2700,6 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
                     continue;
                 }
                 impl->buffer_cache.NoteStore(values[i].address, bytes);
-                // EDEN_NX2_COH_CENSUS: this copy is the deferred report's write
-                VideoCommon::CohCensus::NoteReportCopy(values[i].address, bytes);
                 values[i].direct = true;
                 stamp_count += values[i].timestamp ? 1 : 0;
                 VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::DirectQueryCopies);
@@ -2758,7 +2836,7 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
         }
     }
     impl->scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Query);
-    // KosmicKrisp (patch 0030) batches small copies across vkCmdCopyBuffer calls into one
+    // KosmicKrisp batches small copies across vkCmdCopyBuffer calls into one
     // unordered dispatch until the next barrier: copies to words an earlier copy since the last
     // barrier wrote (an older query's value, another SyncValues of the same SyncWrites, the
     // timestamps below) get a transfer barrier first.

@@ -32,13 +32,11 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/device_memory.h"
-#include "core/hle/kernel/k_process.h"
 #include "core/device_memory_manager.h"
 #include "core/memory.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/cache_types.h"
 #include "video_core/nx2_coh.h"
-#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_coh_book_feed.h"
 #include "video_core/nx2_gate_diag.h"
 #include "video_core/nx2_perf_counters.h"
@@ -318,79 +316,12 @@ void DeviceMemoryManager<Traits>::AllocateFixed(DAddr start, size_t size) {
     return impl->AllocateFixed(start, size);
 }
 
-// Keep the sampled process and its page table alive through the device-side
-// recheck. The clock must precede the first old-run walk, including holes.
-template <typename Traits>
-auto DeviceMemoryManager<Traits>::SamplePreserve(Core::System& system) -> PreserveOrigin {
-    auto* process = system.ApplicationProcess();
-    if (!process || !process->Open(system.Kernel())) return {};
-    std::shared_ptr<Kernel::KProcess> owner{process, [&kernel = system.Kernel()](auto* p) {
-        p->Close(kernel);
-    }};
-    return {std::move(owner), process->GetPageTable().GetBasePageTable().PreserveEpoch()};
-}
-
-template <typename Traits>
-VideoCommon::Preserve::Admission DeviceMemoryManager<Traits>::AdmitPreserve(
-    const std::shared_ptr<VideoCommon::Preserve::Batch>& batch, u64 generation,
-    Core::System& system, const PreserveOrigin& origin) {
-    using VideoCommon::Preserve::Admission;
-    using Table = Kernel::KPageTableBase;
-    auto* process = origin.process.get();
-    if (!process || process != system.ApplicationProcess() || (generation & 1) ||
-        MappingGeneration() != generation) return Admission::Drift;
-    auto& table = process->GetPageTable().GetBasePageTable();
-    std::vector<Table::PreservePages> pages;
-    for (const auto& image : batch->images) {
-        for (const auto& run : image.runs) {
-            const auto [addr, size] = run.device;
-            const u64 first = addr & ~u64{DEVICE_PAGEMASK};
-            for (DAddr d = first; d < addr + size; d += DEVICE_PAGESIZE) {
-                const auto [asid, va] = ExtractCPUBacking(d >> DEVICE_PAGEBITS);
-                const auto* host = GetPointer<u8>(d);
-                if (!host || !va || !IsProcess(asid, &process->GetMemory()) ||
-                    host + (addr - first) != run.host + (d - first)) return Admission::Drift;
-                const auto pa = system.DeviceMemory().GetPhysicalAddr(host);
-                if (!pages.empty() && pages.back().guest + pages.back().pages * DEVICE_PAGESIZE == va &&
-                    pages.back().physical + pages.back().pages * DEVICE_PAGESIZE == pa) {
-                    ++pages.back().pages;
-                } else {
-                    pages.push_back({Common::ProcessAddress{va}, pa, 1});
-                }
-            }
-        }
-    }
-    // Allocate the release closure before acquiring the first reference.
-    auto& pool = system.Kernel().MemoryManager();
-    batch->close = [&pool, pages] {
-        for (const auto& page : pages) pool.Close(page.physical, page.pages);
-    };
-    switch (table.TryOpenPreserve(pages, origin.epoch)) {
-    case Table::PreserveResult::Contention: return Admission::Contention;
-    case Table::PreserveResult::Drift: return Admission::Drift;
-    case Table::PreserveResult::Unsupported: return Admission::Refused;
-    case Table::PreserveResult::Opened: break;
-    }
-    // No PT lock here. Recheck after the handoff, before arming any copy.
-    Admission result = Admission::Drift;
-    {
-        std::scoped_lock lk{mapping_guard};
-        if (!retiring_mappings && generation == MappingGeneration() &&
-            process == system.ApplicationProcess()) {
-            if (preserves.Admit(batch)) return Admission::Ready;
-            result = Admission::Refused;
-        }
-    }
-    std::exchange(batch->close, {})(); // unpublished references only
-    return result;
-}
-
 template <typename Traits>
 void DeviceMemoryManager<Traits>::PreserveDevice(DAddr address, size_t size, bool release) {
     using namespace VideoCommon::Preserve;
     // A sparse allocation can be entirely unbacked. There is then no
     // incarnation to hold and no reason to walk the texture caches.
-    if (!release && !preserves.Conflicts({address, size}, true)) {
+    if (!release) {
         const u64 last = (address + size + DEVICE_PAGEMASK) >> DEVICE_PAGEBITS;
         u64 page = address >> DEVICE_PAGEBITS;
         while (page < last && !LoadPhysical(page)) ++page;
@@ -403,15 +334,7 @@ void DeviceMemoryManager<Traits>::PreserveDevice(DAddr address, size_t size, boo
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::Free(DAddr start, size_t size) {
-    // Free may cover a wider aligned interval than its preceding Unmap.
-    std::unique_lock lk{mapping_guard};
-    if (preserves.Conflicts({start, size})) {
-        ++retiring_mappings;
-        lk.unlock();
-        preserves.OffRecorder({start, size}, false);
-        lk.lock();
-        --retiring_mappings;
-    }
+    std::scoped_lock lk{mapping_guard};
     impl->Free(start, size);
     mapping_generation.fetch_add(2, std::memory_order_release);
 }
@@ -424,17 +347,6 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
     std::unique_lock lk(mapping_guard);
-    if (preserves.Conflicts({address, size}, true)) {
-        ++retiring_mappings;
-        lk.unlock();
-        preserves.OffRecorder({address, size}, true);
-        lk.lock();
-        --retiring_mappings;
-    }
-    // A replaced mapping's raw GPU evidence moves to its old backing pages (Coh::Ingress).
-    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
-        VideoCommon::Coh::Ingress::Release(address, size);
-    }
     mapping_generation.fetch_add(1, std::memory_order_acq_rel);
 
     VideoCommon::CohBook::Feed::Remapped(address, size, true);
@@ -537,7 +449,7 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
         // is not seen by the cache that counts the page: right only because the caller tells the caches after this
         // (TellMapped, or the unmap in the same packet marked them), so they read again. Only Nx2BackSparse tells nobody:
         // its memory is cleared before the map (BackSparseWrite), as the hole read, and no guest code knows its address
-        // (formal-v3/hole-back.tla).
+        // (checked with a TLA+ model).
         NoteTrackedAgain();
     }
     if (auto* const hook = Common::Nx2Direct::g_lease_lost) {
@@ -559,24 +471,10 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     size = Common::AlignUp(size, Memory::YUZU_PAGESIZE);
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = size >> Memory::YUZU_PAGEBITS;
-    // EDEN_NX2_COH: an unmap retires the range, it writes nothing. Said to the invalidation,
-    // wherever it runs, and after it here: the write epochs the invalidation opened on the
-    // pages (the caches give them up) go with the range.
-    {
-        std::scoped_lock lock{mapping_guard};
-        ++retiring_mappings;
-    }
-    preserves.OffRecorder({address, size}, false);
-    VideoCommon::Coh::BeginRetire(address, size);
+    // A retire tells the caches that the mapping goes away. It is not a guest write.
     device_inter->InvalidateRegion(address, size,
                                    VideoCommon::CacheType::All | VideoCommon::CacheType::Retire);
-    VideoCommon::Coh::Retire(address, size);
     std::unique_lock lk(mapping_guard);
-    --retiring_mappings; // the lock itself covers the rest of the rewrite
-    // Raw GPU evidence of the leaving mapping moves to its backing pages (Coh::Ingress).
-    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
-        VideoCommon::Coh::Ingress::Release(address, size);
-    }
     mapping_generation.fetch_add(1, std::memory_order_acq_rel); // odd: rewriting
 
     VideoCommon::CohBook::Feed::Remapped(address, size, true);
@@ -683,25 +581,6 @@ const u8* DeviceMemoryManager<Traits>::HostSpan(const DAddr src_addr, const std:
         contiguous &= physical == base + (page - first);
     }
     return contiguous ? GetPointer<u8>(src_addr) : nullptr;
-}
-
-template <typename Traits>
-size_t DeviceMemoryManager<Traits>::HostContiguousPrefix(const DAddr src_addr,
-                                                          const std::size_t size) {
-    if (size == 0) {
-        return 0;
-    }
-    const size_t first = src_addr >> page_bits;
-    const size_t last = (src_addr + size - 1) >> page_bits;
-    const u32 base = LoadPhysical(first);
-    if (base == 0) {
-        return 0;
-    }
-    size_t page = first + 1;
-    while (page <= last && LoadPhysical(page) == base + (page - first)) {
-        ++page;
-    }
-    return std::min<size_t>(size, (page << page_bits) - src_addr);
 }
 
 template <typename Traits>
@@ -1475,13 +1354,10 @@ bool DeviceMemoryManager<Traits>::OpenToReads(u64 page) {
 template <typename Traits>
 void DeviceMemoryManager<Traits>::GateOpenLocked(PAddr offset) {
     (void)EndShutLocked(offset >> page_bits); // (stays closed to reads: the protection comes from the word)
-    // Opened for a guest store, as in the caches' WriteMemory (Coh::t_edge_reason): the epoch's close mints.
-    ++VideoCommon::Coh::t_edge_reason;
     AnyDevicePageOf(offset, [](size_t page) {
         VideoCommon::Coh::EdgeOpen(page);
         return false;
     });
-    --VideoCommon::Coh::t_edge_reason;
 }
 
 template <typename Traits>
@@ -1531,7 +1407,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
         vpage >>= Memory::YUZU_PAGEBITS;
 
         if (vpage == 0) [[unlikely]] {
-            // A hole: its references are counted, nothing else (formal-v3/hole-map.tla). Memory mapped here later
+            // A hole: its references are counted, nothing else. Memory mapped here later
             // finds the count (Map), and giving the reference back then takes away what was added here.
             release_pending();
             count.fetch_add(static_cast<CounterType>(delta), std::memory_order_seq_cst);
@@ -1573,8 +1449,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
             continue;
         }
         if (after == 0) {
-            // EDEN_NX2_COH: the one place a page becomes writable to the guest. Its write
-            // epoch opens before it loses its protection.
+            // Tell the book before the page loses its protection.
             (void)EndShutLocked(u64{LoadPhysical(page)} - 1);
             VideoCommon::Coh::EdgeOpen(page);
             NoteCachedTransition(page, false);
@@ -1655,8 +1530,6 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCount(DAddr addr, size_t size
     Common::ScopedRangeLock lk(counter_guard, lock_begin, static_cast<size_t>(lock_end - lock_begin));
     UpdatePagesCachedCountNoLock(addr, size, delta);
     if (delta > 0) {
-        // EDEN_NX2_COH: protected again, so what was stored meanwhile is published.
-        VideoCommon::Coh::Reprotect(addr, size);
         NoteTrackedAgain(); // before the caller reads the pages
     }
 }

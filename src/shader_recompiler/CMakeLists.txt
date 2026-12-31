@@ -202,6 +202,7 @@ add_library(shader_recompiler STATIC
     program_header.h
     runtime_info.h
     shader_info.h
+    storage_table.h
     varying_state.h
     write_reach.cpp
     write_reach.h)

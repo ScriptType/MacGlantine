@@ -91,9 +91,11 @@ static void ApplyLightLimiterEffect(const LightLimiterInfo::ParameterVersion2& p
                 auto new_average_sample{Common::FixedPoint<49, 15>(
                     recip_estimate(state.samples_average[channel].to_double()))};
                 if (params.processing_mode != LightLimiterInfo::ProcessingMode::Mode1) {
-                    // Two Newton-Raphson steps
-                    auto temp{2.0 - (state.samples_average[channel] * new_average_sample)};
-                    new_average_sample = 2.0 - (state.samples_average[channel] * temp);
+                    // Two Newton-Raphson steps towards 1 / samples_average
+                    for (u32 step = 0; step < 2; step++) {
+                        new_average_sample *=
+                            2.0 - (state.samples_average[channel] * new_average_sample);
+                    }
                 }
 
                 auto above_threshold{state.samples_average[channel] > params.threshold};

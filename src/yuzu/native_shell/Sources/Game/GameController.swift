@@ -21,11 +21,12 @@ import SwiftUI
 @MainActor @Observable
 final class GameState {
     struct Notice: Identifiable, Equatable {
-        enum Kind { case screenshot, controller }
+        enum Kind { case screenshot, controller, gameBarHint }
         let id = UUID()
         var kind: Kind
         var text: String
         var symbol: String
+        var secondSymbol: String?
         /// Screenshot: clicking reveals this file.
         var path = ""
     }
@@ -47,6 +48,7 @@ final class GameState {
     /// The controller whose loss paused the game (pauseForLostSeat), for the pause card's line.
     var lostSeatName = ""
     var notices: [Notice] = []
+    private var gameBarHintShown = false
     var guestError = ""
     var guestErrorCount = 0
     /// The closing sheet offers Force Stop (the stop took longer than 5 s).
@@ -62,6 +64,33 @@ final class GameState {
     var padVolume: Int?
     /// The bar's own question is open (Stop, chosen by controller).
     var padQuestion: PadQuestion?
+
+    func resetNotices() {
+        notices.removeAll()
+        gameBarHintShown = false
+    }
+
+    func post(_ item: Notice) {
+        notices.removeAll { $0.kind == item.kind }
+        notices.append(item)
+        if item.kind == .gameBarHint { gameBarHintShown = true }
+    }
+
+    /// Once per game, after loading or when the first controller arrives later.
+    func gameBarHint(_ chord: String, left: String? = nil, right: String? = nil) -> Notice? {
+        guard !loading, !gameBarHintShown, !chord.isEmpty else { return nil }
+        if chord == "Left_Stick+Right_Stick" {
+            var hint = Notice(kind: .gameBarHint, text: "Press both sticks in (L3 + R3) to open the game bar",
+                              symbol: "gamecontroller")
+            if let left, let right {
+                hint.symbol = left
+                hint.secondSymbol = right
+            }
+            return hint
+        }
+        return Notice(kind: .gameBarHint, text: "Press \(ControllerHotkeysSection.pretty(chord)) to open the game bar",
+                      symbol: "gamecontroller")
+    }
 }
 
 /// Stages of eg_shell_loading the shell treats in a way of their own.
@@ -120,9 +149,11 @@ final class GameController {
     private let shaderPanel = OverlayPanel("hud shaders", placement: .corner(.bottomRight),
                                            glass: false, passThrough: true)
     private let noticePanel = OverlayPanel("notices", placement: .corner(.bottom), glass: false)
+    // A screenshot notice can be clicked; the hint always lets clicks through to the game.
+    private let hintPanel = OverlayPanel("game bar hint", placement: .corner(.bottom), glass: false, passThrough: true)
     private let questionPanel = OverlayPanel("question", placement: .center, glass: true, cornerRadius: 24)
     private var panels: [OverlayPanel] {
-        [loadingPanel, pausePanel, performancePanel, shaderPanel, noticePanel, barPanel, quickPanel,
+        [loadingPanel, pausePanel, performancePanel, shaderPanel, noticePanel, hintPanel, barPanel, quickPanel,
          bannerPanel, questionPanel]
     }
 
@@ -158,7 +189,7 @@ final class GameController {
         state.precacheSkipped = false
         state.guestError = ""
         state.guestErrorCount = 0
-        state.notices.removeAll()
+        state.resetNotices()
         hud.refreshSettings()
         hud.resetSession()
         shaderBurst += 1
@@ -168,6 +199,7 @@ final class GameController {
             // Restart or program change: the old session's banner and pills go.
             bannerPanel.hide()
             noticePanel.hide()
+            hintPanel.hide()
             endClosingSheet()
         } else {
             // A piece whose content changes size (the bar gains the controller's line, a HUD
@@ -212,7 +244,7 @@ final class GameController {
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
         state.loading = false
-        state.notices.removeAll()
+        state.resetNotices()
         hud.resetSession()
         window = nil
     }
@@ -258,6 +290,7 @@ final class GameController {
             let name = (note.object as? GCController)?.vendorName ?? "A controller"
             MainActor.assumeIsolated {
                 Shell.shared?.game.notice(.controller, "\(name) connected", "gamecontroller.fill")
+                Shell.shared?.game.teachGameBarChord()
             }
         })
         // A controller that goes away never says that its direction was let go.
@@ -305,7 +338,7 @@ final class GameController {
         // HUD pieces that share an anchor stack away from the edge.
         var used: [HUDAnchor: CGFloat] = [:]
         for (panel, anchor) in [(performancePanel, hud.performanceAnchor), (shaderPanel, hud.shadersAnchor),
-                                (noticePanel, hud.noticesAnchor)] {
+                                (noticePanel, hud.noticesAnchor), (hintPanel, hud.noticesAnchor)] {
             panel.placement = .corner(anchor)
             panel.stackOffset = used[anchor] ?? 0
             if panel.isShown {
@@ -396,7 +429,7 @@ final class GameController {
 
     private func reorderAbovePause() {
         guard let window else { return }
-        for panel in [performancePanel, shaderPanel, noticePanel, barPanel, quickPanel, bannerPanel,
+        for panel in [performancePanel, shaderPanel, noticePanel, hintPanel, barPanel, quickPanel, bannerPanel,
                       questionPanel] {
             if let child = panel.panel {
                 window.removeChildWindow(child)
@@ -1125,7 +1158,10 @@ final class GameController {
             PerformanceHUD(hud: hud))
         set(shaderPanel, shown: hud.shaders != .off && hud.shaderShown && !state.loading,
             ShaderHUD(hud: hud))
-        set(noticePanel, shown: hud.notices && !state.notices.isEmpty, NoticeView(state: state, hud: hud))
+        set(noticePanel, shown: hud.notices && state.notices.contains { $0.kind != .gameBarHint },
+            NoticeView(state: state, hud: hud))
+        set(hintPanel, shown: hud.notices && state.notices.contains { $0.kind == .gameBarHint },
+            NoticeView(state: state, hud: hud, hintOnly: true))
         if changed {
             // Summoned chrome stays above a HUD piece that appeared after it.
             for panel in [barPanel, quickPanel, bannerPanel, questionPanel] {
@@ -1168,17 +1204,15 @@ final class GameController {
         }
     }
 
-    /// Once per Mac user, the first time a game shows with a controller connected: which buttons
-    /// bring up the game bar.
     private func teachGameBarChord() {
-        let key = "PadGameBarTaught"
-        guard PadKey.connected, !UserDefaults.standard.bool(forKey: key),
+        guard window != nil, hud.notices, let controller = GCController.current ?? GCController.controllers().first,
               let chord = SettingsBridge.hotkeys().first(where: { $0.group == "Main Window" && $0.name == "Game Bar" })?
-                  .controller, !chord.isEmpty else { return }
-        UserDefaults.standard.set(true, forKey: key)
-        let text = chord == "Left_Stick+Right_Stick" ? "Press both sticks to open the game bar"
-            : "Press \(ControllerHotkeysSection.pretty(chord)) to open the game bar"
-        notice(.controller, text, "gamecontroller", seconds: 7)
+                  .controller else { return }
+        let pad = controller.extendedGamepad
+        if let hint = state.gameBarHint(chord, left: pad?.leftThumbstickButton?.sfSymbolsName,
+                                       right: pad?.rightThumbstickButton?.sfSymbolsName) {
+            notice(hint, seconds: 7)
+        }
     }
 
     /// A controller that held a seat went away (eg_shell_seat_lost; its buttons were let go). The
@@ -1193,10 +1227,12 @@ final class GameController {
 
     func notice(_ kind: GameState.Notice.Kind, _ text: String, _ symbol: String, path: String = "",
                 seconds: TimeInterval = 4) {
+        notice(GameState.Notice(kind: kind, text: text, symbol: symbol, path: path), seconds: seconds)
+    }
+
+    private func notice(_ item: GameState.Notice, seconds: TimeInterval) {
         guard window != nil, hud.notices else { return }
-        let item = GameState.Notice(kind: kind, text: text, symbol: symbol, path: path)
-        state.notices.removeAll { $0.kind == kind }
-        state.notices.append(item)
+        state.post(item)
         updateHUD()
         // One wake-up per notice (by its id: a stale one finds nothing to remove).
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
@@ -1261,6 +1297,10 @@ final class GameController {
     }
 
     func screenshotSaved(_ path: String) {
+        guard !path.isEmpty else {
+            notice(.screenshot, "Could not save screenshot", "exclamationmark.triangle.fill", seconds: 5)
+            return
+        }
         notice(.screenshot, "Screenshot saved — click to view", "camera.fill", path: path,
                seconds: 5)
     }

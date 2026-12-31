@@ -19,10 +19,13 @@
 
 #include "common/alignment.h"
 #include "common/nx2_direct_hook.h"
+#ifdef NX2_COH_DIAG
+#include "core/core.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#endif
 #include "video_core/nx2_book_door.h"
 #include "video_core/nx2_coh_book.h"
 #include "video_core/nx2_coh_book_feed.h"
-#include "video_core/nx2_coh_ingress.h"
 #include "video_core/renderer_vulkan/vk_move.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/surface.h"
@@ -58,8 +61,9 @@ struct Batch {
 class Carrier final : public Feed::OpCarrier {
 public:
     /// `used`: what the operation binds. `ends_pass`: it ends an open pass itself (a dispatch).
-    Carrier(TextureCache& texture_cache_, BufferCache& buffer_cache_, std::span<const Feed::OpView> used_ = {}, bool ends_pass = false)
-        : texture_cache{texture_cache_}, buffer_cache{buffer_cache_}, used{used_}, door{ends_pass ? BufferCacheRuntime::BookDoor{} : buffer_cache.BookRuntime().BookAtDoor()} {}
+    /// `work`: "draw", "clear", "dispatch" or "copy", for the diagnosis; `pipeline`: a draw's.
+    Carrier(TextureCache& texture_cache_, BufferCache& buffer_cache_, std::span<const Feed::OpView> used_ = {}, bool ends_pass = false, const char* work_ = "none", const void* pipeline_ = nullptr)
+        : texture_cache{texture_cache_}, buffer_cache{buffer_cache_}, used{used_}, work{work_}, pipeline{pipeline_}, door{ends_pass ? BufferCacheRuntime::BookDoor{} : buffer_cache.BookRuntime().BookAtDoor()} {}
     Feed::OpCarried Carry(std::span<const Feed::OpRun> asked, std::span<const char*> refused) override;
     bool AllClosed(std::span<const u64> pages) override {
         return texture_cache.BookAllClosed(pages);
@@ -88,6 +92,7 @@ public:
     }
 
 private:
+    Feed::OpCarried CarryRuns(std::span<const Feed::OpRun> asked, std::span<const char*> refused);
     /// Whether a plain copy of the image is the guest's bytes: MOVE knows it (24-bit depth without stencil is floats in the host image).
     bool Readable(const Image* image) const {
         return !image || texture_cache.BookRuntime().mover.ShapeOf(*image).refusal == Move::Refusal::None;
@@ -114,6 +119,24 @@ private:
         }
         return true;
     }
+    /// Diagnosis: the operation that wanted a run, both device addresses, and what the target is to it. Of a draw: how large its pass is.
+    std::string Wanted(const Feed::OpRun& run, u64 at) const {
+        if constexpr (!VideoCommon::CohBook::Counting) return {};
+        bool read = false, written = false, covered = false;
+        for (const Feed::OpView& v : used) {
+            if (v.handle != run.to.handle) continue;
+            (v.writes ? written : read) = true;
+            covered |= v.writes && v.covers;
+        }
+        const char* const side = read && written ? "input+output" : written ? "output" : read ? "input" : "unnamed";
+        std::string text = fmt::format("op={} target={}{} from={:#x} to={:#x}", work, side, covered ? " (written whole)" : "", run.from.device + at, run.to.device + at);
+        const Image* const image = pipeline && run.to.kind == Kind::Image ? texture_cache.BookImage(run.to.handle, run.to.device, run.size) : nullptr;
+        if (image) {
+            const Feed::Coverage& proof = Feed::Proofs(pipeline, true);
+            text += fmt::format(" area={}x{} of {}x{}", proof.area_width, proof.area_height, image->info.size.width, image->info.size.height);
+        }
+        return text;
+    }
     /// Run r of the batch was made, or refused for good.
     static void Made(const Batch& batch, size_t r, const Move::Result& result, std::span<const char*> refused, Feed::OpCarried& done);
     /// Memory's bytes into buffer copies, by the buffer cache's own upload ways (BookWayOf). `which`: runs of `asked`.
@@ -121,6 +144,8 @@ private:
     TextureCache& texture_cache;
     BufferCache& buffer_cache;
     std::span<const Feed::OpView> used;
+    const char* work;
+    const void* pipeline;
     const BufferCacheRuntime::BookDoor door;
 };
 
@@ -157,7 +182,7 @@ void Carrier::Upload(std::span<const Feed::OpRun> asked, std::span<const size_t>
         const DAddr device = asked[c.of.front()].to.device;
         const bool noted = std::ranges::any_of(used, [&](const Feed::OpView& v) { return v.noted && v.handle == asked[c.of.front()].to.handle && v.begin <= device && device + c.size <= v.end; });
         c.way = runtime.BookWayOf(*c.buffer, c.offset, c.size, noted, door);
-        if (c.way == Way::WouldEnd && VideoCommon::BookDoor::decide) { // (nobody else brings them: the pass ends, and that is counted)
+        if (c.way == Way::WouldEnd) { // (nobody else brings them: the pass ends, and that is counted)
             c.way = Way::Main;
             done.ended_pass = true;
         }
@@ -201,11 +226,7 @@ void Carrier::Upload(std::span<const Feed::OpRun> asked, std::span<const size_t>
             }
             continue;
         }
-        if (!pool.HasRoom(room)) {
-            for (const Copy& c : group) say(c, "room");
-            continue;
-        }
-        const StagingBufferRef memory = pool.Request(room, MemoryUsage::Upload);
+        const StagingBufferRef memory = pool.RequestForOperation(room);
         std::vector<VideoCommon::BufferCopy> parts;
         u64 cursor = 0;
         for (const Copy& c : group) {
@@ -215,13 +236,13 @@ void Carrier::Upload(std::span<const Feed::OpRun> asked, std::span<const size_t>
             cursor += Common::AlignUp(c.size, Atom);
         }
         bool made = runtime.BookCopy(*buffer, memory, parts, way, way == Way::Main ? BufferCacheRuntime::BookDoor{} : door);
-        if (!made && VideoCommon::BookDoor::decide) {
+        if (!made) {
             done.ended_pass = true;
             made = runtime.BookCopy(*buffer, memory, parts, Way::Main, {});
         }
         for (const Copy& c : group) made ? count(c) : say(c, Feed::WouldEndPass);
     }
-    if (VideoCommon::BookDoor::decide) Feed::BufferUpload(false, pass, runtime.BookPass());
+    Feed::BufferUpload(false, pass, runtime.BookPass());
     Feed::OpPermit(staged); // (behind the last copy: none of them is submitted before the operation is recorded)
 }
 
@@ -236,15 +257,46 @@ static bool Missing(const Image& image, u64 offset, u64 size) {
 }
 
 Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<const char*> refused) {
+    auto done = CarryRuns(asked, refused);
+#ifdef NX2_COH_DIAG
+    static u32 logged{}; // recorder only, as for uncovered targets below
+    if (logged < 16) {
+        const auto report = [&](size_t i, u64 at, u64 size, const char* why) {
+            if (!why || why == Feed::NoMemory || logged >= 16) return;
+            ++logged;
+            const auto& run = asked[i];
+            const char* site = run.from.kind != Kind::Memory ? "move" :
+                               run.to.kind == Kind::Buffer ? "buffer-upload" : "image-upload";
+            constexpr std::array kinds{"memory", "image", "buffer", "save"};
+            u64 program{}, fragment{};
+            if (pipeline) {
+                const auto& hashes = static_cast<const GraphicsPipeline*>(pipeline)->CacheKey().unique_hashes;
+                program = hashes[1];
+                fragment = hashes[5];
+            } else if (std::string_view{work} == "dispatch") {
+                program = Core::g_nx2_current_cs_hash.load(std::memory_order_relaxed);
+            }
+            LOG_WARNING(Render_Vulkan, "coh_op refused picture={} site={} reason={} from={} target={:#x} device={:#x} bytes={} op={} program={:016x} fragment={:016x}",
+                        Core::g_nx2_present_count.load(std::memory_order_relaxed), site, why,
+                        kinds[static_cast<size_t>(run.from.kind)], run.to.handle, run.to.device + at,
+                        size, work, program, fragment);
+        };
+        for (size_t i = 0; i < asked.size(); ++i) report(i, 0, asked[i].size, refused[i]);
+        for (const auto& part : done.parts) report(part.run, part.from, part.size, part.why);
+    }
+#endif
+    return done;
+}
+
+Feed::OpCarried Carrier::CarryRuns(std::span<const Feed::OpRun> asked, std::span<const char*> refused) {
     TextureCacheRuntime& runtime = texture_cache.BookRuntime();
     // Memory's bytes stand in a buffer of the staging pool and are a source like any other.
     u64 room = 0;
     for (const Feed::OpRun& run : asked) {
         if (run.from.kind == Kind::Memory && run.to.kind != Kind::Buffer) room += Common::AlignUp(run.size + Atom, Atom);
     }
-    const bool upload = room != 0 && runtime.staging_buffer_pool.HasRoom(room);
     StagingBufferRef memory{};
-    if (upload) memory = runtime.staging_buffer_pool.Request(room, MemoryUsage::Upload);
+    if (room) memory = runtime.staging_buffer_pool.RequestForOperation(room);
     Batch batch;
     std::vector<size_t> uploads;
     Feed::OpCarried done{};
@@ -271,7 +323,7 @@ Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<con
         if (run.from.kind == Kind::Memory) {
             // B. Both the image staging below and Upload read raw backing. No stripe
             // or book lock here. As in a pre-bind upload, let an older window finish.
-            if (VideoCommon::BookDoor::decide) Common::Nx2Direct::BeforeGuestRead(run.to.device, run.size);
+            Common::Nx2Direct::BeforeGuestRead(run.to.device, run.size);
             if (buffer_cache.IsDirectWritePending(run.to.device, run.size)) {
                 refused[i] = "window";
                 continue;
@@ -283,10 +335,6 @@ Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<con
         }
         if ((refused[i] = side(run.to, run.size, now.target))) continue;
         if (run.from.kind == Kind::Memory) {
-            if (!upload) {
-                refused[i] = "room";
-                continue;
-            }
             now.from = cursor + run.to.offset % Atom;
             cursor += Common::AlignUp(run.size + Atom, Atom);
             // (the view is entered already: a store from now on strikes it)
@@ -301,10 +349,6 @@ Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<con
             now.source = batch.View(*save, nullptr);
         } else if ((refused[i] = side(run.from, run.size, now.source))) {
             continue;
-        }
-        if (run.to.kind == Kind::Buffer && VideoCommon::Coh::Ingress::active) { // (texels in our order lie there from now on: a landing marks them too)
-            const Image* const from = batch.views[now.source].image;
-            if (from && !from->info.maxwell_order) VideoCommon::Coh::Ingress::MarkDevice(run.to.device, run.size);
         }
         // An image of which only some layers have memory: each layer by itself, so that those that are there can be moved.
         const auto stride_of = [&](u32 view) { return batch.views[view].image && True(batch.views[view].image->flags & VideoCommon::ImageFlagBits::SparseLayers) ? u64{batch.views[view].image->info.layer_stride} : u64{0}; };
@@ -360,7 +404,7 @@ Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<con
         // OpPermit refreshes staged memory. Only the diagnostic checks also
         // look at runs from other views. Keep the final permit after pass end.
         std::vector<Feed::OpStaged> bytes;
-        if (upload || VideoCommon::CohBook::Counting) {
+        if (room || VideoCommon::CohBook::Counting) {
             for (const size_t r : which) {
                 Feed::OpRun of = asked[batch.of[r]];
                 if (!VideoCommon::CohBook::Counting && of.from.kind != Kind::Memory) continue;
@@ -380,7 +424,7 @@ Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<con
         std::vector<size_t> again;
         for (size_t i = 0; i < which.size(); ++i) {
             const Move::Result& result = receipt.runs[i];
-            if (VideoCommon::BookDoor::decide && (result.why == Move::Refusal::Layout || result.why == Move::Refusal::Format)) {
+            if (result.why == Move::Refusal::Layout || result.why == Move::Refusal::Format) {
                 // A pitch transfer needs compute; an image may also have been
                 // refused before a transfer was chosen. Keep these cases apart.
                 const auto describe = [&](u32 index, Kind kind) -> std::string {
@@ -399,7 +443,7 @@ Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<con
                 };
                 const Feed::OpRun& original = asked[batch.of[which[i]]];
                 Feed::OpLayout(describe(runs[i].source, original.from.kind) + ">" +
-                               describe(runs[i].target, original.to.kind), result.refused, original.place + batch.at[which[i]]);
+                               describe(runs[i].target, original.to.kind), result.refused, original.place + batch.at[which[i]], Wanted(original, batch.at[which[i]]));
             }
             const bool full = result.refused != 0 && (result.why == Move::Refusal::Cost || result.why == Move::Refusal::Room);
             if (full && which.size() > 1) again.push_back(which[i]);
@@ -418,7 +462,12 @@ Feed::OpCarried Carrier::Carry(std::span<const Feed::OpRun> asked, std::span<con
                     batch.whole.push_back(false);
                 }
             }
-            else Made(batch, which[i], result, refused, done);
+            else {
+                if (full && result.why == Move::Refusal::Room) {
+                    LOG_ERROR(Render_Vulkan, "MOVE refused a single operation copy of {} bytes for room", runs[i].size);
+                }
+                Made(batch, which[i], result, refused, done);
+            }
         }
         if (again.size() == which.size()) { // (none of them: half as many)
             batches.emplace_back(again.begin() + again.size() / 2, again.end());
@@ -577,11 +626,9 @@ bool Carrier::After(std::span<const Feed::OpRun> all) {
 void OperateForBook(TextureCache& texture_cache, BufferCache& buffer_cache,
                     std::span<const VideoCommon::ImageViewInOut> views, bool draw, bool indexed, bool ends_pass, const void* pipeline,
                     std::span<const Feed::OpView> more, bool own) {
-    const bool wanted = Feed::OpWanted();
-    static const bool checked = Feed::OpOn() && !Feed::CoverOption().empty(); // (then every operation answers, and the marker check finds enough)
-    if (!wanted && !(checked && pipeline)) return;
+    if (!Feed::OpWanted()) return;
     // All binding Takes are over. A hit makes neither a binding list nor a list of physical rows.
-    const bool probe = wanted && VideoCommon::BookDoor::decide && !own && more.empty();
+    const bool probe = !own && more.empty();
     if (probe) {
         Feed::OpGather look;
         texture_cache.GatherForBook(views, draw, look, pipeline != nullptr);
@@ -589,7 +636,7 @@ void OperateForBook(TextureCache& texture_cache, BufferCache& buffer_cache,
         if (pipeline) buffer_cache.GatherForBook(draw, indexed, look, false);
         else if (!VideoCommon::Coh::Reserved().empty()) look.why = Feed::LongWay::Other;
         if (Feed::OpQuiet(look.why)) return;
-    } else if (wanted && VideoCommon::BookDoor::decide) {
+    } else {
         (void)Feed::OpQuiet(Feed::LongWay::Copy);
     }
     std::vector<Feed::OpView> used{more.begin(), more.end()};
@@ -601,7 +648,7 @@ void OperateForBook(TextureCache& texture_cache, BufferCache& buffer_cache,
         Feed::OpPrograms(proof.vertex, proof.fragment);
 #endif
         // A clear reads no buffer, nor does DrawTexture: those of the last draw are still bound.
-        const bool runs = VideoCommon::BookDoor::decide && proof.dispatch_runs;
+        const bool runs = proof.dispatch_runs;
         buffer_cache.GatherForBook(draw, indexed, collect, runs);
         texture_cache.PaperOutputs(draw, [&](Image& image, u32 slot, u32 format) {
             const u64 handle = reinterpret_cast<u64>(image.Handle());
@@ -612,7 +659,7 @@ void OperateForBook(TextureCache& texture_cache, BufferCache& buffer_cache,
             const auto shape = texture_cache.BookRuntime().mover.ShapeOf(image);
             const char* why = one ? Feed::Covers(proof, shape, draw, slot, format) : "read_too";
             // (if one output finds no want, none is taken, and what was not brought is lost: so not beside a write the list may lack)
-            if (why && one && draw && VideoCommon::BookDoor::decide && !texture_cache.StorageWritesPending() && Feed::CoversPart(proof, shape, own->part, slot, format)) {
+            if (why && one && draw && !texture_cache.StorageWritesPending() && Feed::CoversPart(proof, shape, own->part, slot, format)) {
                 own->covers = own->in_part = true;
                 own->part.slot = slot; // (as the acceptance names it: then both find the same list)
                 why = own->part.level == 0 && own->part.layer == 0 ? nullptr : "other_level"; // (the marker check looks at the first one of each)
@@ -636,8 +683,7 @@ void OperateForBook(TextureCache& texture_cache, BufferCache& buffer_cache,
 #endif
         });
     }
-    if (!wanted) return;
-    Carrier carrier{texture_cache, buffer_cache, used, ends_pass};
+    Carrier carrier{texture_cache, buffer_cache, used, ends_pass, own ? "copy" : !draw ? "dispatch" : pipeline ? "draw" : "clear", draw ? pipeline : nullptr};
     Feed::Operate(used, carrier, own);
 }
 
@@ -651,8 +697,8 @@ void ClearForBook(TextureCache& texture_cache, u32 targets) {
 
 void OperateCopyForBook(TextureCache& texture_cache, BufferCache& buffer_cache, std::span<const Feed::OpView> views) {
     if (!Feed::OpWanted()) return;
-    if (VideoCommon::BookDoor::decide) (void)Feed::OpQuiet(Feed::LongWay::Copy);
-    Carrier carrier{texture_cache, buffer_cache, views, true};
+    (void)Feed::OpQuiet(Feed::LongWay::Copy);
+    Carrier carrier{texture_cache, buffer_cache, views, true, "copy"};
     Feed::Operate(views, carrier, true);
 }
 

@@ -105,21 +105,6 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
    return NULL;
 }
 
-void
-mtl_render_pipeline_descriptor_set_color_attachment_unspecialized(
-   mtl_render_pipeline_descriptor *descriptor, uint8_t index)
-{
-}
-
-mtl_render_pipeline_state *
-mtl_new_mesh_render_pipeline_specialized(
-   mtl_compiler *compiler, mtl_render_pipeline_state *parent,
-   const enum mtl_pixel_format *formats, const uint8_t *write_masks,
-   uint32_t count, uint32_t sample_count)
-{
-   return NULL;
-}
-
 /* Library binaries */
 void
 mtl_get_library_binary_id(mtl_device *device, char *buffer, size_t size)

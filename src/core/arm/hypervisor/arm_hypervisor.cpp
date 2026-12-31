@@ -44,8 +44,6 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2.h"
-#include "video_core/nx2_coh.h"
-#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_conflicts.h"
 #include "video_core/nx2_gate_diag.h"
 #include "video_core/nx2_perf_counters.h"
@@ -222,7 +220,7 @@ struct CachedFaultPage {
     Kernel::KProcess* process;
     u64 page;
 
-    [[gnu::noinline]] bool Clear(bool forced) const noexcept {
+    [[gnu::noinline]] bool Clear() const noexcept {
         auto& device = system.Host1x().MemoryManager();
         auto& vm = Hv::Vm::Get();
         // Gate rule 7, the late opening: a store that finds no reason left opens the page.
@@ -236,7 +234,6 @@ struct CachedFaultPage {
             return false;
         }
         device.GateOpenLocked(offset);
-        VideoCommon::Coh::NoteWritableTracked(forced);
         vm.MarkCached(page, PageMask + 1, false, false);
         return true;
     }
@@ -288,7 +285,7 @@ struct CachedFaultPage {
                 return false;
             }
         }
-        const bool open = Clear(true);
+        const bool open = Clear();
         if (!open) { // in use again: the store faults and asks again
             VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::ForcedStillClosed);
         }
@@ -1522,7 +1519,7 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
             // too (reactive flushing blocks it): without a count and a debt guest memory has every byte.
             if (state.paddr >= DramMemoryMap::Base &&
                 !m_system.Host1x().MemoryManager().GateClosedHint((state.paddr - DramMemoryMap::Base) & ~PageMask) &&
-                CachedFaultPage{m_system, m_process, page}.Clear(false)) {
+                CachedFaultPage{m_system, m_process, page}.Clear()) {
                 VideoCommon::GateDiag::Add(VideoCommon::GateDiag::Key::LateOpened);
                 FlushPageAtEntry(vcpu, page);
                 return Resolution::Continue;
@@ -1559,11 +1556,6 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                     // don't try again for a while.
                     refusal = StoreRefusal::StillCached;
                     NoteTransferFailed(page, refusal);
-                    if (VideoCommon::CohCensus::on &&
-                        Common::Nx2Direct::MapRefs((state.paddr - DramMemoryMap::Base) >> 12) == 1) {
-                        // (at another guest address the page can be open all the while)
-                        VideoCommon::CohCensus::NoteStillClosed(m_transfer_device_page);
-                    }
                 } else {
                     refusal = LastRefusal();
                 }
@@ -1780,8 +1772,8 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                 // A read of a page the GPU caches protect (reactive flushing blocks reads of every
                 // cached page): the conservative transfer a precise store gets, with all its
                 // checks, for GPU work that has finished, so it never waits: GPU bytes copied back
-                // except chunks with CPU writes not applied yet, the caches' WriteMemory, and the
-                // read noted (NoteCpuRead) as the flush below notes it. A page with GPU-modified
+                // except chunks with CPU writes not applied yet, and the caches' WriteMemory. A page
+                // with GPU-modified
                 // images or unsynced query results is refused, and anything refused takes the
                 // flush below.
                 // Only work the GPU thread has processed has marks: a writer the guest submitted
@@ -1852,11 +1844,11 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
                             break;
                         }
                         if (vm.Query(far).readable) {
-                            // The holder was another core's transfer of the page. Not noted as
-                            // a CPU read (NoteCpuRead): the page is CPU-owned now, and like every
-                            // read of a page a transfer handed over, this one is not seen by the
-                            // caches. A read transfer noted the page itself; after a store
-                            // transfer, the read fault after the GPU's next write to it does.
+                            // The holder was another core's transfer of the page:
+                            // the page is CPU-owned now. Like every read of a page
+                            // that a transfer handed over, this one is not seen by the
+                            // caches. After the GPU's next write to the page a read
+                            // faults again.
                             Add(Counter::HvReadBusyReadable);
                             if (page == m_deferred_page) {
                                 m_deferred_page = ~u64{0}; // the deferred read is done
@@ -2023,7 +2015,7 @@ ArmHypervisor::Resolution ArmHypervisor::HandleDataAbort(Vcpu& vcpu, u64 esr, u6
             if (const auto now = vm.Query(far);
                 flushed && now.cached && !now.readable && !now.traced && !now.lease_blocks_read) {
                 const CachedFaultPage closed{m_system, m_process, page};
-                if (!closed.Clear(false) && !closed.ForceOpen(true, far)) {
+                if (!closed.Clear() && !closed.ForceOpen(true, far)) {
                     NoteLandingWait(page, elr);
                 }
             }

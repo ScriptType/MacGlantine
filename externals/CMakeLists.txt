@@ -90,6 +90,9 @@ AddDependentPackages(vulkan-headers vulkan-utility-libraries)
 # frozen
 AddJsonPackage(frozen)
 
+# nghttp2 (the servers of a closed network, core/internal_network/closed_network_host.cpp)
+AddJsonPackage(nghttp2)
+
 # SimpleIni
 AddJsonPackage(simpleini)
 

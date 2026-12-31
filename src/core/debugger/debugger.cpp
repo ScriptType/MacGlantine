@@ -142,8 +142,9 @@ private:
             Common::SetCurrentThreadName("Debugger");
 
             try {
-                // Initialize the listening socket and accept a new client.
-                tcp::endpoint endpoint{boost::asio::ip::address_v4::any(), port};
+                // Initialize the listening socket and accept a new client. This Mac only: whoever
+                // connects reads and writes the game's memory, and nothing asks for a password.
+                tcp::endpoint endpoint{boost::asio::ip::address_v4::loopback(), port};
                 tcp::acceptor acceptor{io_context, endpoint};
 
                 AsyncAccept(acceptor, [&](auto&& peer) { AcceptConnection(std::move(peer)); });
@@ -162,7 +163,10 @@ private:
         std::scoped_lock lk{connection_lock};
 
         // Find the process we are going to debug.
-        SetDebugProcess();
+        if (!SetDebugProcess()) {
+            LOG_WARNING(Debug_GDBStub, "No game is running yet: the client is refused");
+            return;
+        }
 
         // Ensure everything is stopped.
         PauseEmulation();
@@ -332,8 +336,13 @@ private:
     }
 
 private:
-    void SetDebugProcess() {
-        debug_process = std::move(system.Kernel().GetProcessList().back());
+    bool SetDebugProcess() {
+        auto processes = system.Kernel().GetProcessList();
+        if (processes.empty()) {
+            return false;
+        }
+        debug_process = std::move(processes.back());
+        return true;
     }
 
     Kernel::KProcess::ThreadList& ThreadList() {

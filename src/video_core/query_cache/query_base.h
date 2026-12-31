@@ -25,6 +25,8 @@ enum class QueryFlagBits : u32 {
                                  ///< none.
     IsNoHostCopy = 1 << 10,      ///< The caches are told of its store (TellWord): no copy on the GPU, which
                                  ///< would come after a newer one's.
+    IsPayloadFirst = 1 << 11,    ///< A 32-bit count in four words: the guest's payload is the first, the value
+                                 ///< the second. The CPU writes it: the GPU's copy is the bare value.
 };
 DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
 
@@ -46,10 +48,11 @@ public:
     /// accessed with std::atomic_ref only (QueryCacheBase::ClassifyReportOperand).
     static constexpr u8 ValueNotInStream = 0, ValueInStream = 1, ValueInvalidated = 2;
     u8 value_in_stream{ValueNotInStream};
-    /// Phantom samples the written report adds to `value` (async shader building: draws it
-    /// dropped since the guest's reset; set by the samples streamer's WriteCounter). Such a
-    /// report is written by the CPU (WriteReport), never compared or copied raw on the GPU.
-    u32 phantom{};
+    /// Phantom samples the written report adds to `value` (draws the host did not count since
+    /// the guest's reset: dropped by async shader building, or no host query was free; set by
+    /// the samples streamer's WriteCounter). Such a report is written by the CPU (WriteReport),
+    /// never compared or copied raw on the GPU.
+    u64 phantom{};
     /// The reports to the same guest slot before and after this one that wait for their fence too
     /// (QueryLocation::raw, under cache_mutex): the cache names only the newest (InvalidateOlder).
     static constexpr u32 NoReport = ~u32{0};

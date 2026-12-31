@@ -43,10 +43,53 @@ Errno Translate(Network::Errno value) {
         return Errno::INPROGRESS;
     case Network::Errno::ISCONN:
         return Errno::ISCONN;
-    default:
-        UNIMPLEMENTED_MSG("Unimplemented errno={}", value);
-        return Errno::SUCCESS;
+    case Network::Errno::HOSTUNREACH:
+        return Errno::HOSTUNREACH;
+    case Network::Errno::NETDOWN:
+        return Errno::NETDOWN;
+    case Network::Errno::NETUNREACH:
+        return Errno::NETUNREACH;
+    case Network::Errno::MSGSIZE:
+        return Errno::MSGSIZE;
+    case Network::Errno::INTR:
+        return Errno::INTR;
+    case Network::Errno::PERM:
+        return Errno::PERM;
+    case Network::Errno::ACCES:
+        return Errno::ACCES;
+    case Network::Errno::NOMEM:
+        return Errno::NOMEM;
+    case Network::Errno::NFILE:
+        return Errno::NFILE;
+    case Network::Errno::DOM:
+        return Errno::DOM;
+    case Network::Errno::DESTADDRREQ:
+        return Errno::DESTADDRREQ;
+    case Network::Errno::PROTOTYPE:
+        return Errno::PROTOTYPE;
+    case Network::Errno::NOPROTOOPT:
+        return Errno::NOPROTOOPT;
+    case Network::Errno::PROTONOSUPPORT:
+        return Errno::PROTONOSUPPORT;
+    case Network::Errno::OPNOTSUPP:
+        return Errno::OPNOTSUPP;
+    case Network::Errno::AFNOSUPPORT:
+        return Errno::AFNOSUPPORT;
+    case Network::Errno::ADDRINUSE:
+        return Errno::ADDRINUSE;
+    case Network::Errno::ADDRNOTAVAIL:
+        return Errno::ADDRNOTAVAIL;
+    case Network::Errno::NOBUFS:
+        return Errno::NOBUFS;
+    case Network::Errno::HOSTDOWN:
+        return Errno::HOSTDOWN;
+    case Network::Errno::ALREADY:
+        return Errno::ALREADY;
+    case Network::Errno::OTHER: // the log has the host's number (network.cpp)
+        return Errno::IO;
     }
+    LOG_ERROR(Service, "No number of the console for error {}", static_cast<int>(value));
+    return Errno::IO;
 }
 
 std::pair<s32, Errno> Translate(std::pair<s32, Network::Errno> value) {

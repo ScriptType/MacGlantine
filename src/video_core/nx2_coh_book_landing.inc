@@ -8,7 +8,6 @@ namespace VideoCommon::BookLanding {
 struct SaveToken {
     Path path;
     u64 begin, end;
-    bool maxwell{};
 };
 static std::pmr::synchronized_pool_resource ticket_pool;
 
@@ -39,13 +38,6 @@ const Ticket& BufferTickets::operator[](const BufferCopy& copy) const noexcept {
     return tickets.empty() ? empty : tickets[&copy - first];
 }
 
-void MarkTicketMaxwell(const Ticket& ticket) noexcept {
-    if (ticket) ticket->maxwell = true;
-#ifdef NX2_COH_DIAG
-    if (ticket && Coh::Ingress::active) Coh::Ingress::NoteMaxwellWrite(ticket->begin, ticket->end - ticket->begin);
-#endif
-}
-
 Ticket CaptureTicket(Path path, u64 image, u64 begin, u64 end) noexcept try {
     if (begin >= end || EntryCheck::Planted(EntryCheck::Plant::Save)) return {};
     std::pmr::polymorphic_allocator<SaveToken> pool{&ticket_pool};
@@ -74,8 +66,7 @@ Ticket::Slice Ticket::At(u64 offset, u64 size) const noexcept {
 
 u64 LandGuest(const Ticket& ticket, u64 begin, u64 end, const u8* data, bool keep_x8) noexcept {
     if (!ticket || !data) return 0;
-    const bool native = ticket->path == Path::ImagePop || ticket->path == Path::ImageSync || ticket->path == Path::Dma;
-    return CohBook::Feed::LandTicket(&*ticket, begin, end, data, native && Coh::Ingress::active && !ticket->maxwell, keep_x8);
+    return CohBook::Feed::LandTicket(&*ticket, begin, end, data, keep_x8);
 }
 
 // 3.7t: a polling core may see a sequence number before the fence. Even

@@ -173,7 +173,6 @@ ENUM(HudShaders, Off, Dot, Pill, Detailed);
 ENUM(HudPosition, TopLeft, Top, TopRight, Left, Right, BottomLeft, Bottom, BottomRight);
 ENUM(HudSize, Small, Medium, Large);
 ENUM(GameBarPosition, Top, Bottom);
-ENUM(HintedTextureLayout, Auto, Native);
 ENUM(OutputImageCompression, Auto, On, Off);
 
 template <typename Type>

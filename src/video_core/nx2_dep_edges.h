@@ -15,7 +15,7 @@
 #include "video_core/vulkan_common/vulkan.h"
 
 // EDEN_NX2_DEP_EDGES=off|safe|full (default full; overlap since 2026-12-03) is the source of KosmicKrisp's
-// dependency mode (MESA_KK_DEP_FENCES, KK patch 0209; both switches are needed and name the
+// dependency mode (MESA_KK_DEP_FENCES; both switches are needed and name the
 // same mode). Per worker command buffer it tracks which earlier operation last wrote or read
 // every buffer range and image subresource, and hands the driver, before each render pass
 // begin, dispatch, copy, fill, clear, blit, resolve and query pool reset or copy, the command's
@@ -41,18 +41,13 @@
 // EDEN_NX2_DEP_VERIFY=1 (diagnostic) also runs the census capture (exact ranges, every draw)
 // and checks that every conflict it finds is covered by the edges handed on (through the
 // earlier operations' own edges); "dep edges" log lines count the misses, which must stay 0.
-namespace VideoCommon::CohCensus {
-struct SiteTable;
-}
-
 namespace VideoCommon::DepCensus {
 
 /// EDEN_NX2_DEP_CENSUS is set or EDEN_NX2_DEP_EDGES is not off (read once).
 [[nodiscard]] bool Enabled() noexcept;
 /// EDEN_NX2_DEP_EDGES: 0 off, 1 safe, 2 full (read once).
 [[nodiscard]] u32 EdgeLevel() noexcept;
-/// EDEN_NX2_DEP_VERIFY=1 with the edges on (read once). EDEN_NX2_COH_CENSUS sets the variable:
-/// the coherence oracle reads the census capture (nx2_coh_census.h).
+/// EDEN_NX2_DEP_VERIFY=1 with the edges on (read once).
 [[nodiscard]] bool EdgesVerify() noexcept;
 /// Buffer ranges of draws are tracked in granules of this many bits.
 inline constexpr u32 GRANULE_SHIFT = 16;
@@ -98,10 +93,6 @@ struct Capture {
     std::vector<Access> accesses;
     /// Every descriptor noted its access
     bool complete = false;
-    /// EDEN_NX2_COH_CENSUS: the pipeline's descriptors by note ordinal, and per access the
-    /// ordinal (from 1) of the note that made it
-    const CohCensus::SiteTable* sites = nullptr;
-    std::vector<u16> ordinals;
 };
 
 /// Direct guest memory windows (vk_direct_memory.h, registered while EDEN_NX2_DEP_CENSUS is
@@ -143,8 +134,7 @@ void HookBegin();
 void HookEndConditionalRendering();
 void HookBeginRenderPass();
 void HookEndRenderPass();
-void HookClearAttachments(std::span<const VkClearAttachment> attachments,
-                          std::span<const VkClearRect> rects);
+void HookClearAttachments();
 void HookEnd(); ///< vkEndCommandBuffer
 void HookDraw(VkBuffer indirect, VkDeviceSize offset, u32 draw_count, u32 stride,
               VkBuffer count_buffer, VkDeviceSize count_offset, bool indexed, u32 index_count,
@@ -157,15 +147,8 @@ void HookCopyBuffer(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> re
 void HookCopyImage(VkImage src, VkImage dst, std::span<const VkImageCopy> regions);
 void HookCopyBufferToImage(VkBuffer src, VkImage dst, std::span<const VkBufferImageCopy> regions);
 void HookCopyImageToBuffer(VkImage src, VkBuffer dst, std::span<const VkBufferImageCopy> regions);
-void HookFillBuffer(VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, u32 data);
-/// `color`: the clear value (EDEN_NX2_COH_CENSUS tells an all-zero one apart).
-void HookClearColorImage(VkImage image, std::span<const VkImageSubresourceRange> ranges,
-                         const VkClearColorValue& color);
-/// EDEN_NX2_COH_CENSUS only (the edges do not hook vkCmdClearDepthStencilImage). Called
-/// without the macro's test: it returns at once unless that census is on.
-[[gnu::noinline]] void HookCohClearDepthStencilImage(VkCommandBuffer cmd, VkImage image,
-                                                     const VkImageSubresourceRange* ranges,
-                                                     u32 count) noexcept;
+void HookFillBuffer(VkBuffer dst, VkDeviceSize offset, VkDeviceSize size);
+void HookClearColorImage(VkImage image, std::span<const VkImageSubresourceRange> ranges);
 void HookBlitImage(VkImage src, VkImage dst, std::span<const VkImageBlit> regions);
 void HookResolveImage(VkImage src, VkImage dst, std::span<const VkImageResolve> regions);
 void HookBeginQuery(VkQueryPool pool, u32 query);

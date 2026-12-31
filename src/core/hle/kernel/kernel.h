@@ -131,6 +131,16 @@ public:
     void AbandonHostServiceStartupIfClosed();
     void WaitHostServiceStartups();
 
+    /// After CloseServices: waits, at most 2 s, until the threads of the services on the guest
+    /// cores have left them. A thread's exit takes the light lock of the resource limit, which all
+    /// services share: cores that end meanwhile leave the lock with a thread that never runs
+    /// again, and the next to take it (the host startups, the exit worker) waits for good. Only
+    /// for guest cores that run.
+    void WaitGuestServiceExits();
+
+    /// Tells WaitGuestServiceExits that a thread has exited and is off its core.
+    void NoteThreadExited(const KThread* thread);
+
     /// Waits for the exit worker's queued tasks: a finished thread's last Close must not race
     /// the teardown of services, GPU and kernel. A task that has not finished within 30 s ends
     /// the process with a CRITICAL log.

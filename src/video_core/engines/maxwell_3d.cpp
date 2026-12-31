@@ -19,6 +19,7 @@
 #include "common/assert.h"
 #include "video_core/nx2_held_done.h"
 #include "common/bit_util.h"
+#include "common/literals.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -85,8 +86,8 @@ Maxwell3D::Maxwell3D(MemoryManager& memory_manager_)
     for (size_t i = 0; i < execution_mask.size(); i++)
         execution_mask[i] = IsMethodExecutable(u32(i));
     for (u32 method = 0; method < Regs::NUM_REGS; ++method) {
-        macro_state_methods[method] = !execution_mask[method] && method != 0x157 &&
-                                      method != 0x158 && NativeDrawRegisterBit(method) == 0;
+        macro_state_methods[method] = !execution_mask[method] && !MacroEngine::IsDmaMethod(method) &&
+                                      NativeDrawRegisterBit(method) == 0;
     }
 }
 
@@ -177,6 +178,7 @@ void Maxwell3D::InitializeRegisterDefaults() {
     regs.gl_front_face = Maxwell3D::Regs::FrontFace::ClockWise;
     regs.polygon_mode_back = Maxwell3D::Regs::PolygonMode::Fill;
     regs.polygon_mode_front = Maxwell3D::Regs::PolygonMode::Fill;
+    regs.rt_layer.control.Assign(static_cast<u32>(Regs::RtLayer::Control::GeometryShaderSelectsLayer));
 
     shadow_state = regs;
 }
@@ -203,6 +205,8 @@ constexpr bool Maxwell3D::IsMethodExecutable(u32 method) {
     case MAXWELL3D_REG_INDEX(inline_index_4x8.index0):
     case MAXWELL3D_REG_INDEX(vertex_array_instance_first):
     case MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent):
+    case MAXWELL3D_REG_INDEX(draw_begin_end.index_count):
+    case MAXWELL3D_REG_INDEX(draw_begin_end.vertex_count):
     case MAXWELL3D_REG_INDEX(draw_texture.src_y0):
     case RootTables::SelectMethod:
     case RootTables::LoadMethod:
@@ -397,13 +401,34 @@ u32 Maxwell3D::GetMaxCurrentVertices() {
     return num_vertices;
 }
 
+u32 Maxwell3D::IndexBindingSize(const Regs::IndexBuffer& index) {
+    const GPUVAddr start = index.StartAddress();
+    const u64 available = GetNativeMacroEngine().native_turing
+                              ? regs.NativeIndexBufferSize()
+                              : index.EndAddress() > start ? index.EndAddress() - start : 0;
+    const u64 bytes = (std::min)(available, index.DrawBytes());
+    if (!bytes || bytes > (std::numeric_limits<u32>::max)() ||
+        !memory_manager.IsWithinGPUAddressRange(start) ||
+        !memory_manager.IsWithinGPUAddressRange(start + bytes - 1)) {
+        return 0;
+    }
+    // As with vertex streams, a wild offset must not allocate a buffer past the mapping.
+    using namespace Common::Literals;
+    if (bytes >= 64_MiB) [[unlikely]] {
+        return static_cast<u32>(memory_manager.MaxContinuousRange(start, bytes));
+    }
+    return static_cast<u32>(bytes);
+}
+
 size_t Maxwell3D::EstimateIndexBufferSize() {
     GPUVAddr start_address = regs.index_buffer.StartAddress();
-    GPUVAddr end_address = regs.index_buffer.EndAddress();
+    const u64 available = GetNativeMacroEngine().native_turing
+                              ? regs.NativeIndexBufferSize()
+                              : regs.index_buffer.EndAddress() - start_address;
     auto const byte_size = regs.index_buffer.FormatSizeInBytes();
     auto const max_size = 1ull << (byte_size * CHAR_BIT);
     auto const upper_cap = GetMaxCurrentVertices() * 4 * byte_size;
-    auto const lower_cap = std::min<size_t>(size_t(end_address - start_address), upper_cap);
+    auto const lower_cap = std::min<size_t>(available, upper_cap);
     return std::min<size_t>(memory_manager.GetMemoryLayoutSize(start_address, byte_size * max_size) / byte_size, lower_cap);
 }
 
@@ -841,59 +866,24 @@ bool Maxwell3D::TryNativeGpuMacroParameters(Core::System& system, u32 method, GP
     const auto& index = regs.index_buffer;
     static u32 index_logs{};
     if (index_logs++ < 8) {
-        LOG_INFO(HW_GPU, "Native indirect graphics index start={:#x} end={:#x} format={}",
-                 index.StartAddress(), index.EndAddress(), static_cast<u32>(index.format));
+        LOG_INFO(HW_GPU, "Native indirect graphics index start={:#x} bytes={:#x} format={}",
+                 index.StartAddress(), regs.NativeIndexBufferSize(), static_cast<u32>(index.format));
     }
     if (static_cast<u32>(index.format) > static_cast<u32>(Regs::IndexFormat::UnsignedInt))
         return reject(4, "index format");
     // The index range and constant buffer page checks below only read the page tables and the
     // kind map: their answers are kept by mapping generation (read before they are computed).
-    // EDEN_NX2_ALIAS_SHADOW=1 recomputes every kept answer and logs any difference.
-    static const bool shadow = [] {
-        const char* value = std::getenv("EDEN_NX2_ALIAS_SHADOW");
-        return value && value[0] == '1';
-    }();
-    static u64 shadow_checks{};
-    static u64 shadow_mismatches{};
-    // EDEN_NX2_ALIAS_STATS=1: hits and misses of the proofs below.
-    static const bool proof_stats = [] {
-        const char* value = std::getenv("EDEN_NX2_ALIAS_STATS");
-        return value && value[0] == '1';
-    }();
-    static std::array<u64, 4> proof_counts{}; // index hit/miss, binding hit/miss
-    const auto count_proof = [&](size_t which) {
-        if (!proof_stats) return;
-        ++proof_counts[which];
-        if (((proof_counts[0] + proof_counts[1]) & ((u64{1} << 20) - 1)) == 0 && which < 2) {
-            LOG_INFO(HW_GPU, "Native indirect proofs: index hits {} misses {}, binding hits {} misses {}",
-                     proof_counts[0], proof_counts[1], proof_counts[2], proof_counts[3]);
-        }
-    };
-    const auto shadow_compare = [&](bool same, const char* what, GPUVAddr address, u64 size) {
-        ++shadow_checks;
-        if (!same && shadow_mismatches++ < 16) {
-            LOG_ERROR(HW_GPU, "Native indirect proof shadow mismatch: {} address={:#x} size={:#x}",
-                      what, address, size);
-        }
-        if ((shadow_checks & ((u64{1} << 20) - 1)) == 0) {
-            LOG_INFO(HW_GPU, "Native indirect proof shadow: {} checks {} mismatches", shadow_checks,
-                     shadow_mismatches);
-        }
-    };
     const size_t memory_id = memory_manager.GetID();
     const u64 mapping_generation = memory_manager.MappingGeneration();
     // Zero when the index range is unusable.
-    const auto index_mapping = [&](GPUVAddr start, GPUVAddr end) -> u64 {
-        u64 bytes{};
-        if (end == 0 || end == ~GPUVAddr{0}) {
-            // Native NVN may omit the legacy limit. Bind the complete contiguous resource,
-            // rather than guessing its size from vertex counts or stale indirect arguments.
-            const u64 layout_size = memory_manager.GetMemoryLayoutSize(start);
-            const u64 probe_size = std::min<u64>(layout_size, u64{std::numeric_limits<u32>::max()} + 1);
-            bytes = memory_manager.MaxContinuousRange(start, probe_size);
-        } else if (end > start) {
-            bytes = end - start;
+    const auto index_mapping = [&](GPUVAddr start, u64 declared) -> u64 {
+        // NVN may set all 40 size bits. Prove the contiguous resource, bounded by the class.
+        const u64 probe_size = (std::min)({declared, u64{memory_manager.GetMemoryLayoutSize(start)},
+                                           u64{std::numeric_limits<u32>::max()} + 1});
+        if (!probe_size || !memory_manager.IsWithinGPUAddressRange(start + probe_size - 1)) {
+            return 0;
         }
+        const u64 bytes = memory_manager.MaxContinuousRange(start, probe_size);
         if (!bytes || bytes > std::numeric_limits<u32>::max() ||
             !memory_manager.IsFullyMappedRange(start, bytes) ||
             !memory_manager.IsContinuousRange(start, bytes))
@@ -904,25 +894,22 @@ bool Maxwell3D::TryNativeGpuMacroParameters(Core::System& system, u32 method, GP
         size_t memory_id;
         u64 generation; // 0 when empty
         GPUVAddr start;
-        GPUVAddr end;
+        u64 declared;
         u64 byte_size;
     };
     static std::array<IndexProof, 1024> index_proofs{};
     u64 byte_size{};
     {
         const GPUVAddr start = index.StartAddress();
-        const GPUVAddr end = index.EndAddress();
-        const u64 hash = (start * 0x9E3779B97F4A7C15ULL) ^ (end * 0xC2B2AE3D27D4EB4FULL);
+        const u64 declared = regs.NativeIndexBufferSize();
+        const u64 hash = (start * 0x9E3779B97F4A7C15ULL) ^ (declared * 0xC2B2AE3D27D4EB4FULL);
         auto& proof = index_proofs[((hash ^ (hash >> 29)) >> 32) % index_proofs.size()];
         if (proof.generation == mapping_generation && proof.memory_id == memory_id &&
-            proof.start == start && proof.end == end) {
+            proof.start == start && proof.declared == declared) {
             byte_size = proof.byte_size;
-            count_proof(0);
-            if (shadow) shadow_compare(index_mapping(start, end) == byte_size, "index", start, end);
         } else {
-            byte_size = index_mapping(start, end);
-            count_proof(1);
-            proof = IndexProof{memory_id, mapping_generation, start, end, byte_size};
+            byte_size = index_mapping(start, declared);
+            proof = IndexProof{memory_id, mapping_generation, start, declared, byte_size};
         }
     }
     if (!byte_size)
@@ -940,19 +927,6 @@ bool Maxwell3D::TryNativeGpuMacroParameters(Core::System& system, u32 method, GP
         return reject(5, "constant buffer parameter mapping");
     // Check each mapped physical page: distinct GPU addresses may alias the driver words. Only
     // bank zero at its original base has shader replacements.
-    const auto binding_aliases_walked = [&](GPUVAddr base, u32 size) {
-        for (u64 offset = 0; offset < size;) {
-            const GPUVAddr address = base + offset;
-            const u64 bytes = std::min<u64>(size - offset, 0x1000 - (address & 0xfff));
-            const auto physical = memory_manager.GpuToCpuAddress(address);
-            if (physical && *physical < *parameter_address + 12 &&
-                *parameter_address < *physical + bytes) {
-                return true;
-            }
-            offset += bytes;
-        }
-        return false;
-    };
     // The same pages as device ranges (adjacent pages merged), kept by mapping generation.
     struct BindingPages {
         size_t memory_id;
@@ -967,10 +941,8 @@ bool Maxwell3D::TryNativeGpuMacroParameters(Core::System& system, u32 method, GP
         auto& proof = binding_proofs[((hash ^ (hash >> 29)) >> 32) % binding_proofs.size()];
         if (proof.generation == mapping_generation && proof.memory_id == memory_id &&
             proof.address == base && proof.size == size) {
-            count_proof(2);
             return proof;
         }
-        count_proof(3);
         proof.memory_id = memory_id;
         proof.generation = mapping_generation;
         proof.address = base;
@@ -1002,10 +974,6 @@ bool Maxwell3D::TryNativeGpuMacroParameters(Core::System& system, u32 method, GP
                 return range.first < *parameter_address + 12 &&
                        *parameter_address < range.first + range.second;
             });
-            if (shadow) {
-                shadow_compare(aliases == binding_aliases_walked(binding.address, binding.size),
-                               "constant buffer", binding.address, binding.size);
-            }
             if (aliases) return reject(5, "constant buffer parameter alias");
         }
     }
@@ -1079,8 +1047,8 @@ bool Maxwell3D::TryNativeGpuMacroParameters(Core::System& system, u32 method, GP
             .stride = 5 * sizeof(u32),
         };
         dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
-        draw_manager.DrawIndexedIndirect(*this, Regs::PrimitiveTopology::Triangles, 0, index_count,
-                                         index.StartAddress() + byte_size);
+        // The count already carries the proven byte span, rounded to whole indices.
+        draw_manager.DrawIndexedIndirect(*this, Regs::PrimitiveTopology::Triangles, 0, index_count);
     }
     // Every accepted batch writes firstIndex, even if all instance counts are zero.
     OverwriteNativeDrawRegister(0x5f7, false);
@@ -1297,8 +1265,8 @@ Maxwell3D::MacroSkip Maxwell3D::MacroWriteSkipMode() const {
 
 size_t Maxwell3D::NextChangingMacroWrite(std::span<const u32> writes, size_t index,
                                          MacroSkip mode) const {
-    // What CallMethod does with a write to a state register (not in execution_mask; 0x157/0x158,
-    // the MME DMA reads, which the macro engine acts on, are not): ProcessShadowRam, then
+    // What CallMethod does with a write to a state register (not in execution_mask;
+    // DMA methods that the macro engine acts on are not state registers): ProcessShadowRam, then
     // ProcessDirtyRegisters unless the register keeps its value. Without shadow RAM tracking or
     // replay the shadow RAM is left alone; tracking stores the value in it and drops the native
     // draw shadow bit (OverwriteNativeDrawRegister), replay substitutes the shadow value (and
@@ -1309,8 +1277,7 @@ size_t Maxwell3D::NextChangingMacroWrite(std::span<const u32> writes, size_t ind
                               ? native_draw_register_mask
                               : native_draw_register_mask | native_draw_shadow_mask;
     const auto skippable = [&](u32 method) {
-        return method < Regs::NUM_REGS && !execution_mask[method] && method != 0x157 &&
-               method != 0x158 &&
+        return method < Regs::NUM_REGS && !execution_mask[method] && !MacroEngine::IsDmaMethod(method) &&
                (draw_mask == 0 || (draw_mask & NativeDrawRegisterBit(method)) == 0);
     };
     switch (mode) {
@@ -1426,7 +1393,7 @@ Maxwell3D::MacroWrite Maxwell3D::VerifyMacroStateWrite(Core::System& system, u32
 }
 
 void Maxwell3D::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
-    // Most 3D writes are state registers (not in execution_mask, not the MME DMA reads, no
+    // Most 3D writes are state registers (not in execution_mask, not MME DMA methods, no
     // native draw register: macro_state_methods): written in one inlined call. Everything else,
     // including a macro collecting parameters, goes the way below.
     if (executing_macro == 0 && method < Regs::NUM_REGS && macro_state_methods[method]
@@ -1769,7 +1736,7 @@ void Maxwell3D::ProcessQueryCondition() {
             }
         }
         using VideoCommon::CacheType;
-        const auto caches = VideoCommon::BookDoor::decide && VideoCommon::GpuSplit::IsBackThread()
+        const auto caches = VideoCommon::GpuSplit::IsBackThread()
                                 ? CacheType::All | CacheType::Condition : CacheType::All;
         switch (mode) {
         case Regs::RenderEnable::Mode::True: {

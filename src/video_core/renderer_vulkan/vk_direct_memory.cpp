@@ -29,8 +29,8 @@
 #include "video_core/nx2_book_dropped.h"
 #include "video_core/nx2_coh_book_feed.h"
 #include "video_core/nx2_entry_check.h"
-#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_direct.h"
+#include "video_core/nx2_dma_way.h"
 #include "video_core/nx2_gate_diag.h"
 #include "video_core/nx2_held_why.h"
 #include "video_core/nx2_last_done.h"
@@ -613,18 +613,12 @@ void DirectMemory::Init(Tegra::MaxwellDeviceMemoryManager& device_memory_) {
     if (const char* cap = std::getenv("EDEN_NX2_DIRECT_STICKY_MB")) {
         sticky_cap = std::strtoull(cap, nullptr, 0) << 20; // 0: no sticky leases
     }
-    if (const char* lazy = std::getenv("EDEN_NX2_DIRECT_LAZY_DONE")) {
-        lazy_done = std::string_view{lazy} != "off" && std::string_view{lazy} != "0";
-    }
     // (the STALE exclusion only where the skip itself is effective: QueueWriteRelease)
-    const bool lazy_effective = lazy_done && sticky_cap != 0 && !guest_reads_wait;
+    const bool lazy_effective = sticky_cap != 0 && !guest_reads_wait;
     skip_read_only = (sticky_cap != 0 ? u64{1} : 0) |
                      (sticky_cap != 0 && !lazy_effective ? u64{1} << STALE : 0);
-    if (lazy_done) {
-        LOG_INFO(Render_Vulkan, "nx2direct: lazy write completion (EDEN_NX2_DIRECT_LAZY_DONE){}",
-                 sticky_cap != 0 && !guest_reads_wait ? "" : ": inactive (no sticky leases, or "
-                                                             "guest reads wait)");
-    }
+    LOG_INFO(Render_Vulkan, "nx2direct: lazy write completion{}",
+             lazy_effective ? "" : ": inactive (no sticky leases, or guest reads wait)");
     releaser = std::jthread([this](std::stop_token token) { ReleaserLoop(token); });
     LOG_INFO(Render_Vulkan,
              "nx2direct: on, window {:#x}, live cap {} MiB, host alignment {:#x}, max buffer "
@@ -820,11 +814,6 @@ DirectMemory::Window* DirectMemory::CreateWindow(u64 begin, u64 size, Fallback& 
     if (window == nullptr) {
         return nullptr;
     }
-    // Shaders may write these pages raw: order evidence, once per window, before its first byte.
-    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
-        VideoCommon::Coh::Ingress::MarkHost(backing + begin, size, true);
-        VideoCommon::Coh::Ingress::Fence();
-    }
     const u64 handle = reinterpret_cast<u64>(window->buffer), host = reinterpret_cast<u64>(backing + begin);
     VideoCommon::CohBook::Feed::Enters("window", handle);
     VideoCommon::EntryCheck::Entered(VideoCommon::EntryCheck::Holder::Window, handle, VideoCommon::EntryCheck::NewNumber(), host, host + size);
@@ -933,7 +922,7 @@ DirectMemory::Window* DirectMemory::ImportHost(u8* host, u64 begin, u64 size, Fa
     }
     const VkDeviceAddress address = device.GetLogical().GetBufferDeviceAddress(buffer);
     if (address == 0) {
-        // KosmicKrisp's import had no nil check before patch 0159: a failed NoCopy buffer.
+        // A failed NoCopy buffer (an older KosmicKrisp has no nil check in its import).
         dld.vkDestroyBuffer(logical, buffer, nullptr);
         dld.vkFreeMemory(logical, memory, nullptr);
         return fail("no device address", VK_ERROR_INVALID_EXTERNAL_HANDLE);
@@ -1261,6 +1250,10 @@ bool DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
                  static_cast<u32>(VideoCommon::Nx2Perf::upload_site));
     }
     NoteHotRead(addr, size);
+#ifdef NX2_COH_DIAG
+    const bool moved = VideoCommon::DmaWay::ReadsTarget(addr, addr + size, tick);
+    const VideoCommon::DmaWay::WaitTimer dma_wait{moved ? &VideoCommon::DmaWay::counts.read_waits : nullptr, &VideoCommon::DmaWay::counts.read_wait_us};
+#endif
     bool reached;
     in_wait = true;
     const auto mode = Common::Nx2Direct::t_reader_mode;
@@ -1287,27 +1280,7 @@ bool DirectMemory::WaitWriteTick(DAddr addr, u64 size, u64 tick) {
         // acknowledged first.
         AcknowledgeProtection();
         const u64 target = MayBeUnrecorded(addr, size) ? scheduler.RecordedTick(tick) : tick;
-#ifdef NX2_COH_DIAG
-        if (scheduler.MeasuringRide() && Perf::window_begin_ns.load(std::memory_order_acquire) &&
-            !Perf::window_end_ns.load(std::memory_order_acquire)) {
-            const u64 picture = Core::g_nx2_present_count.load(std::memory_order_relaxed);
-            const u64 current = scheduler.CurrentTick();
-            const u64 submitted = Perf::TickStampOf(Perf::submit_stamps, target);
-            const u64 before = Perf::WakeStamp();
-            reached = scheduler.Wait(target);
-            const u64 wait_ns = Perf::WakeNs(Perf::WakeStamp() - before);
-            const s64 age = submitted && before >= submitted ? static_cast<s64>(Perf::WakeNs(before - submitted)) : -1;
-            const u32 site = static_cast<u32>(Perf::upload_site);
-            static thread_local std::array<bool, static_cast<size_t>(Perf::UploadSite::Count)> traced{};
-            LOG_INFO(Render_Vulkan, "coh_book ride read picture={} at={:#x}+{:#x} site={} raw={} target={} "
-                     "current={} submitted_age_ns={} wait_ns={} ok={} via={}", picture, addr, size, site,
-                     tick, target, current, age, wait_ns, reached, site < traced.size() && !std::exchange(traced[site], true)
-                         ? Common::MemCensus::Backtrace(1, 14) : std::string{});
-        } else
-#endif
-        {
-            reached = scheduler.Wait(target);
-        }
+        reached = scheduler.Wait(target);
     }
     Common::Nx2Direct::t_reader_mode = mode;
     in_wait = false;
@@ -1464,31 +1437,6 @@ void DirectMemory::AuditDirectOwners() {
     }
 }
 
-void DirectMemory::RecordCopyToSlice(VkBuffer src, u64 src_offset, const Slice& dst, u64 size) {
-    scheduler.RequestOutsideRenderPassOperationContext(Perf::BreakReason::Upload);
-    const VkBuffer dst_buffer = dst.buffer;
-    const VkBufferCopy copy{.srcOffset = src_offset, .dstOffset = dst.offset, .size = size};
-    scheduler.Record([src, dst_buffer, copy](vk::CommandBuffer cmdbuf) {
-        static constexpr VkMemoryBarrier BEFORE{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-        };
-        static constexpr VkMemoryBarrier AFTER{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, BEFORE);
-        cmdbuf.CopyBuffer(src, dst_buffer, copy);
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                               0, AFTER);
-    });
-}
-
 void DirectMemory::RecordCopyFromSlice(const Slice& src, u64 size, VkBuffer dst, u64 dst_offset) {
     scheduler.RequestOutsideRenderPassOperationContext(Perf::BreakReason::Upload);
     const VkBuffer src_buffer = src.buffer;
@@ -1611,20 +1559,6 @@ void DirectMemory::CheckPointers() {
                         check.pointer, pointer, check.next_word, next_word);
         }
         return true;
-    });
-}
-
-void DirectMemory::RecordTransferBarrier() {
-    scheduler.RequestOutsideRenderPassOperationContext(Perf::BreakReason::Texture);
-    scheduler.Record([](vk::CommandBuffer cmdbuf) {
-        static constexpr VkMemoryBarrier BEFORE{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, BEFORE);
     });
 }
 
@@ -2658,8 +2592,13 @@ void DirectMemory::WatchBehind(DAddr addr, u32 written, u64 host_addr, const Beh
         LOG_INFO(Render_Vulkan, "nx2behind {}: stores only={} looked at={} (of them with an end nobody could look at twice={}) given up (another write there, or not done)={} WRONG={} planted={} found={} | looked at with a word of an image={} of a window={} of a buffer copy={} an index list={} | given up for our own stores alone={} (bytes changed={})", behind.wrong ? "WRONG" : behind.looked ? "RIGHT" : "NOT_EXERCISED", behind.asked,
                  behind.looked, behind.looked_unread, behind.spoiled, behind.wrong, behind.planted, behind.found, behind.lacks[0], behind.lacks[1], behind.lacks[2], behind.lacks[3], behind.own_only, behind.own_changed);
     }
+    if (name.record && ++behind.records.asked % 128 == 0) {
+        const auto& r = behind.records;
+        LOG_INFO(Render_Vulkan, "nx2behind records {}: ends by a number={} looked at={} given up={} WRONG={} planted found={}", r.wrong || r.found != r.looked - r.wrong ? "WRONG" : r.looked ? "RIGHT" : "NOT_EXERCISED",
+                 r.asked, r.looked, r.spoiled, r.wrong, r.found);
+    }
     if (behind.tick != 0 && TickDone(behind.tick)) LookBehind(); // (its page is still closed: ChangeMode looks before it opens)
-    if (name.lacks != 0 && behind.name.lacks == 0) behind.tick = 0;
+    if ((name.lacks != 0 || name.record) && behind.name.lacks == 0 && !behind.name.record) behind.tick = 0;
     const u64 page = begin >> PAGE_BITS;
     if (behind.tick != 0 || begin >= backing_size || (page_flags[page] & MODE_MASK) == 0 || (page_flags[page] & ORPHAN) != 0 ||
         pend.Pending(addr + written, addr + written + size, [this](u64 t) { return Done(t); }) != 0) return;
@@ -2680,13 +2619,14 @@ void DirectMemory::LookBehind() {
     const bool changed = !same();
     const u32 stored = Common::Nx2Direct::g_watched.stored.load();
     if (!TickDone(tick) || stored != 0) {
-        ++behind.spoiled;
+        ++behind.spoiled, behind.records.spoiled += name.record;
         if (stored != 0 && (stored & Common::Nx2Direct::Watched::Chip) == 0) ++behind.own_only, behind.own_changed += changed;
         return;
     }
-    ++behind.looked, behind.looked_unread += name.lacks != 0;
+    ++behind.looked, behind.looked_unread += name.lacks != 0, behind.records.looked += name.record;
     for (u32 bit = 0; bit < behind.lacks.size(); ++bit) behind.lacks[bit] += (name.lacks >> bit) & 1;
     if (changed) {
+        behind.records.wrong += name.record;
         if (behind.wrong++ < 16) {
             // Where the bytes differ, and the first of them before and now: a stride that goes on is the program's, anything else is somebody else's.
             u64 first = 0, last = size - 1, count = 0;
@@ -2706,7 +2646,8 @@ void DirectMemory::LookBehind() {
     // Planted: one byte of the kept copy is another one. This must be seen.
     ++behind.planted;
     behind.bytes[behind.looked % size] ^= 1;
-    behind.found += !same();
+    const bool found = !same();
+    behind.found += found, behind.records.found += found && name.record;
 }
 #endif
 
@@ -3211,7 +3152,7 @@ thread_local bool t_releaser = false;
 
 void DirectMemory::QueueWriteRelease(u64 first, u64 count, u64 tick) {
     // (NoteGpuAccess queues reads only without sticky leases: the skip takes writes only)
-    if (lazy_done && sticky_cap != 0 && !guest_reads_wait) {
+    if (sticky_cap != 0 && !guest_reads_wait) {
         Perf::Add(Perf::Counter::DirectLazyDoneSkips);
         return;
     }
@@ -3243,7 +3184,7 @@ void DirectMemory::Enqueue(std::span<const std::pair<u64, u64>> entries) {
         release_cv.notify_one();
     }
     if (!t_releaser) {
-        // P1 wake: the releaser may sleep on the GPU progress generation; work
+        // The releaser may sleep on the GPU progress generation; work
         // already done would wait for the next completion or its 1 ms bound. Not for the
         // releaser's own requeue (ProcessReleases), which would keep it from sleeping.
         for (const auto& [key, tick] : entries) {
@@ -3355,7 +3296,7 @@ u64 DirectMemory::ReleaseRange(u64 first, u64 count) {
         }
         const bool written = w >= owned_since[p] && w > g_done[p];
         if (!written && ((skip_read_only >> (flags & STALE)) & 1) != 0) {
-            continue; // read-only: sticky (with lazy_done, not a STALE page)
+            continue; // read-only: sticky (with lazy completion, not a STALE page)
         }
         if (!w_done) {
             later(w);
@@ -4255,13 +4196,13 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64, u6
             }
         }
     }
-    // Demotes after the wait (the streamed rings' cheaper protection until D3.3's read-only
-    // shadow; never demoting cost OoT +2.4 ms, MKW +2.85 ms).
+    // Demotes after the wait (the streamed rings' cheaper protection; the read-only
+    // shadow serves CPU-hot pages; never demoting cost OoT +2.4 ms, MKW +2.85 ms).
     if (class_r_write && read_pending && !cooling) {
         // The guest streams into it while the GPU reads it: from now on a copy before encoding
         // (class S). With every read done (the releaser had not lifted the lease yet) nothing
-        // waited, and the page stays direct (SDR S1). Guessed-only reads (a native binding's
-        // guessed size) still demote in S1.
+        // waited, and the page stays direct. Guessed-only reads (a native binding's
+        // guessed size) still demote.
         Direct::Pages::DemoteFor(demote_addr, demote_size, "guest write into class R, backing",
                                  paddr, Direct::Pages::Source::RFault);
         Perf::Add(Perf::Counter::DirectDemotes);
@@ -4313,9 +4254,9 @@ bool DirectMemory::WaitOwnership(u64 paddr, bool is_write, void (*clear)(u64, u6
     return true;
 }
 
-bool DirectMemory::WaitOwnedWrite(DAddr addr, u64 size) {
+u64 DirectMemory::AccessTick(DAddr addr, u64 size) {
     if (size == 0) {
-        return true;
+        return 0;
     }
     // Lock-free: the GPU work reading or writing the pages, by their ticks (a pending tick is
     // always an owned page's: ownership goes only once its ticks are done).
@@ -4347,7 +4288,30 @@ bool DirectMemory::WaitOwnedWrite(DAddr addr, u64 size) {
         }
         tick = (std::max)({tick, wt.Point(page), rt.Point(page)});
     }
-    if (Done(tick)) {
+    return Done(tick) ? 0 : tick;
+}
+
+bool DirectMemory::ChipWrites(const u8* host, u64 size) {
+    const u64 at = static_cast<u64>(host - backing);
+    for (u64 page = at >> PAGE_BITS; page <= (at + size - 1) >> PAGE_BITS; ++page) {
+        if (!Done(wt.Point(page))) return true;
+    }
+    return false;
+}
+
+#ifdef NX2_COH_DIAG
+bool DirectMemory::WriteLeased(u64 host, u64 size) const {
+    const u64 at = host - reinterpret_cast<u64>(backing), now = scheduler.CurrentTick();
+    for (u64 page = at >> PAGE_BITS; page <= (at + size - 1) >> PAGE_BITS; ++page) {
+        if (wt.Point(page) < now) return false;
+    }
+    return true;
+}
+#endif
+
+bool DirectMemory::WaitOwnedWrite(DAddr addr, u64 size) {
+    const u64 tick = AccessTick(addr, size);
+    if (tick == 0) {
         return true;
     }
     Perf::Add(Perf::Counter::DirectOwnedWriteWaits);
@@ -4433,7 +4397,7 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
     struct Demote {
         DAddr addr{};
         u64 size{};
-        bool pending{};    ///< A read was in flight: only then is it demoted (SDR S1)
+        bool pending{};    ///< A read was in flight: only then is it demoted
         bool guess_only{}; ///< ... under guessed-size leases only
         bool cooling{};    ///< The book uses a temporary copy instead of class S
     };
@@ -4602,8 +4566,8 @@ int DirectMemory::HostAccessBegin(u64 begin, u64 size, bool is_write, bool wait)
         ProcessReleases(false);
     }
     lock.unlock();
-    // Demotes after the wait (the streamed rings' cheaper protection until D3.3's read-only
-    // shadow; never demoting cost OoT +2.4 ms, MKW +2.85 ms).
+    // Demotes after the wait (the streamed rings' cheaper protection; the read-only
+    // shadow serves CPU-hot pages; never demoting cost OoT +2.4 ms, MKW +2.85 ms).
     for (const Demote& demote : demotes) {
         if (!demote.pending || demote.cooling) {
             continue; // no pending read or already held out by the hot table

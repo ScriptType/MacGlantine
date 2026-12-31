@@ -38,6 +38,8 @@ enum class ChannelType : u32 {
  */
 class SyncpointManager final {
 public:
+    static constexpr std::size_t SyncpointCount{192};
+
     explicit SyncpointManager(Tegra::Host1x::Host1x& host1x);
     ~SyncpointManager();
 
@@ -124,7 +126,6 @@ private:
                        //!< value
     };
 
-    static constexpr std::size_t SyncpointCount{192};
     std::array<SyncpointInfo, SyncpointCount> syncpoints{};
     std::mutex reservation_lock;
 

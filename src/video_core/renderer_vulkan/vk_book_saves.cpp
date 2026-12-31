@@ -6,7 +6,6 @@
 
 #include <chrono>
 #include <cmath>
-#include <cstring>
 
 #include "video_core/renderer_vulkan/vk_move_diag.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -25,27 +24,6 @@ constexpr VkMemoryBarrier Everything{
     .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
     .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 };
-/// All floats, then all stencils, as the guest has the texels.
-std::vector<u8> Texels(PixelFormat format, std::span<const u8> planes) {
-    const u64 count = planes.size() / 5;
-    const u32 bytes = VideoCore::Surface::BytesPerBlock(format);
-    std::vector<u8> out(count * bytes);
-    for (u64 i = 0; i < count; ++i) {
-        const u8 stencil = planes[count * 4 + i];
-        u8* const texel = out.data() + i * bytes;
-        if (format == PixelFormat::D32_FLOAT_S8_UINT) {
-            std::memcpy(texel, planes.data() + i * 4, 4);
-            texel[4] = stencil;
-            continue;
-        }
-        float depth;
-        std::memcpy(&depth, planes.data() + i * 4, sizeof(depth));
-        const u32 bits = VideoCommon::Depth24FromFloat(depth);
-        const u32 value = format == PixelFormat::D24_UNORM_S8_UINT ? bits | u32{stencil} << 24 : bits << 8 | stencil;
-        std::memcpy(texel, &value, sizeof(value));
-    }
-    return out;
-}
 } // Anonymous namespace
 
 BookSaves::BookSaves(Scheduler& scheduler_, StagingBufferPool& staging_pool_, const Mover& mover_)
@@ -63,7 +41,20 @@ BookSaves::~BookSaves() {
 }
 
 bool BookSaves::Room(u64 size) {
-    return size != 0 && staging_pool.HasRoom(size);
+    return size != 0 && !no_memory && staging_pool.HasRoom(size);
+}
+
+bool BookSaves::TakeStaging(Save& save) {
+    try {
+        save.ref = staging_pool.Request(save.size, MemoryUsage::Download, true);
+        return true;
+    } catch (const vk::Exception& exception) {
+        no_memory = true;
+        if (++refusals <= 32) {
+            LOG_WARNING(Render_Vulkan, "No memory to save {} KiB of a leaving copy ({}, {} times so far): it stays", save.size >> 10, exception.what(), refusals);
+        }
+        return false;
+    }
 }
 
 const char* BookSaves::Prepare(Image& image, Save& save, VideoCommon::ImageInfo& one, u64& guest_size, u64& picture) const {
@@ -79,7 +70,7 @@ const char* BookSaves::Prepare(Image& image, Save& save, VideoCommon::ImageInfo&
     if (shape.refusal != Refusal::None) return VideoCommon::Move::Name(shape.refusal);
     save.guest_size = guest_size = image.guest_size_bytes;
     save.info = one = image.info;
-    save.planes = VideoCore::Surface::GetFormatType(image.info.format) == VideoCore::Surface::SurfaceType::DepthStencil;
+    save.planes = VideoCommon::HoldsPlanes(image.info.format);
     // Of an image of which only some layers have memory: these, one behind the other.
     if (!shape.memory.empty()) {
         // (one with a part of its tiles: what the others would give is no byte of the game)
@@ -117,8 +108,8 @@ bool BookSaves::SaveImage(void* view, u64 serial) {
     u64 guest_size{}, picture{};
     if (Prepare(image, save, one, guest_size, picture) || !Room(save.size)) return false;
     const VideoCommon::Move::Dumped dumped{&one, guest_size, false};
-    const VideoCommon::EntryCheck::NoSave own{VideoCommon::EntryCheck::Reader::Diagnosis}; // (no save of the old rules)
-    save.ref = staging_pool.Request(save.size, MemoryUsage::Download, true);
+    const VideoCommon::EntryCheck::NoSave own{VideoCommon::EntryCheck::Reader::Diagnosis}; // (no save of the caches)
+    if (!TakeStaging(save)) return false;
     scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Readback);
     scheduler.Record([from = image.Handle(), to = save.ref.buffer,
                       copies = [&] {
@@ -145,8 +136,8 @@ bool BookSaves::SaveImage(void* view, u64 serial) {
 bool BookSaves::SaveBuffer(u64 handle, u64 begin, u64 end, u64 serial) {
     Save save{.serial = serial, .size = end - begin, .guest_size = end - begin};
     if (!Room(save.size)) return false;
-    const VideoCommon::EntryCheck::NoSave own{VideoCommon::EntryCheck::Reader::Diagnosis}; // (no save of the old rules)
-    save.ref = staging_pool.Request(save.size, MemoryUsage::Download, true);
+    const VideoCommon::EntryCheck::NoSave own{VideoCommon::EntryCheck::Reader::Diagnosis}; // (no save of the caches)
+    if (!TakeStaging(save)) return false;
     scheduler.RequestOutsideRenderPassOperationContext(VideoCommon::Nx2Perf::BreakReason::Readback);
     scheduler.Record([from = reinterpret_cast<VkBuffer>(handle), to = save.ref.buffer, copy = VkBufferCopy{begin, save.ref.offset, save.size}](vk::CommandBuffer cmdbuf) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, Everything);
@@ -173,7 +164,7 @@ void BookSaves::Land(const Save& save) {
     if (!save.info) return Feed::LandSave(save.serial, rows, {});
     VideoCommon::ImageInfo info = *save.info;
     if (!save.layers.empty()) info.resources.layers = 1;
-    const bool native = info.native_tiling && !info.maxwell_order;
+    const bool native = info.native_tiling;
     const auto copies = VideoCommon::FullDownloadCopies(info);
     std::vector<u8> guest(save.guest_size), mask(save.guest_size);
     for (size_t i = 0; i < save.layers.size(); ++i) { // (the others stay without a texel: memory keeps its own there)
@@ -184,14 +175,15 @@ void BookSaves::Land(const Save& save) {
         VideoCommon::SwizzleImageToSpan(info, copies, part, own, native);
         VideoCommon::SwizzleImageToSpan(info, copies, std::vector<u8>(picture, 1), here, native);
     }
-    if (!save.layers.empty()) return Feed::LandSave(save.serial, guest, mask, !info.maxwell_order);
-    const std::vector<u8> texels = save.planes ? Texels(info.format, rows) : std::vector<u8>(rows.begin(), rows.end());
+    if (!save.layers.empty()) return Feed::LandSave(save.serial, guest, mask);
+    const std::vector<u8> texels = save.planes ? VideoCommon::JoinPlanes(info.format, rows, rows.size() / 5) : std::vector<u8>(rows.begin(), rows.end());
     VideoCommon::SwizzleImageToSpan(info, copies, texels, guest, native);
     VideoCommon::SwizzleImageToSpan(info, copies, std::vector<u8>(texels.size(), 1), mask, native);
-    Feed::LandSave(save.serial, guest, mask, !info.maxwell_order);
+    Feed::LandSave(save.serial, guest, mask);
 }
 
 void BookSaves::Frame() {
+    no_memory = false;
     if (landing.valid()) {
         if (landing.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return;
         landing.get();

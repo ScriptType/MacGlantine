@@ -24,6 +24,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nx2_host_fault.h"
 #include "common/nx2_switches.h"
 #include "common/scm_rev.h"
 #include "yuzu/native_shell/bridge/bridge_internal.h"
@@ -98,7 +99,7 @@ nlohmann::json AboutInfo() {
     info["build_date"] = std::string{Common::g_build_date};
     info["compiler"] = std::string{Common::g_compiler_id};
 
-    // Driver provenance written by distpack.py (absent in a build-tree app).
+    // Driver provenance written by tools/macos/package.sh (absent in a build-tree app).
     std::string driver, driver_detail;
     NSString* resources = [[NSBundle mainBundle] resourcePath];
     if (resources != nil) {
@@ -398,6 +399,10 @@ void ContinueActivity(const std::string& id) {
     eg_shell_continue_activity(id.c_str());
 }
 
+void OpenGame(const std::string& path) {
+    eg_shell_open_game(path.c_str());
+}
+
 void Message(int level, const std::string& text) {
     eg_shell_message(level, text.c_str());
 }
@@ -621,6 +626,10 @@ void eg_app_update_relaunch_cancelled(void) {
 
 bool eg_app_modal_active(void) {
     return NativeShell::Bridge::ModalActive();
+}
+
+bool eg_app_chip_stands(void) {
+    return Common::HostFault::Standstill();
 }
 
 bool eg_app_glass_at_start(void) {

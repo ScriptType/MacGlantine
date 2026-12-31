@@ -4,8 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/string_util.h"
+#include <map>
 
+#include "common/string_util.h"
 #include "core/core.h"
 #include "core/hle/result.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -17,6 +18,7 @@
 #include "core/hle/service/ssl/cert_store.h"
 #include "core/hle/service/ssl/ssl.h"
 #include "core/hle/service/ssl/ssl_backend.h"
+#include "core/internal_network/closed_network.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/sockets.h"
 
@@ -70,6 +72,8 @@ struct SslVersion {
 
 struct SslContextSharedData {
     u32 connection_count = 0;
+    std::map<u64, ServerPki> server_pki; ///< By the ID the program got for it
+    u64 last_pki_id = 0;
 };
 
 class ISslConnection final : public ServiceFramework<ISslConnection> {
@@ -122,25 +126,19 @@ public:
 
         RegisterHandlers(functions);
 
-        backend->SetVerifyOption(verify_option);
-
         shared_data->connection_count++;
     }
 
     ~ISslConnection() {
         shared_data->connection_count--;
         if (fd_to_close.has_value()) {
+            // The program did not ask for it (DoNotCloseSocket), so it does not know this duplicate.
             const s32 fd = *fd_to_close;
-            if (!do_not_close_socket) {
-                LOG_ERROR(Service_SSL,
-                          "do_not_close_socket was changed after setting socket; is this right?");
-            } else {
-                auto bsd = system.ServiceManager().GetService<Service::Sockets::BSD_USA>("bsd:u");
-                if (bsd) {
-                    auto err = bsd->CloseImpl(fd);
-                    if (err != Service::Sockets::Errno::SUCCESS) {
-                        LOG_ERROR(Service_SSL, "Failed to close duplicated socket: {}", err);
-                    }
+            auto bsd = system.ServiceManager().GetService<Service::Sockets::BSD_USA>("bsd:u");
+            if (bsd) {
+                auto err = bsd->CloseImpl(fd);
+                if (err != Service::Sockets::Errno::SUCCESS) {
+                    LOG_ERROR(Service_SSL, "Failed to close duplicated socket: {}", err);
                 }
             }
         }
@@ -149,6 +147,12 @@ public:
 private:
     Result DoHandshakeImpl() {
         ASSERT_OR_EXECUTE(!did_handshake && socket, { return ResultNoSocket; });
+        if (!verification_set) {
+            // The servers of a closed network are in this process: there is nobody to mistake them for.
+            const u32 option = Network::ClosedNetwork::Active() ? 0 : verify_option;
+            R_TRY(backend->SetVerification(option, shared_data->server_pki));
+            verification_set = true;
+        }
         Result res = backend->DoHandshake();
         did_handshake = res.IsSuccess();
         return res;
@@ -202,7 +206,7 @@ private:
                 return ResultInvalidSocket;
             }
             socket = std::move(*sock);
-            backend->SetSocket(std::move(socket));
+            backend->SetSocket(socket); // kept: SetIoMode and DoHandshake ask for it
             return ResultSuccess;
         }
         LOG_ERROR(Service_SSL, "Failed to duplicate socket with fd {}", in_fd);
@@ -217,10 +221,14 @@ private:
     }
 
     Result SetVerifyOption(u32 option) {
-        LOG_DEBUG(Service_SSL, "called. option={} (forcing 0)", option);
+        LOG_DEBUG(Service_SSL, "called. option={:#x}", option);
         ASSERT(!did_handshake);
-        verify_option = 0;
-        backend->SetVerifyOption(0);
+        if ((option & VerifyDefault) != VerifyDefault && !skip_default_verify) {
+            // A console refuses this without SkipDefaultVerify.
+            LOG_WARNING(Service_SSL, "option={:#x} asks for less than the default, which stays", option);
+            option |= VerifyDefault;
+        }
+        verify_option = option;
         R_SUCCEED();
     }
 
@@ -414,16 +422,16 @@ private:
     }
 
     Result SetNextAlpnProto(InBuffer<BufferAttr_HipcMapAlias> data) {
-        auto const to_write = u32((std::min)(next_alpn_proto.size(), data.size()));
-        next_alpn_proto.assign(data.begin(), data.begin() + to_write);
-        LOG_DEBUG(Service_SSL, "SetNextAlpnProto called, size={}", next_alpn_proto.size());
+        LOG_DEBUG(Service_SSL, "SetNextAlpnProto called, size={}, not offered to the server", data.size());
         R_SUCCEED();
     }
 
-    Result GetNextAlpnProto(OutBuffer<BufferAttr_HipcMapAlias> data, Out<u32> to_write) {
-        *to_write = u32((std::min)(next_alpn_proto.size(), data.size()));
-        next_alpn_proto.assign(data.begin(), data.begin() + *to_write);
-        LOG_DEBUG(Service_SSL, "GetNextAlpnProto called, size={}", *to_write);
+    // The answer is two numbers, the state and the size of the name in the buffer (after Lichii 272379ee9a). Nothing was
+    // offered, so nothing was agreed on.
+    Result GetNextAlpnProto(OutBuffer<BufferAttr_HipcMapAlias> data, Out<u32> out_state, Out<u32> out_size) {
+        LOG_DEBUG(Service_SSL, "GetNextAlpnProto called, buffer size={}", data.size());
+        *out_state = 0;
+        *out_size = 0;
         R_SUCCEED();
     }
 
@@ -437,9 +445,8 @@ private:
     std::unique_ptr<SSLConnectionBackend> backend;
     std::optional<int> fd_to_close;
     std::shared_ptr<Network::SocketBase> socket;
-    std::vector<u8> next_alpn_proto;
-    u32 verify_option = 0;
-
+    u32 verify_option = VerifyDefault;
+    bool verification_set = false;
     bool do_not_close_socket = false;
     bool get_server_cert_chain = false;
     bool skip_default_verify = false;
@@ -459,7 +466,7 @@ public:
             {3, &ISslContext::GetConnectionCount, "GetConnectionCount"},
             {4, &ISslContext::ImportServerPki, "ImportServerPki"},
             {5, &ISslContext::ImportClientPki, "ImportClientPki"},
-            {6, nullptr, "RemoveServerPki"},
+            {6, D<&ISslContext::RemoveServerPki>, "RemoveServerPki"},
             {7, nullptr, "RemoveClientPki"},
             {8, D<&ISslContext::RegisterInternalPki>, "RegisterInternalPki"},
             {9, nullptr, "AddPolicyOid"},
@@ -527,15 +534,23 @@ private:
     void ImportServerPki(HLERequestContext& ctx) {
         IPC::RequestParser rp{ctx};
         const auto certificate_format = rp.PopEnum<CertificateFormat>();
-        [[maybe_unused]] const auto pkcs_12_certificates = ctx.ReadBuffer(0);
+        const auto certificates = ctx.ReadBuffer(0);
 
-        constexpr u64 server_id = 0;
+        const u64 server_id = ++shared_data->last_pki_id;
+        shared_data->server_pki[server_id] = {.is_pem = certificate_format == CertificateFormat::Pem,
+                                              .data = {certificates.begin(), certificates.end()}};
 
-        LOG_WARNING(Service_SSL, "(STUBBED) called, certificate_format={}", certificate_format);
-
+        LOG_INFO(Service_SSL, "called, certificate_format={}, {} bytes, id {}", certificate_format,
+                 certificates.size(), server_id);
         IPC::ResponseBuilder rb{ctx, 4};
         rb.Push(ResultSuccess);
         rb.Push(server_id);
+    }
+
+    Result RemoveServerPki(u64 server_id) {
+        LOG_DEBUG(Service_SSL, "called, id {}", server_id);
+        shared_data->server_pki.erase(server_id);
+        R_SUCCEED();
     }
 
     void ImportClientPki(HLERequestContext& ctx) {

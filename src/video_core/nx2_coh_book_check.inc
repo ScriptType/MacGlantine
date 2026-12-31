@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The comparison of the book with what the old rules did, and with the bytes. It asks, counts and prints; it changes nothing
-// but by a planted fault.
+// The comparison of the book with what the caches do ("the old rules" below: their own ways from before the book decided), and with the
+// bytes. It asks, counts and prints; it changes nothing but by a planted fault.
 
 namespace {
 bool quiet = false; ///< The drill prints nothing
@@ -98,10 +98,10 @@ std::string History(u64 lo, u64 hi) {
 }
 
 /// Told apart by who was right: the book, the old rules, or nobody can say.
-enum class Differs : u8 { LandedOverNewer, LandRefused, LoadedOlder, ImageOld, ShaderOld, ForcedOpen, ForcedOpenReport, ForcedOpenDue, WrongImage, WrongPair, WrongBuffer, WrongShader, WrongReport, WrongPlace, UsedOlder, BufferLoadedOlder, WrongHandover, Count };
+enum class Differs : u8 { LandedOverNewer, LandRefused, LoadedOlder, ImageOld, ShaderOld, WrongImage, WrongPair, WrongBuffer, WrongShader, WrongReport, WrongPlace, UsedOlder, BufferLoadedOlder, WrongHandover, Count };
 constexpr size_t DiffersCount = static_cast<size_t>(Differs::Count);
 constexpr std::array<const char*, DiffersCount> differs_names{
-    "landed_over_newer", "land_refused", "loaded_older", "image_old", "shader_old", "forced_open", "forced_open_report", "forced_open_due",
+    "landed_over_newer", "land_refused", "loaded_older", "image_old", "shader_old",
     "WRONG_image", "WRONG_pair", "WRONG_buffer", "WRONG_shader", "WRONG_report", "WRONG_place", "used_older", "buffer_loaded_older", "WRONG_handover"};
 std::array<std::atomic<u64>, DiffersCount> differs{}, differs_before{}; ///< All, and up to the last whole picture
 std::array<std::atomic<u32>, DiffersCount> lines{};
@@ -161,8 +161,8 @@ struct Timed {
 };
 
 // ---- Planted faults
-enum class Fault : u8 { Store, Unmade, Untold, NoDue, Place, Shader, Report, OpMove, OpSource, OpPage, OpStore, OpAlone, OpBound, Count };
-constexpr std::array<std::string_view, static_cast<size_t>(Fault::Count)> fault_names{"store", "unmade", "untold", "nodue", "place", "shader", "report", "opmove", "opsource", "oppage", "opstore", "opalone", "opbound"};
+enum class Fault : u8 { Store, Unmade, Untold, NoDue, Place, Shader, Report, OpMove, OpSource, OpPage, OpStore, OpAlone, OpBound, DmaLease, DmaTell, Count };
+constexpr std::array<std::string_view, static_cast<size_t>(Fault::Count)> fault_names{"store", "unmade", "untold", "nodue", "place", "shader", "report", "opmove", "opsource", "oppage", "opstore", "opalone", "opbound", "dmalease", "dmatell"};
 struct Plants {
     std::atomic<u64> asked{}, planted{}, found{};
     bool on{};
@@ -332,6 +332,7 @@ struct SaveEnd {
     std::mutex mutex;
     std::array<u64, 3> ends{}; ///< Images, buffers, leaving views
     std::array<u64, static_cast<size_t>(Unlanded::Count)> bytes{}, saves{};
+    u64 no_texel{}, no_texel_saves{}; ///< Still due, but the saved image has no texel there (V138): another view shows them, so nobody names memory
     u64 tried{};
     const void* planted{}; ///< One at a time: the ticket that finds no mapping, until it ends
     std::string first;
@@ -341,11 +342,14 @@ const bool save_due_plant = [] {
     const char* const value = std::getenv("EDEN_NX2_BOOK_SAVE_DUE");
     return value && std::string_view{value} == "plant";
 }();
-void CountEnd(std::string_view what, Name owner, std::pair<u64, u64> due, Unlanded why, u64 picture) {
+/// `no_texel`: what is due beside it without a texel of the image. Known, and no loss.
+void CountEnd(std::string_view what, Name owner, std::pair<u64, u64> due, Unlanded why, u64 picture, u64 no_texel = 0) {
     static constexpr std::array names{"never_asked", "left_out", "no_mapping", "short", "exception", "planted", "leaving"};
     static_assert(names.size() == static_cast<size_t>(Unlanded::Count));
     std::scoped_lock lock{save_end.mutex};
     ++save_end.ends[what == "image" ? 0 : what == "buffer" ? 1 : 2];
+    save_end.no_texel += no_texel;
+    save_end.no_texel_saves += no_texel != 0;
     if (!due.first) return;
     const size_t i = static_cast<size_t>(why);
     save_end.bytes[i] += due.first;
@@ -355,28 +359,32 @@ void CountEnd(std::string_view what, Name owner, std::pair<u64, u64> due, Unland
     save_end.first += fmt::format(" [{} name={} place={:#x} bytes={} picture={}..{} {}]", what, owner, due.second, due.first, picture,
                                   Core::g_nx2_present_count.load(std::memory_order_relaxed), names[i]);
 }
-void ForgetSaveEnds() {
+#ifdef NX2_COH_DIAG
+void ForgetSaveEnds() { // (for the drill)
     std::scoped_lock lock{save_end.mutex};
     save_end.ends = {};
     save_end.bytes = save_end.saves = {};
     save_end.tried = save_end.shown = 0;
+    save_end.no_texel = save_end.no_texel_saves = 0;
     save_end.planted = nullptr;
     save_end.first.clear();
 }
+#endif
 void ReportSaveEnds() {
     std::scoped_lock lock{save_end.mutex};
     constexpr size_t planted = static_cast<size_t>(Unlanded::Planted);
     const auto of = [](Unlanded why) { return save_end.bytes[static_cast<size_t>(why)]; };
     u64 still = 0, saves = 0;
     for (size_t i = 0; i < save_end.bytes.size(); ++i) if (i != planted) still += save_end.bytes[i], saves += save_end.saves[i];
-    LOG_INFO(HW_GPU, "coh_book save_ends {}: images={} buffers={} leaving={} still_due={} saves={} (never_asked={} left_out={} no_mapping={} short={} exception={} leaving={}); planted={} caught={};{}",
+    LOG_INFO(HW_GPU, "coh_book save_ends {}: images={} buffers={} leaving={} still_due={} saves={} (never_asked={} left_out={} no_mapping={} short={} exception={} leaving={}); no_texel={} in {} saves; planted={} caught={};{}",
              still ? "WRONG" : save_end.tried && !save_end.saves[planted] ? "BLIND" : save_end.ends[0] + save_end.ends[1] ? "RIGHT" : "NOT_EXERCISED",
              save_end.ends[0], save_end.ends[1], save_end.ends[2], still, saves, of(Unlanded::NeverAsked), of(Unlanded::LeftOut), of(Unlanded::NoMapping), of(Unlanded::Short),
-             of(Unlanded::Exception), of(Unlanded::Leaving), save_end.tried, save_end.saves[planted], save_end.first);
+             of(Unlanded::Exception), of(Unlanded::Leaving), save_end.no_texel, save_end.no_texel_saves, save_end.tried, save_end.saves[planted], save_end.first);
 }
-/// The save ends. Where the book still waits for it, the old rules refused it.
-std::pair<u64, u64> StillDue(Name save, std::span<const Range> where, bool planted) {
-    {
+/// The save ends. Where the book still waits for it, the old rules refused it. `bare`: places without a texel of its image, ascending; what is due there is
+/// counted in `no_texel` and not in the answer.
+std::pair<u64, u64> StillDue(Name save, std::span<const Range> where, bool planted, std::span<const Range> bare, u64& no_texel) {
+    if (Counting) {
         std::scoped_lock lock{names_mutex};
         planted_saves.erase(save);
     }
@@ -385,11 +393,21 @@ std::pair<u64, u64> StillDue(Name save, std::span<const Range> where, bool plant
     for (const Range& r : where) {
         The().Landing(save, r.lo, r.hi, due);
         for (const Range& d : due) {
-            if (bytes == 0) place = d.lo;
-            bytes += d.hi - d.lo;
+            u64 at = d.lo;
+            const auto with = [&](u64 end) {
+                if (at >= end) return;
+                if (bytes == 0) place = at;
+                bytes += end - at;
+            };
+            for (auto b = std::ranges::upper_bound(bare, d.lo, {}, &Range::hi); b != bare.end() && b->lo < d.hi; ++b) {
+                with(b->lo);
+                const u64 lo = (std::max)(at, b->lo), hi = (std::min)(d.hi, b->hi);
+                if (lo < hi) no_texel += hi - lo, at = hi;
+            }
+            with(d.hi);
         }
     }
-    if (bytes == 0 || planted) return {bytes, place};
+    if (!Counting || bytes == 0 || planted) return {bytes, place};
     seen.land_refused_bytes += bytes;
     Differ(Differs::LandRefused, place, bytes, "the save ended without landing there");
     return {bytes, place};
@@ -1194,7 +1212,7 @@ void Frame() noexcept {
     if (!running.load(std::memory_order_relaxed)) return;
     for (size_t i = 0; i < DiffersCount; ++i) differs_before[i].store(differs[i].load());
     static bool told = false; // (once: no game that was measured came near it)
-    if (const auto [before, after] = The().KeepRoom(!BookDoor::decide); before && !std::exchange(told, true)) {
+    if (const auto [before, after] = The().KeepRoom(false); before && !std::exchange(told, true)) {
         LOG_INFO(HW_GPU, "coh_book outgrew its {} MiB in picture {}: {} pieces, {} left after forgetting", The().limit >> 20, pictures.load(std::memory_order_relaxed), before, after);
     }
     if (SaveLengths::on) SaveLengths::FrameEnd(pictures.load(std::memory_order_relaxed) + 1);

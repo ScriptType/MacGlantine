@@ -89,7 +89,7 @@ struct Stretch {
 };
 std::array<Stretch, 4096> no_saves{}; // places, in order: several for a draw, and the worker is behind
 u64 next_no_save{};
-u32 no_save_depth{}; // (one inside another is part of it)
+u32 no_save_depth{}; // (one inside another is a stretch of its own reader)
 std::array<std::array<u64, Holders>, static_cast<size_t>(Fault::Count)> faults{};
 std::array<u64, Holders> entered{}, used{};
 std::array<u64, Whys> excluded{}, excluded_bytes{};
@@ -477,13 +477,17 @@ void CarriesOut(u64 source, u64 target, u64 offset, u64 size, Asked asked) noexc
 
 NoSave::NoSave(Reader reader) noexcept {
     std::scoped_lock lock{mutex};
-    if (no_save_depth++ == 0) no_saves[next_no_save % no_saves.size()] = {Now(), ~u64{0}, reader};
+    if (no_save_depth++ != 0) {
+        Stretch& around = no_saves[next_no_save++ % no_saves.size()];
+        around.last = Now();
+        outer = around.reader;
+    }
+    no_saves[next_no_save % no_saves.size()] = {Now(), ~u64{0}, reader};
 }
 NoSave::~NoSave() {
     std::scoped_lock lock{mutex};
-    if (--no_save_depth != 0) return;
     no_saves[next_no_save++ % no_saves.size()].last = Now();
-    no_saves[next_no_save % no_saves.size()] = {};
+    no_saves[next_no_save % no_saves.size()] = --no_save_depth != 0 ? Stretch{Now(), ~u64{0}, outer} : Stretch{};
 }
 
 /// Under no lock: the counts.
@@ -787,6 +791,40 @@ void SelfTest() noexcept try {
         gone(A);
         Freed(Down);
     });
+    const auto compared = [&](bool behind) { // a DMA copy's comparison reads its source / a copy out behind it, that nobody has a save for
+        std::optional<NoSave> own{std::in_place, Reader::Diagnosis};
+        std::optional<Asked> asked{std::in_place};
+        own.reset();
+        if (behind) asked.emplace();
+        Made(A, false, 8192);
+        Made(Down, false, 8192);
+        Excluded(Down, Why::Test, true);
+        Entered(Holder::Buffer, A, ++number, 0x5000, 0x7000);
+        t_at = asked->at;
+        CopiedOut(A, Down, 0x40, 0x130);
+        t_at = 0;
+        gone(A);
+        Freed(Down);
+    };
+    expect("a comparison's readback", -1, [&] { compared(false); });
+    expect("no save, right behind a comparison", of(Fault::Unsaved), [&] { compared(true); });
+    const auto nested = [&](bool after) { // a draw's parameters, out of what has left: read inside a diagnosis' stretch / and the diagnosis goes on behind it
+        Made(A, true, 4096);
+        Entered(Holder::Image, A, ++number, 0, 4096);
+        Left(A);
+        std::optional<NoSave> diagnosis{std::in_place, Reader::Diagnosis};
+        std::optional<NoSave> parameters{std::in_place, Reader::DrawParameters};
+        std::optional<Asked> asked{std::in_place};
+        parameters.reset();
+        if (after) asked.emplace();
+        diagnosis.reset();
+        t_at = asked->at;
+        Touched(A, "barrier");
+        t_at = 0;
+        Freed(A);
+    };
+    expect("a draw's parameters inside a diagnosis", of(Fault::After), [&] { nested(false); });
+    expect("the diagnosis behind them", -1, [&] { nested(true); });
     {
         std::scoped_lock lock{mutex};
         faults = {};

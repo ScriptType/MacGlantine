@@ -156,7 +156,7 @@ std::unique_ptr<GameConfig> Host::OpenGameConfig(const std::string& name) {
 void Host::Quit() {
     window.quitting = true;
     if (window.Quit(false)) {
-        if (window.session_orphaned) {
+        if (window.session_orphaned || window.load_threw) {
             window.ExitAbandoned();
         }
         NativeHost::LeaveRunLoop();

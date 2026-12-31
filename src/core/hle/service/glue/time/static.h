@@ -44,6 +44,9 @@ public:
 
     ~StaticService() override = default;
 
+    /// StandardSteadyClockResource::Publish, for the host's side (Core::System's RefreshTime).
+    void PublishHostTime();
+
     Result GetStandardUserSystemClock(OutInterface<Service::PSC::Time::SystemClock> out_service);
     Result GetStandardNetworkSystemClock(OutInterface<Service::PSC::Time::SystemClock> out_service);
     Result GetStandardSteadyClock(OutInterface<Service::PSC::Time::SteadyClock> out_service);

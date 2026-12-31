@@ -187,7 +187,7 @@ vk_buffer_image_copy_to_mtl_buffer_image_copy(
 
    const uint32_t buffer_stride_B =
       util_format_get_stride(p_format, buffer_width);
-   const uint32_t buffer_size_2d_B =
+   const uint64_t buffer_size_2d_B =
       util_format_get_2d_size(p_format, buffer_stride_B, buffer_height);
 
    /* Metal requires this value to be 0 for 2D images, otherwise the number of
@@ -321,7 +321,7 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
 
    const uint32_t buffer_stride_B =
       util_format_get_stride(src_format, region->extent.width);
-   const uint32_t buffer_size_2d_B = util_format_get_2d_size(
+   const uint64_t buffer_size_2d_B = util_format_get_2d_size(
       src_format, buffer_stride_B, region->extent.height);
 
    struct kk_buffer_image_copy_info info;
@@ -597,13 +597,21 @@ kk_CmdCopyImage2(VkCommandBuffer commandBuffer,
          enum pipe_format src_format = src_plane->layout.format.pipe;
          const uint32_t buffer_stride_B =
             util_format_get_stride(src_format, region->extent.width);
-         const uint32_t buffer_size_2d_B = util_format_get_2d_size(
+         const uint64_t buffer_size_2d_B = util_format_get_2d_size(
             src_format, buffer_stride_B, region->extent.height);
          const uint32_t layer_count =
             vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
-         buffer_size += align64((uint64_t)buffer_size_2d_B *
-                                   region->extent.depth * layer_count,
-                                KK_COPY_BUFFER_ALIGN_B);
+         /* Keep the same aligned layout as copy_through_buffer. A single
+          * region fits an image, but the list may repeat the same region. */
+         const uint64_t region_B =
+            buffer_size_2d_B * region->extent.depth * layer_count;
+         if (unlikely(region_B > UINT64_MAX - (KK_COPY_BUFFER_ALIGN_B - 1) ||
+                      __builtin_add_overflow(buffer_size,
+                                             align64(region_B, KK_COPY_BUFFER_ALIGN_B),
+                                             &buffer_size))) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
          path = KK_COPY_PATH_BUFFER;
       }
       if (unlikely(kk_stats_enabled))

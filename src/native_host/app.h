@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The native host app: the emulator, its config, the library and the game sessions behind the
-// SwiftUI/AppKit shell, without Qt. What the Qt main window did for the shell (main_window.cpp,
-// main_window_native_shell.cpp) is here, step for step where the order matters: the boot fence
+// SwiftUI/AppKit shell, without Qt. What the Qt main window did for the shell
+// is here, step for step where the order matters: the boot fence
 // around a boot, the stop of a session and what happens when its thread does not stop.
 //
 // Main thread only. NativeShell::Host (host.mm) is the shell's way in.
@@ -25,6 +25,7 @@
 #include "core/hle/service/am/am_types.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "frontend_common/save_history.h"
+#include "native_host/picture_watch.h"
 #include "yuzu/native_shell/native_shell.h"
 
 class ShellConfig;
@@ -123,6 +124,9 @@ public:
         return stop_begun;
     }
     void AddGames(const std::vector<std::string>& paths);
+    /// Files from Finder or dropped on the Dock icon: one game is played, as opening a document
+    /// does; several files or a folder are only added.
+    void OpenFiles(const std::vector<std::string>& paths);
     void ActiveChanged(bool active);
     /// The Mac slept or the user went away (ui.pause_on_sleep), or a controller holding a seat
     /// went away (ui.pause_on_controller_loss): a running game pauses, and only the player
@@ -198,7 +202,9 @@ public:
     std::string current_game_path;
     std::string renderer;
     std::optional<NativeShell::LoadFailure> load_failure;
+    bool load_threw = false; ///< An exception left a half-built core: it is not taken down either
     int shaders = 0;
+    PictureWatch pictures;
     /// Why the game is paused (meaningful while it is).
     NativeShell::PauseReason pause_reason = NativeShell::PauseReason::User;
 
@@ -241,6 +247,8 @@ private:
     bool Confirm(NativeShell::ConfirmAction action);
     void StoreRecentFile(const std::string& filename);
     void StatsTick();
+    /// One line a minute about the game's pictures, and when it stands still (PictureWatch).
+    void LogPictures(double fps, int shaders_building);
     void OnHotkey(const std::string& name, bool pads_taken);
     void PreventSleep();
     void AllowSleep();

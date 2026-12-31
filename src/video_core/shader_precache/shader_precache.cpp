@@ -33,7 +33,8 @@ std::atomic<bool> skip_requested{false};
 // to a compile that took the compiler service down (before the size rule kept that one away).
 // 5: more file formats and the add-on packages are read. A new reader needs a new number: a
 // complete marker keeps the step from ever looking at the files again.
-constexpr std::array<char, 8> MarkerMagic{'n', 'x', '2', 'p', 'r', 'e', 'c', '5'};
+// 6: NDSR packs and the shader archives of The Duskbloods are read, and compute programs are built with their own constants.
+constexpr std::array<char, 8> MarkerMagic{'n', 'x', '2', 'p', 'r', 'e', 'c', '6'};
 // Lists longer than these are a damaged marker.
 constexpr u32 MaxMarkerEntries = 1U << 20;
 constexpr u32 MaxMarkerMeshStates = 64;
@@ -66,6 +67,20 @@ void ListFiles(const FileSys::VirtualDir& dir, const std::string& prefix,
     for (const auto& sub : dir->GetSubdirectories()) {
         ListFiles(sub, prefix + sub->GetName() + '/', out);
     }
+}
+
+/// The stored part of a compute program's own constants: apart from the code (BAHS) or in it.
+std::span<const u8> ComputeConstants(const ShaderRecord& record) {
+    std::array<u32, 2> extent; // size, offset
+    std::memcpy(extent.data(), record.control.data() + 60, sizeof(extent));
+    const auto [size, offset] = extent;
+    if (size > MaxConstantBytes) {
+        return {};
+    }
+    const std::span<const u8> stored{!record.constants.empty() ? record.constants
+                                     : offset < record.code.size() ? record.code.subspan(offset)
+                                                                   : std::span<const u8>{}};
+    return stored.first((std::min<size_t>)(size, stored.size()));
 }
 
 } // Anonymous namespace
@@ -222,6 +237,10 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
     bool has_fragment{};
     bool has_task{};
     const auto on_graphics = [&](const ShaderRecord& record) {
+        if (record.single_stage) {
+            vertex_open = has_fragment = has_task = false;
+            return;
+        }
         switch (record.stage) {
         case ProgramStage::Vertex:
             vertex_open = true;
@@ -312,17 +331,22 @@ GamePrograms ExtractPrograms(std::span<const GameFile> files, std::stop_token st
                     }
                     std::array<u32, 5> fields;
                     std::memcpy(fields.data(), record.control.data() + 88, sizeof(fields));
-                    const u64 identity =
-                        Common::CityHash64WithSeed(
-                            reinterpret_cast<const char*>(record.code.data()), record.code.size(),
-                            Common::CityHash64(reinterpret_cast<const char*>(fields.data()),
-                                               sizeof(fields)));
+                    const std::span<const u8> constants{ComputeConstants(record)};
+                    const std::array<u64, 2> seeds{
+                        Common::CityHash64(reinterpret_cast<const char*>(fields.data()),
+                                           sizeof(fields)),
+                        Common::CityHash64(reinterpret_cast<const char*>(constants.data()),
+                                           constants.size())};
+                    const u64 identity = Common::CityHash64WithSeeds(
+                        reinterpret_cast<const char*>(record.code.data()), record.code.size(),
+                        seeds[0], seeds[1]);
                     if (!seen_compute.insert(identity).second) {
                         return;
                     }
-                    keep(record.code.size());
+                    keep(record.code.size() + constants.size());
                     programs.compute.push_back(ComputeProgram{
                         .code{record.code.begin(), record.code.end()},
+                        .constants{constants.begin(), constants.end()},
                         .workgroup_size{fields[0], fields[1], fields[2]},
                         .shared_memory_size = (fields[3] + 255U) & ~255U,
                         .local_memory_size = fields[4],
@@ -473,7 +497,8 @@ bool WriteMarker(const std::filesystem::path& path, const Marker& marker) {
 
 GuessEnvironment::GuessEnvironment(std::shared_ptr<const LoweredNativeCode> lowered_,
                                    const ComputeProgram& program)
-    : lowered{std::move(lowered_)}, workgroup_size{program.workgroup_size},
+    : lowered{std::move(lowered_)}, constants{program.constants},
+      workgroup_size{program.workgroup_size},
       local_memory_size{program.local_memory_size},
       shared_memory_size{program.shared_memory_size},
       // The buffer the lowering names for the texture handles, else the dispatch's register,
@@ -506,19 +531,17 @@ GuessEnvironment::GuessEnvironment(std::shared_ptr<const LoweredNativeCode> lowe
 }
 
 u32 GuessEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
-    if (stage != Shader::Stage::Compute) {
-        if (cbuf_index == 1) {
-            u32 value{};
-            if (cbuf_offset < constants.size() && constants.size() - cbuf_offset >= sizeof(u32)) {
-                std::memcpy(&value, constants.data() + cbuf_offset, sizeof(value));
-            }
-            return value;
+    if (cbuf_index == 1) {
+        u32 value{};
+        if (cbuf_offset < constants.size() && constants.size() - cbuf_offset >= sizeof(u32)) {
+            std::memcpy(&value, constants.data() + cbuf_offset, sizeof(value));
         }
-        if (cbuf_index == 17 && cbuf_offset >= 256) {
-            // As GraphicsEnvironment: a resource behind root tables 1-7 is not resolved.
-            throw Shader::RuntimeError("Root table {} offset {:#x} resolves a resource (unsupported)",
-                                       cbuf_offset / 256, cbuf_offset % 256);
-        }
+        return value;
+    }
+    if (stage != Shader::Stage::Compute && cbuf_index == 17 && cbuf_offset >= 256) {
+        // As GraphicsEnvironment: a resource behind root tables 1-7 is not resolved.
+        throw Shader::RuntimeError("Root table {} offset {:#x} resolves a resource (unsupported)",
+                                   cbuf_offset / 256, cbuf_offset % 256);
     }
     return cbuf_index == 0 ? 0x10000000U : 0U;
 }

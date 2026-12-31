@@ -80,10 +80,11 @@ struct Asked {
 void CarriesOut(u64 source, u64 target, u64 offset, u64 size, Asked asked) noexcept;
 /// Recording thread: a descriptor of the operation being set up names the buffer.
 void Bound(u64 buffer) noexcept;
-/// The copies recorded while one lives are for `reader`, no saves. A diagnosis may read what has left (CohCaptureDiscard).
+/// The copies recorded while one lives are for `reader`, no saves. A diagnosis may read what has left.
 struct NoSave {
     explicit NoSave(Reader reader) noexcept;
     ~NoSave();
+    Reader outer{}; ///< Of the one it lies in: its stretch goes on behind this one
 };
 
 /// The texture cache's own word of where an image it uses lies. Compared with what its birth or its last new list said.

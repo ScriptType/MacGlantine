@@ -333,6 +333,7 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator->handle);
    kk_dep_reset(cmd);
    cmd->census_encoded = false;
+   cmd->record = (struct kk_record_note){0};
    cmd->cs_pairs.have_prev = false;
    cmd->cs_pairs.barriers = 0;
 
@@ -1222,6 +1223,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
    cs_end(cmd);
 
    kk_stat_inc(KK_STAT_RENDER_ENC);
+   cmd->record.renders++;
    cmd->census_encoded = true;
    if (state->render.encoder_started &&
        state->occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED)
@@ -1550,6 +1552,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd, enum kk_stat_origin origin)
 
    if (cmd->metal.compute == NULL) {
       kk_stat_inc(KK_STAT_COMPUTE_ENC);
+      cmd->record.computes++;
       if (unlikely(kk_census_enabled)) {
          kk_census_add(kk_census_site, KK_CENSUS_OPENS, 1);
          kk_census_add(kk_census_site, KK_CENSUS_COPY_OPENS,
@@ -2238,7 +2241,7 @@ kk_cmd_buffer_alloc_bo(struct kk_cmd_buffer *cmd, struct kk_cmd_bo **bo_out)
 }
 
 struct kk_ptr
-kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
+kk_pool_alloc(struct kk_cmd_buffer *cmd, uint64_t size_B, uint32_t alignment_B)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_uploader *uploader = &cmd->uploader;
@@ -2247,6 +2250,10 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
     * for statically allocated vertex output buffers with geometry shaders.
     */
    if (size_B > KK_CMD_BO_SIZE) {
+      if (unlikely(size_B > kk_device_physical(dev)->info.max_buffer_size)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return (struct kk_ptr){0};
+      }
       struct kk_bo *buffer = NULL;
       const VkResult result =
          kk_alloc_bo(dev, &cmd->vk.base, size_B, alignment_B, &buffer);
@@ -2311,7 +2318,7 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
 }
 
 struct kk_ptr
-kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data, uint32_t size,
+kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data, uint64_t size,
                uint32_t alignment)
 {
    struct kk_ptr T = kk_pool_alloc(cmd, size, alignment);

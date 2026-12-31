@@ -84,6 +84,10 @@ StaticService::StaticService(Core::System& system_,
     ASSERT(res == ResultSuccess);
 }
 
+void StaticService::PublishHostTime() {
+    m_standard_steady_clock_resource.Publish(*m_time_m);
+}
+
 Result StaticService::GetStandardUserSystemClock(
     OutInterface<Service::PSC::Time::SystemClock> out_service) {
     LOG_DEBUG(Service_Time, "called.");

@@ -49,7 +49,6 @@
 #include "video_core/draw_prep.h"
 #include "video_core/nx2_bind_diag.h"
 #include "video_core/nx2_coh_book_feed.h"
-#include "video_core/nx2_cover_check.h"
 #include "video_core/nx2_gpu_census.h"
 
 #if defined(__clang__) && defined(NDEBUG)
@@ -571,10 +570,6 @@ GraphicsPipeline::GraphicsPipeline(
         }
         // The driver holds what it needs now; the module set lives on in ShaderReuseCache while
         // pipelines may still need it (KK keeps each module's SPIR-V: 248 MiB in MKW).
-#ifdef NX2_COH_DIAG
-        static const bool cover_controls = VideoCommon::CoverCheck::ReadOption(VideoCommon::CohBook::Feed::CoverOption()).plant;
-        if (!cover_controls) // (CoverVariant builds from them)
-#endif
         spv_modules.reset();
 
         mark_built();
@@ -592,34 +587,6 @@ GraphicsPipeline::GraphicsPipeline(
     }
 }
 
-u8 GraphicsPipeline::SpecStages(const GraphicsShaderModules& modules,
-                                const std::array<Shader::Info, NUM_STAGES>& infos) {
-    u8 stages = 0;
-    ConfigureFunc(modules, infos, stages);
-    return stages;
-}
-
-const VideoCommon::CohCensus::SiteTable* GraphicsPipeline::CohSites() noexcept {
-    namespace Census = VideoCommon::CohCensus;
-    if (!Census::on) {
-        return nullptr;
-    }
-    if (coh_sites == nullptr) {
-        try {
-            // Stage n's shader is program n + 1 (vertex A and B share stage 0); a stage the
-            // pipeline does not have has no descriptors
-            Census::SiteTable* const table = Census::NewSiteTable();
-            for (u32 stage = 0; stage < NUM_STAGES; ++stage) {
-                table->shader[stage] = key.unique_hashes[stage + 1];
-                Census::AppendStageSites(*table, stage_infos[stage], stage);
-            }
-            coh_sites = table;
-        } catch (...) {
-        }
-    }
-    return coh_sites;
-}
-
 bool GraphicsPipeline::WritesOnlyAttachments() const noexcept {
     const auto written = [](const auto& desc) { return desc.is_written; };
     return std::ranges::none_of(stage_infos, [&](const Shader::Info& info) {
@@ -634,6 +601,12 @@ bool GraphicsPipeline::WritesOnlyAttachments() const noexcept {
                std::ranges::any_of(info.storage_buffers_descriptors, written) ||
                std::ranges::any_of(info.image_buffer_descriptors, written) ||
                std::ranges::any_of(info.image_descriptors, written);
+    });
+}
+
+bool GraphicsPipeline::WritesLayer() const noexcept {
+    return std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
+        return info.stores[Shader::IR::Attribute::Layer];
     });
 }
 
@@ -704,7 +677,9 @@ bool GraphicsPipeline::SupportsNativeIndirectParameters(
             !descriptors_are_safe(info.texture_buffer_descriptors) ||
             !descriptors_are_safe(info.image_buffer_descriptors)) return false;
         for (const auto& descriptor : info.storage_buffers_descriptors) {
-            if (descriptor.count != 1 || descriptor.cbuf_index >= cbufs.size()) return false;
+            if (descriptor.count != 1 || descriptor.cbuf_index >= cbufs.size() ||
+                descriptor.indirect_offset == Shader::INDIRECT_CBUF_DESCRIPTOR ||
+                Shader::StorageTable::Nested(descriptor.indirect_offset)) return false;
             if (proof != nullptr) {
                 proof->storages.push_back({static_cast<u32>(stage), descriptor.cbuf_index,
                                            descriptor.cbuf_offset, descriptor.indirect_offset});
@@ -809,7 +784,6 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
     const bool switch2_handles{via_header_index && gpu_memory->UsesNativeTiling()};
     namespace Perf = VideoCommon::Nx2Perf;
     // Guest pointer memo: handle words through the stage's last host page (handle_memo).
-    const bool memo_verify = Perf::guest_ptr_memo_verify;
     const auto config_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
         const Shader::Info& info{stage_infos[stage]};
         constexpr bool root_aware = std::is_same_v<Spec, RootSpec>;
@@ -848,25 +822,15 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
             u32 value;
             const auto result = gpu_memory->MemoRead(handle_memo, word_addr, &value, sizeof(value));
             if (result <= Tegra::MemoResult::MissGen) {
-                if (!memo_verify) {
-                    return value;
-                }
-                const u32 old_value = gpu_memory->Read<u32>(word_addr);
-                if (old_value != value) {
-                    Perf::GuestPtrMemoMismatchLog(word_addr, "handle word, stage", stage, value,
-                                                  old_value);
-                }
-                return old_value;
+                return value;
             }
             return gpu_memory->Read<u32>(word_addr);
         }};
         const auto read_cbuf = [&](u32 bank, u32 offset) -> u32 {
             if constexpr (root_aware) {
                 if (bank == RootTables::Bank && !cbufs[bank].enabled) {
-                    return Tegra::Nx2RootTables::on
-                               ? VideoCommon::ReadRootTable<u32>(maxwell3d->root_tables, offset)
-                                     .value_or(0)
-                               : 0;
+                    return VideoCommon::ReadRootTable<u32>(maxwell3d->root_tables, offset)
+                        .value_or(0);
                 }
             }
             ASSERT(cbufs[bank].enabled);
@@ -876,10 +840,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
             using T = decltype(type);
             if constexpr (root_aware) {
                 if (bank == RootTables::Bank && !cbufs[bank].enabled) {
-                    return Tegra::Nx2RootTables::on
-                               ? VideoCommon::ReadRootTable<T>(maxwell3d->root_tables, offset)
-                                     .value_or(0)
-                               : T{};
+                    return VideoCommon::ReadRootTable<T>(maxwell3d->root_tables, offset)
+                        .value_or(0);
                 }
             }
             const GPUVAddr base = bank < cbufs.size() && cbufs[bank].enabled
@@ -1097,13 +1059,11 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
 
     // From here until the draw is recorded nothing may submit (texture cache staging).
     texture_cache.draw_setup_in_progress = true;
-    if (VideoCommon::BookDoor::decide) {
-        buffer_cache.book_window_image = [this, &views](DAddr addr, u64 size) {
-            return texture_cache.WindowImageOutput({views.data(), views.size()}, true, addr, size);
-        };
-    }
+    buffer_cache.book_window_image = [this, &views](DAddr addr, u64 size) {
+        return texture_cache.WindowImageOutput({views.data(), views.size()}, true, addr, size);
+    };
     SCOPE_EXIT {
-        if (VideoCommon::BookDoor::decide) buffer_cache.book_window_image = {};
+        buffer_cache.book_window_image = {};
         texture_cache.draw_setup_in_progress = false;
     };
     // Buffer uses and writes are noted from here on; RasterizerVulkan::PrepareDraw closes the
@@ -1258,7 +1218,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
         // lookup (no second lookup after the descriptors were taken).
         texture_cache.RtClipWidthPreCheck(
             std::span<const VideoCommon::ImageViewInOut>{views.data(), views.size()});
-        texture_cache.UpdateRenderTargets(false, WritesDepthStencil(maxwell3d->regs));
+        texture_cache.UpdateRenderTargets(false, WritesDepthStencil(maxwell3d->regs), false,
+                                          maxwell3d->regs.rt_layer.control == 0 && WritesLayer());
         texture_cache.CheckFeedbackLoop(
             std::span<const VideoCommon::ImageViewInOut>{views.data(), views.size()});
     }
@@ -1360,16 +1321,6 @@ u32 GraphicsPipeline::CertainWriteSlots() const noexcept {
         }
     }
     return written;
-}
-
-u32 GraphicsPipeline::FragmentColorOutputs() const noexcept {
-    const auto& fragment{stage_infos[NUM_STAGES - 1]};
-    const u32 count{key.state.attachment0_dual_source_blend != 0 ? 1U : 8U};
-    u32 outputs{};
-    for (u32 index = 0; index < count; ++index) {
-        outputs |= fragment.stores_frag_color[index] ? 1U << index : 0U;
-    }
-    return outputs;
 }
 
 void GraphicsPipeline::CensusBindings(std::span<const VideoCommon::ImageViewInOut> views,
@@ -1660,7 +1611,6 @@ bool GraphicsPipeline::ConfigureDraw(bool is_indexed,
     }
     if (scheduler.DepCensusCapture()) [[unlikely]] { // EDEN_NX2_DEP_CENSUS: this draw's capture
         scheduler.EndDepCapture(num_descriptor_entries);
-        scheduler.DepSetSites(CohSites()); // EDEN_NX2_COH_CENSUS
         scheduler.DepAttach(false);
     }
     // EDEN_NX2_DEP_EDGES: the worker takes the draw's accesses from the payload below
@@ -1808,7 +1758,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         }
         for (size_t index = 0; index < key.state.attributes.size(); ++index) {
             const auto& attribute = key.state.attributes[index];
-            if (!attribute.enabled || !stage_infos[0].loads.Generic(index)) {
+            if (!attribute.enabled || attribute.buffer >= num_vertex_arrays ||
+                !stage_infos[0].loads.Generic(index)) {
                 continue;
             }
             vertex_attributes.push_back({
@@ -1931,14 +1882,19 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     };
     const bool smooth_lines_supported =
         device.IsExtLineRasterizationSupported() && device.SupportsSmoothLines();
-    const bool stippled_lines_supported =
-        device.IsExtLineRasterizationSupported() && device.SupportsStippledRectangularLines();
+    // Without the feature (KosmicKrisp lacks it) the default mode, which needs none.
+    const bool rectangular_lines_supported = device.SupportsRectangularLines();
+    const bool stippled_lines_supported = device.IsExtLineRasterizationSupported() &&
+                                          rectangular_lines_supported &&
+                                          device.SupportsStippledRectangularLines();
     VkPipelineRasterizationLineStateCreateInfoEXT line_state{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT,
         .pNext = nullptr,
         .lineRasterizationMode = key.state.smooth_lines != 0 && smooth_lines_supported
                                      ? VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT
-                                     : VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT,
+                                 : rectangular_lines_supported
+                                     ? VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT
+                                     : VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT,
         .stippledLineEnable =
             (dynamic.line_stipple_enable && stippled_lines_supported) ? VK_TRUE : VK_FALSE,
         .lineStippleFactor = key.state.line_stipple_factor,
@@ -2028,7 +1984,6 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
             write_mask |= mask[i] ? mask_table[i] : 0;
         }
         write_mask &= ColorOutputMask(index);
-        if (cover_into) write_mask &= ~VkColorComponentFlags{cover_left_out[index]};
         cb_attachments.push_back({
             .blendEnable = blend.enable != 0,
             .srcColorBlendFactor = MaxwellToVK::BlendFactor(blend.SourceRGBFactor()),
@@ -2203,7 +2158,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
             build_log->create_end_ns = VideoCommon::PipelineLog::NowNs();
         }
     };
-    (cover_into ? *cover_into : pipeline) = device.GetLogical().CreateGraphicsPipeline({
+    pipeline = device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &stop_info,
         .flags = flags,
@@ -2237,22 +2192,6 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         );
         GPU::Logging::GPULogger::GetInstance().LogPipelineStateChange(pipeline_info);
     }
-}
-
-vk::Pipeline GraphicsPipeline::CoverVariant(RenderPassCache& render_passes, const std::array<u8, 8>& left_out) {
-    vk::Pipeline variant;
-    if (!is_built || !pipeline || !spv_modules || key.state.extended_dynamic_state_3_blend) return variant;
-    const auto log = std::exchange(build_log, {}); // (not a build of the game's)
-    cover_into = &variant;
-    cover_left_out = left_out;
-    try {
-        MakePipeline(render_passes.Get(MakeRenderPassKey(key.state, device)));
-    } catch (const vk::Exception& exception) {
-        LOG_ERROR(Render_Vulkan, "cover control of pipeline {:016x}: {}", key.Hash(), exception.what());
-    }
-    cover_into = nullptr;
-    build_log = log;
-    return variant;
 }
 
 void GraphicsPipeline::Validate() {

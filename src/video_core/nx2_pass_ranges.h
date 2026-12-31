@@ -24,7 +24,7 @@ struct PassRange {
 /// Draws of one pass are not ordered against each other. A draw whose geometry program writes
 /// memory used to get a pass of its own from the driver (compute work ends the pass); folded into
 /// the vertex stage (MESA_KK_GS_FOLD) it joins the open one, unless the bytes it writes meet
-/// something there. Formal model: formal-v3/gs-extent.tla.
+/// something there. Checked with a TLA+ model.
 class PassRanges {
 public:
     /// What a draw does. Writes are upper limits of the bytes written; reads may be too wide.
@@ -57,12 +57,6 @@ public:
         log.clear();
         any = false;
         everything = false;
-    }
-
-    /// Draws were or will be recorded into the pass that Add does not get.
-    void MissedDraw() {
-        any = true;
-        everything = true;
     }
 
     /// Whether the pass must end before `draw`, whose geometry program writes memory.

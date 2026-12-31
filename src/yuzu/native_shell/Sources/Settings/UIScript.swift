@@ -429,7 +429,7 @@ enum UIScript {
             case "sleep": SessionBridge.autoPause(.sleep)
             case "away": SessionBridge.autoPause(.away)
             case "controller":
-                // What lane-pad's seat lost event does when the toggle is on (player 1).
+                // What a lost seat does when the toggle is on (player 1).
                 let paused = shell.game.pauseForLostSeat(player: 0, name: "Test pad")
                 Log.write("ui-script: autopause controller -> \(paused ? "pause card" : "toast")")
             default: Log.write("ui-script: autopause sleep|away|controller")
@@ -530,8 +530,11 @@ enum UIScript {
             Log.write("ui-script: presets current=\(current?.id ?? "custom") lowMemoryActive=\(target.lowMemoryActive) hostGiB=\(LowMemory.hostGiB)")
         case "graphicsfault":
             // As the host's notice when it stops a game after a graphics fault ("lost": the
-            // device was lost without a sign of memory running out).
-            shell.graphicsFault(outOfMemory: !(words.count > 1 && words[1] == "lost"))
+            // device was lost without a sign of memory running out; "stands": the graphics chip
+            // stopped responding).
+            let what = words.count > 1 ? words[1] : ""
+            shell.graphicsFault(outOfMemory: what != "lost" && what != "stands",
+                                chipStands: what == "stands")
         case "setting" where words.count == 3:
             Log.write("ui-script: setting \(words[1]) -> \(SettingsBridge.change(words[1], words[2]))")
         case "alert":

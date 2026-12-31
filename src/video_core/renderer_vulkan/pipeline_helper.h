@@ -595,7 +595,7 @@ inline unsigned KosmicKrispCompileSlots() {
 
 /// The end of a game session for its pipeline builds: goes from 0 to the time of the stop
 /// (CLOCK_MONOTONIC_RAW, ns) once and dies with the session's PipelineCache. Every game pipeline
-/// create carries it (PipelineNext): KosmicKrisp ends the ones still running at the next border
+/// create carries it: KosmicKrisp ends the ones still running at the next border
 /// between two of its steps. The emulator's own pipelines (blits, presentation) carry none:
 /// recorded commands still need them.
 class SessionStop {

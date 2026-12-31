@@ -75,6 +75,9 @@ enum class BufferMethods : u32 {
     MemOpC = 0xC,
     MemOpD = 0xD,
     RefCnt = 0x14,
+    SemaphoreAddrLo = 0x17,    ///< Ampere (with 0x18 to 0x1A): words of the next SEM_EXECUTE
+    SemaphoreAddrHi = 0x18,
+    SemaphorePayloadLo = 0x19,
     SemaphoreAcquire = 0x1A,
     SemaphoreRelease = 0x1B,
     SyncpointPayload = 0x1C,

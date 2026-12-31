@@ -136,7 +136,7 @@ u64 Book::StrikeOpen(u64 lo, u64 hi) {
 }
 
 /// The limit holds in step 3 also where nobody may be forgotten: whole regions are given up as Lost, the gaps between them
-/// too, and join. (In step 4 the caller asks for saves instead: then memory has the bytes.)
+/// too, and join. (In a book that decides the caller asks for saves instead: then memory has the bytes.)
 void Book::LoseRoom(Held& held, u64 enough) {
     for (u64 from = 0; Room() > enough;) {
         auto it = stretches.lower_bound(from);
@@ -407,7 +407,7 @@ u32 SelfTest(u32& checked) {
             check(found);
         }
     }
-    // What the reviews of 27 December found. Each fails on the text they read.
+    // Faults that were once in the book. Each check failed before its cure.
     const Part low{0, 0x1000, 0}, high{0, 0x1000, 1};
     const std::array both{low, high};
     {

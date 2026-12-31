@@ -8,11 +8,10 @@
 // with that switch on (Stats, WakeStamps, GpuHotWait, BackHotWait: FrameLineHas in nx2_gsv.h).
 //
 // A counter without a tag stays. The tagged ones go together with what needs them (2026-12-22):
-//   [waits]        waiting times and their reasons: when the wait work (ubowait, coherence plan) ends
-//   [guest reads]  when step 2b of the coherence plan (guest reads) is done
-//   [gate price]   when the timing run of step 2 of that plan (the page gate) is done
-//   [swarm]        when the ranked plan of the 2026-12-22 findings is done
-//   [coherence]    when the new page gate has replaced the old records
+//   [waits]        waiting times and their reasons: when the work on waiting times ends
+//   [guest reads]  when the work on reads of guest memory is done
+//   [gate price]   when the price of the page gate has been measured
+//   [swarm]        when the work on the findings of 2026-12-22 is done
 
 #ifndef X_WHEN
 #define X_WHEN(when, name, text) X(name, text)
@@ -26,7 +25,6 @@ X(Clears, "clears") // Guest clears
 X(ClearsDeferred, "clears_deferred") // Clear requests folded into the next render pass's load op
 X(QueryReset, "query_reset")
 X(QueryResolve, "query_resolve")
-X(U8DrawLut, "u8_draw_lut") // Draws bound to an 8-bit quad index LUT (never on Apple)
 X(U8DrawGuest, "u8_draw_guest") // [swarm] Non-quad draws with a guest 8-bit index buffer
 X(QuadPass, "quadpass") // Indexed quad to triangle conversion passes
 X(Draws, "draws")
@@ -123,8 +121,6 @@ X(RecordWindowSubmits, "record_window_submits")
 X(EarlySubmits, "early_submits")
 // [waits] GPU writes marked over such a range (each requests one; requests coalesce)
 X(EarlySubmitHits, "early_submit_hits")
-// [waits] Requests left to the next submit: a Z-pass sample epoch was open
-X(EarlySubmitDeferred, "early_submit_deferred")
 // Hypervisor read faults on GPU-cached pages (reactive flushing) tried as ownership transfers.
 X(HvReadXfer, "hv_read_xfer") // Transferred: the page is readable, no flush through the GPU thread
 // [guest reads] Not tried: a transfer of the page failed lately
@@ -263,8 +259,6 @@ X(ShadowRejectTooBig, "shadow_reject_too_big")
 X(ShadowRejectWritten, "shadow_reject_written") // Dirty in-use binding the shader writes
 // Dirty in-use binding with a queued GPU data write (query values)
 X(ShadowRejectGpuPending, "shadow_reject_gpu_pending")
-// In-use binding with CPU-clean pages (cached bytes may be newer)
-X(ShadowRejectPartialDirty, "shadow_reject_partial_dirty")
 X(MeshDraws, "mesh_draws") // Task/mesh draws recorded (vkCmdDrawMeshTasksEXT)
 // Barriers after guest dispatches, before the next other GPU work
 X(ComputePostBarriers, "compute_post_barriers")
@@ -313,12 +307,8 @@ X(DirectFallbackUnleasable, "direct_fallback_unleasable")
 // [waits] Legacy binding: a multi-range (sparse/gather) binding
 X(DirectFallbackMultiRange, "direct_fallback_multirange")
 X(DirectFallbackDemoted, "direct_fallback_demoted") // Legacy binding: over demoted (class S) pages
-// [waits] Legacy binding: written, with EDEN_NX2_DIRECT_RO_ONLY=1
-X(DirectFallbackRoOnly, "direct_fallback_ro_only")
 // [waits] Direct bindings sent legacy: a legacy alias in the draw
 X(DirectFallbackAlias, "direct_fallback_alias")
-// [waits] Uniform buffers bound as a window slice (D2)
-X(DirectUniformBindings, "direct_uniform_bindings")
 // [waits] GPU-thread reads of guest memory that waited for GPU writes
 X(DirectPendingWaits, "pending_waits")
 // [waits] Of those, the writes were still being recorded: submitted first
@@ -346,7 +336,7 @@ X(DirectRWriteWaitUs, "r_write_wait_us") // [waits] Microseconds they waited for
 X(DirectDemotes, "demotes") // Ranges demoted to class S
 // [swarm] GPU-thread CPU writes into owned pages that waited
 X(DirectOwnedWriteWaits, "owned_write_waits")
-// Deferred storage buffer pointers (D2 stage 1).
+// Deferred storage buffer pointers.
 X(PointerWaitOff, "ptr_wait_off") // [waits] Pointer word waits: deferral off
 // [waits] Pointer word waits: a pointer read through a table
 X(PointerWaitIndirect, "ptr_wait_indirect")
@@ -361,9 +351,9 @@ X(PointerWaitLate, "ptr_wait_late")
 X(PointerWaitMoved, "ptr_wait_moved")
 // [waits] Graphics uniform buffers over pending writes (they wait)
 X(UboPendingGraphics, "ubo_pending_gfx")
-// D2: vertex and index buffers over direct pages bound as window slices.
+// Vertex and index buffers over direct pages bound as window slices.
 X(DirectVertexBindings, "direct_vertex_bindings") // [swarm] Vertex buffers bound as a window slice
-// D2: query/report results and semaphore releases into direct pages on the GPU timeline.
+// Query/report results and semaphore releases into direct pages on the GPU timeline.
 // [waits] Query values copied on the GPU into windows (no cache buffer)
 X(DirectQueryCopies, "direct_query_copies")
 // [waits] Fencing-thread report/semaphore writes into direct pages, reserved
@@ -386,13 +376,13 @@ X(DirectHostArmed, "direct_host_armed")
 X(DirectArmMetReport, "direct_arm_met_report") // once per admission, not once per rollback
 // ... GPU work owned the bytes: written anyway (CRITICAL)
 X(DirectHostWritesUnguarded, "direct_host_writes_unguarded")
-// SDR: why pages become class S, and whether the ownership that sent them there was real.
+// Why pages become class S, and whether the ownership that sent them there was real.
 X(DemoteRFault, "demote_r_fault") // [waits] Ranges demoted: guest write fault into class R
 // [waits] Class R write faults (guest or kernel/HLE) with a read in flight
 X(RFaultReadPending, "r_fault_read_pending")
 X(RFaultReadDone, "r_fault_read_done") // ... with every read done (the releaser had not run yet)
 X(RFaultGuessWaitUs, "r_fault_guess_wait_us") // [waits] Microseconds the guessed-only ones waited
-// SDR runtime-weighted gate: read-only storage bindings sent legacy over class S pages
+// Read-only storage bindings sent legacy over class S pages
 // (direct_fallback_demoted), by Shader::ReadBoundClass of their shader's reach (in that order:
 // static, bound, loop, wide, data, float, fallback, other), and their KiB.
 X(SGateHitsStatic, "s_gate_static") // [swarm]
@@ -416,10 +406,6 @@ X(HvTlbiCalls, "hv_tlbi_calls") // [gate price] hv_vcpu_invalidate_tlb calls tha
 X(HvTlbiNs, "hv_tlbi_ns") // [gate price] ns in hv_vcpu_invalidate_tlb
 X(HvGuestNs, "hv_guest_ns") // EDEN_NX2_HYPERVISOR_STATS: ns inside hv_vcpu_run, all vCPUs
 X(HvExitNs, "hv_exit_ns") // ... ns from a run's exit to the next run in the same RunThread
-// [swarm] KiB of class S pages a legacy sync uploaded (CPU-written), per sync
-X(SDirtyKib, "s_dirty_kib")
-// [swarm] KiB of class S pages a legacy sync found clean (summed per sync)
-X(WouldPromoteKib, "would_promote_kib")
 // Direct uses refused: their lease missed (NoteGpuAccess false; also EDEN_NX2_DIRECT_TEST=nolease),
 // the range demoted
 X(DirectRefusedLease, "direct_refused_lease")
@@ -427,8 +413,8 @@ X(DirectRefusedLease, "direct_refused_lease")
 // [waits] New mappings that waited for in-flight GPU work over their backing
 X(RetireWaits, "retire_waits")
 X(RetireWaitUs, "retire_wait_us") // [waits] ... microseconds waited
-// D3.2: GPU writes into cache copies (data guest memory gets only by a download), by site; step 7
-// (deleting the download half) needs them all 0 from boot.
+// GPU writes into cache copies (data guest memory gets only by a download), by site: all
+// of them 0 would mean that no download is needed.
 // Written storage bindings bound as cache copies
 X(LegacyGpuWriteStorage, "legacy_gpu_write_storage")
 // ... multi-range storage segments
@@ -444,7 +430,7 @@ X(LegacyGpuWriteQuery, "legacy_gpu_write_query") // Query values copied into cac
 X(LegacyGpuWriteBytes, "legacy_gpu_write_bytes") // Bytes of all of them
 // [waits] (Conversions to direct refused: a texture readback is queued) ... of them in
 // TryDirectStorage (bindings sent legacy)
-// D3.3 S0: CPU-hot pages and lease origins
+// CPU-hot pages and lease origins
 X(LeaseRKibStorage, "lease_r_kib_storage") // [waits]
 X(LeaseRKibUniform, "lease_r_kib_uniform") // [waits]
 X(LeaseRKibGeometry, "lease_r_kib_geometry") // [waits]
@@ -471,8 +457,8 @@ X(SGateWrittenExact, "s_gate_written_exact") // ... with an exact size
 X(SGateWrittenRangeKib, "s_gate_written_range_kib") // ... KiB of their ranges
 // ... KiB they can write (written_size, else the range)
 X(SGateWrittenBytesKib, "s_gate_written_bytes_kib")
-// Census (D3.3 demote sources): the first demote source of each 2 MiB granule, by source, and those
-// after the first 600 frames (Nx2Direct::DemoteSource order)
+// Census: the first demote source of each 2 MiB granule, by source, and those
+// after the first 600 frames (Nx2Direct::Pages::Source order)
 X(FirstDemoteRoSync, "first_demote_ro_sync")
 X(FirstDemoteWriterSync, "first_demote_writer_sync")
 X(FirstDemoteLegacyWrite, "first_demote_legacy_write")
@@ -573,7 +559,7 @@ X(PrepBackcallFlushNs, "prep_backcall_flush_ns") // [waits] ... cache flushes an
 X(PrepBackcallOtherNs, "prep_backcall_other_ns") // [waits] ... anything else
 // [waits] Synchronous calls by type: AccelerateConditionalRendering
 X(PrepBackcallCondRender, "prep_backcall_cond_render")
-// [waits] ... TakeDirectUseSinceFence (fence manager)
+// [waits] ... whether direct memory was used since the last fence (fence manager)
 X(PrepBackcallDirectUse, "prep_backcall_direct_use")
 X(PrepBackcallTfb, "prep_backcall_tfb") // [waits] ... HasDrawTransformFeedback
 // [waits] ... AccelerateSurfaceCopy (2D blits, compute copies)
@@ -718,8 +704,6 @@ X(RtClipWidthFeedbackOverlap, "rt_clip_width_feedback_overlap")
 X(RtClipWidthFeedbackDisjoint, "rt_clip_width_feedback_disjoint")
 // [swarm] ... not taken: an overlap draw gave this target back for good
 X(RtClipWidthSkipFeedback, "rt_clip_width_skip_feedback")
-// [swarm] ... alias syncs copying a clip-width target into another image
-X(RtClipWidthSyncTToP, "rt_clip_width_sync_t_to_p")
 // [swarm] Full-geometry clears of a bound target not invalidating it (a channel or aspect not
 // cleared)
 X(FullClearDeniedAspect, "full_clear_denied_aspect")
@@ -966,8 +950,8 @@ X(GuestSleepReqLe50Us, "guest_sleep_req_le50us") // [swarm] ... up to 50 us
 X(GuestSleepReqLe100Us, "guest_sleep_req_le100us") // [swarm] ... up to 100 us
 X(GuestSleepReqLe1Ms, "guest_sleep_req_le1ms") // [swarm] ... up to 1 ms
 X(GuestSleepReqGt1Ms, "guest_sleep_req_gt1ms") // [swarm] ... more than 1 ms
-// [swarm] EDEN_NX2_SSBO_BIND_MEMO: storage binding resolves whose binding and direct decision were
-// the slot's previous ones (verify: compared with TryDirectStorage's)
+// [swarm] Storage binding memo: a memo of the direct decision that is gone. Nothing counts these
+// two any more, nor _touch, _backoff and _backoff_lost below
 X(SsboBindMemoHits, "ssbo_bind_memo_hits")
 X(SsboBindMemoMisses, "ssbo_bind_memo_misses") // [swarm] ... the others (through TryDirectStorage)
 // [swarm] ... verify: a reused decode or decision unlike the fresh one (the first 16 logged)
@@ -1138,8 +1122,8 @@ X(LcFaultWrite, "lc_fault_write")
 // prediction the back could not check; reordered: failed checks a later queued write over the word
 // explains; write_hazards: a write over a word queued before a forwarded reduction over it wrote, a
 // kill), chain drops by a writer, a wildcard or a direct-path reduction over the word, the
-// decisions at gated parks (forwards: the chain met the acquire; EDEN_NX2_ACQ_FORWARD=verify
-// counts, does not act; readers / queued: a forward held off, once per gate, by a guest read the
+// decisions at gated parks (forwards: the chain met the acquire;
+// readers / queued: a forward held off, once per gate, by a guest read the
 // GPU thread served within EDEN_NX2_ACQ_FORWARD_HOLDOFF presents / by queued GPU thread commands),
 // the front's ring lead at the forwards that acted (sum, frame maximum), its reads and their drains
 // or completion waits by kind while a forwarded gate is not passed, the resume loop's returns to
@@ -1151,7 +1135,7 @@ X(AcqFwdNotForwardedKilled, "acqfwd_not_forwarded_killed")
 X(AcqFwdNotForwardedReaders, "acqfwd_not_forwarded_readers")
 X(AcqFwdNotForwardedQueued, "acqfwd_not_forwarded_queued")
 X(SemAcquireResumeForward, "sem_acquire_resume_forward")
-// P1 wake: the tick waits by site (WakeSite, WakeSiteCounters each): waits that slept, sleep
+// The tick waits by site (WakeSite, WakeSiteCounters each): waits that slept, sleep
 // rounds, event-to-resume lag samples (count, ns sum, WakeLag buckets). Guest/retire/front/read:
 // submission (NextTick) to the waiter running again; release: GPU completion (as the pump or the
 // EDEN_NX2_WAKE_STAMPS observer saw it) to the releaser's pass (its waits: passes with due work;
@@ -1225,86 +1209,19 @@ X(PipeTransitionMiss, "pipe_transition_miss")
 X(PipeTransitionEvict, "pipe_transition_evict")
 X(ScratchMaps, "scratch_maps") // ScratchBuffers mapped (>= 8 MiB; copied from Common at the census)
 X(ScratchMaps64m, "scratch_maps_64m") // ... of those over 64 MiB
-// Coherence fabric: guest writes emitted and bytes of uncertain reach.
-X(CohMints, "coh_mints") // [coherence]
-X(CohSuspectBytes, "coh_suspect_bytes") // [coherence]
-// ... written storage bindings whose base lies in a GPU-modified image (a link, once per binding
-// and draw), emits reached inside a materialisation (not minted), and CPU read faults' unprotects
-// (not minted).
-X(CohLinks, "coh_links") // [coherence]
-X(CohMaterialised, "coh_materialised") // [coherence]
-X(CohUnprotects, "coh_unprotects") // [coherence]
-// ... the CPU's signals: stores announced before they are in guest memory (no tick), publishes when
-// pages go back under protection (they tick: also in coh_mints), and device unmaps (a retire, no
-// tick).
-X(CohInvalidates, "coh_invalidates") // [coherence]
-X(CohReprotects, "coh_reprotects") // [coherence]
-X(CohRetires, "coh_retires") // [coherence]
-// ... written storage bindings by reach class: of guessed size with the base in an image's page
-// (possible: they mint), and of guessed size elsewhere (suspect: they never mint).
-X(CohPossibleBinds, "coh_possible_binds") // [coherence]
-X(CohSuspectBinds, "coh_suspect_binds") // [coherence]
-// ... guest operations (a draw, clear or dispatch) that minted: their GPU-side emits share one
-// sequence number.
-X(CohOps, "coh_ops") // [coherence]
-// ... binds reserved in an operation that ended without a commit (nothing minted), and guessed
-// binds that could not be resolved: outside any operation. (coh_suspect_binds:
-// resolved, no image holds the base.)
-X(CohDroppedBinds, "coh_dropped_binds") // [coherence]
-X(CohSuspectOutsideOp, "coh_suspect_outside_op") // [coherence]
-// ... host stores that are not collected (plan, amendment 4): device aliases noted for the store's
-// page-lock section, published at its end, not published because the store did not happen, and
-// noted past the list of 8. marked = publishes + unstored.
-X(CohStoreMarked, "coh_store_marked") // [coherence]
-X(CohStorePublishes, "coh_store_publishes") // [coherence]
-X(CohStoreUnstored, "coh_store_unstored") // [coherence]
-X(CohStoreOverflow, "coh_store_overflow") // [coherence]
-// ... write epochs: pages whose cached count reached 0 inside a hand-over funnel (a guest write:
-// the close mints) and outside one (suspect: no mint), suspect epochs closed, closes queued behind
-// a revocation this thread owed, pages the hypervisor made writable while caches count them (a
-// store fault's deferred unprotect; the fault handler's forced one).
-X(CohEdgeOpens, "coh_edge_opens") // [coherence]
-X(CohEdgeSuspect, "coh_edge_suspect") // [coherence]
-X(CohSuspectCloses, "coh_suspect_closes") // [coherence]
-X(CohCloseDeferred, "coh_close_deferred") // [coherence]
-X(CohHvWritableTracked, "coh_hv_writable_tracked") // [coherence]
-X(CohHvForced, "coh_hv_forced") // [coherence]
-// ... signals dropped by EDEN_NX2_COH_FAULT, and failed checks of the boot self-test.
-X(CohFaults, "coh_faults") // [coherence]
+// Sticky failed coherence checks since boot.
 X(CohSelftestFail, "coh_selftest_fail")
-// Closes under a range being unmapped (no mint).
-X(CohRetireCloses, "coh_retire_closes") // [coherence]
-// ... EDEN_NX2_EXACT_STORES: store fragments recorded (one per alias), chunks the gather inlined
-// from fragments, chunks it inlined whole (no fragment), with verify the bytes it left to the GPU
-// (the chunk path would have overwritten them) and failed byte checks.
-X(CohExactFragments, "coh_exact_fragments") // [coherence]
-X(CohExactFallback, "coh_exact_fallback") // [coherence]
-X(CohExactSpared, "coh_exact_spared") // [coherence]
-X(CohExactCheckFail, "coh_exact_check_fail") // [coherence]
-// Store sections that did not write.
-X(CohExactUnstored, "coh_exact_unstored") // [coherence]
-// (2C-c: pending bytes only a repair holds, in the chunks a landing or a transfer looked at)
-X(CohExactRepairPeeked, "coh_exact_repair_peeked") // [coherence]
-// GPU bytes a gather saved and chunks inlined whole because the table was full.
-X(CohExactSavedGather, "coh_exact_saved_gather") // [coherence]
-X(CohExactFull, "coh_exact_full") // [coherence]
-// EDEN_NX2_DIRECT_LAZY_DONE: GPU write release entries not queued (QueueWriteRelease)
+// GPU write release entries not queued (QueueWriteRelease)
 X(DirectLazyDoneSkips, "direct_lazy_done_skips")
-// The operation transaction: reservations and operations committed by another thread.
-X(CohReservations, "coh_reservations") // [coherence]
-X(CohOpForeign, "coh_op_foreign") // [coherence]
-// Binds past the reservation limit, and guessed binds resolved without a texture lookup.
-X(CohReserveOverflow, "coh_reserve_overflow") // [coherence]
-X(CohReachRecordsOnly, "coh_reach_records_only") // [coherence]
 // A device page's cache count 1 -> 0 while another device page backed by the same physical page
 // still counts it cached (DeviceMemoryManager, keyed by physical page: over-reports)
 X(CacheAliasUncache, "cache_alias_uncache")
-// perf-v031 P1, EDEN_NX2_LIST_RESTART_PROOF (RasterizerVulkan::PrepareDraw): indexed list draws
+// List restart proof (RasterizerVulkan::PrepareDraw): indexed list draws
 // with guest restart on that the proof looked at (lr_draws = lr_clean + lr_marker + the
 // lr_unprov_*), drawn with restart off (no index-type maximum in their indices), holding one, and
 // kept exact unproven by reason (short: the host index binding, cut at the index limit, ends before
-// the draw's last index); bytes scanned and the proof's time (gates and scan); eligible draws an
-// `alt` exact block left alone (not in lr_draws)
+// the draw's last index); bytes scanned and the proof's time (gates and scan). Also counted here:
+// 16-bit strips with guest restart off (strip proof; lr_clean: drawn with restart on, no rewrite)
 X(LrDraws, "lr_draws")
 X(LrClean, "lr_clean")
 X(LrMarker, "lr_marker")
@@ -1316,8 +1233,7 @@ X(LrUnprovNoSpan, "lr_unprov_no_span")
 X(LrUnprovShort, "lr_unprov_short")
 X(LrScanBytes, "lr_scan_bytes")
 X(LrScanNs, "lr_scan_ns")
-X(LrExact, "lr_exact")
-// perf-v031 P2, EDEN_NX2_QUAD_CPU (BufferCache::BindHostIndexBuffer): indexed quad draws expanded
+// EDEN_NX2_QUAD_CPU (BufferCache::BindHostIndexBuffer): indexed quad draws expanded
 // on the CPU into the upload ring, the guest bytes read for it (copy census) and the time; quad
 // draws left to QuadIndexedPass by reason (short: under 4 indices or a range the mapping cuts;
 // direct pending: a direct GPU write may still change the bytes, whose read would wait for it);
@@ -1328,12 +1244,11 @@ X(QuadCpuNs, "quad_cpu_ns")
 X(QuadFbIndirect, "quad_fb_indirect")
 X(QuadFbInline, "quad_fb_inline")
 X(QuadFbGpuModified, "quad_fb_gpu_modified")
-X(QuadFbR1, "quad_fb_r1")
 X(QuadFbFirstNonzero, "quad_fb_first_nonzero")
 X(QuadFbShort, "quad_fb_short")
 X(QuadFbDirectPending, "quad_fb_direct_pending")
 X(QuadBaseIndexNonzero, "quad_base_index_nonzero")
-// perf-v031 P1b: where the bound device range came from or how it was read: no device address or a
+// Where the bound device range came from or how it was read: no device address or a
 // page without one (both lr_unprov_no_span), a start that is not index-aligned (lr_unprov_no_span),
 // GPU-VA view split over several device ranges (informational: proven over the bound bytes), host
 // backing split (read page by page: pieces, proven clean)
@@ -1368,8 +1283,6 @@ X(InstLoops, "inst_loops")
 X(InstLoopsDirect, "inst_loops_direct")
 X(InstSplits, "inst_splits")
 X(InstSplitParams, "inst_split_params")
-// Command stream stores made under the buffer cache lock, over marked bytes
-X(CohCutStores, "coh_cut_stores")
 // Folded geometry draws (MESA_KK_GS_FOLD, nx2_pass_ranges.h): draws whose buffer ranges the pass
 // rule noted, those that write memory, passes ended because of such a draw (it writes what the
 // pass wrote, writes what it read, reads what it wrote, or a range was not known) or of one that
@@ -1416,6 +1329,24 @@ X(LeaseTailMayLoad, "lease_tail_may_load") // Written bindings whose rest stays 
 X(LeaseTailMayLoadKib, "lease_tail_may_load_kib")
 X(LeaseTailByMemory, "lease_tail_by_memory") // ... or it only stores, but how far rests on guest memory (StoresOnly::by_memory)
 X(LeaseTailByMemoryKib, "lease_tail_by_memory_kib")
+// Dispatches' stores through a record: their end is a number the program compares with (BufferCache::SettleRecordEnd). Good: proven near record_ends,
+// told far below whole, none + other + unread near 0
+X(RecordEnds, "record_ends") // Looked at, each pass over a dispatch
+X(RecordEndProven, "record_end_proven") // ... and told up to the number. The next two are of these alone
+X(RecordEndWholeKib, "record_end_whole_kib") // KiB of their whole bindings, told as written before there was an end
+X(RecordEndToldKib, "record_end_told_kib") // ... KiB told as written now, each rounded up
+X(RecordEndNone, "record_end_none") // Told whole: the first look gave no end (a word not known, or 0)
+X(RecordEndOther, "record_end_other") // ... the chip will read another pointer or a larger number
+X(RecordEndUnread, "record_end_unread") // ... nobody can say what the chip will read
+X(RecordEndFallbackKib, "record_end_fallback_kib") // ... KiB of these three
+X(RecordEndAgain, "record_end_again") // ... of them copies whose pages were given up for a shorter end: the update ran again
+X(StorageBoundNull, "storage_bound_null") // Direct storage bindings refused at the bind: nothing is bound, their stores are lost (must be 0)
+// Draws' and dispatches' read-only bindings out of a table whose program proves an end (BufferCache::TableReadSize)
+X(ReadEnds, "read_ends") // Bound up to that end
+X(ReadEndNone, "read_end_none") // ... a value was not known: bound whole
+X(ReadEndWholeKib, "read_end_whole_kib") // KiB of the whole bindings, of both kinds
+X(ReadEndKib, "read_end_kib") // ... KiB bound now
+X(ReadEndLate, "read_end_late") // ... looked at again behind the uniform buffers: the end has moved up, the chip may read zeros there (must be 0)
 // CPU render conditions: preliminary dirty flushes; then one decision per mapped read piece.
 X(CondReadDirty, "cond_read_dirty")
 X(CondReadGuard, "cond_read_guard")

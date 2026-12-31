@@ -117,6 +117,7 @@ add_library(video_core STATIC
     nx2.h
     nx2_bind_diag.h
     nx2_direct.h
+    nx2_dma_way.h
     nx2_inval_skip.h
     nx2_kept_programs.h
     sort_and_merge_ranges.h
@@ -152,10 +153,9 @@ add_library(video_core STATIC
     nx2_coh_book_test.h
     nx2_coh_op.cpp
     nx2_coh_op.h
-    $<$<BOOL:${NX2_COH_DIAG}>:nx2_coh_census.cpp>
-    nx2_coh_census.h
     nx2_coh_book_landing.h
-    nx2_coh_ingress.cpp
+    nx2_tile_order.cpp
+    nx2_tile_order.h
     nx2_entry_check.cpp
     nx2_gate_diag.h
     nx2_p40_diag.h
@@ -164,6 +164,8 @@ add_library(video_core STATIC
     nx2_dep_edges.h
     nx2_gpu_census.cpp
     nx2_gpu_census.h
+    nx2_gpu_watch.cpp
+    nx2_gpu_watch.h
     nx2_prov.cpp
     nx2_prov.h
     present.h
@@ -256,10 +258,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_book_op.cpp
     renderer_vulkan/vk_book_saves.cpp
     renderer_vulkan/vk_move_diag.cpp
-    renderer_vulkan/vk_cover_check.cpp
     renderer_vulkan/vk_book_looks.h
     renderer_vulkan/vk_book_merge.h
-    renderer_vulkan/vk_cover_check.h
     renderer_vulkan/vk_book_op.h
     renderer_vulkan/vk_book_saves.h
     renderer_vulkan/vk_move_diag.h
@@ -322,6 +322,7 @@ add_library(video_core STATIC
     shader_precache/shader_precache.h
     shader_environment.h
     shader_handle_program.h
+    storage_table.h
     shader_notify.cpp
     shader_notify.h
     smaa_area_tex.h

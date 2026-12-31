@@ -138,6 +138,11 @@ StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool
     return GetStagingBuffer(size, usage, deferred);
 }
 
+StagingBufferRef StagingBufferPool::RequestForOperation(size_t size) {
+    return size <= region_size ? GetStreamBuffer(size, 0, false)
+                               : GetStagingBuffer(size, MemoryUsage::Upload, false, false);
+}
+
 StagingBufferRef StagingBufferPool::RequestUniform(size_t size) {
     StagingBufferRef ref =
         size <= region_size
@@ -244,7 +249,7 @@ void StagingBufferPool::Quarantine() noexcept {
     }
 }
 
-bool StagingBufferPool::Reserve(size_t size, bool may_flush) {
+bool StagingBufferPool::Reserve(size_t size, bool may_flush, bool may_wait) {
     if (Common::HostFault::GpuUnfinished() && !quarantined) [[unlikely]] {
         Quarantine();
     }
@@ -255,6 +260,9 @@ bool StagingBufferPool::Reserve(size_t size, bool may_flush) {
     ReleaseDone();
     if (in_flight_bytes + size <= budget || in_flight.empty()) {
         return true;
+    }
+    if (!may_wait) {
+        return false; // NoteInFlight counts the excess; never reuse an active buffer.
     }
     namespace MC = Common::MemCensus;
     u64 current_tick = scheduler.CurrentTick();
@@ -305,7 +313,7 @@ void StagingBufferPool::WaitSubmitted() {
     }
 }
 
-StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size, size_t spill_min) {
+StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size, size_t spill_min, bool may_wait) {
     const u64 current_tick = scheduler.CurrentTick();
     // The regions the cursor has left since the last mark were written in this tick or before:
     // marked now, as a request handed out would, before the wrap check reads region 0's tick.
@@ -321,7 +329,7 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size, size_t spill_mi
         AreRegionsActive(Region(free_iterator) + 1,
                          (std::min)(Region(iterator + size) + 1, NUM_SYNCS))) {
         // Avoid waiting for the previous usages to be free
-        return GetStagingBuffer((std::max)(size, spill_min), MemoryUsage::Upload);
+        return GetStagingBuffer((std::max)(size, spill_min), MemoryUsage::Upload, false, may_wait);
     }
     free_iterator = (std::max)(free_iterator, iterator + size);
 
@@ -353,8 +361,8 @@ bool StagingBufferPool::AreRegionsActive(size_t region_begin, size_t region_end)
 };
 
 StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage usage,
-                                                     bool deferred) {
-    Reserve(size, false);
+                                                     bool deferred, bool may_wait) {
+    Reserve(size, false, may_wait);
     if (const std::optional<StagingBufferRef> ref = TryGetReservedBuffer(size, usage, deferred)) {
         return *ref;
     }
@@ -570,7 +578,7 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
 
     // (Not after a fault the GPU did not finish its work after: Common::HostFault.)
     const auto is_deletable = [this](const StagingBuffer& entry) {
-        return !Common::HostFault::GpuUnfinished() & scheduler.IsFreeRecorded(entry.tick);
+        return (u32{!Common::HostFault::GpuUnfinished()} & u32{scheduler.IsFreeRecorded(entry.tick)}) != 0;
     };
     const size_t begin_offset = staging.delete_index;
     const size_t end_offset = (std::min)(begin_offset + deletions_per_tick, old_size);

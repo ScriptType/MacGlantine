@@ -290,6 +290,9 @@ public:
 
     void ChangeChannel(Tegra::Control::ChannelState& channel_state);
 
+    /// The channel of the last ChangeChannel ends: its flags are not touched any more.
+    void ReleaseChannel();
+
     void InvalidateState();
 
 private:

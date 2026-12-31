@@ -286,7 +286,7 @@ public:
     u64 PlayTime(u64 program_id) const;
     void SetPlayTime(u64 program_id, u64 seconds);
 
-    /// Shell state the Host keeps (set by main_window_native_shell.cpp).
+    /// Shell state the Host keeps (set by the host app).
     bool stopping{};
     bool game_window_shown{};
     /// The game being started has no shader cache yet (checked before the boot).
@@ -333,6 +333,8 @@ void Reopen();
 void* DockMenu();
 /// A Spotlight result of the app was chosen: `id` is its unique identifier (program ID).
 void ContinueActivity(const std::string& id);
+/// A game file was opened in Finder: plays it unless a game is active.
+void OpenGame(const std::string& path);
 /// 0 info, 1 warning, 2 error (shown by the shell as an alert).
 void Message(int level, const std::string& text);
 
@@ -357,6 +359,7 @@ void Loading(int stage, u64 value, u64 total);
 void ShadersBuilding(int count);
 /// Values of the last stats interval for the performance HUD (only sent while it is on).
 void Stats(double fps, double frame_ms, double speed);
+/// The file of a screenshot ("" = it could not be saved).
 void ScreenshotSaved(const std::string& path);
 /// Host::CaptureCover: the picture, a temporary JPEG ("" = not taken).
 void CoverCaptured(const std::string& path);

@@ -18,7 +18,7 @@ enum class CacheType : u32 {
     NoBufferCache = TextureCache | QueryCache | ShaderCache,
     NoQueryCache = TextureCache | BufferCache | ShaderCache,
     All = TextureCache | QueryCache | BufferCache | ShaderCache,
-    /// With the caches to invalidate: the range is being unmapped (EDEN_NX2_COH: a retire,
+    /// With the caches to invalidate: the range is being unmapped (Coh: a retire,
     /// nothing is written; no cache looks at this bit).
     Retire = 1 << 4,
     /// A CPU read of a render condition. All caches still participate.

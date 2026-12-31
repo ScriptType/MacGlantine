@@ -57,10 +57,7 @@ enum {
    /* Buffer textures: a window of TEXBUF_WIN elements per invocation (at
     * most TEXBUF_INV of them: two workgroups of up to 1024 threads), so
     * buffer image atomics of two invocations never race and their returned
-    * values compare. One element behind them takes every coordinate whose
-    * bits are a float NaN: nir_to_msl prints a NaN constant as NAN (its
-    * payload lost), nir_to_air keeps the guest's bits, so the builds
-    * disagree on those values by construction. */
+    * values compare, including coordinates with NaN bit patterns. */
    TEXBUF_WIN = 8,
    TEXBUF_INV = 2048,
    TEXBUF_ELEMS = TEXBUF_WIN * TEXBUF_INV,
@@ -183,16 +180,13 @@ clamp_off(nir_builder *b, nir_intrinsic_instr *in, nir_def *off, unsigned size, 
 }
 
 /* Component 0 of a buffer texture coordinate into the invocation's window
- * of [0, TEXBUF_ELEMS), or TEXBUF_ELEMS (uncompared) when its bits are a
- * float NaN */
+ * of [0, TEXBUF_ELEMS). */
 static nir_def *
 mask_texbuf_coord(nir_builder *b, nir_def *coord)
 {
    nir_def *x = nir_u2u32(b, nir_channel(b, coord, 0));
    nir_def *inv = nir_umin(b, replay_invocation(b), nir_imm_int(b, TEXBUF_INV - 1));
    nir_def *m = nir_iadd(b, nir_imul_imm(b, inv, TEXBUF_WIN), nir_iand_imm(b, x, TEXBUF_WIN - 1));
-   nir_def *nan = nir_ugt_imm(b, nir_iand_imm(b, x, 0x7fffffff), 0x7f800000);
-   m = nir_bcsel(b, nan, nir_imm_int(b, TEXBUF_ELEMS), m);
    x = nir_u2uN(b, m, coord->bit_size);
    return coord->num_components == 1 ? x : nir_vector_insert_imm(b, coord, x, 0);
 }

@@ -107,7 +107,7 @@ void Report() {
 }
 } // Anonymous namespace
 
-const bool on = option && (std::string_view{option} == "1" || plant) && BookDoor::decide;
+const bool on = option && (std::string_view{option} == "1" || plant);
 
 void SetHook(u64 (*arm)(void*, std::span<const u64>), bool (*touch)(void*, u64), void* context) noexcept {
     std::scoped_lock lock{mutex};

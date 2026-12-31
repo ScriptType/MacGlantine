@@ -244,7 +244,12 @@ struct MacroEngine {
     }
     // Compiles the macro if its not in the cache, and executes the compiled macro
     void Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method, std::span<const u32> parameters);
-    void ReadNativeMemory(Engines::Maxwell3D& maxwell3d, u32 method, u32 address, u32 value);
+    // C797 and C7C0 use the same DMA methods, with their own address registers and FIFO.
+    static constexpr bool IsDmaMethod(u32 address) {
+        return (address >= 0x157 && address <= 0x15a) || address == 0x15c;
+    }
+    void NativeDma(Engines::Maxwell3D& channel, u32 method, u32 address, u32 value,
+                   std::span<const u32> regs, std::vector<u32>& fifo);
     /// AArch64: runs a native compute macro call compiled (`parameters` is its FIFO), with
     /// EDEN_NX2_MACRO_JIT_VERIFY as for 3D calls. False when the JIT is off or the code did not
     /// compile: the caller interprets the call.

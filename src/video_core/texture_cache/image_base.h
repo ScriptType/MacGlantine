@@ -126,7 +126,7 @@ struct ImageBase {
 
     // 64-bit: title 1's 8192x8192x68 BC6H array is 5.67 GiB.
     u64 guest_size_bytes = 0;
-    u64 unswizzled_size_bytes = 0;
+    u64 unswizzled_size_bytes = 0; ///< Room for all its rows in a staging buffer (StagingBytes)
     u64 converted_size_bytes = 0;
     u32 scale_rating = 0;
     u32 host_level_offset = 0; ///< Guest mip level held by host mip 0 (see TrimmedLevels).
@@ -156,18 +156,11 @@ struct ImageBase {
     VAddr cpu_addr_end = 0;
 
     u64 modification_tick = 0;
-    /// EDEN_NX2_COH (plan amendment 6, stage 2C-b; kept on every boot): the sequence number of
+    /// The sequence number of
     /// the last accepted guest write into the image, times two, plus one when that write may
     /// not have happened or may not cover the image ("may"; even: "is"), or a word: a new
     /// image says nothing, and only a load of all of it says "in memory" (Coh::ImageStamp).
     Coh::ImageStamp coh_stamp{};
-    /// A hinted (load_store_hint) block-linear TIC named it: its whole uploads decide the GOB
-    /// order (Coh::Ingress, info.maxwell_order). Never cleared.
-    bool hinted = false;
-    /// Whole order decisions so far (Coh::Ingress DIAG: first vs later decision of an image).
-    u32 order_decisions = 0;
-    /// Bytes that may be in the other order were loaded while it owed a drawing: decided when that is saved.
-    bool order_due = false;
     /// Unbuilt-pipeline draw skip (async shader building; TextureCache::NoteDrawn):
     /// mip levels a recorded graphics draw wrote (colour, or depth/stencil) over all layers in
     /// frame drawn_levels_tick (drawn_levels_cur) and in the frame before it (drawn_levels_prev).

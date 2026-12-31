@@ -76,7 +76,8 @@ public:
     }
 
     /// Close submissions, drain the last submitted tick for a bounded time, then wake
-    /// waiters even on failure. Returns whether all submitted work finished.
+    /// waiters even on failure. Returns whether all submitted work finished: false too when
+    /// a submit does not come back from the driver.
     [[nodiscard]] bool ReleaseWaiters() noexcept;
 
     /// Refresh the known GPU tick
@@ -107,7 +108,7 @@ private:
 
     void WaitThread(std::stop_token token);
 
-    /// P1 wake: follows the timeline's completions, blocked on the next tick: refreshes gpu_tick
+    /// Follows the timeline's completions, blocked on the next tick: refreshes gpu_tick
     /// at each one (which wakes WaitGpu's sleepers); EDEN_NX2_WAKE_STAMPS: stamps them
     /// (Nx2Perf::complete_stamps).
     void PumpThread(std::stop_token token);
@@ -119,7 +120,7 @@ private:
     vk::Semaphore semaphore;          ///< Timeline semaphore.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::mutex release_mutex;         ///< A submit against ReleaseWaiters' cancel
-    bool released{};                  ///< SubmitQueue is closed (release_mutex)
+    std::atomic<bool> released{};     ///< SubmitQueue is closed
     std::atomic<bool> cancelled{};    ///< Drain ended; abort waits for outstanding work
     u64 submitted_tick{};             ///< The last tick handed to the queue (release_mutex)
     std::atomic<u64> current_tick{1}; ///< Current logical tick.

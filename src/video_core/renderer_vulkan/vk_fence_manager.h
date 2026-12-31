@@ -33,8 +33,6 @@ public:
     bool IsSignaled() const;
 
     bool Wait();
-    bool Ride(std::stop_token stop, bool save);
-    void NoteReleased();
 
     /// The host GPU tick it waits for (0: stubbed). Set by Queue.
     u64 WaitTick() const noexcept {
@@ -44,8 +42,6 @@ public:
 private:
     Scheduler& scheduler;
     u64 wait_tick = 0;
-    std::stop_token ride_stop;
-    std::chrono::steady_clock::time_point queued_at{};
 };
 using Fence = std::shared_ptr<InnerFence>;
 

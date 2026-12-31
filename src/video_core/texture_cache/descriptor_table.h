@@ -58,9 +58,7 @@ public:
                 memo_read = result <= Tegra::MemoResult::MissGen;
             }
         }
-        if (!memo_read || Nx2Perf::guest_ptr_memo_verify) {
-            T old_value;
-            T& target = memo_read ? old_value : fresh;
+        if (!memo_read) {
             // Within one 4 KiB page, as ReadBlockUnsafe's small path: one translation and a
             // fixed-size copy, without that call and its variable-size memmove.
             constexpr GPUVAddr SmallPage = 0x1000;
@@ -75,21 +73,9 @@ public:
                                           ? gpu_memory.GetPointer(gpu_addr)
                                           : nullptr;
             if (pointer != nullptr) {
-                std::memcpy(std::addressof(target), pointer, sizeof(T));
+                std::memcpy(std::addressof(fresh), pointer, sizeof(T));
             } else {
-                gpu_memory.ReadBlockUnsafe(gpu_addr, std::addressof(target), sizeof(T));
-            }
-            if (memo_read) {
-                // EDEN_NX2_GUEST_PTR_MEMO=verify: the plain read is used.
-                if (std::memcmp(std::addressof(old_value), std::addressof(fresh), sizeof(T)) != 0) {
-                    u64 memo_bytes;
-                    u64 old_bytes;
-                    std::memcpy(&memo_bytes, std::addressof(fresh), sizeof(u64));
-                    std::memcpy(&old_bytes, std::addressof(old_value), sizeof(u64));
-                    Nx2Perf::GuestPtrMemoMismatchLog(gpu_addr, "descriptor table entry", index,
-                                                     memo_bytes, old_bytes);
-                }
-                fresh = old_value;
+                gpu_memory.ReadBlockUnsafe(gpu_addr, std::addressof(fresh), sizeof(T));
             }
         }
         u64& read_word = read_descriptors[index / 64];

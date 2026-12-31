@@ -2094,6 +2094,25 @@ public:
             };
         };
 
+        /// C597 and later: a whole draw, begin to end, by the write of a count.
+        struct DrawBeginEnd {
+            union {
+                u32 control;
+                BitField<0, 4, u32> topology;
+                BitField<5, 2, u32> instance_id; ///< Draw::InstanceId
+                BitField<7, 2, u32> split_mode;
+                BitField<9, 1, u32> instance_iterate;
+                BitField<10, 1, u32> ignore_base_vertex;
+                BitField<11, 1, u32> ignore_base_instance;
+            };
+            u32 instance_count;
+            u32 index_first;
+            u32 index_count;
+            u32 vertex_first;
+            u32 vertex_count;
+        };
+        static_assert(sizeof(DrawBeginEnd) == 24);
+
         struct Draw {
             enum class PrimitiveId : u32 {
                 First = 0,
@@ -2255,6 +2274,10 @@ public:
 
             GPUVAddr EndAddress() const {
                 return (GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low};
+            }
+
+            u64 DrawBytes() const {
+                return (u64{first} + count) * FormatSizeInBytes();
             }
 
             /// Adjust the index buffer offset so it points to the first desired index.
@@ -2639,6 +2662,12 @@ public:
             u32 stop_shader_mask;
         };
 
+        // C797 SET_INDEX_BUFFER_SIZE_A/B: a 40-bit byte count, not a limit address.
+        static constexpr u32 NativeIndexSize = 0x238 / sizeof(u32);
+        u64 NativeIndexBufferSize() const {
+            return (u64{reg_array[NativeIndexSize] & 0xff} << 32) | reg_array[NativeIndexSize + 1];
+        }
+
         // Native C597/C797 use byte counts at 0x600 rather than legacy end addresses.
         u64 NativeVertexStreamSize(std::size_t index) const {
             const std::size_t method = 0x600 / sizeof(u32) + index * 2;
@@ -2677,7 +2706,9 @@ public:
                 GeometryShaderDmFifo gs_dm_fifo;                                       ///< 0x0214
                 L2CacheControl l2_cache_control;                                       ///< 0x0218
                 InvalidateShaderCache invalidate_shader_cache;                         ///< 0x021C
-                INSERT_PADDING_BYTES_NOINIT(0xA8);
+                INSERT_PADDING_BYTES_NOINIT(0x40);
+                DrawBeginEnd draw_begin_end;                                           ///< 0x0260
+                INSERT_PADDING_BYTES_NOINIT(0x50);
                 SyncInfo sync_info;                                                    ///< 0x02C8
                 INSERT_PADDING_BYTES_NOINIT(0x4);
                 u32 prim_circular_buffer_throttle;                                     ///< 0x02D0
@@ -3134,11 +3165,12 @@ public:
         void DrawIndex(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count, u32 base_index, u32 base_instance, u32 num_instances);
         void DrawArrayIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology);
         void DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology,
-                                 u32 index_first, u32 index_count, GPUVAddr binding_limit = 0);
+                                 u32 index_first, u32 index_count);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method, const u32* base_start, u32 amount);
         void DrawBegin(Maxwell3D& maxwell3d);
         void DrawEnd(Maxwell3D& maxwell3d);
+        void DrawBeginEnd(Maxwell3D& maxwell3d, bool indexed);
         /// Adds the instance an END closes to the waiting ones.
         void DeferInstance(Maxwell3D& maxwell3d);
         void DrawIndexSmall(Maxwell3D& maxwell3d, u32 argument);
@@ -3343,7 +3375,7 @@ public:
     /// dirty flags each leaves.
     MacroWrite VerifyMacroStateWrite(Core::System& system, u32 method, u32 value, MacroSkip mode);
     /// Methods MacroStateWrite stores itself: not in execution_mask (no ProcessMethodCall), not
-    /// the MME DMA reads (0x157/0x158), no native draw register.
+    /// the MME DMA methods, no native draw register.
     std::array<u8, Regs::NUM_REGS> macro_state_methods{};
 
     /// Write multiple values to the register identified by method.
@@ -3451,6 +3483,8 @@ public:
 
     u32 GetMaxCurrentVertices();
 
+    /// Bytes available to the draw, from the start of its bound index buffer.
+    u32 IndexBindingSize(const Regs::IndexBuffer& index);
     size_t EstimateIndexBufferSize();
 
     /// Handles a write to the CLEAR_BUFFERS register.
@@ -3682,6 +3716,7 @@ ASSERT_REG_POSITION(mandated_early_z, 0x0210);
 ASSERT_REG_POSITION(gs_dm_fifo, 0x0214);
 ASSERT_REG_POSITION(l2_cache_control, 0x0218);
 ASSERT_REG_POSITION(invalidate_shader_cache, 0x021C);
+ASSERT_REG_POSITION(draw_begin_end, 0x0260);
 ASSERT_REG_POSITION(sync_info, 0x02C8);
 ASSERT_REG_POSITION(prim_circular_buffer_throttle, 0x02D0);
 ASSERT_REG_POSITION(flush_invalidate_rop_mini_cache, 0x02D4);

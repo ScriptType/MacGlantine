@@ -13,6 +13,7 @@
 #include "kk_descriptor_set.h"
 #include "kk_image.h"
 #include "kk_nir_lower_vbo.h"
+#include "kk_record.h"
 #include "kk_shader.h"
 #include "kk_stats.h"
 
@@ -173,9 +174,6 @@ struct kk_graphics_state {
 
    mtl_depth_stencil_state *depth_stencil_state;
    mtl_render_pass_descriptor *render_pass_descriptor;
-   /* The bound mesh parent has no child for the attachment state (Metal
-    * refused it): mesh draws are skipped */
-   bool mesh_child_missing;
    bool is_depth_stencil_dynamic;
    bool is_cull_front_and_back;
    bool need_to_start_render_pass;
@@ -483,6 +481,9 @@ struct kk_cmd_buffer {
    void *drawable;
    mtl_argument_table *argument_table;
 
+   /* For the commit record */
+   struct kk_record_note record;
+
    struct {
       struct kk_graphics_state gfx;
       struct kk_compute_state cs;
@@ -720,11 +721,11 @@ kk_compile_depth_stencil_state(struct kk_device *device,
 void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
 
-struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size,
+struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint64_t size,
                             uint32_t alignment);
 
 struct kk_ptr kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data,
-                             uint32_t size, uint32_t alignment);
+                             uint64_t size, uint32_t alignment);
 
 uint64_t kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
                                    VkPipelineBindPoint bind_point);

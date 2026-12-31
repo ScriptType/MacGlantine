@@ -300,6 +300,43 @@ Errno TranslateNativeError(int e, CallType call_type = CallType::Other) {
         return Errno::INPROGRESS;
     case EISCONN:
         return Errno::ISCONN;
+    case EINTR:
+        return Errno::INTR;
+    case EPERM:
+        return Errno::PERM;
+    case EACCES:
+        return Errno::ACCES;
+    case ENOMEM:
+        return Errno::NOMEM;
+    case ENFILE:
+        return Errno::NFILE;
+    case EDOM:
+        return Errno::DOM;
+    case EDESTADDRREQ:
+        return Errno::DESTADDRREQ;
+    case EPROTOTYPE:
+        return Errno::PROTOTYPE;
+    case ENOPROTOOPT:
+        return Errno::NOPROTOOPT;
+    case EPROTONOSUPPORT:
+        return Errno::PROTONOSUPPORT;
+    case EOPNOTSUPP:
+#ifdef __APPLE__
+    case ENOTSUP: // the same number elsewhere
+#endif
+        return Errno::OPNOTSUPP;
+    case EAFNOSUPPORT:
+        return Errno::AFNOSUPPORT;
+    case EADDRINUSE:
+        return Errno::ADDRINUSE;
+    case EADDRNOTAVAIL:
+        return Errno::ADDRNOTAVAIL;
+    case ENOBUFS:
+        return Errno::NOBUFS;
+    case EHOSTDOWN:
+        return Errno::HOSTDOWN;
+    case EALREADY:
+        return Errno::ALREADY;
     default:
         UNIMPLEMENTED_MSG("Unimplemented errno={} ({})", e, strerror(e));
         return Errno::OTHER;
@@ -903,6 +940,9 @@ std::pair<SocketBase::AcceptResult, Errno> Socket::Accept() {
 }
 
 Errno Socket::Connect(SockAddrIn addr_in) {
+    if (joined) {
+        return Errno::ISCONN;
+    }
     const sockaddr host_addr_in = TranslateFromSockAddrIn(addr_in);
     if (connect(fd, &host_addr_in, sizeof(host_addr_in)) != SOCKET_ERROR) {
         return Errno::SUCCESS;
@@ -911,7 +951,26 @@ Errno Socket::Connect(SockAddrIn addr_in) {
     return GetAndLogLastError();
 }
 
+Errno Socket::Join(SOCKET connected, SockAddrIn local, SockAddrIn peer) {
+#ifdef _WIN32
+    return Errno::OTHER;
+#else
+    if (joined) {
+        return Errno::ISCONN;
+    }
+    // Under the same number, which others have in their hands.
+    if (!EnableNonBlock(connected, is_non_blocking) || dup2(connected, fd) != fd) {
+        return GetAndLogLastError();
+    }
+    joined = Names{local, peer};
+    return Errno::SUCCESS;
+#endif
+}
+
 std::pair<SockAddrIn, Errno> Socket::GetPeerName() {
+    if (joined) {
+        return {joined->peer, Errno::SUCCESS};
+    }
     sockaddr_in addr;
     socklen_t addrlen = sizeof(addr);
     if (getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &addrlen) == SOCKET_ERROR) {
@@ -922,6 +981,9 @@ std::pair<SockAddrIn, Errno> Socket::GetPeerName() {
 }
 
 std::pair<SockAddrIn, Errno> Socket::GetSockName() {
+    if (joined) {
+        return {joined->local, Errno::SUCCESS};
+    }
     sockaddr_in addr;
     socklen_t addrlen = sizeof(addr);
     if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &addrlen) == SOCKET_ERROR) {
@@ -971,10 +1033,30 @@ Errno Socket::Shutdown(ShutdownHow how) {
     return GetAndLogLastError();
 }
 
-/// The host's flags for a receive, which can only be asked not to wait.
+/// The host's flags for a receive, which can be asked not to wait and to leave the data where it is.
 static int TranslateRecvFlags(int flags) {
+    ASSERT((flags & ~(FLAG_MSG_DONTWAIT | FLAG_MSG_PEEK)) == 0);
+    return ((flags & FLAG_MSG_DONTWAIT) != 0 ? MSG_DONTWAIT : 0) |
+           ((flags & FLAG_MSG_PEEK) != 0 ? MSG_PEEK : 0);
+}
+
+/// The host's flags for a send, which can only be asked not to wait.
+static int TranslateSendFlags(int flags) {
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
-    return (flags & FLAG_MSG_DONTWAIT) != 0 ? MSG_DONTWAIT : 0;
+    int native_flags = 0;
+#ifdef MSG_NOSIGNAL // __unix__ is not defined on macOS
+    native_flags |= MSG_NOSIGNAL; // do not send us SIGPIPE
+#endif
+    if ((flags & FLAG_MSG_DONTWAIT) != 0) {
+#ifdef __APPLE__
+        // macOS heeds MSG_DONTWAIT in a receive only: a send with it waits. Its kernel's MSG_NBIO, which no header names,
+        // makes this one call what O_NONBLOCK makes all calls on the socket, also those of other threads.
+        native_flags |= 0x20000;
+#else
+        native_flags |= MSG_DONTWAIT;
+#endif
+    }
+    return native_flags;
 }
 
 std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
@@ -1013,14 +1095,9 @@ std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAdd
 
 std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
-    ASSERT(flags == 0);
 
-    int native_flags = 0;
-#ifdef __unix__
-    native_flags |= MSG_NOSIGNAL; // do not send us SIGPIPE
-#endif
     const auto result = send(fd, reinterpret_cast<const char*>(message.data()),
-                             static_cast<int>(message.size()), native_flags);
+                             static_cast<int>(message.size()), TranslateSendFlags(flags));
     if (result != SOCKET_ERROR) {
         return {static_cast<s32>(result), Errno::SUCCESS};
     }
@@ -1030,8 +1107,6 @@ std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
 
 std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
                                      const SockAddrIn* addr) {
-    ASSERT(flags == 0);
-
     const sockaddr* to = nullptr;
     const int to_len = addr ? sizeof(sockaddr) : 0;
     sockaddr host_addr_in;
@@ -1042,7 +1117,7 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
     }
 
     const auto result = sendto(fd, reinterpret_cast<const char*>(message.data()),
-                               static_cast<int>(message.size()), 0, to, to_len);
+                               static_cast<int>(message.size()), TranslateSendFlags(flags), to, to_len);
     if (result != SOCKET_ERROR) {
         return {static_cast<s32>(result), Errno::SUCCESS};
     }

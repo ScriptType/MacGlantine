@@ -50,9 +50,7 @@
 #include "core/nx2_remap.h"
 #include "core/memory/read_traps.h"
 #include "core/memory/readback_cache.h"
-#include "core/memory/core_readback_shadow.h"
 #include "core/memory/core_readback_cache.h"
-#include "core/memory/core_readback_capacity_shadow.h"
 #include "video_core/gpu.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/nx2_perf_counters.h"
@@ -601,7 +599,7 @@ struct Memory::Impl {
             bool stored = false;
             HandleRasterizerWrite(v_address, size, [&] {
                 const int state = TryHostAccess(ptr, size, true, false);
-                // EDEN_NX2_COH: a refused reservation (2) stores nothing, so the page-lock
+                // Coh: a refused reservation (2) stores nothing, so the page-lock
                 // section publishes nothing (a plain store: a returned outcome moves a branch)
                 VideoCommon::Coh::t_host_access = state;
                 if (state == 2) {
@@ -1453,8 +1451,13 @@ struct Memory::Impl {
                 [[likely]] {
                 return;
             }
+            struct Snapshot {
+                HostReadbackCache::Page page{};
+                u64 generation{};
+                size_t aliases{};
+            };
             const auto capture_shadow = [&] {
-                CoreReadbackShadow::Snapshot snapshot;
+                Snapshot snapshot;
                 const u64 offset = v_address & YUZU_PAGEMASK;
                 if (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
                     !current_page_table->fastmem_arena || p == nullptr ||
@@ -1483,50 +1486,20 @@ struct Memory::Impl {
                 snapshot.generation = work_before;
                 return snapshot;
             };
-            CoreReadbackCapacityShadow::State* capacity = nullptr;
-            if (CoreReadbackCapacityShadow::Enabled()) {
-                auto& state = core_readback_capacity_shadows[core];
-                if (!state) {
-                    state = std::make_unique<CoreReadbackCapacityShadow::State>();
-                }
-                capacity = state.get();
-            }
-            const CoreReadbackShadow::Snapshot shadow_before = capture_shadow();
+            const Snapshot shadow_before = capture_shadow();
             if (core_readback_caches[core].CanReuse(shadow_before.page, shadow_before.aliases,
                                                    shadow_before.generation,
                                                    v_address & YUZU_PAGEMASK, size)) {
                 const auto confirmed = capture_shadow();
                 if (confirmed.page == shadow_before.page && confirmed.aliases == 1 &&
                     confirmed.generation == shadow_before.generation) {
-                    if (capacity) {
-                        capacity->Before(shadow_before, capture_shadow, v_address & YUZU_PAGEMASK,
-                                         size, true, core);
-                    }
                     return;
-                }
-            }
-            if (capacity) {
-                capacity->Before(shadow_before, capture_shadow, v_address & YUZU_PAGEMASK,
-                                 size, false, core);
-            }
-            if (CoreReadbackShadow::Enabled()) {
-                if (core_readback_shadows[core].Before(shadow_before, v_address & YUZU_PAGEMASK, size)) {
-                    core_readback_shadows[core].Confirm(
-                        read_traps.Generation() == shadow_before.page.trap_generation &&
-                        system.GPU().ReadbackGeneration() == shadow_before.generation &&
-                        GetPointerImpl(v_address, []() {}, []() {}) == p);
                 }
             }
             current_area = system.GPU().OnCPURead(address, size);
             const auto current = capture_shadow();
-            if (capacity) {
-                capacity->After(shadow_before, current_area, current);
-            }
             core_readback_caches[core].Remember(shadow_before.page, current_area, current.page,
                                                current.aliases, current.generation);
-            if (CoreReadbackShadow::Enabled()) {
-                core_readback_shadows[core].After(shadow_before, current_area, current, core);
-            }
         });
         // Only once every device alias is flushed (or inside an area flushed after this
         // generation's traps were armed): a disarmed page is read through fastmem without trapping.
@@ -1540,7 +1513,7 @@ struct Memory::Impl {
     /// bytes as clean: the write then marks its pages again (MarkAgainIfTracked), and until that
     /// is done nothing lands on its bytes (StoreCut).
     /// `write` returns nothing, or whether it stored (an exclusive store that failed, a refused
-    /// reservation): the coherence fabric publishes only a store that happened (EDEN_NX2_COH,
+    /// reservation): the coherence fabric publishes only a store that happened (see
     /// VideoCommon::Coh::StoreSection).
     template <typename F>
     void HandleRasterizerWrite(VAddr v_address, size_t size, F&& write) {
@@ -1645,9 +1618,9 @@ struct Memory::Impl {
                 aliases = SpillAlias(aliases, num_collect++, address);
             }
         });
-        // EDEN_NX2_EXACT_STORES: what this store is collected at, for its section's end
+        // What this store is collected at, for its section's end
         VideoCommon::Coh::t_collect = {aliases, num_collect, size, core};
-        // (the lock, and with EDEN_NX2_COH the store's publish when it is released)
+        // (the lock, and the store's publish when it is released)
         VideoCommon::Coh::StoreSection lk{CachedWriteLock(p), cut};
         // The store first: a gather between the two then can't inline the old bytes.
         if constexpr (std::is_void_v<std::invoke_result_t<F&>>) {
@@ -1683,7 +1656,7 @@ struct Memory::Impl {
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::CpuWriteRemarked);
         VideoCommon::GateDiag::Add(told == Told::AtOnce ? VideoCommon::GateDiag::Key::StoresRetold
                                                         : VideoCommon::GateDiag::Key::StoresRetoldGather);
-        VideoCommon::Coh::t_collect_repair = true; // EDEN_NX2_EXACT_STORES: stored bytes, re-marked
+        VideoCommon::Coh::t_collect_repair = true; // stored bytes, re-marked
         MarkAndStore(v_address, size, [] { return false; });
         VideoCommon::Coh::t_collect_repair = false; // (never left for another section)
     }
@@ -1714,7 +1687,7 @@ struct Memory::Impl {
     }
 
     void HandleRasterizerWrite(VAddr v_address, size_t size) {
-        VideoCommon::Coh::t_collect_repair = true; // EDEN_NX2_EXACT_STORES: bytes guest memory holds
+        VideoCommon::Coh::t_collect_repair = true; // bytes guest memory holds
         MarkAndStore(v_address, size, [] { return false; }); // no store to check after
         VideoCommon::Coh::t_collect_repair = false; // (never left for another section)
     }
@@ -1749,10 +1722,7 @@ struct Memory::Impl {
 
     std::array<VideoCore::RasterizerDownloadArea, Core::Hardware::NUM_CPU_CORES> rasterizer_read_areas{};
     std::array<u64, Core::Hardware::NUM_CPU_CORES> read_area_generations{};
-    std::array<CoreReadbackShadow::State, Core::Hardware::NUM_CPU_CORES> core_readback_shadows{};
     std::array<CoreReadbackCache, Core::Hardware::NUM_CPU_CORES> core_readback_caches{};
-    std::array<std::unique_ptr<CoreReadbackCapacityShadow::State>, Core::Hardware::NUM_CPU_CORES>
-        core_readback_capacity_shadows{};
     ReadTraps read_traps;
     static inline std::atomic<u64> next_readback_owner{1};
     const u64 readback_owner{next_readback_owner.fetch_add(1, std::memory_order_relaxed)};

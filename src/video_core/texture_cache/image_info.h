@@ -48,10 +48,8 @@ struct ImageInfo {
     u32 maybe_unaligned_layer_stride = 0;
     u32 num_samples = 1;
     u32 tile_width_spacing = 0;
+    /// The order its tiled bytes are in, from the day it was made (InsertImage: MemoryManager::NativeOrder): Switch 2's, else Switch 1's.
     bool native_tiling = false;
-    /// Guest bytes are in Maxwell GOB order (a hinted texture's decision, Coh::Ingress);
-    /// native_tiling stays the platform identity.
-    bool maxwell_order = false;
     bool rescaleable = false;
     bool downscaleable = false;
     bool forced_flushed = false;

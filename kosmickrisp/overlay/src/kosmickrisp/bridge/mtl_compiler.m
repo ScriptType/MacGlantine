@@ -808,18 +808,6 @@ mtl_mesh_render_pipeline_descriptor_set_threads(mtl_render_pipeline_descriptor *
    }
 }
 
-void
-mtl_render_pipeline_descriptor_set_color_attachment_unspecialized(mtl_render_pipeline_descriptor *descriptor,
-                                                                  uint8_t index)
-{
-   @autoreleasepool {
-      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
-      desc.colorAttachments[index].pixelFormat = MTLPixelFormatUnspecialized;
-      desc.colorAttachments[index].writeMask = MTLColorWriteMaskUnspecialized;
-      desc.colorAttachments[index].blendingState = MTL4BlendStateDisabled;
-   }
-}
-
 /* Render pipeline */
 mtl_render_pipeline_state *
 mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *descriptor)
@@ -4017,84 +4005,6 @@ mtl_pso_cache_new_compute(id<MTL4Compiler> comp, MTL4ComputePipelineDescriptor *
                                                    error:err];
       },
       error);
-}
-
-mtl_render_pipeline_state *
-mtl_new_mesh_render_pipeline_specialized(mtl_compiler *compiler, mtl_render_pipeline_state *parent,
-                                         const enum mtl_pixel_format *formats, const uint8_t *write_masks,
-                                         uint32_t count, uint32_t sample_count)
-{
-   @autoreleasepool {
-      /* Specialization needs only the specialized substate (the parent holds
-       * the functions): no library is kept alive for children */
-      MTL4MeshRenderPipelineDescriptor *desc = [[MTL4MeshRenderPipelineDescriptor new] autorelease];
-      for (uint32_t i = 0; i < count; i++) {
-         const uint8_t vk = write_masks[i];
-         MTLColorWriteMask wm = MTLColorWriteMaskNone;
-         if (vk & 1)
-            wm |= MTLColorWriteMaskRed;
-         if (vk & 2)
-            wm |= MTLColorWriteMaskGreen;
-         if (vk & 4)
-            wm |= MTLColorWriteMaskBlue;
-         if (vk & 8)
-            wm |= MTLColorWriteMaskAlpha;
-         desc.colorAttachments[i].pixelFormat = (MTLPixelFormat)formats[i];
-         desc.colorAttachments[i].writeMask = wm;
-         desc.colorAttachments[i].blendingState = MTL4BlendStateDisabled;
-      }
-      if (sample_count)
-         desc.rasterSampleCount = sample_count;
-
-      /* On the plain compiler (MESA_KK_PSO_RECORDER), which no serializer
-       * watches; without one on the recording compiler, then under the
-       * archive write gate like a compile there (a serializer being written
-       * must not see a pipeline state being made) */
-      id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
-      KKPsoCache *cache = pso_cache_for_compiler(comp);
-      const bool gated = cache && !cache->plain;
-      if (gated) {
-         do
-            pso_cache_gate_wait(cache);
-         while (!pso_cache_compile_try_begin(cache));
-      }
-      id<MTL4Compiler> target = cache && cache->plain ? cache->plain : comp;
-      NSError *error = nil;
-      id<MTLRenderPipelineState> child =
-         [target newRenderPipelineStateBySpecializationWithDescriptor:desc
-                                                             pipeline:(id<MTLRenderPipelineState>)parent
-                                                                error:&error];
-      /* As pso_compile_retry, without the slot (not taken here); on the
-       * recording compiler the cache is tainted, its gate let go and the
-       * attempts after the waits go to a compiler without serializer */
-      const bool lost = child == nil && mtl_error_interrupted(error);
-      id<MTL4Compiler> retry_target = [target retain];
-      if (gated) {
-         if (lost) {
-            pso_cache_taint(cache, "a specialization on the recording compiler was interrupted");
-            id<MTL4Compiler> c = pso_cache_untainted(cache, comp);
-            if (c) {
-               [retry_target release];
-               retry_target = c;
-            }
-         }
-         pso_cache_compile_end(cache, false, nil);
-      }
-      for (unsigned i = 0; child == nil && mtl_error_interrupted(error) && i < ARRAY_SIZE(MTL_LOST_RETRY_MS); i++) {
-         usleep(MTL_LOST_RETRY_MS[i] * 1000);
-         error = nil;
-         child = [retry_target newRenderPipelineStateBySpecializationWithDescriptor:desc
-                                                                           pipeline:(id<MTLRenderPipelineState>)parent
-                                                                              error:&error];
-      }
-      [retry_target release];
-      if (lost && child == nil)
-         mtl_interrupted = true;
-      [cache release];
-      if (child == nil)
-         fprintf(stderr, "Failed to specialize MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
-      return child;
-   }
 }
 
 static id<MTLRenderPipelineState>

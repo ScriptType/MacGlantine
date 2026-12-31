@@ -17,6 +17,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/nca.h"
+#include "core/loader/nsp.h"
 #include "core/loader/xci.h"
 
 namespace Loader {
@@ -96,9 +97,17 @@ AppLoader_XCI::LoadResult AppLoader_XCI::Load(Kernel::KProcess& process, Core::S
 ResultStatus AppLoader_XCI::VerifyIntegrity(std::function<bool(size_t, size_t)> progress_callback) {
     // Verify secure partition, as it is the only thing we can process.
     auto secure_partition = xci->GetSecurePartitionNSP();
+    if (secure_partition == nullptr) {
+        return ResultStatus::ErrorIntegrityVerificationFailed;
+    }
+
+    if (const auto readable = CheckPackageReadable(*secure_partition);
+        readable != ResultStatus::Success) {
+        return readable;
+    }
 
     // Get list of all NCAs.
-    const auto ncas = secure_partition->GetNCAsCollapsed();
+    const auto& ncas = secure_partition->GetListedContents();
 
     size_t total_size = 0;
     size_t processed_size = 0;

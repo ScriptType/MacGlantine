@@ -21,6 +21,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 #include <boost/algorithm/string/replace.hpp>
 #include <fmt/ranges.h>
@@ -34,6 +37,7 @@
 #include "common/thread.h"
 
 #include "common/logging.h"
+#include "common/nx2_host_fault.h"
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "common/bounded_threadsafe_queue.h"
@@ -444,8 +448,18 @@ void Start() {
 #endif
 }
 
+/// With a graphics chip that stands still the main thread says what happened, stops the game and
+/// quits: it writes no log line then, as a full pipe or a stuck disk would hold it.
+static bool MainThreadIsSilent() {
+#ifdef __APPLE__
+    return Common::HostFault::Standstill() && pthread_main_np() != 0;
+#else
+    return false;
+#endif
+}
+
 void Stop() {
-    if (logging_instance)
+    if (logging_instance && !MainThreadIsSilent())
         logging_instance->ForEachBackend([](Backend& backend) { backend.Flush(); });
 }
 
@@ -460,7 +474,8 @@ void SetColorConsoleBackendEnabled(bool enabled) {
 }
 
 void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::string_view format, const fmt::format_args& args) {
-    if (logging_instance && logging_instance->filter.CheckMessage(log_class, log_level)) {
+    if (logging_instance && logging_instance->filter.CheckMessage(log_class, log_level) &&
+        !MainThreadIsSilent()) {
         auto const flush = ::Settings::values.log_flush_line.GetValue();
         char buffer[BUFSIZ];
         auto result = fmt::vformat_to_n(buffer, sizeof(buffer) - 1, format, args);

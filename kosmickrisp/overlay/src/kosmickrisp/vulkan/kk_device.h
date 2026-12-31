@@ -201,6 +201,7 @@ struct kk_device {
    /* Geomtry heap */
    struct kk_bo *heap;
    util_once_flag heap_init_once;
+   VkResult heap_init_result;
 
    bool gpu_capture_active;
 

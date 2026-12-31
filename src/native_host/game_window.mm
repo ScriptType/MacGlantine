@@ -1082,14 +1082,16 @@ void GameWindow::CaptureScreenshot(const std::string& path) {
             ShellSettings::CalculateWidth(height, Settings::values.aspect_ratio.GetValue());
         return Layout::DefaultFrameLayout(width, height);
     }()};
+    if (impl->system.Renderer().IsScreenshotPending()) {
+        return; // The key was pressed twice: the first one's picture is on its way.
+    }
     Impl* const self = impl.get();
     RequestCapture(impl->system, impl->alive, path, layout, false, [self, path](bool saved) {
-        if (!saved) {
-            return;
+        if (saved) {
+            LOG_INFO(Frontend, "Screenshot saved to \"{}\"", path);
         }
-        LOG_INFO(Frontend, "Screenshot saved to \"{}\"", path);
         if (self->events.screenshot_saved) {
-            self->events.screenshot_saved(path);
+            self->events.screenshot_saved(saved ? path : std::string{});
         }
     });
 }

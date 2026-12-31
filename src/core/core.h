@@ -52,6 +52,10 @@ struct CheatEntry;
 class Memory;
 } // namespace Core::Memory
 
+namespace Network::ClosedNetwork {
+class Host;
+}
+
 namespace Service {
 
 namespace Account {
@@ -412,6 +416,12 @@ public:
     [[nodiscard]] Service::APM::Controller& GetAPMController();
     [[nodiscard]] const Service::APM::Controller& GetAPMController() const;
 
+    /// The servers of the closed network the loaded game is in, or null (core/internal_network/closed_network.h).
+    [[nodiscard]] Network::ClosedNetwork::Host* GetClosedNetworkHost();
+
+    /// Puts an application that is about to start into its closed network, if it has one, and any other out of it.
+    void EnterClosedNetwork(u64 program_id);
+
     [[nodiscard]] Service::Account::ProfileManager& GetProfileManager();
     [[nodiscard]] const Service::Account::ProfileManager& GetProfileManager() const;
 
@@ -493,10 +503,6 @@ public:
 
     /// Applies any changes to settings to this core instance.
     void ApplySettings();
-
-    /// A session's end left the system unusable (an applet thread ended during AM's start):
-    /// no further game loads until the emulator is restarted.
-    [[nodiscard]] bool RestartRequired() const;
 
     /// Called once time:a is registered: applies the time settings of an ApplySettings that came
     /// while the time services were still starting.

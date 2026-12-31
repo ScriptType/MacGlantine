@@ -14,6 +14,9 @@
 // directly including some service header for the sole purpose of data.
 namespace Core::Constants {
 
+/// The Duskbloods Network Test, which cannot run without some answers of its own (svc_info.cpp, closed_network.h).
+inline constexpr u64 DUSKBLOODS_NETWORK_TEST = 0x0400D1D02399A000ULL;
+
 // ACC Service - An Eden Profile Picture JPEG used as user icon in absentia of real one.
 extern const std::array<u8, 5099> ACCOUNT_BACKUP_JPEG;
 

@@ -43,6 +43,30 @@ struct BlitDepthStencilPipelineKey {
     u8 stencil_mask;
     u32 stencil_compare_mask;
     u32 stencil_ref;
+    VkSampleCountFlagBits samples;
+    u32 num_slots; ///< Colour slots of the render pass, up to the last one in use
+    bool layered;
+};
+
+/// A clear of some channels of one colour slot.
+struct ClearColorPipelineKey {
+    enum class Numeric : u8 { Float, Uint, Sint };
+
+    constexpr auto operator<=>(const ClearColorPipelineKey&) const noexcept = default;
+
+    VkRenderPass renderpass;
+    VkSampleCountFlagBits samples;
+    u32 num_slots;
+    u32 slot;
+    u8 color_mask;
+    Numeric numeric;
+    bool layered;
+};
+
+/// Layers of a framebuffer, counted from its first one.
+struct LayerRange {
+    u32 first;
+    u32 count;
 };
 
 enum class MSAACopyFormatClass : u32 {
@@ -126,12 +150,14 @@ public:
 
     void ConvertS8D24ToABGR8(const Framebuffer* dst_framebuffer, ImageView& src_image_view);
 
-    void ClearColor(const Framebuffer* dst_framebuffer, u8 color_mask,
-                    const std::array<f32, 4>& clear_color, const Region2D& dst_region);
+    /// `clear_color`: the guest's four words; the slot's format says what they are.
+    void ClearColor(const Framebuffer* dst_framebuffer, u32 slot, u8 color_mask,
+                    const std::array<f32, 4>& clear_color, const Region2D& dst_region,
+                    LayerRange layers);
 
     void ClearDepthStencil(const Framebuffer* dst_framebuffer, bool depth_clear, f32 clear_depth,
                            u8 stencil_mask, u32 stencil_ref, u32 stencil_compare_mask,
-                           const Region2D& dst_region);
+                           const Region2D& dst_region, LayerRange layers);
 
     void CopyMSAA(RenderPassCache& render_pass_cache, VkImage dst_image,
                   VideoCore::Surface::PixelFormat dst_format, VkImage src_image,
@@ -181,7 +207,7 @@ private:
 
     [[nodiscard]] VkPipeline FindOrEmplaceDepthStencilPipeline(const BlitImagePipelineKey& key);
 
-    [[nodiscard]] VkPipeline FindOrEmplaceClearColorPipeline(const BlitImagePipelineKey& key);
+    [[nodiscard]] VkPipeline FindOrEmplaceClearColorPipeline(const ClearColorPipelineKey& key);
     [[nodiscard]] VkPipeline FindOrEmplaceClearStencilPipeline(
         const BlitDepthStencilPipelineKey& key);
     [[nodiscard]] VkPipeline FindOrEmplaceMSAACopyPipeline(const MSAACopyPipelineKey& key);
@@ -231,7 +257,7 @@ private:
     vk::ShaderModule blit_depth_msaa_frag;
     vk::ShaderModule blit_depth_stencil_msaa_frag;
     vk::ShaderModule clear_color_vert;
-    vk::ShaderModule clear_color_frag;
+    vk::ShaderModule clear_layers_vert; ///< Null without shaders that name a layer
     vk::ShaderModule clear_stencil_frag;
     vk::ShaderModule convert_depth_to_float_frag;
     vk::ShaderModule convert_float_to_depth_frag;
@@ -260,7 +286,7 @@ private:
     std::vector<vk::Pipeline> blit_color_pipelines;
     std::vector<BlitImagePipelineKey> blit_depth_stencil_keys;
     std::vector<vk::Pipeline> blit_depth_stencil_pipelines;
-    std::vector<BlitImagePipelineKey> clear_color_keys;
+    std::vector<ClearColorPipelineKey> clear_color_keys;
     std::vector<vk::Pipeline> clear_color_pipelines;
     std::vector<BlitDepthStencilPipelineKey> clear_stencil_keys;
     std::vector<vk::Pipeline> clear_stencil_pipelines;

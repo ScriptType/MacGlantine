@@ -23,7 +23,7 @@ std::vector<u32> MapOf(const Dumped& view) {
     }
     const auto copies = FullDownloadCopies(*view.info);
     const u64 size = copies.back().buffer_offset + copies.back().buffer_size;
-    const bool native = view.info->native_tiling && !view.info->maxwell_order;
+    const bool native = view.info->native_tiling;
     std::vector<u8> plane(size);
     std::vector<u8> guest(view.guest_size);
     for (u32 byte = 0; byte < 4; ++byte) {

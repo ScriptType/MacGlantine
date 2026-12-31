@@ -11,6 +11,7 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(__aarch64__)
@@ -800,8 +801,8 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
       staging_pool{staging_pool_}, guest_descriptor_queue{guest_descriptor_queue_},
       quad_index_pass(device, scheduler, descriptor_pool, staging_pool,
                       compute_pass_descriptor_queue),
-      direct(device_, scheduler_), multi_range_buffers(device_),
-      folds_geometry{DriverFoldsGeometry()} {
+      direct(device_, scheduler_), folds_geometry{DriverFoldsGeometry()},
+      multi_range_buffers(device_) {
     // Only the host writes the upload ring: copies from it need no read tracking
     scheduler.SetHostWrittenCopySource(staging_pool.StreamBuf());
     const VkDriverIdKHR driver_id = device.GetDriverID();
@@ -903,11 +904,6 @@ bool BufferCacheRuntime::BindSmallUniformReusing(
     Tegra::MaxwellDeviceMemoryManager& device_memory, size_t stage, u32 index,
     DAddr device_addr, u32 size, bool may_untag) {
     using VideoCommon::Nx2Perf::Counter;
-    // EDEN_NX2_UBOREUSE_VERIFY=1: also read each reused range the old way and compare.
-    static const bool verify = [] {
-        const char* value = std::getenv("EDEN_NX2_UBOREUSE_VERIFY");
-        return value != nullptr && value[0] == '1';
-    }();
     if (size == 0 || size > UniformStreamReuse::MaxBytes || stage >= 5 || index >= 18) {
         return false;
     }
@@ -936,20 +932,6 @@ bool BufferCacheRuntime::BindSmallUniformReusing(
         const u8* const guest = device_memory.GetPointer<u8>(device_addr);
         if (guest != nullptr && !VideoCommon::HeldWords::In(device_addr, size) &&
             VideoCommon::SameSnapshot(guest, slot.ref.mapped_span.data(), size)) {
-            if (verify) [[unlikely]] {
-                std::array<u8, UniformStreamReuse::MaxBytes> fresh;
-                device_memory.ReadBlockUnsafe(device_addr, fresh.data(), size);
-                const bool mismatch =
-                    std::memcmp(fresh.data(), slot.ref.mapped_span.data(), size) != 0;
-                if (mismatch) {
-                    static std::atomic<u32> logged{};
-                    if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                        LOG_ERROR(Render_Vulkan,
-                                  "UBO reuse mismatch: stage={} index={} addr={:#x} size={}",
-                                  stage, index, device_addr, size);
-                    }
-                }
-            }
             scheduler.NoteDispatchBuffer(slot.ref.buffer, slot.ref.offset, size, false);
             guest_descriptor_queue.AddBuffer(slot.ref.buffer, slot.ref.device_address,
                                              static_cast<u32>(slot.ref.offset), size);
@@ -1213,7 +1195,7 @@ bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
     // a write already recorded there must not be overtaken, even once the uses that forced it
     // into the main one have completed. Nor may it overlap an upload already in the upload command
     // buffer: its copies have no transfer-write barrier between them (the newer bytes must win).
-    // Grouped array captures (EDEN_NX2_ARRAY_CAPTURE_GROUP) rely on this for correctness: a
+    // Grouped array captures (RasterizerVulkan::CaptureNativeArrayGrouped) rely on this for correctness: a
     // snapshot copied ahead from a cache buffer is still taken once its range is used
     // (MarkUsage), and IsRangeBusy keeps a later upload from running before that copy.
     const bool can_use_upload_cmdbuf =
@@ -1657,9 +1639,41 @@ void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset
     }
 }
 
+// Record reserves sizeof(command) in the scheduler chunk, regardless of vector length.
+// Capture only the active range, without retaining Buffer pointers or allocating on the heap.
+template <size_t N>
+static void RecordVertexRange(Scheduler& scheduler, const VideoCommon::HostBindings<Buffer>& bindings,
+                              const VkBuffer* handles, bool extended) {
+    const u32 first = bindings.min_index;
+    std::array<VkBuffer, N> buffers;
+    std::array<VkDeviceSize, N> offsets;
+    std::copy_n(handles, N, buffers.begin());
+    std::copy_n(bindings.offsets.begin(), N, offsets.begin());
+    if (extended) {
+        std::array<VkDeviceSize, N> sizes, strides;
+        std::copy_n(bindings.sizes.begin(), N, sizes.begin());
+        std::copy_n(bindings.strides.begin(), N, strides.begin());
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindVertexBuffers2EXT(first, N, buffers.data(), offsets.data(), sizes.data(),
+                                        strides.data());
+        });
+    } else {
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindVertexBuffers(first, N, buffers.data(), offsets.data());
+        });
+    }
+}
+
 void BufferCacheRuntime::BindVertexBuffers(VideoCommon::HostBindings<Buffer>& bindings) {
-    boost::container::static_vector<VkBuffer, VideoCommon::NUM_VERTEX_BUFFERS> buffer_handles(bindings.buffers.size());
-    for (u32 i = 0; i < bindings.buffers.size(); ++i) {
+    const u32 device_max = device.GetMaxVertexInputBindings();
+    const u32 min_binding = (std::min)(bindings.min_index, device_max);
+    const u32 max_binding = (std::min)(bindings.max_index, device_max);
+    const u32 binding_count = max_binding - min_binding;
+    if (binding_count == 0) {
+        return;
+    }
+    std::array<VkBuffer, VideoCommon::NUM_VERTEX_BUFFERS> buffer_handles;
+    for (u32 i = 0; i < binding_count; ++i) {
         auto handle = bindings.buffers[i]->Handle();
         if (handle == VK_NULL_HANDLE) {
             bindings.offsets[i] = 0;
@@ -1671,22 +1685,15 @@ void BufferCacheRuntime::BindVertexBuffers(VideoCommon::HostBindings<Buffer>& bi
         }
         buffer_handles[i] = handle;
     }
-    const u32 device_max = device.GetMaxVertexInputBindings();
-    const u32 min_binding = (std::min)(bindings.min_index, device_max);
-    const u32 max_binding = (std::min)(bindings.max_index, device_max);
-    const u32 binding_count = max_binding - min_binding;
-    if (binding_count == 0) {
-        return;
-    }
-    if (device.IsExtExtendedDynamicStateSupported()) {
-        scheduler.Record([bindings_ = std::move(bindings), buffer_handles_ = std::move(buffer_handles), binding_count](vk::CommandBuffer cmdbuf) {
-            cmdbuf.BindVertexBuffers2EXT(bindings_.min_index, binding_count, buffer_handles_.data(), bindings_.offsets.data(), bindings_.sizes.data(), bindings_.strides.data());
-        });
-    } else {
-        scheduler.Record([bindings_ = std::move(bindings), buffer_handles_ = std::move(buffer_handles), binding_count](vk::CommandBuffer cmdbuf) {
-            cmdbuf.BindVertexBuffers(bindings_.min_index, binding_count, buffer_handles_.data(), bindings_.offsets.data());
-        });
-    }
+    static constexpr auto record = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array{&RecordVertexRange<I + 1>...};
+    }(std::make_index_sequence<VideoCommon::NUM_VERTEX_BUFFERS>{});
+    record[binding_count - 1](scheduler, bindings, buffer_handles.data(),
+                              device.IsExtExtendedDynamicStateSupported());
+}
+
+bool BufferCacheRuntime::SupportsTransformFeedback() const {
+    return device.IsExtTransformFeedbackSupported();
 }
 
 void BufferCacheRuntime::BindTransformFeedbackBuffer(u32 index, VkBuffer buffer, u32 offset,
@@ -1715,19 +1722,23 @@ void BufferCacheRuntime::BindTransformFeedbackBuffers(VideoCommon::HostBindings<
         // Already logged in the rasterizer
         return;
     }
-    boost::container::static_vector<VkBuffer, VideoCommon::NUM_VERTEX_BUFFERS> buffer_handles(bindings.buffers.size());
-    for (u32 i = 0; i < bindings.buffers.size(); ++i) {
-        auto handle = bindings.buffers[i]->Handle();
-        if (handle == VK_NULL_HANDLE) {
+    constexpr u32 count = VideoCommon::NUM_TRANSFORM_FEEDBACK_BUFFERS;
+    ASSERT(bindings.buffers.size() == count);
+    std::array<VkBuffer, count> buffers;
+    std::array<VkDeviceSize, count> offsets, sizes;
+    for (u32 i = 0; i < count; ++i) {
+        buffers[i] = bindings.buffers[i]->Handle();
+        offsets[i] = bindings.offsets[i];
+        sizes[i] = bindings.sizes[i];
+        if (buffers[i] == VK_NULL_HANDLE) {
             ReserveNullBuffer();
-            handle = *null_buffer;
-            bindings.offsets[i] = 0;
-            bindings.sizes[i] = 0;
+            buffers[i] = *null_buffer;
+            offsets[i] = 0;
+            sizes[i] = 0;
         }
-        buffer_handles[i] = handle;
     }
-    scheduler.Record([bindings_ = std::move(bindings), buffer_handles_ = std::move(buffer_handles)](vk::CommandBuffer cmdbuf) {
-        cmdbuf.BindTransformFeedbackBuffersEXT(0, u32(buffer_handles_.size()), buffer_handles_.data(), bindings_.offsets.data(), bindings_.sizes.data());
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        cmdbuf.BindTransformFeedbackBuffersEXT(0, count, buffers.data(), offsets.data(), sizes.data());
     });
 }
 

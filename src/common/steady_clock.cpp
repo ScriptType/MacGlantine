@@ -74,4 +74,20 @@ RealTimeClock::time_point RealTimeClock::Now() noexcept {
 #endif
 }
 
+std::chrono::nanoseconds HostSuspendedTime() noexcept {
+#if defined(__APPLE__)
+    // Both count from the boot, only the second one goes on during sleep. A thread held up between
+    // the reads would count that time as sleep: read again.
+    while (true) {
+        const u64 awake = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const u64 total = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - awake < 10'000'000) {
+            return std::chrono::nanoseconds{total - awake};
+        }
+    }
+#else
+    return {};
+#endif
+}
+
 }; // namespace Common

@@ -29,8 +29,6 @@
 #include "common/sparse_large_vector.h"
 #include "video_core/texture_cache/nx2_preserve.h"
 
-namespace Kernel { class KProcess; }
-
 namespace Core {
 
 constexpr size_t DEVICE_PAGEBITS = 12ULL;
@@ -38,7 +36,6 @@ constexpr size_t DEVICE_PAGESIZE = 1ULL << DEVICE_PAGEBITS;
 constexpr size_t DEVICE_PAGEMASK = DEVICE_PAGESIZE - 1ULL;
 
 class DeviceMemory;
-class System;
 
 namespace Memory {
 class Memory;
@@ -91,22 +88,6 @@ public:
 
     VideoCommon::Preserve::Backings preserves;
     void PreserveDevice(DAddr address, size_t size, bool release);
-    struct PreserveOrigin {
-        std::shared_ptr<Kernel::KProcess> process;
-        u64 epoch;
-    };
-    [[nodiscard]] PreserveOrigin SamplePreserve(Core::System& system);
-    [[nodiscard]] VideoCommon::Preserve::Admission AdmitPreserve(
-        const std::shared_ptr<VideoCommon::Preserve::Batch>& batch, u64 generation,
-        Core::System& system, const PreserveOrigin& origin);
-
-    // Unmap has to drop mapping_guard for invalidation callbacks. Reject a pin
-    // through that interval too, starting before BeginRetire.
-    [[nodiscard]] std::unique_lock<std::mutex> TryPinInline() noexcept {
-        std::unique_lock lock{mapping_guard, std::try_to_lock};
-        if (!lock || retiring_mappings != 0) return {};
-        return lock;
-    }
 
     void TrackContinuityImpl(DAddr address, VAddr virtual_address, size_t size, Asid asid);
     void TrackContinuity(DAddr address, VAddr virtual_address, size_t size, Asid asid) {
@@ -140,11 +121,6 @@ public:
     void ApplyOpOnPointer(const u8* p, Common::ScratchBuffer<u32>& buffer, Func&& operation) {
         PAddr address = GetRawPhysicalAddr<u8>(p);
         ApplyOpOnPAddr(address, buffer, operation);
-    }
-
-    /// Whether a device page maps the backing page at this DRAM offset (one load, no lock).
-    [[nodiscard]] bool HasDevicePage(PAddr offset) const noexcept {
-        return LoadDeviceOf(offset >> page_bits) != 0;
     }
 
     PAddr GetPhysicalRawAddressFromDAddr(DAddr address) const {
@@ -229,14 +205,11 @@ public:
         }
     }
 
-    /// How many bytes from src_addr (at most size) lie on pages consecutive in the backing.
-    size_t HostContiguousPrefix(const DAddr src_addr, const std::size_t size);
-
     /// The first MappingGeneration; it only grows (a 64-bit count of a few bumps per mapping
     /// change never wraps).
     static constexpr u64 FIRST_MAPPING_GENERATION = 2;
     /// A generation no MappingGeneration ever equals: a caller with no walk to vouch for passes
-    /// it (BufferCache::EnsureDirect then always walks again).
+    /// it (the walk is then always done again).
     static constexpr u64 FORCE_REWALK_GENERATION = 0;
     static_assert(FORCE_REWALK_GENERATION < FIRST_MAPPING_GENERATION);
 
@@ -322,18 +295,11 @@ public:
     /// Opens the page to reads, and some of the shut ones behind it (ReadRun) that are owed nothing, each only if no save is owed to it, no report that a "done" was announced over
     /// (ReadsWait), and no window write is under way there that a "done" can have promised. False if the page stays closed.
     bool OpenToReads(u64 page);
-    /// ... for the runs of one download, noted once.
-    void TakeDebts(auto& runs) {
-        for (auto& run : runs) {
-            TakeDebtUnnoted(run.begin, run.end - run.begin, run.debt);
-        }
-        NoteTrackedAgain();
-    }
     void TakeDebtUnnoted(DAddr addr, size_t size, Common::PageGate::Debt& debt);
-    /// The game mapped memory at device pages that may have been holes (formal-v3/hole-map.tla): a cache read them
+    /// The game mapped memory at device pages that may have been holes: a cache read them
     /// as zeros and takes its copy as up to date. Tells the caches as an unmap does, without a number. Only for
     /// parts really mapped just now, after the mapper's locks are released and before the game's call returns.
-    /// Not for memory the emulator puts behind a sparse block itself (hole-back.tla): it is cleared, as the hole
+    /// Not for memory the emulator puts behind a sparse block itself: it is cleared, as the hole
     /// read, and an image's landing in progress there would be cut.
     void TellMapped(DAddr addr, size_t size);
 
@@ -650,9 +616,6 @@ private:
     /// The lists of memory pages with several device pages (multi_dev_address), and every change of such a page's word
     /// (compressed_device_addr), which mapping_guard's holder makes. Innermost: nothing is taken under it.
     std::mutex device_list_guard;
-    size_t retiring_mappings{}; // under mapping_guard
-
-
 };
 
 } // namespace Core

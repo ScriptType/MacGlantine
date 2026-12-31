@@ -20,6 +20,7 @@
 #include "common/logging.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/memory_manager.h"
+#include "video_core/storage_table.h"
 
 namespace VideoCommon {
 
@@ -46,8 +47,12 @@ GPUVAddr StorageBufferPointer(const Shader::Info& info, u32 binding,
     const auto& descriptor{info.storage_buffers_descriptors[binding]};
     GPUVAddr base = ReadHandleConstant<u64>(gpu_memory, cbuf_address, descriptor.cbuf_index,
                                             descriptor.cbuf_offset);
+    if (descriptor.indirect_offset == Shader::INDIRECT_CBUF_DESCRIPTOR) {
+        return Shader::CbufDescriptorAddress(base);
+    }
     if (base != 0 && descriptor.indirect_offset != ~0U) {
-        base = gpu_memory.Read<u64>(base + descriptor.indirect_offset);
+        const u64 entry = StorageTableEntry(gpu_memory, base, descriptor.indirect_offset);
+        base = entry ? gpu_memory.Read<u64>(entry) : 0;
     }
     return base;
 }

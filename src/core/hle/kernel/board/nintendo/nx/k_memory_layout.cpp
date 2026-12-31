@@ -6,6 +6,7 @@
 
 #include "common/alignment.h"
 #include "common/literals.h"
+#include "common/logging.h"
 #include "core/hle/kernel/k_memory_layout.h"
 #include "core/hle/kernel/k_memory_manager.h"
 #include "core/hle/kernel/k_system_control.h"
@@ -140,6 +141,8 @@ void SetupPoolPartitionMemoryRegions(KMemoryLayout& memory_layout) {
         kernel_dram_start + CarveoutSizeMax,
         Common::AlignDown(applet_pool_start - unsafe_system_pool_min_size, CarveoutAlignment));
     const size_t unsafe_system_pool_size = applet_pool_start - unsafe_system_pool_start;
+    LOG_INFO(Kernel, "Memory pools: application {} MiB, applet {} MiB, system {} MiB", application_pool_size / 1_MiB,
+             applet_pool_size / 1_MiB, unsafe_system_pool_size / 1_MiB);
 
     // We want to arrange application pool depending on where the middle of dram is.
     const u64 dram_midpoint = (dram_extents.GetAddress() + dram_extents.GetEndAddress()) / 2;

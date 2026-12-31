@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// A view leaves (RULES-BOOK.md, G): what it alone has is saved first. The save is the holder then, it can be a source of a move, and
+// A view leaves (rule G): what it alone has is saved first. The save is the holder then, it can be a source of a move, and
 // it lands page by page under the page's stripe, on a thread of its own: nobody waits for it. The memory pages it owes stay closed by a debt of the page
 // gate (Common::PageGate). A debt keeps a forced opening from passing a pending save.
 // Included by the feed.
@@ -24,9 +24,9 @@ struct Saved {
 };
 struct Saves {
     /// The book lands saves in the game's memory.
-    bool lands{BookDoor::decide};
-    const size_t Most{BookDoor::decide ? size_t{1024} : size_t{64}};
-    const u64 MostBytes{BookDoor::decide ? 1024ULL << 20 : 256ULL << 20};
+    bool lands{true};
+    const size_t Most{size_t{1024}};
+    const u64 MostBytes{1024ULL << 20};
     std::mutex mutex; ///< Over the list. The book's lock comes after it, a stripe never under it
     std::map<u64, Saved> list; ///< By serial
     ByChunk<u64> chunks;       ///< Of `list`, by the pages of its debts
@@ -158,6 +158,12 @@ void Leaving(u64 handle, void* image, bool readable, const OpCount& count, const
         }
     }
     now.name = The().Save(view, alone, now.where);
+    // From here on the save counts as a holder. Whatever ends this function before it stands in the list (no memory for the copy, say) takes it out
+    // again, while its pages are still owed: the view has the bytes alone as before, and stays.
+    bool listed = false;
+    SCOPE_EXIT {
+        if (now.name && !listed) The().EndSave(now.name, now.where);
+    };
     The().EndOperation();
     if (!now.name) return; // (stores took it all meanwhile)
     if (now.image) CountSaved(view, alone);
@@ -179,14 +185,18 @@ void Leaving(u64 handle, void* image, bool readable, const OpCount& count, const
         ++saves.unsavable;
         saves.unsavable_bytes += now.bytes;
         not_saved(NotSaved::Refused);
-        The().EndSave(now.name, now.where);
         return;
     }
-    ++saves.begun;
     std::scoped_lock lock{saves.mutex};
-    saves.bytes += now.bytes;
+    SCOPE_EXIT {
+        if (!listed) for (const Saved::Owed& o : now.debts) saves.chunks.Remove(serial, o.page * PageSize, (o.page + 1) * PageSize);
+    };
     for (const Saved::Owed& o : now.debts) saves.chunks.Add(serial, o.page * PageSize, (o.page + 1) * PageSize);
+    const u64 bytes_now = now.bytes;
     saves.list.emplace(serial, std::move(now));
+    listed = true;
+    saves.bytes += bytes_now;
+    ++saves.begun;
 } catch (...) {
     ++seen.sample_full;
 }
@@ -265,7 +275,7 @@ static std::vector<SavePart> SaveParts(std::vector<Shows>& shows, std::vector<Ra
     return parts;
 }
 
-void LandSave(u64 serial, std::span<const u8> guest, std::span<const u8> mask, bool native) noexcept try {
+void LandSave(u64 serial, std::span<const u8> guest, std::span<const u8> mask) noexcept try {
     Name name;
     u64 begin;
     bool image;
@@ -295,17 +305,7 @@ void LandSave(u64 serial, std::span<const u8> guest, std::span<const u8> mask, b
         // for here, or comes after it.
         (void)BookLanding::LandBook(lo, hi, guest.data() + from, [&](u64 at, u64 end, const BookLanding::BookLand& land) {
             The().Landing(name, at, end, awaited);
-            // This hold covers just one physical page. Its sticky bit and fence are due
-            // before the first actual copy, never for a canceled or all-padding page.
-            bool mark = native && Coh::Ingress::active;
-            const auto copy = [&](u64 first, u64 stop) {
-                if (mark) {
-                    Coh::Ingress::MarkHost(backing + first, stop - first);
-                    Coh::Ingress::Fence();
-                    mark = false;
-                }
-                land(first, stop, exact_from);
-            };
+            const auto copy = [&](u64 first, u64 stop) { land(first, stop, exact_from); };
             for (const Range& d : awaited) {
                 came += d.hi - d.lo;
                 if (mask.empty()) {
@@ -406,7 +406,7 @@ static void GiveUpSavesIn(u64 place, u64 size) {
     }
     // A ticket can already be between Landing and the copy. Never take a stripe under
     // names_mutex. The same page cuts its leaving saves and its fence tickets together.
-    if (BookDoor::decide) {
+    {
         std::scoped_lock lock{names_mutex};
         for (const void* const ticket : ticket_chunks.In(place, place + size)) {
             for (const auto& saved : tickets.at(ticket).where) for (const Range& r : saved) {
@@ -430,9 +430,6 @@ static void GiveUpSavesIn(u64 place, u64 size) {
     saves.index_met += compares && !pages.empty();
 #endif
     for (const u64 page : pages) GiveUpSaves(page, true, true);
-}
-void SavesGiveUp(u64 page) noexcept {
-    if (operating) GiveUpSaves(page, false);
 }
 #ifdef NX2_COH_DIAG
 std::string SavesOwing(u64 page) {

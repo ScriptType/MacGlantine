@@ -532,7 +532,7 @@ void CommandBuffer::GenerateCircularBufferSinkCommand(const s32 node_id, SinkInf
     }
 
     cmd.address = state.address_info.GetReference(true);
-    cmd.size = parameter.size;
+    cmd.buffer_size = parameter.size;
     cmd.pos = state.current_pos;
 
     GenerateEnd<CircularBufferSinkCommand>(cmd);

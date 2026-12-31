@@ -56,6 +56,10 @@ public:
     Result GetStandardUserSystemClockAutomaticCorrectionUpdatedEvent(
         OutCopyHandle<Kernel::KReadableEvent> out_event);
     Result SetStandardSteadyClockBaseTime(s64 base_time);
+    /// As SetStandardSteadyClockBaseTime, for a clock that has fallen behind: the continuous
+    /// adjustment jumps ahead as well, which else closes the gap at 55/16384 of real time (two
+    /// days for ten minutes). Never moves the clock back.
+    void StepStandardSteadyClockBaseTime(s64 base_time);
     Result GetClosestAlarmUpdatedEvent(OutCopyHandle<Kernel::KReadableEvent> out_event);
     Result CheckAndSignalAlarms();
     Result GetClosestAlarmInfo(Out<bool> out_is_valid, Out<AlarmInfo> out_info, Out<s64> out_time);

@@ -60,17 +60,10 @@ public:
     ~Scheduler();
 
     /// Sends the current execution context to the GPU.
-    u64 Flush(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {},
-              std::source_location site = std::source_location::current());
-    bool CanRide(bool save);
-    void EndFenceEpoch();
-    bool MeasuringRide() const { return ride_counts != nullptr; }
-    void FenceQueued(std::chrono::steady_clock::time_point queued);
-    void FenceReleased(std::chrono::steady_clock::time_point queued);
-    bool FenceOwed() const { return submit_owed == Debt::Fence; }
-    void HandOverFence(std::source_location site = std::source_location::current()) {
+    u64 Flush(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {});
+    void HandOverFence() {
         // Never split the resources being bound from their draw or dispatch.
-        if ((FenceOwed() || told_open) && RecordWindowDepth() == 0) Flush({}, {}, site);
+        if (told_open && RecordWindowDepth() == 0) Flush();
     }
     /// EDEN_NX2_EARLY_DONE: the open tick has window writes of a "done" that is told. Nobody is owed their submission: who comes to
     /// their pages asks for it (DirectMemory::RequestSubmit). HandOverFence sends them before the recorder stops where it answers no
@@ -477,15 +470,6 @@ public:
     /// `sticky`: for every dispatch call until other work, a split first-workgroup dispatch).
     void DepAttach(bool compute, bool sticky = false);
 
-    /// EDEN_NX2_COH_CENSUS (nx2_coh_census.h): the pipeline's descriptors by note ordinal, for
-    /// the capture being made.
-    [[gnu::noinline]] void DepSetSites(const VideoCommon::CohCensus::SiteTable* sites) noexcept;
-
-    /// EDEN_NX2_COH_CENSUS: records the events noted since the last call (CPU stores, write-back
-    /// landings, resource deaths, presents) for the worker, in order with the commands around
-    /// them. Recording thread; a no-op when the variable is unset or nothing waits.
-    [[gnu::noinline]] void CohDrain() noexcept;
-
     /// EDEN_NX2_DEP_CENSUS: a helper dispatch's buffers ([begin, end) bytes, written) for the next
     /// dispatch call (no-op unless the window is open).
     struct DepBuffer {
@@ -522,7 +506,7 @@ public:
     /// the end of an active pass, a submit, a guest dispatch, a hoisted copy) and by draws that
     /// write memory (BumpPassWindow). While it keeps a value, no recorded GPU work that may write
     /// guest memory ran after work recorded at that value: a copy made then still holds what a
-    /// copy made now would read (EDEN_NX2_ARRAY_CAPTURE_GROUP).
+    /// copy made now would read (RasterizerVulkan::CaptureNativeArrayGrouped).
     u64 PassWindowSerial() const {
         return pass_window_serial;
     }
@@ -1178,9 +1162,6 @@ private:
         std::array<VkClearValue, 8> color_values{};
         bool depth_stencil = false;
         VkClearValue depth_stencil_value{};
-        /// EDEN_NX2_COH_CENSUS: per target (8: depth and stencil) the guest operation whose
-        /// clear this is, 0 when the cache zeroes a new image (CohCensus::GuestClearOp)
-        std::array<u32, 9> coh_op{};
     };
 
     /// Begins a render pass for the given framebuffer, optionally with clear values, over the
@@ -1321,20 +1302,6 @@ private:
     void DepCensusTick();
     /// The render pass about to begin: its attachments for the worker.
     void DepPassAttach(const Framebuffer& framebuffer);
-    /// EDEN_NX2_COH_CENSUS: records each attachment's slot and load-op clear and the render
-    /// area for the oracle, as a command before the pass's attachments. Out of line; a no-op
-    /// when the variable is unset.
-    [[gnu::noinline]] void CohPassMeta(const Framebuffer& framebuffer) noexcept;
-    /// EDEN_NX2_COH_CENSUS: sets the two masks below for the pass RealizeDeferredClear begins.
-    [[gnu::noinline]] void CohClearMasks(const DeferredClear& dc) noexcept;
-    /// EDEN_NX2_COH_CENSUS: the attachments (by image index) the next pass's load ops clear,
-    /// and those cleared with an all-zero colour (RealizeDeferredClear, taken by DepPassAttach).
-    u32 coh_clear_mask = 0;
-    u32 coh_clear_zero_mask = 0;
-    /// ... and per attachment the guest operation that accepted its clear
-    std::array<u32, 9> coh_clear_ops{};
-    /// ... and per colour attachment the clear's value as the pass takes it (raw words)
-    std::array<std::array<u32, 4>, 8> coh_clear_values{};
     /// Census: the site the next work belongs to, and the last one handed to the driver.
     u8 census_want = 0;
     u8 census_marked = 0;
@@ -1385,12 +1352,9 @@ private:
     u32 record_window_depth{};
     u64 record_window_serial{};
     bool early_submit_requested{};
-    enum class Debt : u8 { None, Park, Fence };
+    enum class Debt : u8 { None, Park };
     Debt submit_owed{}; ///< EndEpoch without a submit since (SubmitExecution clears it)
     bool told_open{};   ///< NoteTold without a submit since. The recorder only
-    struct RideCounts;
-    std::unique_ptr<RideCounts> ride_counts;
-    bool ride_enabled{};
     std::chrono::steady_clock::time_point submit_owed_since{}; ///< ... the first such EndEpoch
     bool record_window_submitted{};
     /// Latest recording tick of the spans in late_ticks.

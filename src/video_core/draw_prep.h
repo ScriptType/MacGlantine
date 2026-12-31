@@ -38,6 +38,7 @@ class Fermi2D;
 class KeplerCompute;
 class Maxwell3D;
 class MaxwellDMA;
+enum class DmaLineOrder : u8;
 namespace Upload {
 struct Registers;
 }
@@ -241,10 +242,13 @@ public:
     /// A constant buffer store: carried by the next packet (contiguous ones merged), its bytes
     /// kept once, in the ledger.
     void CbData(GPUVAddr address, const u32* words, size_t bytes);
+    /// A macro's RAM snapshot. With no front/back split, apply the same store inline.
+    static void MmeStore(Tegra::Engines::Maxwell3D& engine, GPUVAddr address,
+                         std::span<const u32> words, std::optional<u32> reduction);
     /// render_enable written: the back evaluates this condition (Maxwell3D::RenderCondition,
     /// the mode as its u32) at the packet's place in the order.
     void RenderEnable(u32 mode, GPUVAddr address);
-    void DmaLaunch(const Tegra::Engines::MaxwellDMA& dma);
+    void DmaLaunch(const Tegra::Engines::MaxwellDMA& dma, Tegra::Engines::DmaLineOrder order);
     void Blit(const Tegra::Engines::Fermi2D& fermi);
     void UploadBlockLinear(const Tegra::Engines::Upload::Registers& regs,
                            std::span<const u8> data);

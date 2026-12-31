@@ -7,6 +7,7 @@
 
 // BND4 reference: SoulsFormatsNEXT, BinderFileHeader.ReadBinder4FileHeader (MIT).
 // BNSH layout reference: MIT-licensed ShaderLibrary, BnshLoader.cs and Structs.cs.
+// NDSR layout reference: seedds/nxnative, dm/gfx/tools/shader_split.py (MIT).
 
 #include <algorithm>
 #include <array>
@@ -118,6 +119,7 @@ struct Record {
     Bytes code;
     Bytes control;
     Bytes constants{}; ///< ShaderRecord::constants
+    bool single_stage{};
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -313,7 +315,11 @@ std::vector<u8> DcxDecompress(Bytes data, Work& work) {
         work.Spend(size * UnpackWork);
         result = ZlibDecompress(payload, size);
     } else {
-        throw ArchiveError("unsupported DCX compressor");
+        std::string name; // KRAK (Oodle Kraken): most programs of The Duskbloods
+        for (const u8 byte : Extent(data, 0x28, 4)) {
+            name += byte >= 0x20 && byte < 0x7f ? static_cast<char>(byte) : '?';
+        }
+        throw ArchiveError("unsupported DCX compressor " + name);
     }
     if (result.size() != size) {
         throw ArchiveError("DCX decompressed size mismatch");
@@ -418,8 +424,12 @@ struct Bnd4Member {
 /// formats or sizes.
 std::vector<Bnd4Member> ParseBnd4(Bytes data, Work& work) {
     Extent(data, 0, 64);
+    // Names in UTF-16, then the record format (0x20: members may be compressed) and the layout of
+    // a hash table behind the records, which is not read. All three have the records read here.
     if (!Is(data, 0, "BND4") || !Is(data, 9, std::string_view{"\0\1\0", 3}) ||
-        !Is(data, 48, std::string_view{"\1t\0\0", 4})) {
+        (!Is(data, 48, std::string_view{"\1t\0\0", 4}) &&
+         !Is(data, 48, std::string_view{"\1T\0\0", 4}) &&
+         !Is(data, 48, std::string_view{"\1t\4\0", 4}))) {
         throw ArchiveError("unsupported BND4 byte order or file-record format");
     }
     const u32 count = Le<u32>(data, 12);
@@ -685,14 +695,15 @@ std::vector<Record> ParseCgsb(Bytes data) {
                                                          ProgramStage::Mesh};
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
-            result.push_back({stages[shader_stage - 5], code, control});
+            result.push_back({stages[shader_stage - 5], code, control, {}, true});
         } else {
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
-            const auto item = GraphicsRecord(code, control);
+            auto item = GraphicsRecord(code, control);
             if (item.stage != GraphicsStages[shader_stage]) {
                 throw ArchiveError("CGSB stage disagrees with native header");
             }
+            item.single_stage = true;
             result.push_back(item);
         }
     }
@@ -885,6 +896,63 @@ std::vector<Record> ParseBahs(Bytes data) {
     return records;
 }
 
+/// The programs of agl's NDSR pack (agl_ndsr.pck: the upscaler of Donkey Kong Bananza). At 0x10,
+/// or 0x14 in packs with a longer header, begins a list of 8-byte entries: an offset, and a size
+/// above a 4-bit type. 16 zero bytes end it. A program has two entries, its control section and
+/// its code; the entries between programs are constant data.
+std::vector<Record> ParseNdsr(Bytes data) {
+    constexpr u64 MaxLeadingData = 0x100;
+    constexpr u64 ControlBytes = 0x58; // up to the stage
+    const auto is_program = [&](u64 entry) {
+        if (entry + 16 > data.size()) {
+            return false;
+        }
+        const u64 control = Le<u32>(data, entry);
+        return control < data.size() && IsControlMagic(data.subspan(control));
+    };
+    const auto first_program = [&](u64 entry) {
+        const u64 end = entry + MaxLeadingData;
+        while (entry < end && !is_program(entry)) {
+            entry += 8;
+        }
+        return entry;
+    };
+    std::vector<Record> result;
+    for (u64 entry = first_program(0x14) < first_program(0x10) ? 0x14 : 0x10;;) {
+        if (std::ranges::all_of(Extent(data, entry, 16), [](u8 byte) { return byte == 0; })) {
+            break;
+        }
+        if (!is_program(entry)) {
+            entry += 8;
+            continue;
+        }
+        const auto control = Extent(data, Le<u32>(data, entry), Le<u32>(data, entry + 4) >> 4);
+        if (control.size() < ControlBytes) {
+            throw ArchiveError("invalid NDSR control size");
+        }
+        const auto code = Extent(data, Le<u32>(data, entry + 8), Le<u32>(control, 0x44));
+        switch (Le<u32>(control, 0x54) >> 16) {
+        case 5:
+            result.push_back({ProgramStage::Compute, code, control});
+            break;
+        case 6:
+            result.push_back({ProgramStage::Task, code, control});
+            break;
+        case 7:
+            result.push_back({ProgramStage::Mesh, code, control});
+            break;
+        default:
+            result.push_back(GraphicsRecord(code, control));
+            break;
+        }
+        entry += 16;
+    }
+    if (result.empty()) {
+        throw ArchiveError("NDSR pack contains no programs");
+    }
+    return result;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Walker
 
@@ -899,7 +967,8 @@ struct Walker {
         for (const auto& record : records) {
             // Records can share their code.
             work.Spend(record.code.size() + record.control.size() + record.constants.size());
-            on_record(ShaderRecord{record.stage, record.code, record.control, record.constants});
+            on_record(ShaderRecord{record.stage, record.code, record.control, record.constants,
+                                   record.single_stage});
         }
     }
 
@@ -959,6 +1028,8 @@ struct Walker {
             Emit(ParseShn(data, metadata, code, work));
         } else if (Is(data, 0, "BAHS")) {
             Emit(ParseBahs(data));
+        } else if (Is(data, 0, "NDSR")) {
+            Emit(ParseNdsr(data));
         } else if (Contains(data, ControlMagic, work)) {
             std::string magic;
             for (size_t i = 0; i < std::min<size_t>(4, data.size()); ++i) {
@@ -1028,6 +1099,10 @@ GameFileKind ClassifyGameFile(std::string_view path) {
         if (EndsWith(lower, extension)) {
             return GameFileKind::ShaderArchive;
         }
+    }
+    // FromSoftware's (The Duskbloods): of its .dcx files only the shader archives.
+    if (EndsWith(lower, ".shaderbnd.dcx") || EndsWith(lower, ".shaderbdlebnd.dcx")) {
+        return GameFileKind::ShaderArchive;
     }
     // Yaz0 archives hold most files of the games that use them: only the folders with shaders.
     if (EndsWith(lower, ".szs")) {

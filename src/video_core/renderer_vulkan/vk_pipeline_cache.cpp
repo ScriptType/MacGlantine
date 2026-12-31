@@ -150,30 +150,33 @@ using VideoCommon::FileEnvironment;
 using VideoCommon::GenericEnvironment;
 using VideoCommon::GraphicsEnvironment;
 
-constexpr u32 CACHE_VERSION_SHARED = 45; // 45: as DIRECT 48; 44: as DIRECT 47; 43: as DIRECT 46; 42: round 11 (as CACHE_VERSION_DIRECT 45); 41: forkfix-shader A13 (BFE/F2I/R2P/phi-operand/local-memory fixes, IMAD/USHF/LEA write counts); 40: fix-shader (S1 IR fixes, S2 native lowering coverage); 39: pipeline keys without the D3 table masks (D4); 38: mf-op634 (HSETP2 with a cbuf operand); 37: mf-int6 (mf-ivy lowering fixes, mf-diag2, mf-exits); 36: table holders behind a phi with constant arms (mf-ivy); 35: mf-int5; 34: graphics storage buffers behind table-loaded pointers (mf-int4); 33: mf-int3b; 31: unified write bounds (mf-int2b); 28 mf-veg2, 29 mf-veg-safe, 30 mf-nscrash, 32 mf-veg3
+constexpr u32 CACHE_VERSION_SHARED = 47; // 47: as DIRECT 50; 46: as DIRECT 49; 45: as DIRECT 48; 44: as DIRECT 47; 43: as DIRECT 46; 42: the upstream shader ports (as CACHE_VERSION_DIRECT 45); 41: shader fixes (BFE/F2I/R2P/phi-operand/local-memory fixes, IMAD/USHF/LEA write counts); 40: IR fixes and native lowering coverage; 39: pipeline keys without the D3 table masks; 38: HSETP2 with a cbuf operand; 37: lowering fixes; 36: table holders behind a phi with constant arms; 34: graphics storage buffers behind table-loaded pointers; 31: unified write bounds; the others: lowering changes
 /// Direct guest memory (direct storage buffers, on with the hypervisor) translates storage
 /// buffer offsets against host bases (Shader::HostTranslateInfo::storage_host_bases): its own
 /// files (vulkan_direct.bin, vulkan_pipelines_direct.bin) and version, so runs with and without
-/// it don't invalidate each other's caches. 39: host bases (D2 stage 1; 38 is mf-op634's).
-/// 40: D3 address table loads of read-only storage buffers (Shader::HostTranslateInfo::d3_table).
-/// 41: D3 masks in the pipeline keys. mf-op634's HSETP2 fix needs no bump here: the programs it
+/// it don't invalidate each other's caches. 39: host bases (38: HSETP2 with a cbuf operand).
+/// 40: D3 address table loads of read-only storage buffers (deleted with 42).
+/// 41: D3 masks in the pipeline keys. The HSETP2 fix needs no bump here: the programs it
 /// changes were rejected before (never in a pipeline cache file; pipelines are translated again
 /// at load).
-/// 42: D3 address table deleted (D4: no table loads, no D3 masks in the pipeline keys).
-/// 43: fix-shader (S1 IR fixes, S2 native lowering changes: the cache stores lowered code).
-/// 44: forkfix-shader A13 (BFE fold, F2I saturation, immediate R2P, immediate phi operands,
+/// 42: D3 address table deleted (no table loads, no D3 masks in the pipeline keys).
+/// 43: IR fixes and native lowering changes (the cache stores lowered code).
+/// 44: shader fixes (BFE fold, F2I saturation, immediate R2P, immediate phi operands,
 /// clamped local memory index, lowering write counts for IMAD/USHF/uniform LEA).
-/// 45: round 11: the upstream shader ports (bounded native task/mesh outputs f88912be14, shared
+/// 45: the upstream shader ports (bounded native task/mesh outputs f88912be14, shared
 /// loads after warp-synchronous stores 42f94b8d7e, loaded pointers competing with a paired cbuf
-/// pointer b8d81e2097, untracked 32-bit global atomics 59861d9ef8, MUFU's sign df9d318921), lane
-/// G (empty texture descriptor as 2D dbf839e58f, root tables 1-7 be846a2154, 64 storage buffers a
+/// pointer b8d81e2097, untracked 32-bit global atomics 59861d9ef8, MUFU's sign df9d318921), our own
+/// changes (empty texture descriptor as 2D dbf839e58f, root tables 1-7 be846a2154, 64 storage buffers a
 /// stage 482a796a44, passthrough/geometry outputs within device limits 197d16cced) and the mesh
 /// program without a task program keyed with SET_MESH_INIT_SHADER as 0 (9351d8970a: a key
 /// field changes meaning, so the oldest version below follows).
 /// 46: shader arithmetic, native lowering, attribute and storage-image translation fixes.
 /// 47: root tables, native high local memory, tessellation and additional native lowering forms.
 /// 48: native 64/128-bit stores of RZ at register plus uniform addresses store zeros.
-constexpr u32 CACHE_VERSION_DIRECT = 48;
+/// 49: texture, image and buffer handles after Lichii's fixes, 8 and 16-bit global accesses, more
+/// native forms, variables at the head of routed access functions, compact handle programs.
+/// 50: texture handles joined from a constant buffer word and a loaded word, computed whole.
+constexpr u32 CACHE_VERSION_DIRECT = 50;
 /// The oldest version whose record file a build of the versions above keeps. A record holds
 /// the lowered programs, the answers translation got from guest state, and the pipeline key;
 /// it is translated again when it loads, so a file survives changes of translation output
@@ -761,10 +764,10 @@ bool skip_unbuilt_draws = false;
 // - Effects the game observes wait: memory or image writes and atomics, transform feedback,
 //   rasterizer discard, and any target the guest has read back (TargetDrawnRejects).
 //   Z-pass counting: a counted draw waits once the guest reported the count since its last
-//   reset (`counted_observed`). Before that, the dropped draw makes the epoch carry one phantom
-//   sample (SamplesStreamer::AddPhantomSamples): every report of the epoch comes after it, so
+//   reset (`counted_observed`). Before that, the dropped draw makes the epoch carry phantom
+//   samples (SamplesStreamer::AddPhantomSamples): every report of the epoch comes after it, so
 //   the difference of two reports (the occlusion test macro) is exact and a single report reads
-//   at least 1 (visible), never 0 for the dropped draw.
+//   visible (UnknownSamples), never 0 for the dropped draw.
 // - Lasting or global damage waits: no depth test (full-screen, UI, post, atlas and LUT bakes),
 //   stencil writes (a mask later draws test: dropping it can add content), a written target under
 //   256x256 (LUTs, luminance chains), dual-source blending and a non-identity rt_control map (the
@@ -784,7 +787,7 @@ bool skip_unbuilt_draws = false;
 //   its shadow) out until the pipeline is built, as a dropped colour draw does. Their depth
 //   target must be rewritten every frame like a colour target (above);
 // - counted draws after a report of the count and counted draws under a GPU predicate: each
-//   adds a phantom sample to the epoch's later reports, so a test over the dropped draw reads
+//   adds phantom samples to the epoch's later reports, so a test over the dropped draw reads
 //   visible, also when the real draw would have been hidden or predicated off (the game draws
 //   something hidden for a few frames, or shows a flare a wall hides; counts read too high).
 // Draw-level rejection reasons (bits 0-11); TextureCache::DrawnReject bits of a colour target
@@ -972,7 +975,7 @@ void LogUnbuiltSkipCensus(std::string_view when) {
     LogPairLedger(when);
 }
 
-// Pair ledger (EDEN_NX2_PAIR_DROP, default 1): async shader building drops an object in every
+// Pair ledger: async shader building drops an object in every
 // pass or in none, as far as its passes can be told. A game that draws a depth pre-pass and then
 // colour with an EQUAL depth test (OoT) builds the shared depth-only pipelines early, so a colour
 // draw dropped while its pipeline compiles left the object's depth without its colour, and the
@@ -1116,7 +1119,7 @@ struct PairLedger {
     u64 kept_marks;   ///< drawn colour draws of meshes in the ledger
     u64 violations;   ///< drawn although a depth drop went through its entry this frame
     u64 waived;       ///< colour draws dropped with their pair only by the EQUAL target waiver
-    u64 phantoms;     ///< additive phantom Z-pass samples (pair drops; at skip level 2 all drops)
+    u64 phantoms;     ///< draws counted as visible additively (pair drops; at skip level 2 all drops)
     u64 phantom_epoch_max; ///< the most of them within one counter epoch
     u64 refused_new;     ///< no frame seen whole with the drops
     u64 refused_built;
@@ -1165,14 +1168,6 @@ void MarkKeptAddress(u64 generation, u64 address) {
     const u32 b = static_cast<u32>(hash >> 32) % PairKeptFilter::BITS;
     bits[a / 64] |= 1ULL << (a % 64);
     bits[b / 64] |= 1ULL << (b % 64);
-}
-
-[[gnu::noinline]] bool PairDrop() noexcept {
-    static const bool on = [] {
-        const char* const value = std::getenv("EDEN_NX2_PAIR_DROP");
-        return value == nullptr || value[0] != '0';
-    }();
-    return on;
 }
 
 PairKey MakePairKey(const Tegra::Engines::Maxwell3D& maxwell3d, bool indexed, u32 instances) {
@@ -1480,7 +1475,7 @@ bool NotePairDrop(GraphicsPipeline& pipeline) noexcept {
             return built;
         }
     }
-    if (!PairDrop() || ledger.engine == nullptr ||
+    if (ledger.engine == nullptr ||
         !PairableDraw(*ledger.engine, pipeline, ledger.indexed, ledger.indirect) ||
         !WritesAnyColor(ledger.engine->regs, pipeline)) {
         return built;
@@ -1517,8 +1512,8 @@ bool NotePairDrop(GraphicsPipeline& pipeline) noexcept {
         // An address a drawn colour draw bound lately is not entered (most of a draw's addresses
         // are shared by every draw of the mesh). Conservative: a drop in the last frames of such
         // a mark is not counted when the mark expires first (up to three frames later pairing).
-        // Entering them instead (only marks of this frame) left part of the canopy white (fs
-        // 1709df, B6 vs B5 on 2026-12-06).
+        // Entering them instead (only marks of this frame) left part of a tree canopy
+        // white in Ocarina (2026-12-06).
         const u64 object = ledger.color_objects[index];
         const bool kept = KeptAddress(mesh->generation, object);
         if (PairEntry* const entry = PairAddress(*mesh, object, !kept)) {
@@ -2148,8 +2143,11 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                     device.GetMaxVertexInputAttributes(), Maxwell::NumVertexAttributes);
     }
     if (device.GetMaxVertexInputBindings() < Maxwell::NumVertexArrays) {
-        LOG_WARNING(Render_Vulkan, "maxVertexInputBindings is too low: {} < {}",
-                    device.GetMaxVertexInputBindings(), Maxwell::NumVertexArrays);
+        LOG_WARNING(Render_Vulkan,
+                    "{}: maxVertexInputBindings is too low: {} < {}; attributes on unsupported "
+                    "bindings are omitted",
+                    device.GetDriverName(), device.GetMaxVertexInputBindings(),
+                    Maxwell::NumVertexArrays);
     }
 
     LOG_INFO(Render_Vulkan, "DynamicState setting value: {}", u32(Settings::values.dyna_state.GetValue()));
@@ -3189,14 +3187,14 @@ u64 MeshStateIdentity(const FixedPipelineState& state, const Device& device) {
     key.unique_hashes[5] = 1;
     const std::array<u64, 3> words{
         state.Hash(), ShaderTranslationKeyHash{}(MakeShaderTranslationKey(key, device, true)),
-        Tegra::Nx2RootTables::on ? 1ULL : 0ULL};
+        1ULL}; // root tables: always on, the word keeps the stored caches valid
     return Common::CityHash64(reinterpret_cast<const char*>(words.data()), sizeof(words));
 }
 
 /// EDEN_NX2_PRECACHE_MESH=<n>: the task/mesh part builds up to n states at a start; 0 switches
-/// it off. On since KosmicKrisp 0226sb: the driver keeps the AIR spans Metal's compiler service
+/// it off. On: the driver keeps the AIR spans Metal's compiler service
 /// died of inline, retries the compiles in flight next to a lost service, gives a compile up
-/// after a deadline and no longer writes its archive after one (0223sb crashed there).
+/// after a deadline and no longer writes its archive after one (an older driver crashed there).
 size_t MeshStatesPerStart() {
     static const size_t per_start = [] {
         const char* const value{std::getenv("EDEN_NX2_PRECACHE_MESH")};
@@ -3437,7 +3435,7 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         const Precache::ComputeProgram& program{programs.compute[index]};
         workers.QueueWork(
             [this, &program, &cached, &tried, &state, &progress, stop_loading] {
-                enum class Outcome { Left, Known, Built, MissingLayout, Failed } outcome{Outcome::Left};
+                enum class Outcome { Left, Known, Built, Failed } outcome{Outcome::Left};
                 u64 hash{};
                 if (!stop_loading.stop_requested() && !Precache::SkipRequested()) {
                     // A program the game never ran, with guessed answers: whatever throws
@@ -3452,8 +3450,11 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
                                 .shared_memory_size = program.shared_memory_size,
                                 .workgroup_size = program.workgroup_size,
                             };
-                            const std::array<u64, 3> words{key.Hash(), program.local_memory_size,
-                                                           UnknownLocalLayout};
+                            const std::array<u64, 3> words{
+                                key.Hash(), program.local_memory_size,
+                                Common::CityHash64(
+                                    reinterpret_cast<const char*>(program.constants.data()),
+                                    program.constants.size())};
                             hash = Common::CityHash64(reinterpret_cast<const char*>(words.data()),
                                                       sizeof(words));
                             if (cached.contains(words[0]) || tried.contains(hash)) {
@@ -3468,13 +3469,10 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
                                 SCOPE_EXIT {
                                     compute_pipeline_warm_up = false;
                                 };
-                                bool missing_layout{};
-                                const auto pipeline{CreateComputePipeline(pools, key, env, nullptr,
-                                                                          false, nullptr, &missing_layout)};
-                                outcome = missing_layout ? Outcome::MissingLayout
-                                          : pipeline && pipeline->IsBuiltAndBound()
-                                              ? Outcome::Built
-                                              : Outcome::Failed;
+                                const auto pipeline{
+                                    CreateComputePipeline(pools, key, env, nullptr, false)};
+                                outcome = pipeline && pipeline->IsBuiltAndBound() ? Outcome::Built
+                                                                                  : Outcome::Failed;
                             }
                         }
                     } catch (...) {
@@ -3497,9 +3495,6 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
                     ++state.counts.built;
                     state.built.push_back(hash);
                     break;
-                case Outcome::MissingLayout:
-                    ++state.counts.missing_layout;
-                    break;
                 case Outcome::Failed:
                     ++state.counts.failed;
                     if (hash != 0) {
@@ -3516,7 +3511,6 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         std::unique_lock lock{progress.mutex};
         progress.done_cv.wait(lock, [&] { return state.finished == compute_count; });
     }
-    result.missing_layout = state.counts.missing_layout;
     result.known = state.counts.known;
     result.built = state.counts.built;
     result.failed = state.counts.failed;
@@ -3527,14 +3521,16 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         marker.failed.insert(marker.failed.end(), state.failed.begin(), state.failed.end());
         LOG_INFO(Render_Vulkan,
                  "Shader precache: {} compute programs, {} built, {} known, {} failed, {} left, "
-                 "{} need a live local layout, {:.1f} s",
+                 "{:.1f} s",
                  compute_count, result.built, result.known, result.failed, result.left,
-                 result.missing_layout, seconds());
+                 seconds());
     }
     // The load's driver compiles first: a guessed pipeline can take Metal's compiler service
     // down (PrecacheMeshState), and every compile in flight fails with it. A record's pipeline
-    // that failed so would stay without its draws for the session.
-    while (!mesh_states.empty() && load_compiles_left.load(std::memory_order_relaxed) != 0 &&
+    // that failed so would stay without its draws for the session. A game without task or mesh
+    // programs guesses none: its start does not wait for the driver (56.5 s in Xenoblade 3).
+    while (!programs.mesh.empty() && !mesh_states.empty() &&
+           load_compiles_left.load(std::memory_order_relaxed) != 0 &&
            !stop_loading.stop_requested() && !Precache::SkipRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
@@ -3591,10 +3587,8 @@ void PipelineCache::RunPrecache(u64 title_id, std::stop_token stop_loading,
         LOG_WARNING(Render_Vulkan, "Shader precache: the marker could not be written");
     }
     LOG_INFO(Render_Vulkan,
-             "Shader precache: {} programs, {} built, {} known, {} failed, {} need a live local "
-             "layout, {} left ({}), {:.1f} s",
-             result.programs, result.built, result.known, result.failed, result.missing_layout,
-             result.left,
+             "Shader precache: {} programs, {} built, {} known, {} failed, {} left ({}), {:.1f} s",
+             result.programs, result.built, result.known, result.failed, result.left,
              result.complete ? "complete" : Precache::SkipRequested() ? "skipped" : "stopped",
              result.seconds);
 }
@@ -3970,7 +3964,7 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) const
         return pipeline;
     }
     // Before any return: a dropped draw also needs the pipeline soon (a native pipeline under
-    // BuildAdmission has nothing to promote here: GraphicsPipeline::LeaveMetBuildBackground).
+    // build admission has nothing to promote here: GraphicsPipeline::LeaveMetBuildBackground).
     pipeline->PromoteBuild();
     if (maxwell3d->GetNativeMacroEngine().native_turing) {
         // The unbuilt-pipeline draw skip decides in RasterizerVulkan::PrepareDraw
@@ -4108,9 +4102,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::MakeGraphicsPipeline(
         session_stop, scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, &shader_notify, device,
         descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring, thread_worker, statistics,
         render_pass_cache, key, shaders.modules, shaders.infos, std::move(build_log));
-    // BuildAdmission: async shader building may drop the native draws that meet this pipeline
+    // Build admission: async shader building may drop the native draws that meet this pipeline
     // unbuilt, so meeting it promotes nothing (boot loads come before the engine: as before).
-    if (BuildAdmission() && maxwell3d != nullptr &&
+    if (maxwell3d != nullptr &&
         maxwell3d->GetNativeMacroEngine().native_turing) {
         pipeline->LeaveMetBuildBackground();
     }
@@ -4436,23 +4430,15 @@ bool SkipsUnbuiltDraws() {
     return skip_unbuilt_draws;
 }
 
-// EDEN_NX2_BUILD_ADMISSION (default 1): the builds a draw or dispatch waits for come first.
+// Build admission: the builds a draw or dispatch waits for come first.
 // - A native draw that async shader building drops leaves its pipeline's build at background
-//   priority (0: every unbuilt pipeline a draw meets is promoted, so in a burst the waited builds
-//   queue behind them), until its draws were dropped for a second
+//   priority (were every unbuilt pipeline a draw meets promoted, the waited builds would queue
+//   behind them in a burst), until its draws were dropped for a second
 //   (GraphicsPipeline::NoteDroppedDraw).
 // - A compute pipeline a dispatch waits for goes ahead of the queued graphics builds.
 // Holding the background builds back while waited ones run was tried and dropped: on a cold OoT
 // scene entry it did not shorten the waits (10.6 s against 9.4 s) and kept dropped objects
 // missing four times as long (median).
-// Never inlined: its callers keep the control flow their PGO profiles match.
-[[gnu::noinline]] bool BuildAdmission() noexcept {
-    static const bool on = [] {
-        const char* const value = std::getenv("EDEN_NX2_BUILD_ADMISSION");
-        return value == nullptr || value[0] != '0';
-    }();
-    return on;
-}
 
 // The depth test passes nowhere once the object's own depth-only draw is gone: EQUAL, and no
 // depth writes (the draw cannot lay the depth it tests against).
@@ -4746,16 +4732,14 @@ void NoteAdditivePhantoms(u64 count, u64 epoch_total) noexcept {
         // A built pipeline's draw, dropped with its pair: no build to hurry.
         return;
     }
-    if (BuildAdmission()) {
-        pipeline.NoteDroppedDraw();
-    }
+    pipeline.NoteDroppedDraw();
 }
 
 // The draw skip's level (EDEN_NX2_ASYNC_SKIP_LEVEL, default 2; =1 selects level 1). A draw the
 // pair ledger drops with its other pass (ProbePairDrop matched it: a depth-only draw with its
 // dropped colour draw, or a colour draw whose depth-only draw went in this frame) is decided at
-// level 2 (EDEN_NX2_PAIR_COUNTED, default 1): Z-pass counted after a report of the count or under
-// a GPU predicate, it is dropped all the same and adds a phantom sample to each later report of
+// level 2: Z-pass counted after a report of the count or under
+// a GPU predicate, it is dropped all the same and adds phantom samples to each later report of
 // the epoch (the object reads visible until its pipeline is built), so an object is not left half
 // drawn for an occlusion count. The only other level-2 rule, "no colour write", the ledger lifts
 // for its depth-only draws anyway.
@@ -4764,11 +4748,7 @@ void NoteAdditivePhantoms(u64 count, u64 epoch_total) noexcept {
         const char* const value = std::getenv("EDEN_NX2_ASYNC_SKIP_LEVEL");
         return value != nullptr && value[0] == '1' ? 1U : 2U;
     }();
-    static const bool pair_counted = [] {
-        const char* const value = std::getenv("EDEN_NX2_PAIR_COUNTED");
-        return value == nullptr || value[0] != '0';
-    }();
-    return pair_counted && pair_ledger.match != nullptr ? 2U : level;
+    return pair_ledger.match != nullptr ? 2U : level;
 }
 
 bool TracksDrawnTargets() {
@@ -5172,7 +5152,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     ShaderPools& pools, const ComputePipelineCacheKey& key, Shader::Environment& env,
     PipelineStatistics* statistics, bool build_in_parallel,
-    std::shared_ptr<VideoCommon::PipelineLog::Build> build_log, bool* missing_layout) try {
+    std::shared_ptr<VideoCommon::PipelineLog::Build> build_log) try {
     auto hash = key.Hash();
     if (device.HasBrokenCompute()) {
         LOG_ERROR(Render_Vulkan, "Skipping {:#016x}", hash);
@@ -5194,12 +5174,8 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     if (cfg.HasLocalMemoryAccesses()) {
         const auto high = env.LocalMemoryHighSize();
         if (!high) {
-            if (missing_layout) {
-                *missing_layout = true;
-            } else {
-                LOG_INFO(Render_Vulkan, "Compute shader {:016x} needs a live local layout",
-                         key.unique_hash);
-            }
+            LOG_INFO(Render_Vulkan, "Compute shader {:016x} needs a live local layout",
+                     key.unique_hash);
             return nullptr;
         }
         local_layout = (u64{*high} << 32) | env.LocalMemorySize();
@@ -5211,6 +5187,10 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     }
 
     auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
+    if (program.info.untracked_global_accesses != 0 && env.GuessMorePointers()) {
+        return CreateComputePipeline(pools, key, env, statistics, build_in_parallel,
+                                     std::move(build_log));
+    }
     // Compute has eight constant buffers. The Ampere lowering reads NVN2's root tables (banks
     // 24-31) from bank 17, which only the 3D engine provides.
     if (program.info.constant_buffer_mask >> Tegra::Engines::KeplerCompute::NumConstBuffers) {

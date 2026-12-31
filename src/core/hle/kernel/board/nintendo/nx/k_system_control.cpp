@@ -133,7 +133,10 @@ std::size_t KSystemControl::Init::GetApplicationPoolSize() {
         case Smc::MemoryArrangement_10GB:
             return 8178_MiB;
         case Smc::MemoryArrangement_12GB:
-            return 9809_MiB;
+            // What a Switch 2 game expects of the console: Orbitals holds this number (0x23C200000) and books everything
+            // above it as extra memory. The Duskbloods Network Test takes the heaps of a development unit from 9 GiB on,
+            // which do not fit; Ocarina of Time needs at least 9074 MiB. 9809 is the scale of the smaller layouts carried on.
+            return Settings::CurrentProgramIsSwitch2() ? 9154_MiB : 9809_MiB;
         }
     }();
 

@@ -21,7 +21,6 @@
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/engines/maxwell_3d.h"
-#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_pipeline_log.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -135,9 +134,6 @@ public:
     /// Colour components of a render target the fragment shader writes (VkColorComponentFlags).
     /// Only the static write mask uses it: KK keeps blending static (no EDS3 blend); the dynamic
     /// mask of upstream 79c151694a is left out until a host with EDS3 blending matters.
-    /// EDEN_NX2_BOOK=paper+cover=N.plant: this pipeline once more, but each target's colour write mask without `left_out`. Null: not
-    /// to be had (not built yet, or the driver takes the masks from the command buffer). The caller owns it.
-    [[nodiscard]] vk::Pipeline CoverVariant(RenderPassCache& render_passes, const std::array<u8, 8>& left_out);
     [[nodiscard]] VkColorComponentFlags ColorOutputMask(size_t render_target) const noexcept {
         return (color_output_mask >> (render_target * 4)) & 0xF;
     }
@@ -150,6 +146,9 @@ public:
 
     /// True when no stage writes memory or images: skipping the draw only loses attachment output.
     [[nodiscard]] bool WritesOnlyAttachments() const noexcept;
+
+    /// A stage before the fragments writes the layer to draw into.
+    [[nodiscard]] bool WritesLayer() const noexcept;
 
     /// The stages' shader infos (draw-prep write signatures).
     [[nodiscard]] std::span<const Shader::Info> StageInfos() const noexcept {
@@ -165,9 +164,6 @@ public:
     static constexpr u8 ReplacedStages() noexcept {
         return static_cast<u8>((1U << NUM_STAGES) - 1);
     }
-    /// ConfiguredStages of a pipeline that would be made of these shaders.
-    [[nodiscard]] static u8 SpecStages(const GraphicsShaderModules& modules,
-                                       const std::array<Shader::Info, NUM_STAGES>& infos);
 
     /// Pipeline log: a native draw met the pipeline unbuilt at guest present `present`; whether
     /// it could have been skipped, and whether it was.
@@ -273,18 +269,6 @@ public:
     /// into a set of targets), so Configure itself does nothing for it.
     static constexpr u32 NoCertainWrites = ~0U;
     [[nodiscard]] u32 CertainWriteSlots() const noexcept;
-    /// EDEN_NX2_COH_CENSUS: the colour outputs the fragment shader stores (bit n: output n;
-    /// with dual-source blending only output 0), for the oracle's own account of what a draw
-    /// writes.
-    [[nodiscard]] u32 FragmentColorOutputs() const noexcept;
-    /// ... whether a shader of the pipeline chooses the viewport (and scissor) of what it draws.
-    [[nodiscard]] bool ChoosesViewport() const noexcept {
-        return std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
-            return info.stores[Shader::IR::Attribute::ViewportIndex] ||
-                   info.stores[Shader::IR::Attribute::ViewportMask];
-        });
-    }
-
     /// The pipeline log's rej= column: why CanSkipUnbuiltNativeDraw kept a draw of the unbuilt
     /// pipeline waiting (GPU thread; all such draws' reasons).
     void NoteUnbuiltRejects(u64 rejects) const noexcept {
@@ -295,7 +279,7 @@ public:
 
     /// A draw met the unbuilt pipeline (GPU thread, PipelineCache::BuiltPipeline): build it at
     /// demand priority, unless such draws may still be dropped (LeaveMetBuildBackground). The
-    /// same test and call as before BuildAdmission, on another pointer: BuiltPipeline, which
+    /// same test and call as before build admission, on another pointer: BuiltPipeline, which
     /// this and Promote are inlined into, keeps the control flow its PGO profile matches.
     void PromoteBuild() {
         if (met_job) {
@@ -303,7 +287,7 @@ public:
         }
     }
 
-    /// BuildAdmission, a native (Switch 2) pipeline: async shader building may drop the draws
+    /// build admission, a native (Switch 2) pipeline: async shader building may drop the draws
     /// that meet it unbuilt, so meeting it promotes nothing; a draw that waits does
     /// (PromoteWaitedBuild). Before the pipeline is handed to the GPU thread.
     void LeaveMetBuildBackground() noexcept {
@@ -317,7 +301,7 @@ public:
         }
     }
 
-    /// Async shader building dropped a draw of the unbuilt pipeline (GPU thread, BuildAdmission:
+    /// Async shader building dropped a draw of the unbuilt pipeline (GPU thread, build admission:
     /// its build stays background work). Once its draws were dropped for a second the build is
     /// promoted: it then queues with the builds draws wait for instead of behind all of them.
     void NoteDroppedDraw() {
@@ -401,10 +385,6 @@ private:
     /// Nx2Diag: storage bindings already reported smaller than the shader reaches (bit = index).
     std::array<std::atomic<u64>, NUM_STAGES> small_ssbo_reported{};
     u32 num_descriptor_entries{};
-    /// EDEN_NX2_COH_CENSUS (nx2_coh_census.h): the pipeline's descriptors in the order Configure
-    /// notes them (made at the first call; null when the variable is unset).
-    [[nodiscard, gnu::noinline]] const VideoCommon::CohCensus::SiteTable* CohSites() noexcept;
-    const VideoCommon::CohCensus::SiteTable* coh_sites{};
     /// EDEN_NX2_DEP_EDGES: what each entry of a draw's descriptor payload is
     /// (DepCensus::PAYLOAD_*, for the worker), and whether that table holds (else the
     /// pipeline's draws make their passes unknown).
@@ -427,8 +407,6 @@ private:
     vk::PipelineLayout pipeline_layout;
     vk::DescriptorUpdateTemplate descriptor_update_template;
     vk::Pipeline pipeline;
-    vk::Pipeline* cover_into{}; ///< CoverVariant is asking: MakePipeline builds into this
-    std::array<u8, 8> cover_left_out{};
 
     DescriptorBufferLayout descriptor_buffer_layout;
     std::vector<DescriptorUpdateEntry> last_descriptor_payload;

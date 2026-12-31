@@ -91,7 +91,7 @@ void KeplerCompute::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) 
 
 bool KeplerCompute::TryNativeGpuMacroParameters(u32 method, GPUVAddr source, u32 count) {
     if (!native_mode || !native_macro ||
-        !native_data_ram || !native_indirect_dimensions || count != 3 ||
+        !native_mme || count != 3 ||
         method < 0xe00 || (method & 1) || native_executing_macro ||
         !native_parameters.empty() || native_macro_positions.empty()) return false;
     const u32 entry = ((method - 0xe00) / 2) % native_macro_positions.size();
@@ -99,25 +99,11 @@ bool KeplerCompute::TryNativeGpuMacroParameters(u32 method, GPUVAddr source, u32
         return false;
     auto snapshot = rasterizer->CaptureNativeIndirectDimensions(source);
     if (!snapshot) return false;
-    *native_indirect_dimensions = std::move(snapshot);
-    std::fill_n(native_data_ram->begin() + 0x20, 3, 0);
+    native_mme->GetNativeIndirectDimensions() = std::move(snapshot);
+    std::fill_n(native_mme->GetNativeDataRam().begin() + 0x20, 3, 0);
     current_dirty = false;
     static u32 logged{};
     if (logged++ < 8) LOG_INFO(HW_GPU, "Native indirect dimensions captured at {:#x}", source);
-    return true;
-}
-
-bool KeplerCompute::MaterializeNativeIndirectDimensions() {
-    if (!native_indirect_dimensions || !*native_indirect_dimensions) return true;
-    std::array<u32, 3> dimensions;
-    if (!rasterizer->ReadNativeIndirectDimensions(*native_indirect_dimensions, dimensions)) {
-        native_macro->native_execution_failed = true;
-        return false;
-    }
-    std::copy(dimensions.begin(), dimensions.end(), native_data_ram->begin() + 0x20);
-    native_indirect_dimensions->reset();
-    static u32 logged{};
-    if (logged++ < 8) LOG_INFO(HW_GPU, "Native indirect dimensions materialized by compute");
     return true;
 }
 
@@ -159,6 +145,9 @@ bool KeplerCompute::ForwardsNativeDimensions(u32 start) {
             return native_registers[address];
         },
         [&](u32 method, u32, u32, u32, int dimension) {
+            if (MacroEngine::IsDmaMethod(method)) {
+                refuse(); // a dry run cannot reproduce a DMA access to the shared RAM
+            }
             if (method >= 0xe00) {
                 return false; // as the live run
             }
@@ -393,9 +382,9 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
 
 bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call) {
     if (native_context) {
-        if (method == 0x45 || method == 0x47) native_compute_uploaded = true;
-        native_macro = native_compute_uploaded ? &native_context->compute_engine : &native_context->engine;
-        native_macro_positions = native_compute_uploaded ? std::span<u32>{native_context->compute_positions} : std::span<u32>{native_context->positions};
+        // Uploading code and binding a position table select their banks independently.
+        if (method == 0x45) native_macro = &native_context->compute_engine;
+        if (method == 0x47) native_macro_positions = native_context->compute_positions;
     }
     if (method >= native_registers.size()) {
         LOG_ERROR(HW_GPU, "Native compute method out of range: {:#x}", method);
@@ -418,14 +407,15 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
             FlushUploadWords();
             upload_state.SetDeferPartial(false);
         };
-        if (native_data_ram) native_macro->native_interpreter.active_dram = native_data_ram;
+        auto& pending_grid = native_mme->GetNativeIndirectDimensions();
+        native_macro->native_interpreter.active_dram = &native_mme->GetNativeDataRam();
         const u32 start = native_macro_positions[entry];
-        if (native_indirect_dimensions && *native_indirect_dimensions &&
+        if (pending_grid &&
             native_parameters.size() == 3 &&
             IsNativeDimensionsSetter(native_macro->native_code, start)) {
-            native_indirect_dimensions->reset();
+            pending_grid.reset();
         }
-        const bool has_dimensions = native_indirect_dimensions && *native_indirect_dimensions;
+        const bool has_dimensions = pending_grid != nullptr;
         const bool patch_dimensions = has_dimensions && IsNativeDimensionsConsumer(start) &&
                                       HasKnownNativeDimensionConsumers();
         const bool may_access =
@@ -436,10 +426,12 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         // run in ForwardsNativeDimensions is the proof the known program's PC table gives).
         const bool forward_dimensions = may_access && ForwardsNativeDimensions(start);
         const bool materialize = may_access && !forward_dimensions;
-        if (materialize && !MaterializeNativeIndirectDimensions()) {
+        if (materialize && !native_mme->MaterializeNativeIndirectDimensions()) {
+            native_macro->native_execution_failed = true;
             native_parameters.clear();
             return true;
         }
+        bool dma = false;
         const auto emit = [&](u32 address, u32 value) {
             static u32 diagnostic_writes{};
             if (diagnostic_writes++ < 4096) LOG_DEBUG(HW_GPU, "Native compute MME emit method={:#x}, value={:#x}", address, value);
@@ -450,6 +442,11 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 native_inline_dimension_mask = 0;
             }
             CallMethod(system, address, value, true);
+            if (MacroEngine::IsDmaMethod(address)) {
+                dma = true;
+                native_macro->NativeDma(*native_mme, start, address, value, native_registers,
+                                        native_parameters);
+            }
             return true;
         };
         if (patch_dimensions || forward_dimensions) {
@@ -461,7 +458,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                          fmt::join(std::span{native_parameters}.first(
                              std::min<std::size_t>(native_parameters.size(), 8)), ","));
             }
-            const auto snapshot = *native_indirect_dimensions;
+            const auto snapshot = pending_grid;
             u32 upload_offset{};
             std::optional<GPUVAddr> dimensions_destination;
             std::optional<std::array<u32, 3>> resolved_dimensions;
@@ -590,7 +587,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 return emit(address, value);
             });
         const auto& interpreter = native_macro->native_interpreter;
-        if (result.success && !interpreter.read_registers &&
+        if (result.success && !dma && !interpreter.read_registers &&
             !interpreter.reread_data_ram && code_generation == native_macro->native_code_generation) {
             memo.Store(start, native_memo_parameters, interpreter.data_ram_reads,
                        interpreter.data_ram_writes, native_macro->native_writes);
@@ -679,11 +676,13 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         return true;
     case 0xae: case 0xaf: case 0xb0: {
         const GPUVAddr qmd_address = GPUVAddr{native_registers[0xad]} << 8;
-        VideoCommon::TraceNativeQuery(9, memory_manager.GetID(), qmd_address,
-            memory_manager.GpuToCpuAddress(qmd_address).value_or(0), method, argument, 0);
+        static const bool qmd_diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
+        if (qmd_diagnostics) [[unlikely]] {
+            VideoCommon::TraceNativeQuery(9, memory_manager.GetID(), qmd_address,
+                memory_manager.GpuToCpuAddress(qmd_address).value_or(0), method, argument, 0);
+        }
         if (method == 0xae || (method == 0xaf && !(argument & 2)) ||
             (method == 0xb0 && ((argument & 15) == 0 || (argument & 15) == 1))) return true;
-        static const bool qmd_diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
         if ((argument & 15) == 12 && qmd_diagnostics) {
             static u32 captured{};
             if (captured++ == 0 && memory_manager.IsFullyMappedRange(qmd_address, 256)) {
@@ -776,13 +775,15 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                              fmt::join(std::span{descriptor}.subspan(28, 4), ","),
                              fmt::join(std::span{descriptor}.subspan(52, 4), ","));
                 }
-                for (u32 slot = 0; slot < 2; ++slot) {
-                    const u32 flags = descriptor[25 + slot * 4];
-                    if (!(flags & (1U << 23))) continue;
-                    const GPUVAddr destination = (GPUVAddr{flags & 0xff} << 32) | descriptor[24 + slot * 4];
-                    VideoCommon::TraceNativeQuery(7 + slot, memory_manager.GetID(), destination,
-                        memory_manager.GpuToCpuAddress(destination).value_or(0),
-                        descriptor[4], descriptor[26 + slot * 4], flags);
+                if (qmd_diagnostics) [[unlikely]] {
+                    for (u32 slot = 0; slot < 2; ++slot) {
+                        const u32 flags = descriptor[25 + slot * 4];
+                        if (!(flags & (1U << 23))) continue;
+                        const GPUVAddr destination = (GPUVAddr{flags & 0xff} << 32) | descriptor[24 + slot * 4];
+                        VideoCommon::TraceNativeQuery(7 + slot, memory_manager.GetID(), destination,
+                            memory_manager.GpuToCpuAddress(destination).value_or(0),
+                            descriptor[4], descriptor[26 + slot * 4], flags);
+                    }
                 }
                 return true;
             },
@@ -828,8 +829,10 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                             Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
                                 *device, value);
                         }
-                        VideoCommon::TraceNativeQuery(1, memory->GetID(), address,
-                            memory->GpuToCpuAddress(address).value_or(0), 0, value, 1U << 26);
+                        if (qmd_diagnostics) [[unlikely]] {
+                            VideoCommon::TraceNativeQuery(1, memory->GetID(), address,
+                                memory->GpuToCpuAddress(address).value_or(0), 0, value, 1U << 26);
+                        }
                     };
                     VideoCommon::SignalReduction(*rasterizer, memory_manager, address, reduce,
                                                  std::move(write));

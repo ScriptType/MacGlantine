@@ -24,13 +24,13 @@
 #include "common/common_types.h"
 #include "video_core/nx2_coh_book_table.h"
 
-/// The book: who has the newest bytes of each stretch of guest memory (plans/arch-coh-20261222/rebuild-20261223/RULES-BOOK.md,
-/// version 3.4; the letters below are its rules; model: formal-v3/f10-book.txt). It is the one owner of three facts: who holds the
+/// The book: who has the newest bytes of each stretch of guest memory. Names like W1, K2 or 3.7e are its rules, from its design text
+/// (RULES-BOOK) and a TLA+ model of it; neither is part of this source. It is the one owner of three facts: who holds the
 /// newest bytes, which saves under way are newer than memory. It knows no cache, moves no
 /// byte, waits for nothing and calls nobody: whoever asks gets a plan and carries it out.
 ///
 /// An address is a place in the memory backing (an offset), never a device address.
-/// Its lock is a leaf. Diagnosis form only: it decides nothing yet.
+/// Its lock is a leaf. It decides in every build. "Step 3" below: a book that only watches (`decides` false), as in the self-tests of a diagnosis build.
 #ifdef __APPLE__
 #include <arm_acle.h>
 #include <os/lock.h>
@@ -91,7 +91,7 @@ using Name = u64;
 /// Name and edge: an entry that shows a place twice has two edges there. `hold` contains these.
 using Key = u64;
 constexpr Name Memory = 0;
-/// In `hold`, alone: nobody the book can name has the newest bytes. Only the old rules bring this about (step 3): they let the
+/// In `hold`, alone: nobody the book can name has the newest bytes. It comes from step 3: that lets the
 /// last holder go, or the chip wrote through a view that lacked the bytes before. Never memory instead: a page would open, and
 /// the next one to load would count as clean. It ends with the next store (W1) or sure write (W2) there.
 constexpr Name Lost = ~u64{0xff};
@@ -225,7 +225,7 @@ struct Every {
 
 /// What a snapshot of memory's bytes [begin, end) rests on: where the buffer copy lacked them. The others the copy has as well, so each store there is told, and
 /// raises the book's numbers (`gained`). Only `lacked` has to be compared before the snapshot is bound again. Belongs to the snapshot's slot; the numbers are the book's.
-/// Rules 3.9b (model f10-book-same). It rests on W1, every store is told, and on this: who makes one waits first for the window writes accepted in its range, and
+/// Rules 3.9b. It rests on W1, every store is told, and on this: who makes one waits first for the window writes accepted in its range, and
 /// no new device address is mapped to this memory while such a write is under way.
 struct SnapshotProof {
     Name name{}; ///< 0: there is none
@@ -256,6 +256,8 @@ struct Counts {
     u64 inks_reused, mixed_named, mixed_taken, mixed_folded, mixed_written;
 #ifdef NX2_COH_DIAG
     u64 notes_none, notes_none_pushed; // notes "nothing owed" set; ... over another view's mark or note
+    u64 held_passed; // stretches a Take left as they were, without a copy
+    u64 passed, pass_stored, pass_looked, pass_wrong; // named pages a Take passed over by their mark; marked, but a store had come; of the passed one in PassLook looked at; ... and it lacked a byte
     u64 lacks_more, lacks_less, lacks_blocks, lacks_elsewhere; // changes of `lacking`, by stretch; the blocks they lay over; memory lost a byte on another thread than the one that asks MayWindow: 0 expected (diagnosis)
 #endif
     u64 inked, looked_again, masks, folds, no_mask_room; // stores that left a bit and took no lock; ... and whose page changed meanwhile; pages that got a holder's name; ... and lost it again; no room for bits
@@ -311,7 +313,7 @@ public:
         u64 changed{}, once{}, ranges{}, same{}; ///< Replacements after losses; one loss; ranges discarded then; this reach still marked
     };
     /// The number has risen since the ranges were kept: only the bytes that were lost go, if every loss since says where it was, and the rest is kept under the number read
-    /// first (f10-book-trim). Else nothing is done here, and the next KeepMarked begins anew. `at(lo, hi, gone)`: gone(begin, end) for each device interval that shows these places.
+    /// first. Else nothing is done here, and the next KeepMarked begins anew. `at(lo, hi, gone)`: gone(begin, end) for each device interval that shows these places.
     template <class At>
     void Trim(Name v, u64 version, At&& at, MarkLoss* count = nullptr) {
         Entry* const e = Find(v);
@@ -353,7 +355,7 @@ public:
     /// Quick way 2, before a Take: nothing to bring. The caller has the pages' lease, and none is opening.
     /// Both are looked at and accepted in one hold of both cache locks (order 4).
     [[nodiscard]] bool Clean(Name v) const noexcept;
-    /// Quick way 3, `stale` by page (K2; MARK-RULE.md): v needs no Take there, for it holds every byte of these pages through this edge, and no
+    /// Quick way 3, `stale` by page (K2): v needs no Take there, for it holds every byte of these pages through this edge, and no
     /// clear is open on them. Without the lock. The parts of a reach where that is not said are put into `rest`, in whole pages where they can be.
     void Unmarked(Name v, Reach reach, std::vector<Part>& rest) const;
     /// The parts of a reach where memory may have bytes that v lacks: neither v's own mark is there, nor the note that nothing is owed. Only for who
@@ -366,7 +368,7 @@ public:
     [[nodiscard]] bool AllMarked(Key k, u64 lo, u64 hi) const noexcept;
     /// ... said for the pages of the reach that v's place covers wholly, where it is so. By the recorder, after a Take.
     void MarkPages(Name v, Reach reach);
-    /// In a page's one slot, beside a key: "of what this view lacks here memory has nothing" (rules, model f10-book-none). MarkPages sets it, first
+    /// In a page's one slot, beside a key: "of what this view lacks here memory has nothing". MarkPages sets it, first
     /// said, then looked. It is taken back in one place, Account: after any change that leaves memory (or the view itself) among the holders of a
     /// byte there, whoever's it is; and by a store that leaves bits. Never equal to a key, so no reader of the marks takes it for "has all of it".
     static constexpr Key NothingOwed = u64{1} << 63;
@@ -379,7 +381,7 @@ public:
 #ifndef NX2_COH_DIAG
     static constexpr bool decides = true;
 #else
-    bool decides{}; ///< EDEN_NX2_BOOK=decide: where the last holder goes memory holds (M, G). Set once, before anybody asks
+    bool decides{}; ///< The book of a session (nx2_book_door.h), not that of a self-test: where the last holder goes memory holds (M, G). Set once, before anybody asks
 #endif
     void Value(Name report, Name save);
     void Provisional(Name save, u64 lo, u64 hi);
@@ -513,7 +515,7 @@ public:
     /// same hold, as after a sure write. Else every use would walk it again for good. The walk is only the reason to ask. Whether it is clean now.
     bool LacksNothing(Name v) noexcept;
 
-    // Step 3 only: what the old rules do and these rules do not.
+    // Step 3 only: what the rules before the book did and its own do not.
     /// v got the newest bytes, by a way its caller proves (a recorded constant filled in).
     void Joined(Name v, const Part& at);
     /// Other bytes went into v there, and nobody can say which.
@@ -576,7 +578,7 @@ public:
     size_t room_after{}, room_idle{};
     u64 room_at{};
     /// Planted faults (B1's tests and EDEN_NX2_BOOK_PLANT). Each breaks one sentence of the rules.
-    enum class Plant : u8 { None, LandNewest, WriteAnywhere, StoreLeavesDue, OlderStays, ForgetBusy, NoEdge, SaveNoDue, OneOfBoth, StoreDeaf, ShaderDeaf, QueryDeaf, BothDeaf, MarkLate, InkDeaf, InkOnce, AloneFirst, BitsFirst, NameClears, CoverUnfolded, StaleLate, PartClears, ShareQuiet, AskBits, BitsOnly, FoldMemoryOnly, W3Wipes, MarkLooksFirst, MarkBeforeBits, MarkStays, MarkPart, SureNoLook, SureBlind, BlockStays, BlockFirst, BlockLooksFirst, BlockPassed, Count };
+    enum class Plant : u8 { None, LandNewest, WriteAnywhere, StoreLeavesDue, OlderStays, ForgetBusy, NoEdge, SaveNoDue, OneOfBoth, StoreDeaf, ShaderDeaf, QueryDeaf, BothDeaf, MarkLate, InkDeaf, InkOnce, AloneFirst, BitsFirst, NameClears, CoverUnfolded, StaleLate, PartClears, ShareQuiet, AskBits, BitsOnly, FoldMemoryOnly, W3Wipes, MarkLooksFirst, MarkBeforeBits, MarkStays, MarkPart, SureNoLook, SureBlind, BlockStays, BlockFirst, BlockLooksFirst, BlockPassed, PassBlind, Count };
 #ifdef NX2_COH_DIAG
     std::atomic<Plant> plant{};
 #else
@@ -735,6 +737,8 @@ private:
     [[nodiscard]] Key Candidate(u64 page, bool& mixed) const noexcept;
     bool WriteMixed(Key k, u64 first, u64 last, bool sure);
     template <class F> void TakeBits(u64 page, F&& each, bool mixed = false) noexcept;
+    static constexpr u64 PassLook = 64;
+    [[nodiscard]] bool PassesOver(Key k, u64 page) noexcept;
     template <class F> void TakeAll(u64 first, u64 last, F&& each, bool fetched) noexcept;
     enum class Has : u8 { Alone, NotAlone, Not }; ///< What the bits say of the one a page names
     [[nodiscard]] Has InkRun(u64 at, u64& end) const noexcept;
@@ -840,7 +844,8 @@ private:
     std::unique_ptr<std::atomic<Ink*>[]> inks; ///< The bits, for every InkPages pages; made when needed, never freed before the book
     /// By page: the key that holds all of it; 0 says nothing. Derived from `hold` and the bits. Set under the lock by
     /// MarkPages, first the word and then the look; cleared by whoever takes a byte from the key (Account), by a store that leaves its bit
-    /// (LeaveBits, after the bits), and where fetched bits go (ClearShared). It may be 0 too often, never a key too often.
+    /// (LeaveBits, after the bits). Fetched bits go only where the stretches name the key instead (W2, W3, Fold). It may be 0 too often, never a key too
+    /// often: Take rests on it (PassesOver).
     std::atomic<bool> notes{}; ///< Some page had the note NothingOwed since the start
     std::unique_ptr<std::atomic<Key>[], decltype(&std::free)> all_of{nullptr, &std::free};
     /// By block of BlockPages pages, one bit a page. Under the book lock only. A set bit means the page may carry NothingOwed;
@@ -930,7 +935,7 @@ private:
     const Book::Entry* slot{};
 };
 
-/// Rules 3.7h, the door without a walk (model f10-book-doorway). What the operation under way has bound of buffer copies: each different view once, with the placement and
+/// Rules 3.7h, the door without a walk. What the operation under way has bound of buffer copies: each different view once, with the placement and
 /// the number of losses read BEFORE its bind proved the range. The door compares these once, behind the last Take. It says nothing of who holds a byte: a copy of the
 /// book's own words, for this one operation, the recorder's alone. Whatever was not proved this way (a use nobody proved, a second range of a view under another
 /// number, no walk over the vertex buffers) makes the door go the full way.

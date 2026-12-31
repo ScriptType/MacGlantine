@@ -95,7 +95,7 @@ option(ENABLE_UPDATE_CHECKER "Enable update checker" OFF)
 # written by tools/macos/package.sh). Forks leave it off or ship their own feed and key.
 option(GLANTINE_UPDATER "Official builds: in-app updates (Sparkle)" OFF)
 
-option(NX2_COH_DIAG "Compile coherence census, witnesses, fault controls and verification sinks" OFF)
+option(NX2_COH_DIAG "Compile coherence witnesses, fault controls and verification sinks" OFF)
 if (NX2_COH_DIAG)
     add_compile_definitions(NX2_COH_DIAG=1)
 endif()

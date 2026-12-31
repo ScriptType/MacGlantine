@@ -429,16 +429,21 @@ Result AlbumManager::SaveImage(ApplicationAlbumEntry& out_entry, std::span<const
     const std::string file_path =
         fmt::format("{}/{:016x}_{}.png", screenshot_path, title_id, formatted_date);
 
-    const Common::FS::IOFile db_file{file_path, Common::FS::FileAccessMode::Write,
-                                     Common::FS::FileType::BinaryFile};
-
     std::vector<u8> png_image;
     if (!stbi_write_png_to_func(PNGToMemory, &png_image, 1280, 720, STBI_rgb_alpha, image.data(),
                                 0)) {
         return ResultFileCountLimit;
     }
 
-    if (db_file.Write(png_image) != png_image.size()) {
+    bool written = false;
+    {
+        const Common::FS::IOFile file{file_path, Common::FS::FileAccessMode::Write,
+                                      Common::FS::FileType::BinaryFile};
+        written = file.IsOpen() && file.Write(png_image) == png_image.size() && file.Flush();
+    }
+    if (!written) {
+        LOG_ERROR(Service_Capture, "Could not write the game's picture: is the disk full?");
+        Common::FS::RemoveFile(file_path);
         return ResultFileCountLimit;
     }
 

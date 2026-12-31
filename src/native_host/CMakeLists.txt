@@ -19,6 +19,7 @@ add_executable(glantine_native MACOSX_BUNDLE
     open_instance.mm
     path_watcher.h
     path_watcher.mm
+    picture_watch.h
     vma.cpp
     ${CMAKE_SOURCE_DIR}/src/yuzu/startup_checks.cpp
     ${CMAKE_SOURCE_DIR}/src/yuzu/startup_checks.h

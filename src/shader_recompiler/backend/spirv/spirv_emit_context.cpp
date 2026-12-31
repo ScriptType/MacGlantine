@@ -21,6 +21,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/storage_table.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -373,9 +374,9 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
         // One binding with a descriptor per storage buffer (every count is 1), in the same order;
         // the bindings after it keep their numbers (DescriptorLayoutBuilder::Add).
         const u32 count{static_cast<u32>(info.storage_buffers_descriptors.size())};
-        const Id array_type{ctx.TypeArray(struct_type, ctx.Const(count))};
+        const Id buffers_type{ctx.TypeArray(struct_type, ctx.Const(count))};
         const Id id{ctx.AddGlobalVariable(ctx.TypePointer(spv::StorageClass::StorageBuffer,
-                                                          array_type),
+                                                          buffers_type),
                                           spv::StorageClass::StorageBuffer)};
         ctx.Decorate(id, spv::Decoration::Binding, binding);
         ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
@@ -853,7 +854,9 @@ std::vector<RouteRun> PlanRoute(const Profile& profile, const Info& info) {
     // through the u32x2 view (descriptor aliasing); a pointer read through a holder needs one.
     const auto loopable{[&](u32 index) {
         const auto& desc{descs[index]};
-        return !desc.paired_range && desc.cbuf_offset % 8 == 0 && has_u32x2_view(desc.cbuf_index) &&
+        return !desc.paired_range && !StorageTable::Nested(desc.indirect_offset) &&
+               desc.indirect_offset != INDIRECT_CBUF_DESCRIPTOR &&
+               desc.cbuf_offset % 8 == 0 && has_u32x2_view(desc.cbuf_index) &&
                (desc.indirect_offset == ~0U || holder_of(index) != ~0U);
     }};
     const auto same_kind{[&](u32 a, u32 b) {
@@ -1574,8 +1577,29 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     const std::vector<RouteRun> route{
         storage_arrays && info.native_global_bounds ? PlanRoute(profile, info) : std::vector<RouteRun>{}};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,
-                               auto&& callback) {
+                               bool stores, auto&& callback) {
         AddLabel();
+        // A constant buffer named by a descriptor takes loads only. A store in its window means the
+        // buffer it has the address of, and the binding is not marked as written
+        // (MarkRoutableStoresWritten), so the store must not get there.
+        const auto takes{[&](const StorageBufferDescriptor& desc) {
+            return !stores || desc.indirect_offset != INDIRECT_CBUF_DESCRIPTOR;
+        }};
+        // The variables of the route below: SPIR-V wants them at the head of the first block, and
+        // the paired buffers come before the route with blocks of their own.
+        const bool routes_array{info.native_global_bounds && storage_arrays};
+        const bool host_bases{storage_bases_first != ~0U};
+        Id best_distance{}, best_index{}, best_base{}, counter{};
+        if (routes_array) {
+            const Id function_u64{TypePointer(spv::StorageClass::Function, U64)};
+            const Id function_u32{TypePointer(spv::StorageClass::Function, U32[1])};
+            best_distance = AddLocalVariable(function_u64, spv::StorageClass::Function);
+            best_index = AddLocalVariable(function_u32, spv::StorageClass::Function);
+            if (!host_bases) {
+                best_base = AddLocalVariable(function_u64, spv::StorageClass::Function);
+            }
+            counter = AddLocalVariable(function_u32, spv::StorageClass::Function);
+        }
         const size_t num_buffers{info.storage_buffers_descriptors.size()};
         const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
         const auto base_address{[&](size_t index) {
@@ -1585,33 +1609,53 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             if (ssbo.indirect_offset == ~0U) {
                 return OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, ssbo_align_mask));
             }
+            if (ssbo.indirect_offset == INDIRECT_CBUF_DESCRIPTOR) { // (CbufDescriptorAddress)
+                const Id address{OpShiftLeftLogical(
+                    U64,
+                    OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, 0x1fff'ffff'ffffULL)),
+                    Const(4U))};
+                return OpBitwiseAnd(U64, address, Constant(U64, ssbo_align_mask));
+            }
             // The pointer is read through the buffer bound for the constant buffer pointer.
-            const auto holder{std::ranges::find_if(
-                info.storage_buffers_descriptors, [&ssbo](const auto& desc) {
-                    return desc.cbuf_index == ssbo.cbuf_index &&
-                           desc.cbuf_offset == ssbo.cbuf_offset && desc.indirect_offset == ~0U;
-                })};
-            if (holder == info.storage_buffers_descriptors.end()) {
+            const auto read_table = [&](Id table, u32 parent, u32 offset) {
+                const auto holder{
+                    std::ranges::find_if(info.storage_buffers_descriptors, [&](const auto& desc) {
+                        return desc.cbuf_index == ssbo.cbuf_index &&
+                               desc.cbuf_offset == ssbo.cbuf_offset &&
+                               desc.indirect_offset == parent;
+                    })};
+                if (holder == info.storage_buffers_descriptors.end() || !ValidId(table)) {
+                    return Id{};
+                }
+                const size_t holder_index{static_cast<size_t>(
+                    std::distance(info.storage_buffers_descriptors.begin(), holder))};
+                const Id holder_low{OpCompositeExtract(U32[1], table, 0U)};
+                // The holder's buffer starts at its host base (StorageBufferBase), else at its own
+                // pointer aligned down.
+                const Id holder_offset{
+                    storage_bases_first != ~0U
+                        ? OpISub(U32[1], holder_low, StorageBufferHostBase(holder_index))
+                        : OpBitwiseAnd(U32[1], holder_low,
+                                       Const(static_cast<u32>(profile.min_ssbo_alignment - 1)))};
+                const Id byte{OpIAdd(U32[1], holder_offset, Const(offset))};
+                const Id word_index{OpShiftRightLogical(U32[1], byte, Const(2U))};
+                const Id storage{StorageBuffer(holder_index, &StorageDefinitions::U32)};
+                const auto load_word{[&](Id word) {
+                    return OpLoad(U32[1],
+                                  OpAccessChain(storage_types.U32.element, storage, zero, word));
+                }};
+                return OpCompositeConstruct(U32[2], load_word(word_index),
+                                            load_word(OpIAdd(U32[1], word_index, Const(1U))));
+            };
+            const u32 path = ssbo.indirect_offset;
+            const Id pointer_words =
+                StorageTable::Nested(path)
+                    ? read_table(read_table(words, ~0U, StorageTable::First(path)),
+                                 StorageTable::First(path), StorageTable::Second(path))
+                    : read_table(words, ~0U, path);
+            if (!ValidId(pointer_words)) {
                 return Constant(U64, ~u64{0});
             }
-            const size_t holder_index{static_cast<size_t>(
-                std::distance(info.storage_buffers_descriptors.begin(), holder))};
-            const Id holder_low{OpCompositeExtract(U32[1], words, 0U)};
-            // The holder's buffer starts at its host base (StorageBufferBase), else at its own
-            // pointer aligned down.
-            const Id holder_offset{
-                storage_bases_first != ~0U
-                    ? OpISub(U32[1], holder_low, StorageBufferHostBase(holder_index))
-                    : OpBitwiseAnd(U32[1], holder_low,
-                                   Const(static_cast<u32>(profile.min_ssbo_alignment - 1)))};
-            const Id byte{OpIAdd(U32[1], holder_offset, Const(ssbo.indirect_offset))};
-            const Id word_index{OpShiftRightLogical(U32[1], byte, Const(2U))};
-            const Id storage{StorageBuffer(holder_index, &StorageDefinitions::U32)};
-            const auto load_word{[&](Id word) {
-                return OpLoad(U32[1], OpAccessChain(storage_types.U32.element, storage, zero, word));
-            }};
-            const Id pointer_words{OpCompositeConstruct(
-                U32[2], load_word(word_index), load_word(OpIAdd(U32[1], word_index, Const(1U))))};
             return OpBitwiseAnd(U64, OpBitcast(U64, pointer_words), Constant(U64, ssbo_align_mask));
         }};
         const auto access{[&](size_t index, Id ssbo_addr, Id cond) {
@@ -1640,12 +1684,12 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         // records as zeros (Ocarina of Time's near foliage thinned out).
         if (std::ranges::any_of(info.storage_buffers_descriptors,
                                 [](const auto& desc) { return desc.paired_range; })) {
-            const bool host_bases{storage_bases_first != ~0U};
             const Id width{Constant(U64, u64{1} << shift)};
             const auto try_paired{[&](bool loaded) {
                 for (size_t index = 0; index < num_buffers; ++index) {
                     const auto& ssbo{info.storage_buffers_descriptors[index]};
-                    if (!ssbo.paired_range || (ssbo.indirect_offset != ~0U) != loaded) {
+                    if (!ssbo.paired_range || !takes(ssbo) ||
+                        (ssbo.indirect_offset != ~0U) != loaded) {
                         continue;
                     }
                     const Id base{base_address(index)};
@@ -1676,20 +1720,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             try_paired(false);
             try_paired(true);
         }
-        if (info.native_global_bounds && storage_arrays) {
+        if (routes_array) {
             // Profile::route_loop: the choice below as data. Function variables hold the best
             // candidate so far (the first wins ties: strictly closer replaces it); pointer table
             // runs loop (PlanRoute); every pointer is read where the access is, as below. Then
             // one access through the storage buffer array at the winner, none on a miss.
-            const bool host_bases{storage_bases_first != ~0U};
-            const Id function_u64{TypePointer(spv::StorageClass::Function, U64)};
-            const Id function_u32{TypePointer(spv::StorageClass::Function, U32[1])};
-            const Id best_distance{AddLocalVariable(function_u64, spv::StorageClass::Function)};
-            const Id best_index{AddLocalVariable(function_u32, spv::StorageClass::Function)};
-            const Id best_base{host_bases ? Id{}
-                                          : AddLocalVariable(function_u64,
-                                                             spv::StorageClass::Function)};
-            const Id counter{AddLocalVariable(function_u32, spv::StorageClass::Function)};
             OpStore(best_distance, Constant(U64, ~u64{0}));
             OpStore(best_index, Const(~0U));
             if (!host_bases) {
@@ -1718,7 +1753,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             }};
             for (const RouteRun& run : route) {
                 if (run.iterations == 1) {
-                    if (!info.storage_buffers_descriptors[run.first].paired_range) {
+                    if (const auto& desc{info.storage_buffers_descriptors[run.first]};
+                        !desc.paired_range && takes(desc)) {
                         consider(Const(run.first), base_address(run.first));
                     }
                     continue;
@@ -1804,30 +1840,33 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             // Native pointers carry no NVN size word. The address belongs to the candidate buffer
             // whose base is the closest one at or below it (bounds come from the binding).
             std::vector<Id> bases(num_buffers);
-            Id best_index{Const(~0U)};
-            Id best_distance{Constant(U64, ~u64{0})};
+            Id closest_index{Const(~0U)};
+            Id closest_distance{Constant(U64, ~u64{0})};
             for (size_t index = 0; index < num_buffers; ++index) {
-                if (info.storage_buffers_descriptors[index].paired_range) {
+                if (info.storage_buffers_descriptors[index].paired_range ||
+                    !takes(info.storage_buffers_descriptors[index])) {
                     continue;
                 }
                 bases[index] = base_address(index);
                 const Id distance{OpISub(U64, addr, bases[index])};
                 const Id better{OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, bases[index]),
-                                             OpULessThan(U1, distance, best_distance))};
-                best_distance = OpSelect(U64, better, distance, best_distance);
-                best_index = OpSelect(U32[1], better, Const(static_cast<u32>(index)), best_index);
+                                             OpULessThan(U1, distance, closest_distance))};
+                closest_distance = OpSelect(U64, better, distance, closest_distance);
+                closest_index = OpSelect(U32[1], better, Const(static_cast<u32>(index)), closest_index);
             }
             for (size_t index = 0; index < num_buffers; ++index) {
-                if (info.storage_buffers_descriptors[index].paired_range) {
+                if (info.storage_buffers_descriptors[index].paired_range ||
+                    !takes(info.storage_buffers_descriptors[index])) {
                     continue;
                 }
                 access(index, bases[index],
-                       OpIEqual(U1, best_index, Const(static_cast<u32>(index))));
+                       OpIEqual(U1, closest_index, Const(static_cast<u32>(index))));
             }
             return;
         }
         for (size_t index = 0; index < num_buffers; ++index) {
             if (info.storage_buffers_descriptors[index].paired_range ||
+                !takes(info.storage_buffers_descriptors[index]) ||
                 !UsesNvnStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
                 continue;
             }
@@ -1858,7 +1897,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             OpFunctionEnd();
             return func_id;
         }
-        define_body(ssbo_member, addr, element_pointer, shift,
+        define_body(ssbo_member, addr, element_pointer, shift, false,
                     [&](Id ssbo_pointer, Id, Id) { OpReturnValue(OpLoad(type, ssbo_pointer)); });
         OpReturnValue(ConstantNull(type));
         OpFunctionEnd();
@@ -1881,7 +1920,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             OpFunctionEnd();
             return func_id;
         }
-        define_body(ssbo_member, addr, element_pointer, shift, [&](Id ssbo_pointer, Id, Id) {
+        define_body(ssbo_member, addr, element_pointer, shift, true, [&](Id ssbo_pointer, Id, Id) {
             OpStore(ssbo_pointer, data);
             OpReturn();
         });
@@ -1903,6 +1942,27 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
     std::tie(load_global_func_u32x4, write_global_func_u32x4) =
         define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
+    if (True(info.used_storage_buffer_types & (IR::Type::U8 | IR::Type::U16)) &&
+        profile.support_descriptor_aliasing) {
+        // Stores through views of their own width: they touch no neighbouring byte.
+        const auto stores{[&](IR::Opcode lhs, IR::Opcode rhs) {
+            return std::ranges::any_of(program.blocks, [&](const IR::Block* block) {
+                return std::ranges::any_of(block->Instructions(), [&](const IR::Inst& inst) {
+                    return inst.GetOpcode() == lhs || inst.GetOpcode() == rhs;
+                });
+            });
+        }};
+        if (profile.support_int8 && profile.support_storage_buffer_8bit &&
+            stores(IR::Opcode::WriteGlobalU8, IR::Opcode::WriteGlobalS8)) {
+            write_global_func_u8 =
+                define_write(&StorageDefinitions::U8, storage_types.U8.element, U8, 0);
+        }
+        if (profile.support_int16 && profile.support_storage_buffer_16bit &&
+            stores(IR::Opcode::WriteGlobalU16, IR::Opcode::WriteGlobalS16)) {
+            write_global_func_u16 =
+                define_write(&StorageDefinitions::U16, storage_types.U16.element, U16, 1);
+        }
+    }
 
     if (!std::ranges::any_of(info.storage_buffers_descriptors, [&](const auto& descriptor) {
             return info.native_global_bounds || descriptor.paired_range ||
@@ -1966,7 +2026,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const Id value{OpFunctionParameter(type)};
         const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
         define_body(native_add ? &StorageDefinitions::F32 : &StorageDefinitions::U32, address,
-                    native_add ? storage_types.F32.element : storage_types.U32.element, 2,
+                    native_add ? storage_types.F32.element : storage_types.U32.element, 2, true,
                     [&](Id pointer, Id ssbo, Id word) {
                         const auto atomic = [&](Id (Sirit::Module::*op)(Id, Id, Id, Id, Id)) {
                             return (this->*op)(U32[1], pointer, scope, u32_zero_value, value);
@@ -2040,7 +2100,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         const Id comparator{OpFunctionParameter(U32[1])};
         const Id value{OpFunctionParameter(U32[1])};
         const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
-        define_body(&StorageDefinitions::U32, address, storage_types.U32.element, 2,
+        define_body(&StorageDefinitions::U32, address, storage_types.U32.element, 2, true,
                     [&](Id pointer, Id, Id) {
                         OpReturnValue(OpAtomicCompareExchange(U32[1], pointer, scope,
                                                               u32_zero_value, u32_zero_value,
@@ -2528,8 +2588,20 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
 }
 
 void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
+    // The buffer cache keeps a slot for each, and only so many.
+    if (const size_t texel_buffers{info.texture_buffer_descriptors.size() +
+                                   info.image_buffer_descriptors.size()};
+        texel_buffers > Info::MAX_TEXEL_BUFFERS) {
+        throw NotImplementedException("Binding {} texel buffers to a stage that binds {}",
+                                      texel_buffers, Info::MAX_TEXEL_BUFFERS);
+    }
     image_buffers.reserve(info.image_buffer_descriptors.size());
     for (const ImageBufferDescriptor& desc : info.image_buffer_descriptors) {
+        // As for sampled ones: a table has more elements than there are slots, and the device
+        // indexes no texel buffer arrays (vulkan_device.cpp).
+        if (desc.count != 1) {
+            throw NotImplementedException("Array of storage texel buffers");
+        }
         const spv::ImageFormat format{GetImageFormat(desc.format)};
         const StorageSampled sampled{StorageSampledOf(desc.format, desc.is_integer)};
         const Id sampled_type{StorageSampledType(*this, sampled)};
@@ -2541,7 +2613,8 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
             AddCapability(spv::Capability::StorageImageExtendedFormats);
         }
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
-        const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
+        const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
+        const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "imgbuf"));
@@ -2611,8 +2684,12 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
         if (Is1D(desc.type)) {
             AddCapability(spv::Capability::Image1D);
         }
+        if (desc.count > 1) {
+            AddCapability(spv::Capability::StorageImageArrayDynamicIndexing);
+        }
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
-        const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
+        const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
+        const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "img"));
@@ -2961,6 +3038,7 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     std::array<Id, IR::NUM_GENERICS> generics[2]{};
     Id& point_size{mesh_point_size};
     Id primitive_layer{}, primitive_viewport{}, primitive_id_output{};
+    u32 clip_lines{}, next_clip{};
     if (primitive_vertices == 1) {
         point_size = DefineVariable(*this, TypeArray(F32[1], vertex_count), spv::BuiltIn::PointSize,
                                     spv::StorageClass::Output);
@@ -3018,6 +3096,35 @@ void EmitContext::DefineMesh(const IR::Program& program) {
                                             spv::BuiltIn::PointSize, spv::StorageClass::Output);
             }
             return {point_size, ~0U, true};
+        case IR::Attribute::ClipDistance0:
+        case IR::Attribute::ClipDistance1:
+        case IR::Attribute::ClipDistance2:
+        case IR::Attribute::ClipDistance3:
+        case IR::Attribute::ClipDistance4:
+        case IR::Attribute::ClipDistance5:
+        case IR::Attribute::ClipDistance6:
+        case IR::Attribute::ClipDistance7: {
+            // Every element of the array clips, so it holds only the distances that are written.
+            if (clip_lines == 0) {
+                clip_lines = (std::min)(profile.max_user_clip_distances,
+                                        static_cast<u32>(std::ranges::count_if(
+                                            mesh_info.vertex_lines, [](u32 other) {
+                                                return other >= static_cast<u32>(
+                                                                    IR::Attribute::ClipDistance0) &&
+                                                       other <= static_cast<u32>(
+                                                                    IR::Attribute::ClipDistance7);
+                                            })));
+                if (clip_lines == 0) {
+                    return {};
+                }
+                AddCapability(spv::Capability::ClipDistance);
+                clip_distances = DefineVariable(
+                    *this, TypeArray(TypeArray(F32[1], Const(clip_lines)), vertex_count),
+                    spv::BuiltIn::ClipDistance, spv::StorageClass::Output);
+            }
+            return next_clip < clip_lines ? MeshLineTarget{clip_distances, next_clip++, true}
+                                          : MeshLineTarget{};
+        }
         default:
             return {}; // per-primitive values in vertex lines have no vertex output
         }

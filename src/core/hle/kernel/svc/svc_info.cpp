@@ -6,6 +6,8 @@
 
 #include <cstdlib>
 
+#include "common/literals.h"
+#include "core/constants.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
@@ -17,6 +19,18 @@
 #include "core/hle/kernel/svc_version.h"
 
 namespace Kernel::Svc {
+
+namespace {
+using namespace Common::Literals;
+
+/// The memory of the Switch 2 graphics driver, as a program asks for it (InfoType 31). The SDK gives this less what is used
+/// of it (InfoType 32) out as the driver's free memory (nv::GetGraphicsMemoryInfo), and The Duskbloods Network Test takes 0
+/// for a driver that does not run: it makes no window and reads through the empty pointer. The driver here lives on the
+/// host and takes nothing from the guest, so nothing backs this; the size is what the game's retail layout sets aside for it.
+u64 GraphicsDriverMemory(const KProcess& process) {
+    return process.GetProgramId() == Core::Constants::DUSKBLOODS_NETWORK_TEST ? 128_MiB : 0;
+}
+} // Anonymous namespace
 
 /// Gets system/memory information for the current process
 Result GetInfo(Core::System& system, u64* result, InfoType info_id_type, Handle handle, u64 info_sub_id) {
@@ -90,8 +104,9 @@ Result GetInfo(Core::System& system, u64* result, InfoType info_id_type, Handle 
         }
         case InfoType::Nx2RemoteMemorySize:
             // Unknown real value; nothing backs it yet.
-            *result = 0;
-            LOG_WARNING(Kernel_SVC, "(STUBBED) Switch 2 InfoType 31 (remote memory size), returning 0");
+            *result = GraphicsDriverMemory(*process);
+            LOG_WARNING(Kernel_SVC, "(STUBBED) Switch 2 InfoType 31 (remote memory size), returning {:#x}",
+                        *result);
             R_SUCCEED();
         case InfoType::Nx2RemoteMemoryUsed:
             *result = 0;

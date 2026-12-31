@@ -232,6 +232,22 @@ Result ServiceManager::SetStandardSteadyClockBaseTime(s64 base_time) {
     R_SUCCEED();
 }
 
+void ServiceManager::StepStandardSteadyClockBaseTime(s64 base_time) {
+    // `upper` is the last base that was published, both offsets included: a game may have read it.
+    ContinuousAdjustmentTimePoint time_point{};
+    m_steady_clock.GetContinuousAdjustment(time_point);
+    const s64 offsets = m_steady_clock.GetTestOffset() + m_steady_clock.GetInternalOffset();
+    if (base_time + offsets > time_point.upper) {
+        SetStandardSteadyClockBaseTime(base_time);
+        m_steady_clock.GetContinuousAdjustment(time_point);
+    }
+    if (time_point.upper > time_point.lower) {
+        m_steady_clock.SetContinuousAdjustment(time_point.clock_source_id, time_point.upper);
+        m_steady_clock.GetContinuousAdjustment(time_point);
+        m_shared_memory.SetContinuousAdjustment(time_point);
+    }
+}
+
 Result ServiceManager::GetClosestAlarmUpdatedEvent(
     OutCopyHandle<Kernel::KReadableEvent> out_event) {
     LOG_DEBUG(Service_Time, "called.");

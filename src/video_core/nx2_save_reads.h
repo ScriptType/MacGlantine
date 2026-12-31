@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-// EDEN_NX2_BOOK_SAVE_READS=1 (diagnosis form, EDEN_NX2_BOOK=decide, hypervisor): a count, nothing acts on it. Of the bytes that fences save out of
+// EDEN_NX2_BOOK_SAVE_READS=1 (diagnosis form, hypervisor): a count, nothing acts on it. Of the bytes that fences save out of
 // buffer copies (rule X), how many lie in pages that a core of the game touches before they are saved again; and whether a core reads
 // the target of a copy of the game (rule D) before a fence after that copy is signalled: until then it would be late without the
 // mirror (what memory had at the source is written there at once), and is late today where the chip had not finished the source. After a landing its pages get the hypervisor's

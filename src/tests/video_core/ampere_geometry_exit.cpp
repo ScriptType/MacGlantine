@@ -151,7 +151,7 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
 
     code = Program;
     code[8].words[1] = 3;
-    RequireRejected(code, reads, 0x80);
+    RequireAccepted(code); // R3 holds the handler's offset
 
     code = Program;
     code[8].words[2] = 0x00703070;
@@ -165,7 +165,7 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
 
     code = Program;
     code[9] = Nop;
-    RequireRejected(code, unmodeled, 0x90);
+    RequireAccepted(code); // R3 holds the handler's offset
 
     code = Program;
     code[6] = Instruction{{0x0000194d, 0, 0x03800000, 0x000fea00}};
@@ -181,13 +181,13 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
     code[9] = Instruction{{0xff037321, 0x00007007, 0x00000000, 0x000e2800}};
     RequireAccepted(code);
     code[9].words[1] = 0x00007003;
-    RequireRejected(code, reads, 0x90);
+    RequireAccepted(code); // R3 holds the handler's offset
     // OUT.EMIT R3, R7, RZ writes the next handle to R3; with the handle in R3 it reads it.
     code = Program;
     code[9] = Instruction{{0x07037324, 0xff, 0x00004000, 0x000e2800}};
     RequireAccepted(code);
     code[9].words[0] = 0x03037324;
-    RequireRejected(code, reads, 0x90);
+    RequireAccepted(code); // R3 holds the handler's offset
 
     // FMUL R3, R29, c[0x3][0x4] (Fire Emblem: Fortune's Weave's geometry programs): writes R3;
     // with R3 as a source it reads it.
@@ -195,10 +195,10 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
     code[9] = Instruction{{0x1d037a20, 0x00c00100, 0x00410000, 0x041fe200}};
     RequireAccepted(code);
     code[9].words[0] = 0x03037a20;
-    RequireRejected(code, reads, 0x90);
+    RequireAccepted(code); // R3 holds the handler's offset
     // FFMA R3, R7, R8, R3 reads its third source.
     code[9] = Instruction{{0x07037223, 0x00000008, 0x00000003, 0x000fe200}};
-    RequireRejected(code, reads, 0x90);
+    RequireAccepted(code); // R3 holds the handler's offset
     code[9].words[2] = 0x00000009;
     RequireAccepted(code);
     // FSETP P0, PT, R7, R8, PT writes P0; with P0 as its combining predicate it reads it.
@@ -218,7 +218,7 @@ TEST_CASE("Ampere geometry exit setup liveness models MUFU and scalar 2D TEX",
     code[9] = Instruction{{0x00037308, 0x00000008, 0x00001400, 0x000fe200}};
     RequireAccepted(code);
     code[9].words[1] = 3;
-    RequireRejected(code, reads, 0x90);
+    RequireAccepted(code); // R3 holds the handler's offset
 
     // TEX.SCR.LZ R33, R7, R8, 2D (Xenoblade Chronicles 3 and 1): x in a, y in b.
     constexpr Instruction tex{{0x07217b60, 0x30800808, 0x009e01ff, 0x00014200}};
@@ -226,7 +226,7 @@ TEST_CASE("Ampere geometry exit setup liveness models MUFU and scalar 2D TEX",
     code[6] = tex;
     RequireAccepted(code);
     code[6].words[0] = 0x03217b60;
-    RequireRejected(code, reads, 0x60);
+    RequireAccepted(code); // R3 holds the handler's offset
     code[6] = tex;
     code[6].words[1] = 0x30800801;
     RequireRejected(code, reads, 0x60);
@@ -247,7 +247,7 @@ TEST_CASE("Ampere geometry exit setup liveness models MUFU and scalar 2D TEX",
     code[9] = tex;
     code[9].words[0] = 0x07037b60;
     code[10] = Nop;
-    RequireRejected(code, unmodeled, 0xa0);
+    RequireAccepted(code); // R3 holds the handler's offset
 }
 
 TEST_CASE("Ampere geometry exit accepts a jump table inside the body",
@@ -329,12 +329,12 @@ TEST_CASE("Ampere geometry exit accepts a jump table inside the body",
     RequireRejected(shorter, "native computed branch without a self-branch after the handler", 0xb0);
     code = Table;
     code[6].words[0] = 0x03017817; // IMNMX reads R3
-    RequireRejected(code, "native body reads exit setup state", 0x60);
+    CHECK(AnalyzeGeometryExit(code).keeps_handler_offset);
     code = Table;
     code[10] = Nop; // R3 is still live at the jump
-    RequireRejected(code, "native instruction before exit setup state is dead", 0xa0);
+    CHECK(AnalyzeGeometryExit(code).keeps_handler_offset);
     code[10] = Instruction{{0x00007945, 0x20, 0x03800000, 0x000fe200}};
-    RequireRejected(code, "native instruction before exit setup state is dead", 0xb0);
+    CHECK(AnalyzeGeometryExit(code).keeps_handler_offset);
 }
 
 TEST_CASE("Ampere geometry exit tracks the reverse-encoded global load predicate",

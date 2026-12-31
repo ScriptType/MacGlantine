@@ -15,25 +15,43 @@ class System;
 
 namespace Service::Sockets {
 
+/// The numbers of the console (the table of error texts in the games' SDK has the same)
 enum class Errno : u32 {
     SUCCESS = 0,
+    PERM = 1,
     INTR = 4,
+    IO = 5,
     BADF = 9,
     AGAIN = 11,
+    NOMEM = 12,
+    ACCES = 13,
     INVAL = 22,
+    NFILE = 23,
     MFILE = 24,
     PIPE = 32,
+    DOM = 33,
+    DESTADDRREQ = 89,
     MSGSIZE = 90,
+    PROTOTYPE = 91,
+    NOPROTOOPT = 92,
+    PROTONOSUPPORT = 93,
+    OPNOTSUPP = 95,
     AFNOSUPPORT = 97,
+    ADDRINUSE = 98,
     ADDRNOTAVAIL = 99,
+    NETDOWN = 100,
     NETUNREACH = 101,
     CONNABORTED = 103,
     CONNRESET = 104,
+    NOBUFS = 105,
+    ISCONN = 106,
     NOTCONN = 107,
     TIMEDOUT = 110,
     CONNREFUSED = 111,
+    HOSTDOWN = 112,
+    HOSTUNREACH = 113,
+    ALREADY = 114,
     INPROGRESS = 115,
-    ISCONN = 106,
 };
 
 enum class GetAddrInfoError : s32 {
@@ -207,6 +225,8 @@ enum class OptName : u32 {
     BINTIME = 0x2000,
     NO_OFFLOAD = 0x4000,
     NO_DDP = 0x8000,
+    NN_SHUTDOWN_EXEMPT = 0x10000,
+    NN_LINGER = 0x80000001,
 };
 
 enum class ShutdownHow : s32 {

@@ -77,6 +77,7 @@ struct ConstBufferAddr {
     u32 secondary_offset;
     u32 secondary_shift_left;
     IR::U32 dynamic_offset;
+    u32 size_shift{}; ///< Byte stride exponent inferred before retaining a guarded Phi.
     u32 count;
     bool has_secondary;
     u32 handle_program{~0U}; ///< index in Info::handle_programs for a handle computed per draw
@@ -102,6 +103,12 @@ public:
     /// a mapped GPU address (a pointer table the program loads its buffer pointer from).
     [[nodiscard]] virtual bool IsCbufIndirectStorageBufferPointer(u32, u32, u32) {
         return true;
+    }
+
+    /// The precache guesses which constant buffer words are pointers. After a translation that left
+    /// an access without its buffer: true, once, if another guess is worth a second translation.
+    [[nodiscard]] virtual bool GuessMorePointers() {
+        return false;
     }
 
     /// Native programs: slots classified as non-pointers because they held null or an unmapped

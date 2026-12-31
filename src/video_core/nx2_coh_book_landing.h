@@ -47,8 +47,6 @@ private:
 };
 /// Frozen at recording, retained by the actual download, including while its source retires.
 [[nodiscard]] Ticket CaptureTicket(Path path, u64 image, u64 begin, u64 end) noexcept;
-/// The ticket's bytes are in Maxwell GOB order (Coh::Ingress): its landing marks nothing.
-void MarkTicketMaxwell(const Ticket& ticket) noexcept;
 /// `keep_x8`: as LandBook.
 u64 LandGuest(const Ticket& ticket, u64 begin, u64 end, const u8* data, bool keep_x8 = false) noexcept;
 

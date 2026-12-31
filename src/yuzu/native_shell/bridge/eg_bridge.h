@@ -48,6 +48,8 @@ void eg_app_update_relaunch_cancelled(void);
 /// A modal question of the host app runs (nested event loop): native actions must stay
 /// disabled meanwhile.
 bool eg_app_modal_active(void);
+/// The graphics chip stands still (Common::HostFault::Standstill). Any thread.
+bool eg_app_chip_stands(void);
 /// EDEN_NX2_NATIVE_SHELL_GLASS=1: show the Quick Settings glass panel at every game start
 /// (scripted frame-time A/B runs of the glass cost).
 bool eg_app_glass_at_start(void);

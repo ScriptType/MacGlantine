@@ -281,8 +281,11 @@ private func world<T: Sendable>(_ body: @MainActor () -> T) -> T { MainActor.ass
 @_cdecl("eg_settings_set_ui_script_next") func mock_set_ui_script_next(_ step: UInt64) {}
 @_cdecl("eg_app_quit") func mock_app_quit() {}
 @_cdecl("eg_app_relaunch") func mock_app_relaunch() {}
+@_cdecl("eg_app_update_relaunch") func mock_app_update_relaunch() {}
+@_cdecl("eg_app_update_relaunch_cancelled") func mock_app_update_relaunch_cancelled() {}
 @_cdecl("eg_app_next_answer") func mock_app_next_answer(_: Bool) {}
 @_cdecl("eg_app_modal_active") func mock_app_modal_active() -> Bool { false }
+@_cdecl("eg_app_chip_stands") func mock_app_chip_stands() -> Bool { false }
 @_cdecl("eg_app_glass_at_start") func mock_app_glass_at_start() -> Bool { false }
 @_cdecl("eg_app_bar_forced") func mock_app_bar_forced() -> Bool { false }
 @_cdecl("eg_app_log_json") func mock_app_log_json() -> UnsafeMutablePointer<CChar>? {
@@ -307,6 +310,7 @@ private func world<T: Sendable>(_ body: @MainActor () -> T) -> T { MainActor.ass
 @_cdecl("eg_session_stop") func mock_session_stop() {}
 @_cdecl("eg_session_restart") func mock_session_restart() {}
 @_cdecl("eg_session_screenshot") func mock_session_screenshot() {}
+@_cdecl("eg_session_capture_cover") func mock_session_capture_cover() {}
 @_cdecl("eg_session_take_pads") func mock_session_take_pads(_ taken: Bool) -> Bool { true }
 @_cdecl("eg_session_rearm_pads") func mock_session_rearm_pads() {}
 @_cdecl("eg_session_skip_precache") func mock_session_skip_precache() {}
@@ -342,6 +346,12 @@ private func world<T: Sendable>(_ body: @MainActor () -> T) -> T { MainActor.ass
 @_cdecl("eg_library_open_save_data") func mock_library_open_save_data(_ id: UnsafePointer<CChar>?, _ path: UnsafePointer<CChar>?) {}
 @_cdecl("eg_library_open_mod_folder") func mock_library_open_mod_folder(_ id: UnsafePointer<CChar>?, _ path: UnsafePointer<CChar>?) {}
 @_cdecl("eg_library_shader_cache_path") func mock_library_shader_cache_path(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { out("") }
+@_cdecl("eg_library_set_cover") func mock_library_set_cover(_ id: UnsafePointer<CChar>?, _ path: UnsafePointer<CChar>?, _ automatic: Bool) -> Bool { false }
+
+@_cdecl("eg_movein_scan_json") func mock_movein_scan_json() -> UnsafeMutablePointer<CChar>? { out("[]") }
+@_cdecl("eg_movein_state_json") func mock_movein_state_json() -> UnsafeMutablePointer<CChar>? { out("{}") }
+@_cdecl("eg_movein_run") func mock_movein_run(_ choice: UnsafePointer<CChar>?) {}
+@_cdecl("eg_movein_undo") func mock_movein_undo() {}
 
 @_cdecl("eg_history_json") func mock_history_json(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
     out(#"{"sessions":[],"undo":"","bytes":0,"pending":false}"#)

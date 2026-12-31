@@ -110,6 +110,8 @@ kk_files = files(
   'kk_query_table.c',
   'kk_queue.h',
   'kk_queue.c',
+  'kk_record.h',
+  'kk_record.c',
   'kk_sampler.h',
   'kk_sampler.c',
   'kk_shader.h',

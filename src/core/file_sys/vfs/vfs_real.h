@@ -63,6 +63,8 @@ private:
     std::unique_lock<std::mutex> RefreshReference(const std::string& path, OpenMode perms,
                                                   FileReference& reference);
     void DropReference(std::unique_ptr<FileReference>&& reference);
+    /// Closes the host file; the next access opens it again. With list_lock held.
+    void CloseReferenceLocked(FileReference& reference);
 
 private:
     friend class RealVfsDirectory;

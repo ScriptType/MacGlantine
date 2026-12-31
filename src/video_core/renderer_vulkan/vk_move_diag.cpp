@@ -27,6 +27,7 @@ using VideoCommon::ImageInfo;
 using VideoCommon::ImageType;
 using VideoCore::Surface::PixelFormat;
 
+#ifdef NX2_COH_DIAG
 namespace {
 constexpr u64 MaxDump = 64ULL << 20;    ///< of one image in a check
 constexpr u64 LargeDump = 8ULL << 20;   ///< judging one of these takes long: twice a kind
@@ -74,6 +75,7 @@ MoveDiag::MoveDiag(TextureCacheRuntime& runtime_) : runtime{runtime_}, mover{run
 MoveDiag::~MoveDiag() {
     Report();
 }
+#endif
 
 std::vector<VkBufferImageCopy> MoveDiag::DumpCopies(const Move::Dumped& view,
                                                     VkImageAspectFlags aspect, u64 offset,
@@ -81,8 +83,7 @@ std::vector<VkBufferImageCopy> MoveDiag::DumpCopies(const Move::Dumped& view,
     std::vector<VkBufferImageCopy> copies;
     const ImageInfo& info = *view.info;
     const bool planes = aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
-    const u64 stencils = Move::DumpBytes(view, resolution) / 5 * 4;
-    const u32 bytes = BytesPerBlock(info.format);
+    const u64 texels = Move::DumpBytes(view, resolution) / 5;
     for (const bool stencil : {false, true}) {
         if (stencil && !planes) {
             break;
@@ -92,10 +93,11 @@ std::vector<VkBufferImageCopy> MoveDiag::DumpCopies(const Move::Dumped& view,
             if (view.scaled) {
                 extent = {resolution.ScaleUp(extent.width), resolution.ScaleUp(extent.height), 1};
             }
+            const auto place = VideoCommon::PlaceInPlanes(info.format, texels, copy.buffer_offset);
             copies.push_back({
                 .bufferOffset = offset + (!planes   ? copy.buffer_offset
-                                          : stencil ? stencils + copy.buffer_offset / bytes
-                                                    : copy.buffer_offset / bytes * 4),
+                                          : stencil ? place.stencil
+                                                    : place.depth),
                 .bufferRowLength = info.type == VideoCommon::ImageType::Linear ? copy.buffer_row_length : Common::AlignUp(extent.width, DefaultBlockWidth(info.format)),
                 .bufferImageHeight = Common::AlignUp(extent.height, DefaultBlockHeight(info.format)),
                 .imageSubresource{!planes   ? aspect
@@ -139,6 +141,7 @@ void MoveDiag::Copies(Scheduler& scheduler, std::span<const VkBufferImageCopy> c
     });
 }
 
+#ifdef NX2_COH_DIAG
 void MoveDiag::Fill(Image& image, u64 seed) {
     VideoCommon::EntryCheck::Excluded(reinterpret_cast<u64>(image.Handle()),
                                       VideoCommon::EntryCheck::Why::Test, false);
@@ -400,7 +403,8 @@ void MoveDiag::SelfTest(bool native) {
     std::string out;
     const bool scale = runtime.resolution.active;
     // `a` and `b`: each as an image, scaled or not, or now and then as guest bytes or a save
-    const auto one = [&](PixelFormat a, PixelFormat b, bool both_ways, u32 fault) {
+    // `pitched`: a save into an image, of which the first (1), the second (2) or both (3) lie row by row
+    const auto one = [&](PixelFormat a, PixelFormat b, bool both_ways, u32 fault, u32 pitched = 0) {
         std::vector<Part> parts;
         std::array<u32, 2> kinds{}; // 0: an image, 1: a save, 2: guest bytes
         std::array<bool, 2> scaled{};
@@ -410,13 +414,26 @@ void MoveDiag::SelfTest(bool native) {
             const size_t i = parts.size();
             const bool stencil = VideoCore::Surface::GetFormatType(format) ==
                                  VideoCore::Surface::SurfaceType::DepthStencil;
-            scaled[i] = scale && DefaultBlockWidth(format) == 1 && below(3) != 0;
+            scaled[i] = scale && pitched == 0 && DefaultBlockWidth(format) == 1 && below(3) != 0;
             if (stencil && i == 1 && a == b) {
                 scaled[1] = scaled[0]; // (it goes to its own scale only)
             }
             whole |= stencil;
             kinds[i] = fault != 0 || stencil || below(6) != 0 ? 0 : 1 + below(2);
             Part part{.info = info_of(format, scaled[i])};
+            if (pitched != 0) { // (small: rows against blocks are many rectangles)
+                kinds[i] = i == 0 ? 1 : 0;
+                part.info.size.height = 1 + below(8);
+                part.info.resources = {1, 1};
+                part.info.layer_stride = VideoCommon::CalculateLayerStride(part.info);
+            }
+            if ((pitched >> i & 1) != 0) {
+                const u32 row = part.info.size.width * VideoCore::Surface::BytesPerBlock(format);
+                part.info.type = ImageType::Linear;
+                part.info.block = {};
+                part.info.layer_stride = 0;
+                part.info.pitch = Common::AlignUp(row, 32U) + 32 * below(4);
+            }
             part.guest_size = VideoCommon::CalculateGuestSizeInBytes(part.info);
             name += fmt::format(" {}{}", kinds[i] == 1 ? "save " : kinds[i] == 2 ? "bytes " : "",
                                 NameOf(part.info, scaled[i]));
@@ -428,7 +445,7 @@ void MoveDiag::SelfTest(bool native) {
         const u64 end = (std::min)(parts[0].guest_size, starts[1] + parts[1].guest_size);
         std::vector<Move::Run> runs;
         const u32 grain = below(4);
-        const u64 step = whole || grain > 1 ? 512 : grain == 0 ? 16 : 1;
+        const u64 step = pitched != 0 ? 16 : whole || grain > 1 ? 512 : grain == 0 ? 16 : 1;
         bool forth = true;
         for (u64 at = begin; at < end;) {
             const u64 size = (std::min)(end - at, below(3) == 0 ? end : (1 + below(80)) * (step == 1 ? 97 : step));
@@ -532,6 +549,17 @@ void MoveDiag::SelfTest(bool native) {
                 ++done;
             }
         }
+        // A save of a pitch image, into a pitch image, or both: the rows of a save (Plan::One). Colours of whole texels only
+        u32 pitched = 0;
+        const u64 before = tally[0].paths[1], refused = tally[0].refused[static_cast<size_t>(Move::Refusal::Layout)], wrong = tally[0].wrong + tally[0].accounts;
+        for (const PixelFormat format : formats) {
+            const auto type = VideoCore::Surface::GetFormatType(format);
+            if (type != VideoCore::Surface::SurfaceType::ColorTexture || DefaultBlockHeight(format) != 1) continue;
+            one(format, format, false, 0, 1 + pitched++ % 3);
+        }
+        const u64 lacking = tally[0].refused[static_cast<size_t>(Move::Refusal::Layout)] - refused;
+        LOG_INFO(Render_Vulkan, "move_start saves and pitch images: cases {} right {} refused {} verdict={}", pitched, tally[0].paths[1] - before, lacking,
+                 tally[0].wrong + tally[0].accounts != wrong || lacking != 0 ? "WRONG" : tally[0].paths[1] - before >= 3 ? "RIGHT" : "NOT_EXERCISED");
     } catch (const std::exception& error) {
         ++tally[0].wrong;
         LOG_ERROR(Render_Vulkan, "move_wrong start: {}", error.what());
@@ -720,6 +748,7 @@ void MoveDiag::Report() const {
                  name, entry.pairs, entry.bytes, entry.compute, entry.refused, entry.pieces, entry.example);
     }
 }
+#endif
 
 } // namespace Vulkan
 

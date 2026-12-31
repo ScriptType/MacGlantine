@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <queue>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,8 +36,11 @@ struct TextureInst {
     ConstBufferAddr cbuf;
     IR::Inst* inst;
     IR::Block* block;
-    /// The handle word reaches the handle only as the address of a load (see ReachesOutsideLoads)
+    /// The handle word reaches the handle only as the address of a load (see ReachesOutsideLoads),
+    /// or it is an image write whose array index comes after it: no image is bound
     bool pointer_word{};
+    /// (the second of the two: the word is a handle, not an unbound pointer)
+    bool late_index{};
 };
 
 // Light tables for the program the pass on this thread runs on: handle table arrays,
@@ -112,7 +116,7 @@ constexpr u32 DESCRIPTOR_SIZE_SHIFT = u32(std::countr_zero(DESCRIPTOR_SIZE));
 constexpr u32 DESCRIPTOR_MAX_COUNT = 1024;
 
 u32 DynamicDescriptorSizeShift(const IR::U32& dynamic_offset) {
-    const IR::Inst* const inst = dynamic_offset.InstRecursive();
+    const IR::Inst* const inst = dynamic_offset.TryInstRecursive();
     if (!inst || inst->GetOpcode() != IR::Opcode::ShiftLeftLogical32)
         return DESCRIPTOR_SIZE_SHIFT;
     const IR::Value shift = inst->Arg(1);
@@ -139,7 +143,7 @@ u32 DynamicDescriptorCount(u32 base_offset, u32 size_shift, u32 max_descriptors)
 // FLO (FindUMsb, or 31 minus it for FLO.SH) takes one of 32. Its -1 for no bit set is past any
 // count, so it takes the last element as it does in a longer array.
 u32 DynamicDescriptorIndexLimit(const IR::U32& dynamic_offset, u32 size_shift) {
-    const IR::Inst* const offset = dynamic_offset.InstRecursive();
+    const IR::Inst* const offset = dynamic_offset.TryInstRecursive();
     if (!offset || offset->GetOpcode() != IR::Opcode::ShiftLeftLogical32 ||
         !offset->Arg(1).IsImmediate() || offset->Arg(1).U32() != size_shift) {
         return ~0U;
@@ -411,7 +415,7 @@ bool IsStorageImageOpcode(IR::Opcode opcode) {
 u32 DescriptorSizeShift(const ConstBufferAddr& cbuf) {
     return cbuf.count <= 1              ? DESCRIPTOR_SIZE_SHIFT
            : cbuf.handle_program != ~0U ? 0U
-                                        : DynamicDescriptorSizeShift(cbuf.dynamic_offset);
+                                        : cbuf.size_shift;
 }
 
 TextureType ResolvedTextureType(Environment& env, const TextureInst& texture_inst,
@@ -567,11 +571,6 @@ static inline TexturePixelFormat ReadTexturePixelFormatCached(Environment& env,
     if (cbuf.handle_program != ~0U) return TexturePixelFormat::A8B8G8R8_UNORM;
     return env.ReadTexturePixelFormat(GetTextureHandleCached(env, cbuf));
 }
-static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
-                                                        const ConstBufferAddr& cbuf) {
-    if (cbuf.handle_program != ~0U) return false;
-    return env.IsTexturePixelFormatInteger(GetTextureHandleCached(env, cbuf));
-}
 
 
 std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
@@ -703,15 +702,6 @@ bool ReachesOutsideLoads(const IR::Value& value, const IR::Inst* target, const I
     return false;
 }
 
-bool ReadsCbufAtDynamicOffset(const IR::Value& value) {
-    const IR::Value resolved{value.Resolve()};
-    if (resolved.IsImmediate()) {
-        return false;
-    }
-    const IR::Inst* const inst{resolved.InstRecursive()};
-    return inst->GetOpcode() == IR::Opcode::GetCbufU32 && !inst->Arg(1).Resolve().IsImmediate();
-}
-
 std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
     // A value loaded from memory is not a constant buffer word, whatever its address is built
     // from: the search does not look into a load's operands (a handle read from a storage
@@ -734,9 +724,10 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
         if (const std::optional result = TryGetConstBuffer(inst, env, host_info, block)) {
             return result;
         }
-        // table[dynamic] | word: the word alone is not the handle.
-        if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 &&
-            (ReadsCbufAtDynamicOffset(inst->Arg(0)) || ReadsCbufAtDynamicOffset(inst->Arg(1)))) {
+        // A handle joined from parts that are not two constant buffer words (one is loaded through
+        // a pointer, or read from a table at a computed index): either part alone names another
+        // texture or sampler. MakeInst computes the whole for each draw.
+        if (inst->GetOpcode() == IR::Opcode::BitwiseOr32) {
             return std::nullopt;
         }
         if (IsMemoryLoad(inst->GetOpcode())) {
@@ -781,6 +772,11 @@ thread_local int g_handle_depth{};
 // already built is loaded from its slot, and a load whose address does not build may become the
 // index word), so the caller drops a build that went too deep even when it returned a program.
 thread_local bool g_handle_too_deep{};
+// Whether the build keeps only values with several uses, in the slots a program can name. It keeps
+// every value otherwise, and CompactHandleSlots drops the slots nothing loads: use counts include
+// uses by instructions nothing uses, so with them the code of one handle could differ between two
+// instructions, which then did not share its program and descriptor.
+thread_local bool g_handle_limit_slots{};
 
 // A handle read from a table at an index each invocation reads for itself (a light index from a
 // per-pixel light list, say) has no single value for a draw. With g_handle_index_allowed, the
@@ -862,12 +858,15 @@ bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& bud
             // does an index word the dropped code took.
             g_handle_index = index_before;
             code.resize(start);
-            std::erase_if(g_handle_slots, [first_slot](const auto& entry) {
-                return entry.second != ~0U && entry.second >= first_slot;
-            });
-            g_handle_slot_count = first_slot;
+            if (g_handle_slot_count != first_slot) {
+                std::erase_if(g_handle_slots, [first_slot](const auto& entry) {
+                    return entry.second != ~0U && entry.second >= first_slot;
+                });
+                g_handle_slot_count = first_slot;
+            }
         }
-        if (result && inst->UseCount() > 1 && g_handle_slots.size() < 256) {
+        if (result && (!g_handle_limit_slots ||
+                       (inst->UseCount() > 1 && g_handle_slots.size() < MAX_HANDLE_SLOTS))) {
             const u32 slot = g_handle_slot_count++;
             g_handle_slots.emplace(inst, slot);
             code.push_back(static_cast<u32>(Op::Tee));
@@ -1217,11 +1216,10 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         if (!build(0) || !build(1) || !build(2)) return false;
         emit(Op::Select);
         return true;
+    case IR::Opcode::LoadLocal:
     case IR::Opcode::LoadSharedU32:
-        if (g_handle_load_depth > 0) {
-            if (const std::optional word{SpilledWord(*inst)}) {
-                return BuildHandleProgram(*word, code, budget, block);
-            }
+        if (const std::optional word{SpilledWord(*inst)}) {
+            return BuildHandleProgram(*word, code, budget, block);
         }
         g_handle_failure = inst->GetOpcode();
         return false;
@@ -1250,19 +1248,66 @@ size_t HandleOperands(HandleOp op) {
     }
 }
 
-// Drops the Tee operations ending a program (they keep the result for nothing), so that two
-// instructions reading the same handle share the program and the descriptor.
-void TrimTrailingTees(std::vector<u32>& code) {
+// Drops the Tee operations whose slot no Load reads and numbers the other slots in order, so that
+// two instructions reading the same handle share the program and the descriptor. False, leaving
+// the program as it is, if more slots are read than a program can name.
+bool CompactHandleSlots(std::vector<u32>& code) {
     using Op = HandleOp;
-    size_t end{};
+    std::unordered_map<u32, u32> slots;
     for (size_t pc = 0; pc < code.size();) {
         const Op op{static_cast<Op>(code[pc++])};
-        pc += HandleOperands(op);
-        if (op != Op::Tee) {
-            end = (std::min)(pc, code.size());
+        if (op == Op::Load) {
+            slots.emplace(code[pc], ~0U);
         }
+        pc += HandleOperands(op);
     }
-    code.resize(end);
+    if (slots.size() > MAX_HANDLE_SLOTS) {
+        return false;
+    }
+    std::vector<u32> compact;
+    compact.reserve(code.size());
+    u32 count{};
+    for (size_t pc = 0; pc < code.size();) {
+        const size_t begin{pc};
+        const Op op{static_cast<Op>(code[pc++])};
+        pc += HandleOperands(op);
+        if (op != Op::Tee && op != Op::Load) {
+            compact.insert(compact.end(), code.begin() + begin, code.begin() + pc);
+            continue;
+        }
+        const auto slot{slots.find(code[begin + 1])};
+        if (slot == slots.end()) {
+            continue;
+        }
+        if (op == Op::Tee) { // before every Load of its slot
+            slot->second = count++;
+        }
+        compact.push_back(code[begin]);
+        compact.push_back(slot->second);
+    }
+    code = std::move(compact);
+    return true;
+}
+
+// Builds the handle program of an instruction's handle; false if it has none.
+bool BuildInstHandleProgram(const IR::Value& handle, std::vector<u32>& code, int& budget,
+                            const IR::Block* block) {
+    for (const bool limit_slots : {false, true}) {
+        code.clear();
+        budget = 4096;
+        g_handle_index = IR::Value{};
+        g_handle_too_deep = false;
+        g_handle_limit_slots = limit_slots;
+        if (!BuildHandleProgram(handle, code, budget, block) || g_handle_too_deep) {
+            return false;
+        }
+        if (CompactHandleSlots(code)) {
+            return true;
+        }
+        // More shared values than slots: with the limit, those past it are computed again. The
+        // code then depends on use counts, as whether a value has a slot does.
+    }
+    return false;
 }
 
 // Elements of the descriptor array of a handle read from a table at an index word (see
@@ -1353,6 +1398,28 @@ private:
 thread_local const IR::Program* g_program{};
 thread_local std::optional<Dominance> g_dominance;
 
+// The place of each instruction of g_program in the order the backend emits them.
+thread_local std::unordered_map<const IR::Inst*, size_t> g_emission_order;
+
+// Whether the index of a descriptor array is emitted before the instruction that uses it. Tracking
+// a handle a loop carries can end at a word the loop reads only after the instruction.
+bool IndexEmittedBefore(const ConstBufferAddr& addr, const IR::Inst& use) {
+    if (addr.count <= 1 || addr.dynamic_offset.IsEmpty() || addr.dynamic_offset.IsImmediate()) {
+        return true;
+    }
+    if (g_emission_order.empty()) {
+        for (const IR::Block* const block : g_program->blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                g_emission_order.emplace(&inst, g_emission_order.size());
+            }
+        }
+    }
+    const auto index{g_emission_order.find(addr.dynamic_offset.InstRecursive())};
+    const auto user{g_emission_order.find(&use)};
+    return index == g_emission_order.end() || user == g_emission_order.end() ||
+           index->second < user->second;
+}
+
 // The one value a web of Phis carries (a stack pointer through loops), else the value itself.
 IR::Value ThroughPhis(const IR::Value& value) {
     const IR::Value start{value.Resolve()};
@@ -1398,17 +1465,28 @@ std::pair<const IR::Inst*, u32> SharedAddress(const IR::Value& address) {
     return {inst, 0};
 }
 
-// The value of the only store a shared memory load can read: one 32-bit store to its address
-// that runs before it, with every other shared memory write provably elsewhere.
+// The value of the only store a shared or local memory load can read: one 32-bit store to its
+// address that runs before it, with every other write to that memory provably elsewhere.
 std::optional<IR::Value> SpilledWord(const IR::Inst& load) {
     if (g_program == nullptr) {
         return std::nullopt;
     }
+    // (local memory is addressed in words, and written in words alone)
+    const bool local{load.GetOpcode() == IR::Opcode::LoadLocal};
+    const u32 reach{local ? 0U : 3U};
     const auto [base, offset]{SharedAddress(load.Arg(0))};
     const IR::Inst* store{};
     for (const IR::Block* const block : g_program->post_order_blocks) {
         for (const IR::Inst& inst : block->Instructions()) {
+            if (local && inst.GetOpcode() != IR::Opcode::WriteLocal) {
+                continue;
+            }
             switch (inst.GetOpcode()) {
+            case IR::Opcode::WriteLocal:
+                if (!local) {
+                    break;
+                }
+                [[fallthrough]];
             case IR::Opcode::WriteSharedU32: {
                 const auto [write_base, write_offset]{SharedAddress(inst.Arg(0))};
                 if (write_base != base) {
@@ -1419,7 +1497,7 @@ std::optional<IR::Value> SpilledWord(const IR::Inst& load) {
                         return std::nullopt;
                     }
                     store = &inst;
-                } else if (write_offset - offset + 3 < 7) {
+                } else if (write_offset - offset + reach < 2 * reach + 1) {
                     return std::nullopt; // a partial overlap
                 }
                 break;
@@ -1510,6 +1588,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             .secondary_offset = rhs->offset,
             .secondary_shift_left = rhs->shift_left,
             .dynamic_offset = lhs->dynamic_offset,
+            .size_shift = lhs->size_shift,
             .count = lhs->count,
             .has_secondary = true,
         };
@@ -1564,6 +1643,20 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         return lhs;
         break;
     }
+    case IR::Opcode::CompositeExtractU32x2: {
+        // One word of a 64-bit read (two handles loaded at once): the high one is 4 bytes on.
+        const IR::Value vector{inst->Arg(0)};
+        const IR::Value element{inst->Arg(1)};
+        if (vector.IsImmediate() || !element.IsImmediate() ||
+            vector.InstRecursive()->GetOpcode() != IR::Opcode::GetCbufU32x2) {
+            return std::nullopt;
+        }
+        std::optional word{TryGetConstBuffer(vector.InstRecursive(), env, host_info, block)};
+        if (word) {
+            word->offset += element.U32() * 4;
+        }
+        return word;
+    }
     case IR::Opcode::GetCbufU32x2:
     case IR::Opcode::GetCbufU32:
         break;
@@ -1591,7 +1684,18 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
     IR::Inst* const offset_inst{offset.InstRecursive()};
     u32 base_offset{};
     IR::U32 dynamic_offset{offset};
-    if (offset_inst->GetOpcode() == IR::Opcode::IAdd32) {
+    IR::U32 offset_shape{offset};
+    if (offset_inst->GetOpcode() == IR::Opcode::Phi) {
+        // The offset merges an old register with the shifted index on the guarded path. Only an
+        // arm this block's condition proves is a shift qualifies, and the branch-local shift
+        // must not replace the dominating Phi in the sample's element index.
+        const IR::Value resolved{ResolveConditionalPhi(offset, block)};
+        if (resolved.IsImmediate() ||
+            resolved.InstRecursive()->GetOpcode() != IR::Opcode::ShiftLeftLogical32) {
+            return std::nullopt;
+        }
+        offset_shape = IR::U32{resolved};
+    } else if (offset_inst->GetOpcode() == IR::Opcode::IAdd32) {
         if (offset_inst->Arg(0).IsImmediate()) {
             base_offset = offset_inst->Arg(0).U32();
             dynamic_offset = IR::U32{offset_inst->Arg(1)};
@@ -1601,10 +1705,19 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         } else {
             return std::nullopt;
         }
+        const IR::Inst* const dynamic_def{dynamic_offset.TryInstRecursive()};
+        if (dynamic_def != nullptr && dynamic_def->GetOpcode() == IR::Opcode::Phi) {
+            const IR::Value resolved{ResolveConditionalPhi(dynamic_offset, block)};
+            if (!resolved.IsImmediate()) {
+                offset_shape = IR::U32{resolved};
+            }
+        } else {
+            offset_shape = dynamic_offset;
+        }
     } else if (offset_inst->GetOpcode() != IR::Opcode::ShiftLeftLogical32) {
         return std::nullopt;
     }
-    auto const size_shift = DynamicDescriptorSizeShift(dynamic_offset);
+    auto const size_shift = DynamicDescriptorSizeShift(offset_shape);
     auto const sampled_limit = (std::max)(1U, (std::min)(host_info.max_per_stage_descriptor_sampled_images,
                                                          host_info.max_descriptor_set_sampled_images));
     auto const resource_limit = (std::max)(1U, host_info.max_per_stage_resources);
@@ -1616,45 +1729,59 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         .secondary_offset = 0,
         .secondary_shift_left = 0,
         .dynamic_offset = dynamic_offset,
+        .size_shift = size_shift,
         .count = (std::min)(DynamicDescriptorCount(base_offset, size_shift,
                                                    (std::min)({DESCRIPTOR_MAX_COUNT, sampled_limit,
                                                                resource_limit})),
-                            g_light_tables ? DynamicDescriptorIndexLimit(dynamic_offset, size_shift)
+                            g_light_tables ? DynamicDescriptorIndexLimit(offset_shape, size_shift)
                                            : ~0U),
         .has_secondary = false,
     };
+}
+
+void WarnGuessedHandle(const IR::Inst& inst, const ConstBufferAddr& cbuf, std::string_view what) {
+    static std::atomic<int> warnings{};
+    if (warnings.fetch_add(1, std::memory_order_relaxed) < 32) {
+        LOG_WARNING(Shader, "Bindless {} handle not computable per draw (stopped at {}): "
+                    "taking cbuf{}+{:#x}, {}",
+                    inst.GetOpcode(), g_handle_failure, cbuf.index, cbuf.offset, what);
+    }
 }
 
 TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const HostTranslateInfo& host_info) {
     ConstBufferAddr addr;
     if (IsBindless(inst)) {
         const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info, block)};
+        const IR::Opcode opcode{IndexedInstruction(inst)};
+        const bool is_storage{IsStorageImageOpcode(opcode)};
+        const bool is_write{is_storage && opcode != IR::Opcode::ImageRead};
 
-        if (track_addr) {
+        if (track_addr && IndexEmittedBefore(*track_addr, inst)) {
             addr = *track_addr;
+        } else if (track_addr && is_write) {
+            WarnGuessedHandle(inst, *track_addr, "its index comes after the write: no image");
+            return TextureInst{
+                .cbuf = *track_addr, .inst = &inst, .block = block, .pointer_word = true,
+                .late_index = true};
         } else {
             // Read from a storage buffer (a handle table): computed for each draw.
             std::vector<u32> code;
-            int budget = 4096;
+            int budget{};
             g_handle_failure = IR::Opcode::Void;
             g_handle_too_deep = false;
-            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block) &&
-                       !g_handle_too_deep};
+            bool built{g_handle_programs &&
+                       BuildInstHandleProgram(inst.Arg(0), code, budget, block)};
             bool too_deep{g_handle_too_deep};
             IR::Value index{};
             // Only sampled textures: an array of storage images would have every element taken
             // as written.
-            const bool sampled{!IsStorageImageOpcode(IndexedInstruction(inst)) &&
+            const bool sampled{!is_storage &&
                                inst.Flags<IR::TextureInstInfo>().type != TextureType::Buffer};
             if (!built && g_handle_programs && sampled && g_light_tables) {
                 // Read from a table at an index each invocation reads for itself: a descriptor
                 // array of the table's entries, which the shader indexes with that index.
-                code.clear();
-                budget = 4096;
-                g_handle_index = IR::Value{};
                 g_handle_index_allowed = true;
-                g_handle_too_deep = false;
-                built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
+                built = BuildInstHandleProgram(inst.Arg(0), code, budget, block);
                 too_deep = too_deep || g_handle_too_deep;
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
@@ -1686,25 +1813,29 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                                                   g_handle_failure, budget,
                                                   too_deep ? ", nested too deep" : "");
                 }
-                if (!g_light_tables) {
-                    return TextureInst{.cbuf = *legacy, .inst = &inst, .block = block};
+                ConstBufferAddr cbuf{*legacy};
+                const bool late_index{!IndexEmittedBefore(cbuf, inst)};
+                if (late_index) {
+                    cbuf.dynamic_offset = {}; // the first element
+                    cbuf.count = 1;
                 }
                 // The word the search found may be the pointer a load reads the handle through
                 // (a light table's address): that binds no texture.
-                const bool pointer_word{!ReachesOutsideLoads(inst.Arg(0), legacy_inst, block)};
-                static std::atomic<int> warnings{};
-                if (warnings.fetch_add(1, std::memory_order_relaxed) < 32) {
-                    LOG_WARNING(Shader, "Bindless {} handle not computable per draw (stopped at {}): "
-                                "taking cbuf{}+{:#x}{}",
-                                inst.GetOpcode(), g_handle_failure, legacy->index, legacy->offset,
-                                pointer_word ? ", a pointer: no texture"
-                                             : ", likely not the texture the shader reads");
+                const bool late_write{late_index && is_write &&
+                                      ReachesOutsideLoads(inst.Arg(0), legacy_inst, block)};
+                const bool pointer_word{late_write ||
+                                        !ReachesOutsideLoads(inst.Arg(0), legacy_inst, block)};
+                const bool keeps_word{!g_light_tables && sampled};
+                WarnGuessedHandle(inst, cbuf,
+                                  pointer_word && !keeps_word
+                                      ? "a pointer: no texture"
+                                      : "likely not the texture or sampler the shader reads");
+                if (keeps_word) {
+                    return TextureInst{
+                        .cbuf = cbuf, .inst = &inst, .block = block, .pointer_word = pointer_word};
                 }
-                return TextureInst{
-                    .cbuf = *legacy, .inst = &inst, .block = block, .pointer_word = pointer_word};
-            }
-            if (g_light_tables) {
-                TrimTrailingTees(code);
+                return TextureInst{.cbuf = cbuf, .inst = &inst, .block = block,
+                                   .pointer_word = pointer_word, .late_index = late_write};
             }
             auto& programs{*g_handle_programs};
             auto it{std::ranges::find(programs, code)};
@@ -1754,6 +1885,29 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
         .inst = &inst,
         .block = block,
     };
+}
+
+// An image or texel buffer access whose handle is a pointer: a write goes, a read or an atomic
+// gives zero with its texels resident, as with a null descriptor. The pointer's low bits would name
+// an unrelated image.
+void DropImageAccess(IR::Block& block, IR::Inst& inst) {
+    if (inst.GetOpcode() == IR::Opcode::ImageWrite) {
+        inst.Invalidate();
+        return;
+    }
+    if (IR::Inst* const sparse{inst.GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)}) {
+        sparse->ReplaceUsesWith(IR::Value{true});
+    }
+    IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+    if (inst.Type() == IR::Type::F32x4) {
+        const IR::F32 zero{ir.Imm32(0.0f)};
+        inst.ReplaceUsesWith(ir.CompositeConstruct(zero, zero, zero, zero));
+    } else if (inst.Type() == IR::Type::U32x4) {
+        const IR::U32 zero{ir.Imm32(0)};
+        inst.ReplaceUsesWith(ir.CompositeConstruct(zero, zero, zero, zero));
+    } else {
+        inst.ReplaceUsesWith(IR::Value{0U});
+    }
 }
 
 u32 GetTextureHandle(Environment& env, const ConstBufferAddr& cbuf) {
@@ -2017,6 +2171,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     g_light_tables = LightTables(program, host_info);
     g_program = &program;
     g_dominance.reset();
+    g_emission_order.clear();
     // The handle builder's index state starts clear, also after a translation that threw.
     const auto clear_index_state = [] {
         g_handle_index_allowed = false;
@@ -2030,6 +2185,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         g_light_tables = false;
         g_program = nullptr;
         g_dominance.reset();
+        g_emission_order.clear();
         clear_index_state();
     };
     for (IR::Block* const block : program.post_order_blocks) {
@@ -2052,24 +2208,18 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         program.info.texture_descriptors,
         program.info.image_descriptors,
     };
-    bool has_last_is_integer{false};
-    u32 last_cbuf_index{};
-    u32 last_cbuf_offset{};
-    bool last_is_integer{false};
+    // Instructions of one texture mostly follow each other: the last answer, by the whole handle (two
+    // textures can share the word of their sampler).
+    std::optional<std::pair<u32, bool>> last_is_integer;
     const auto is_texture_pixel_format_integer{[&](const ConstBufferAddr& cbuf_addr) {
         if (cbuf_addr.handle_program != ~0U) {
-            // Every handle program is at cbuf 0 offset 0: the cache below can't tell them apart.
-            return IsTexturePixelFormatIntegerCached(env, cbuf_addr);
+            return false; // no descriptor to read: floating point
         }
-        if (has_last_is_integer && last_cbuf_index == cbuf_addr.index &&
-            last_cbuf_offset == cbuf_addr.offset) {
-            return last_is_integer;
+        const u32 handle{GetTextureHandleCached(env, cbuf_addr)};
+        if (!last_is_integer || last_is_integer->first != handle) {
+            last_is_integer.emplace(handle, env.IsTexturePixelFormatInteger(handle));
         }
-        last_is_integer = IsTexturePixelFormatIntegerCached(env, cbuf_addr);
-        last_cbuf_index = cbuf_addr.index;
-        last_cbuf_offset = cbuf_addr.offset;
-        has_last_is_integer = true;
-        return last_is_integer;
+        return last_is_integer->second;
     }};
     // A handle program has no descriptor to read a type from, and ImageQueryDimensions carries
     // none: it takes the type of another instruction using the same handle.
@@ -2086,6 +2236,16 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     const u32 sampled_dynamic_cap = DynamicSampledTextureCap(
         program.info, host_info,
         DynamicSampledTextureArrayCount(env, to_replace, handle_program_types), g_light_tables);
+    const auto note_unbound_pointer = [&info = program.info](const ConstBufferAddr& cbuf) {
+        info.binds_unmapped_pointer_word |= std::ranges::none_of(
+            info.storage_buffers_descriptors, [&cbuf](const auto& storage) {
+                return storage.cbuf_index == cbuf.index && cbuf.offset >= storage.cbuf_offset &&
+                       cbuf.offset - storage.cbuf_offset < sizeof(u64);
+            });
+    };
+    // Dropped after the others: an atomic's result can be the index of one of them.
+    boost::container::small_vector<const TextureInst*, 4> dropped;
+    bool image_table_logged{};
     for (TextureInst& texture_inst : to_replace) {
         // TODO: Handle arrays
         IR::Inst* const inst{texture_inst.inst};
@@ -2121,6 +2281,14 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         default:
             break;
         }
+        if (texture_inst.pointer_word &&
+            (flags.type == TextureType::Buffer || IsStorageImageOpcode(inst->GetOpcode()))) {
+            if (!texture_inst.late_index) {
+                note_unbound_pointer(cbuf);
+            }
+            dropped.push_back(&texture_inst);
+            continue;
+        }
         u32 index;
         const u32 size_shift{DescriptorSizeShift(cbuf)};
         u32 count = cbuf.count;
@@ -2140,6 +2308,16 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         case IR::Opcode::ImageWrite: {
             if (cbuf.has_secondary) {
                 throw NotImplementedException("Unexpected separate sampler");
+            }
+            if (count > 1) {
+                // Each element is looked up, and marked as written, for every draw or dispatch.
+                count = (std::min)(count, DynamicDescriptorIndexLimit(cbuf.dynamic_offset, size_shift));
+                if (!image_table_logged) {
+                    image_table_logged = true;
+                    LOG_INFO(Shader, "Storage image table at cbuf{}+{:#x}: {} elements, each "
+                             "looked up for every draw",
+                             cbuf.index, cbuf.offset, count);
+                }
             }
             const bool is_written{inst->GetOpcode() != IR::Opcode::ImageRead};
             const bool is_read{inst->GetOpcode() != IR::Opcode::ImageWrite};
@@ -2222,6 +2400,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 // Depth-compare sampling returns a float in Vulkan, so its image must be float
                 // even when a garbage or unknown descriptor reads as an integer format.
                 const bool is_integer{flags.is_depth == 0 && is_texture_pixel_format_integer(cbuf)};
+                const bool pointer_word{g_light_tables && texture_inst.pointer_word};
                 index = descriptors.Add(TextureDescriptor{
                     .type = flags.type,
                     .is_depth = flags.is_depth != 0,
@@ -2239,19 +2418,13 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .size_shift = g_light_tables && count <= 1 ? DESCRIPTOR_SIZE_SHIFT : size_shift,
                     .handle_program = cbuf.handle_program,
                     .is_descriptor_array = g_light_tables && cbuf.count > 1,
-                    .handle_is_pointer_word = texture_inst.pointer_word,
+                    .handle_is_pointer_word = pointer_word,
                     .is_fetched = inst->GetOpcode() == IR::Opcode::ImageFetch ||
                                   inst->GetOpcode() == IR::Opcode::ImageQueryDimensions,
                     .is_read = inst->GetOpcode() != IR::Opcode::ImageQueryDimensions,
                 });
-                if (texture_inst.pointer_word &&
-                    std::ranges::none_of(program.info.storage_buffers_descriptors,
-                                         [&cbuf](const auto& storage) {
-                                             return storage.cbuf_index == cbuf.index &&
-                                                    cbuf.offset >= storage.cbuf_offset &&
-                                                    cbuf.offset - storage.cbuf_offset < sizeof(u64);
-                                         })) {
-                    program.info.binds_unmapped_pointer_word = true;
+                if (pointer_word) {
+                    note_unbound_pointer(cbuf);
                 }
                 flags.is_integer.Assign(is_integer ? 1 : 0);
             }
@@ -2282,6 +2455,9 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 PatchTexelFetch(*texture_inst.block, *texture_inst.inst, pixel_format);
             }
         }
+    }
+    for (const TextureInst* const texture_inst : dropped) {
+        DropImageAccess(*texture_inst->block, *texture_inst->inst);
     }
 }
 

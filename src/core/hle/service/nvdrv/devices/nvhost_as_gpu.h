@@ -45,6 +45,7 @@ enum class MappingFlags : u32 {
     Fixed = 1 << 0,
     Sparse = 1 << 1,
     Remap = 1 << 8,
+    Raw = 1 << 12, ///< TEGRA_RAW (Tegra::TileOrder)
 };
 DECLARE_ENUM_FLAG_OPERATORS(MappingFlags);
 
@@ -263,7 +264,8 @@ private:
     // with RunPageTableChange once the handler released `mutex` (see Nx2Map). Else they run at
     // once, as before.
     struct Nx2LegacyChange {
-        Tegra::MemoryManager* target;
+        // func borrows the table. RunCommand takes its own reference before this one goes.
+        std::shared_ptr<Tegra::MemoryManager> target;
         u64 gpu_address;
         u64 size;
         std::function<void()> func;

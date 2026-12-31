@@ -262,10 +262,10 @@ INDIRECT_CONSUMERS.update({
     'hud_notices_position': 'src/yuzu/native_shell/Sources/Game/HUD.swift',
     'hud_size': 'src/yuzu/native_shell/Sources/Game/HUD.swift',
 })
-# Rows added ahead of their reader (registry ids): the comfort features
-# (plans/comfort-features-plan-2026-12-08.md) land every row in one commit so the lanes do not
-# conflict on the generated .inc. The check accepts them without a reader; it names an entry that
-# has one, so the entries can be removed once all lanes have merged.
+# Rows added ahead of their reader (registry ids), so that several changes can land their rows in one
+# commit and do not conflict on the generated .inc.
+# The check accepts them without a reader; it names an entry that
+# has one, so the entries can be removed once all changes are in.
 PENDING_READERS = {}
 # Where a Setting is only declared, written to or from the ini, or shown in a dialog: not a reader.
 NOT_CONSUMERS = ('src/common/settings.h', 'src/frontend_common/shell_settings.h',
@@ -334,7 +334,6 @@ INTERNAL = {
     'VK_LOADER_DRIVERS_DISABLE': 'always unset by the app (SelectDriver)',
     'VK_LOADER_LAYERS_DISABLE': 'set to ~implicit~ by the app unless already set (SelectDriver)',
     'YUZU_DO_STARTUP_CHECKS': 'internal marker of the Vulkan startup-check child process',
-    'DISTPACK_SWITCHES': 'packaging-time input of tools/distpack.py, not read by the app',
     'HOME': 'system variable, not an emulator switch',
     'XDG_DATA_HOME': 'system variable, not an emulator switch',
     'XDG_CONFIG_HOME': 'system variable, not an emulator switch',
@@ -413,7 +412,7 @@ ROW_FIX = {
     'EDEN_NX2_INVARIANT_POSITION': {'default': '1'},
 }
 
-# Apply-class corrections from settings-system-notes.md ("flag false, but read per call"):
+# Apply-class corrections (the flag says false, but the value is read per call):
 # applet modes are read at each applet launch, time_zone_index is pushed by
 # System::ApplySettings, barrier_feedback_loops is read per draw.
 APPLET_MODES = ('cabinet', 'controller', 'data_erase', 'error', 'net_connect', 'player_select',
@@ -468,7 +467,7 @@ DISPLAY_ENV = {
     'EDEN_NX2_CROP_WIDTH',
     'MESA_SHADER_CACHE_MAX_SIZE', 'MESA_VK_WSI_PRESENT_MODE',
     'EDEN_NX2_TC_EXPECTED_MIB', 'EDEN_NX2_TC_CRITICAL_MIB',
-    'EDEN_NX2_CROP_HEIGHT', 'EDEN_NX2_VSYNC_HZ',
+    'EDEN_NX2_CROP_HEIGHT',
 }
 LOGGING_TOKENS = ('LOG', 'TRACE', 'DUMP', 'STATS', 'CENSUS', 'CAPTURE', 'PROF', 'TIMELINE',
                   'SAMPLE', 'AUDIT', 'HISTORY', 'PROV', 'STAMPS', 'METER', 'LEVEL', 'SUMMARY',
@@ -490,7 +489,6 @@ ENV_LABELS = {
     'EDEN_NX2_DIAG': 'Diagnostics',
     'EDEN_NX2_PERF_TRIGGER': 'Performance counters trigger',
     'EDEN_NX2_PERF_WINDOW': 'Performance counter window',
-    'EDEN_NX2_FPS_LOG': 'Frame rate log',
     'EDEN_NX2_FRAME_TIMELINE': 'Frame timeline',
     'EDEN_NX2_FRAME_TIMELINE_OUT': 'Frame timeline output file',
     'MESA_KK_COMPILE_SLOTS': 'Concurrent pipeline compiles',
@@ -505,16 +503,11 @@ ENV_LABELS = {
     'MESA_SHADER_CACHE_DISABLE': 'Disable driver shader caches',
     'MESA_SHADER_CACHE_MAX_SIZE': 'Driver shader cache size',
     'MESA_VK_WSI_PRESENT_MODE': 'Forced present mode',
-    'EDEN_NX2_CNTPCT_PAUSE': 'Counter poll yield (Dynarmic)',
     'EDEN_NX2_ASTC_ARRAY_MIB': 'ASTC array trim limit (MiB)',
     'EDEN_NX2_HV_READ_LOCK_RETRY_US': 'Hypervisor read lock retry (us)',
     'EDEN_NX2_PREP_LAG': 'Draw preparation lead',
     'EDEN_NX2_TC_CRITICAL_MIB': 'Texture cache critical threshold (MiB)',
     'EDEN_NX2_TC_EXPECTED_MIB': 'Texture cache expected threshold (MiB)',
-    'EDEN_NX2_RO_SHADOW_BUDGET_KIB': 'Read-only shadow budget (KiB)',
-    'EDEN_NX2_RO_SHADOW_CAP_KIB': 'Read-only shadow size cap (KiB)',
-    'EDEN_NX2_RO_SHADOW_CMP_KIB': 'Read-only shadow compare budget (KiB)',
-    'EDEN_NX2_RO_SHADOW_COUNT': 'Read-only shadow count',
     'EDEN_NX2_TABLE_PTR_REACH_MIB': 'Table pointer reach (MiB)',
     'EDEN_NX2_VSYNC_LEAD_US': 'V-Sync present lead (us)',
     'MESA_KK_PSO_ARCHIVE_INTERVAL': 'Pipeline archive interval',

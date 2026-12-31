@@ -652,7 +652,6 @@ kk_air_init(struct kk_physical_device *pdev, const uint8_t *build_sha)
    pdev->air_compute = false;
    pdev->air_graphics = false;
    pdev->air_mesh = false;
-   pdev->mesh_parent = debug_get_bool_option("MESA_KK_MESH_PARENT", false);
    pdev->air_os_major = pdev->info.msl_version >= MTL_LANGUAGE_VERSION_4_1 ? 27 : 26;
    pdev->air_outline = debug_get_bool_option("MESA_KK_AIR_OUTLINE", true);
    pdev->air_lazy_msl = debug_get_bool_option("MESA_KK_AIR_LAZY_MSL", true);

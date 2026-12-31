@@ -12,15 +12,6 @@
 # Draw prep (rasterizer calls as ordered packets for a back thread), default worker; verify runs
 # the packets inline on the front and checks them (an unrecognized value keeps worker):
 #EDEN_NX2_PREP=verify
-# (No switch.) Direct storage buffers (bound over guest memory, no buffer cache copies) are on
-# whenever the application runs on the hypervisor (else off by itself, with its own pipeline
-# cache files: vulkan.bin, not vulkan_direct.bin). The first game or applet started decides for
-# the emulator process: after a first session without the hypervisor (Dynarmic, or a firmware
-# applet such as the home menu booted first) they stay off until a restart; after one with them
-# on, a title that can't run on the hypervisor needs a restart.
-# Check for the guest pointer memo (handle words, TIC/TSC reads): verify also reads plainly,
-# uses that and compares (guest_ptr_memo_mismatch), default off:
-#EDEN_NX2_GUEST_PTR_MEMO=verify
 # The adaptive idle poll (always on): an idle core polls briefly for its interrupt before it
 # blocks; under 8 fast cores a fixed fast - 4 poll, from 8 on fast - 4 - running guest cores;
 # at least 1, at most 4. Its wait step between flag checks (unset: wfe, sleeps on the flag's line, about 1 us ticks):
@@ -28,7 +19,7 @@
 # EDEN_NX2_IDLE_POLL_FAST_CORES=<n> overrides the fast-core count and with it the mode (8: load-coupled);
 # EDEN_NX2_IDLE_POLL_FAST_CORES=0 does not turn polling off (one core still polls);
 # EDEN_NX2_IDLE_POLL_CORES=0 or EDEN_NX2_IDLE_POLL_MAX_US=0 does.
-# GPU thread hot wait, default: the "GPU thread hot waits" setting (Graphics, Extras tab, Hacks;
+# GPU thread hot wait, default: the "GPU thread hot waits" setting (System, Performance tuning;
 # global or per game; on by default). 0 off, 1 on, ab A/B override it. It polls its queue and
 # semaphore wake with WFE before it blocks:
 #EDEN_NX2_GPU_HOT_WAIT=0
@@ -41,40 +32,15 @@
 #EDEN_NX2_BACK_HOT_WAIT=0
 # Its poll window in microseconds (unset: 30):
 #EDEN_NX2_BACK_HOT_WAIT_US=30
-# Storage binding memo check (the memo itself always runs: bindings reuse their slot's previous
-# decode and direct decision while the words, mappings and direct page/window state are
-# unchanged; a slot without a hit in 64 of its own misses pauses it for 64..1024 resolves).
-# verify: old path used, reuse compared, ssbo_bind_memo_mismatch, backoff_lost:
-#EDEN_NX2_SSBO_BIND_MEMO=verify
-# Check for the TIC/TSC ID arrays (unchanged entries take their image view / sampler ID from an
-# array beside the table): verify keeps the per-channel hash map, uses it and compares the
-# array's ID, desc_id_cache_mismatch; default off:
-#EDEN_NX2_DESC_ID_CACHE=verify
-# Framebuffers get the fewest layers of their attachments (a 1-layer target next to a layered one
-# is otherwise written past its memory), and clears are clipped to them; default on:
-#EDEN_NX2_FB_MIN_LAYERS=0
 # Diagnostic: front reads look only at the queued records over them (an address index of the
 # draw prep ledger); verify works out the full scan too and latches a prep failure on a difference:
 #EDEN_NX2_FRONT_DESC_INDEX=verify
 # Diagnostic: a grouped array capture hoisted out of a render pass also makes the pass-ending
-# copy and compares the two (capture_hoist_verify_*):
+# copy and compares the two (mismatches are logged):
 #EDEN_NX2_ARRAY_CAPTURE_HOIST=verify
-# Texture prepare check: a draw's trivial texture prepare reads one image flags word and only
-# stamps the image's last use beside it; the collector relinks recently used images it meets at
-# the LRU head. =1 also runs the full prepare where the fast path or the repeat skip did not and
-# checks that every image the collector visits was last used ticks_to_destroy frames ago or
-# earlier (mismatches in dp_tex_verify_mismatch, logged as lru_evict; its check prepares leave
-# the lazy LRU order alone), default off:
-#EDEN_NX2_TEXPREP_VERIFY=1
 # How far a read-only native pointer read from a table (an object pool's base) is bound past
-# itself, in MiB, compute[,graphics] (1..1024; one value sets both), default 64:
+# itself, in MiB, compute[,graphics] (1..1024; one value sets both), default 1024:
 #EDEN_NX2_TABLE_PTR_REACH_MIB=256,64
-# Sync fast path check (the fast paths always run: the tracker's clear pass skips words with
-# nothing modified or untracked; shadow binding tries test the CPU pages before the busy test and
-# skip the sync of a clean range; CPU writes look up the GPU-modified ranges only under set
-# published page bits, draw prep on). verify: old paths, verdicts checked, sync_fast_verify_*
-# failures out of sync_fast_check_*:
-#EDEN_NX2_SYNC_FAST=verify
 
 # Original frame rate (Limit speed on): presents are paced by the swap interval in their word 12
 # (logged as "nx2:vi2 present #N word 12 = ..."); this forces the interval, 1-4 vblanks per frame
@@ -106,28 +72,19 @@
 #EDEN_NX2_KEY_CENSUS=1
 # Direct storage buffer owner audit: every N frames, each mapped device page marked direct must
 # belong to the hypervisor-run application (the only process whose memory the GPU's leases
-# protect). Logs the first 8 audits that find one (CRITICAL); with the perf trigger the count is
-# audit_violations, beside lease_miss_unattached/unmapped/pa/aliased_kib (lease requests that
-# could not protect guest pages). All of them read 0; slow (a scan of every direct page), unset:
-# off. With EDEN_NX2_DIRECT_TEST=foreign the audit also retires what it found (counted once):
+# protect). Logs the first 8 audits that find one (CRITICAL); none is expected. Slow (a scan of
+# every direct page), unset: off:
 #EDEN_NX2_DIRECT_AUDIT=60
 # Fault injection for those checks (test runs only, comma separated): foreign:<daddr>+<size>
 # makes the device pages of that range count as another process's (no lease can protect them:
 # bindings there stay legacy, direct_fallback_unleasable); stale skips the retire of direct bits
 # when a device map gives pages such an owner, and turns a foreign range foreign only at frame
-# 600 (once it may be direct), so the heal must fire instead (direct_stale_unleasable, CRITICAL
-# log). direct_retired_pages, direct_stale_unleasable and direct_convert_raced read 0 otherwise.
+# 600 (once it may be direct), so the heal must fire instead ("stale direct bits", CRITICAL log).
 # nolease:<n> refuses every n-th lease installation a direct use can fall back from (it goes
 # legacy and the pages it missed are demoted; direct_refused_lease counts them, the image stays
 # right); noleaseall:<n> every n-th such lease request, also ones the memos would admit;
 # noleasebind:<n> every n-th compute storage admission (the dispatch's buffers are bound again
-# with that slot legacy: direct_bind_rerouted, direct_reroute_passes). Without these
-# direct_refused_lease, direct_bind_rerouted, direct_reroute_passes, lease_miss_pa_kib and
-# lease_rearm_missed_kib read 0 too. direct_lease_raced and direct_reroute_demoted are about 0:
-# each may count rarely during loading (a device remap racing a storage lease; a uniform sync
-# demoting a compute slot's pages). Tripwires, 0 always: direct_bind_none,
-# direct_admission_stale; own_fast_voided (an admission an orphaned re-arm sent to the locked
-# path) is about 0 too:
+# with that slot legacy). Without these direct_refused_lease reads 0:
 #EDEN_NX2_DIRECT_TEST=foreign:0x100000000+0x100000,stale
 # Kernel quit-race test tokens (test runs only, comma separated, read once; default off):
 # unregsleep:<us> sleeps that long in KProcess::UnregisterThread with the process list lock held
@@ -140,16 +97,13 @@
 # torn down; an exit task that has not finished within 30 s ends the process with a CRITICAL
 # log ("Exit worker still busy after 30 s at shutdown ...: ending the process", exit code 3).
 # Backing lifetime (no switch; with direct storage buffers): a guest unmap, remap or teardown
-# never waits; it voids the GPU admissions on the memory it gives up (retire_forgot_kib,
-# retire_orphaned_kib; retire_void_calls took the lock, retire_void_skips of them found nothing
-# owned) and the kernel holds pages GPU work is still in flight over until it completed
-# (retire_held_kib, then retire_released_kib: released every 10 ms and at allocations; in-flight
-# pages outside the heap are not held, retire_unheld_kib, 0). The perf lines are window deltas,
-# so held and released differ by the holds that straddle the window's ends; the session totals
-# are logged at shutdown ("nx2direct: session end: ... held ..., all released", CRITICAL if not).
+# never waits; it voids the GPU admissions on the memory it gives up, and the kernel holds pages
+# GPU work is still in flight over until it completed (released every 10 ms and at allocations).
+# The session totals are logged at shutdown ("nx2direct: session end: ... held ..., all
+# released", CRITICAL if not).
 # Only a new mapping onto in-flight memory waits (retire_waits, retire_wait_us; about 0); past
 # 10 s that is a fatal lifetime fault. A new guest alias takes the page's direct device pages
-# out of direct (alias_demoted_kib, about 0); map_ref_underflows reads 0. Test tokens for
+# out of direct. Test tokens for
 # EDEN_NX2_DIRECT_TEST: retirehold:<n> (every n-th unmap reports 64 pages in flight: held, then
 # released), aliaswait:<n> (every n-th new mapping, not the recording thread's, waits for the
 # oldest submitted GPU tick), retirestuck:<n> (the n-th such mapping waits for a tick that never

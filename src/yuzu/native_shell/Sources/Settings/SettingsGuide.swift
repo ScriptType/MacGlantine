@@ -94,7 +94,7 @@ struct ConsoleRule {
     var only: GameConsole?
     /// On this console the emulator uses a value of its own, whatever is chosen. The view states
     /// that value and the reason as plain text: nothing to choose, nothing to reset. Checked
-    /// against the code, see design.md §15.
+    /// against the code.
     var fixed: [GameConsole: (value: String, note: String)] = [:]
     /// On this console the values are multiples of whatever the game renders, so the pixel
     /// sizes in brackets ("1X (720p/1080p)") are left out of the value names.
@@ -167,7 +167,7 @@ enum SettingsGuide {
             members: ["use_asynchronous_shaders"],
             // The Switch 1 path's switch (draw skipping). The shader translation threads of Switch 2
             // games have a switch of their own, EDEN_NX2_ASYNC_TRANSLATION (developer level, on
-            // by default), once that change is merged; until then this still starts them too.
+            // by default).
             choices: [
                 .init(id: "off", label: "Off", values: ["use_asynchronous_shaders": nil]),
                 .init(id: "on", label: "On", values: ["use_asynchronous_shaders": "true"]),

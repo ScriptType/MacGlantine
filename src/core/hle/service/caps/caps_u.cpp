@@ -6,6 +6,7 @@
 
 #include "common/logging.h"
 #include "core/hle/service/caps/caps_manager.h"
+#include "core/hle/service/caps/caps_result.h"
 #include "core/hle/service/caps/caps_types.h"
 #include "core/hle/service/caps/caps_u.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -25,7 +26,7 @@ IAlbumApplicationService::IAlbumApplicationService(Core::System& system_,
         {105, nullptr, "DeleteAlbumFileByAruidForDebug"},
         {110, nullptr, "LoadAlbumScreenShotImageByAruid"},
         {120, nullptr, "LoadAlbumScreenShotThumbnailImageByAruid"},
-        {130, nullptr, "PrecheckToCreateContentsByAruid"},
+        {130, C<&IAlbumApplicationService::PrecheckToCreateContentsByAruid>, "PrecheckToCreateContentsByAruid"},
         {140, nullptr, "GetAlbumFileList1AafeAruidDeprecated"},
         {141, nullptr, "GetAlbumFileList2AafeUidAruidDeprecated"},
         {142, C<&IAlbumApplicationService::GetAlbumFileList3AaeAruid>, "GetAlbumFileList3AaeAruid"},
@@ -59,6 +60,17 @@ Result IAlbumApplicationService::GetAlbumFileList0AafeAruidDeprecated(
     R_TRY(manager->IsAlbumMounted(AlbumStorage::Sd));
     R_RETURN(manager->GetAlbumFileList(out_entries, *out_entries_count, content_type,
                                        start_posix_time, end_posix_time, aruid.pid));
+}
+
+Result IAlbumApplicationService::PrecheckToCreateContentsByAruid(ContentType content_type, u64 size,
+                                                                 ClientAppletResourceUserId aruid) {
+    LOG_INFO(Service_Capture, "called. content_type={}, size={:#x}, applet_resource_user_id={}",
+             content_type, size, aruid.pid);
+
+    // Asked before a game records a movie, which is not implemented (IMovieWriter). Refused here
+    // the game can say so; refused later it has started its video encoder already, and hangs.
+    R_UNLESS(content_type != ContentType::ExtraMovie, ResultIsNotMounted);
+    R_SUCCEED();
 }
 
 Result IAlbumApplicationService::GetAlbumFileList3AaeAruid(

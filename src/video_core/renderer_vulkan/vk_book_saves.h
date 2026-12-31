@@ -49,8 +49,10 @@ private:
         std::vector<u32> layers; ///< Only these were copied, one behind the other: the others have no memory. None: all
         StagingBufferRef ref{};
     };
-    /// No limit of one save's own: the old rules write an image of any size back. The pool's budget holds, and one that is larger goes alone.
+    /// No limit of one save's own: an image of any size has to be written back. The pool's budget holds, and one that is larger goes alone.
     [[nodiscard]] bool Room(u64 size);
+    /// The staging buffer of a save. False: the Mac has no memory for it, and there is no room for any save until Frame (each try waits for the chip).
+    [[nodiscard]] bool TakeStaging(Save& save);
     /// What a save of the image is made of: rows of `one`, `picture` bytes for each of save.layers (none: one time, all). Null, or why never.
     const char* Prepare(Image& image, Save& save, VideoCommon::ImageInfo& one, u64& guest_size, u64& picture) const;
     static void Land(const Save& save);
@@ -58,6 +60,8 @@ private:
     Scheduler& scheduler;
     StagingBufferPool& staging_pool;
     const Mover& mover;
+    bool no_memory{}; ///< TakeStaging, in this picture
+    u64 refusals{};
     std::deque<Save> waiting; ///< By tick. The first `ready` land now
     size_t ready{};
     std::future<void> landing;

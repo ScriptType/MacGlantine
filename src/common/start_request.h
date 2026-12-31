@@ -7,7 +7,7 @@
 //
 // The program never replaces its own image when it was opened with a request, nor once a game has run in it (execve, posix_spawn with
 // SETEXEC): a thread that still owns a virtual CPU then takes the whole Mac down (kernel panic of
-// 2026-12-22, plans/arch-nextgame2-20261222). Only Nx2Switches::LoadAtStartup does it, first thing
+// 2026-12-22). Only Nx2Switches::LoadAtStartup does it, first thing
 // in main and only without a request: the switch values come with the request's environment.
 
 #pragma once
@@ -85,7 +85,7 @@ struct TakenRequest {
 /// time: an id alone can belong to a new process by then.
 [[nodiscard]] bool StarterIsGone(const StartRequest& request);
 
-// The hand-over (model: formal-v3/f5-hand). One file in the data folder has two fields:
+// The hand-over (checked with a TLA+ model). One file in the data folder has two fields:
 // - The number: the request that may still start its game; 0: none. The old instance writes that of
 //   its request, with an empty record, before it asks macOS. Whoever starts a game, also by hand,
 //   writes 0 before it loads, and so does the old one when it gives up.
@@ -160,7 +160,7 @@ enum class NextStep {
     Refused,
     SystemError,
 };
-/// The one place that decides about a hand-over. Host table: lane test "decide".
+/// The one place that decides about a hand-over.
 [[nodiscard]] NextStep DecideNext(const NextFacts& facts);
 /// A record once seen is kept: a late write of an older instance can cover it in the file.
 void KeepRecord(StartRecord& kept, const std::optional<StartRecord>& read, u64 number);

@@ -697,7 +697,7 @@ bool GameConfigExists(const std::string& name) {
 }
 
 /// A game's per-game config loaded into Settings::values for the lifetime of the object and
-/// taken out again at its end (MainWindow::OpenPerGameConfiguration does the same around its
+/// taken out again at its end (as the Qt app did around its settings
 /// dialog). The loaded values are the live ones meanwhile, so it is used only while nothing else
 /// reads them: the Host is idle and no library scan runs (GameSettingsFree).
 class GameConfigScope {

@@ -50,6 +50,12 @@ public func eg_shell_reopen() {
     MainActor.assumeIsolated { Shell.shared?.reopen() }
 }
 
+@_cdecl("eg_shell_open_game")
+public func eg_shell_open_game(_ path: UnsafePointer<CChar>?) {
+    let file = path.map { String(cString: $0) } ?? ""
+    MainActor.assumeIsolated { Shell.shared?.openFromFinder(file) }
+}
+
 @_cdecl("eg_shell_message")
 public func eg_shell_message(_ level: Int32, _ text: UnsafePointer<CChar>?) {
     let message = text.map { String(cString: $0) } ?? ""
@@ -105,8 +111,11 @@ public func eg_shell_guest_error(_ text: UnsafePointer<CChar>?) {
 
 @_cdecl("eg_shell_graphics_fault")
 public func eg_shell_graphics_fault(_ kind: Int32) {
-    // (2: out of graphics memory; 1: the graphics device was lost for another reason.)
-    MainActor.assumeIsolated { Shell.shared?.graphicsFault(outOfMemory: kind == 2) }
+    // (2: out of graphics memory; 3: the graphics chip stands still; 1: the graphics device was
+    // lost for another reason.)
+    MainActor.assumeIsolated {
+        Shell.shared?.graphicsFault(outOfMemory: kind == 2, chipStands: kind == 3)
+    }
 }
 
 @_cdecl("eg_shell_next_question")

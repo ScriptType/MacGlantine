@@ -68,7 +68,7 @@
 #include "core/frontend/framebuffer_layout.h"
 #include "core/perf_stats.h"
 #include "video_core/gpu.h"
-#include "video_core/nx2_coh_ingress.h"
+#include "video_core/nx2_tile_order.h"
 #include "video_core/nx2_pipeline_log.h"
 #include "video_core/framebuffer_config.h"
 #include "core/core_timing.h"
@@ -564,6 +564,7 @@ private:
     void SubRegisterMemory(HLERequestContext& ctx) {
 #ifdef NX2_COH_DIAG
         GateTest();
+        MmeStoreTest();
 #endif
         const auto* b = ctx.CommandBuffer();
         const u64 start = u64{b[2]} | (u64{b[3]} << 32);
@@ -608,6 +609,7 @@ private:
     void SubSubmitJob(HLERequestContext& ctx) {
 #ifdef NX2_COH_DIAG
         GateTest();
+        MmeStoreTest();
 #endif
         const auto* cmd_buf = ctx.CommandBuffer();
         const u32 slot = cmd_buf[17];
@@ -626,6 +628,8 @@ private:
                 LOG_INFO(Service, "nx2:gpu mapping job handle={} gpu={:#x} cpu={:#x} size={:#x}",
                          handle, a, cpu, b - a + 1);
             }
+            // Word 14, its low byte alone (the library stores one, the rest is left over): RawTextureMode
+            Tegra::TileOrder::Declare(Tegra::TileOrder::By::Map, cmd_buf[14] & 0xff, a, b - a + 1);
             Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MapAt(a, cpu, b - a + 1);
         } else {
             LOG_WARNING(Service, "nx2:gpu 211 map of unknown handle {}", handle);
@@ -977,6 +981,9 @@ private:
                 SparseMapRequest request;
                 std::memcpy(&request, data.data() + i * sizeof(SparseMapRequest), sizeof(request));
                 kinds[i] = request.kind;
+                if (request.memory_handle != 0 && request.size != 0) {
+                    Tegra::TileOrder::Declare(Tegra::TileOrder::By::SparseMap, request.raw_tiling, request.gpu_address, request.size);
+                }
                 ApplySparseMapRequest(request, calls);
             }
             Common::MemCensus::Set(Common::MemCensus::Gauge::TileBytes, m_tile_bytes);
@@ -1016,7 +1023,7 @@ private:
         u8 unknown_12;
         u8 kind;          ///< Wanted: the compressible kind if there is one
         u8 fallback_kind; ///< The incompressible kind
-        u8 unknown_15;    ///< Remap op flag bit 15
+        u8 raw_tiling;    ///< RawTextureMode (Tegra::TileOrder)
         u16 padding_16;
         u32 memory_handle; ///< Sub 101's handle; 0 unmaps the range
         u32 padding_1c;
@@ -1339,6 +1346,37 @@ private:
     }
 
 #ifdef NX2_COH_DIAG
+    /// Memory for a self-test on the recording thread: the graphics server's own, mapped for the GPU, never given back.
+    std::optional<u64> SelfTestMemory(u64 size) {
+        auto backing = AllocateGpuOnlyBacking(size, true, true);
+        if (!backing) {
+            return std::nullopt;
+        }
+        const u64 address = backing->address;
+        {
+            std::scoped_lock lk{m_region_mutex};
+            RegisterGpuOnlyBacking(address, std::move(*backing));
+        }
+        Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MapAt(address, address, size);
+        return address;
+    }
+
+    /// Every diagnosis boot, once, when the game has shown some pictures: RasterizerInterface::MmeStoreSelfTest.
+    void MmeStoreTest() {
+        static std::atomic<bool> done{false};
+        if (done.load(std::memory_order_relaxed) || VideoCommon::GateDiag::frames.load(std::memory_order_relaxed) < 60 ||
+            done.exchange(true)) {
+            return;
+        }
+        const auto address = SelfTestMemory(0x200000);
+        if (!address) {
+            LOG_INFO(Service, "coh_op mme store self-test: NOT_EXERCISED (no memory)");
+            return;
+        }
+        system.GPU().RunInOrder([rasterizer = system.GPU().Renderer().ReadRasterizer(), &memory = system.ApplicationMemory(),
+                                 address = *address] { rasterizer->MmeStoreSelfTest(memory, address); });
+    }
+
     /// EDEN_NX2_GATE_TEST=1: the page gate's planted cases (RasterizerInterface::GateSelfTest), once, after 300
     /// frames at the next mapping request, on memory of their own that is never given back.
     void GateTest() {
@@ -1351,17 +1389,12 @@ private:
             return;
         }
         constexpr u64 Size = 0x200000;
-        auto backing = AllocateGpuOnlyBacking(Size, true, true);
-        if (!backing) {
+        const auto memory_at = SelfTestMemory(Size);
+        if (!memory_at) {
             LOG_ERROR(Service, "gate test: not run, no memory");
             return;
         }
-        const u64 address = backing->address;
-        {
-            std::scoped_lock lk{m_region_mutex};
-            RegisterGpuOnlyBacking(address, std::move(*backing));
-        }
-        Nvidia::Devices::Nx2GpuMemoryRegistry::Get().MapAt(address, address, Size);
+        const u64 address = *memory_at;
         system.GPU().RunInOrder([rasterizer = system.GPU().Renderer().ReadRasterizer(),
                                  &memory = system.ApplicationMemory(), address] {
             rasterizer->GateSelfTest(memory, address, false);
@@ -2011,7 +2044,7 @@ inline void Nx2PerfOnPresent(u64 present) {
         return;
     }
     if (present % 600 == 0) {
-        Perf::PrintCensus("boot", present); // D3.2: summed from boot
+        Perf::PrintCensus("boot", present); // Summed from boot
     }
     constexpr size_t NumCounters = static_cast<size_t>(Perf::Counter::Count);
     constexpr size_t NumReasons = static_cast<size_t>(Perf::BreakReason::Count);
@@ -2984,6 +3017,8 @@ private:
                      "metadata {:08x} {:08x} {:08x}", image_id, layout.width, layout.height,
                      crop.left, crop.top, crop.right, crop.bottom, crop_origin, crop_end, flags);
         }
+        const bool native = !Tegra::TileOrder::IsSwitch1();
+        Tegra::TileOrder::CheckFormat(Tegra::TileOrder::Use::Present, image_word7 & 0xff, native);
         std::vector<Tegra::FramebufferConfig> layers{Tegra::FramebufferConfig{
             .address = *device,
             .offset = 0,
@@ -3008,7 +3043,7 @@ private:
                                                          : android::BufferTransformFlags::Unset,
             .crop_rect = crop,
             .blending = Tegra::BlendMode::Opaque,
-            .native_tiling = true,
+            .native_tiling = native,
             .color_space = Nx2NativeImageColorSpace(image_format, told_hdr),
             .linear_unit_luminance = image_format == Nx2NativeImageFormat::Rgba16Float
                                          ? static_cast<u16>((image_word7 >> 8) & 0xFFFF)
@@ -3562,13 +3597,9 @@ private:
                     }
                     return std::nullopt;
                 });
-            // EDEN_NX2_VSYNC_HZ=<rate> (experiment): the game starts frames on this event, so a
+            // The game starts frames on this event, so a
             // frame that misses a 60 Hz tick idles until the next one.
-            static const std::chrono::nanoseconds VblankInterval{[] {
-                const char* text = std::getenv("EDEN_NX2_VSYNC_HZ");
-                const long long hz = text ? (std::max)(std::strtoll(text, nullptr, 10), 1LL) : 60LL;
-                return 1'000'000'000LL / hz;
-            }()};
+            static constexpr std::chrono::nanoseconds VblankInterval{1'000'000'000LL / 60};
             system.CoreTiming().ScheduleLoopingEvent(VblankInterval, VblankInterval, m_vsync_timer);
         }
     }
@@ -4267,6 +4298,7 @@ private:
         }
         u64 address{};
         Nx2DecoderImageLayout layout{};
+        u32 image_word7{};
         {
             std::scoped_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(image_id);
@@ -4275,6 +4307,7 @@ private:
                 return {m_width, m_height};
             }
             layout = Nx2CalculateDecoderImageLayout(image->second.preference.data());
+            image_word7 = image->second.preference[7];
             const auto memory = m_objects->memories.find(image->second.memory);
             if (memory != m_objects->memories.end() && memory->second.address != 0) {
                 address = memory->second.address + image->second.offset;
@@ -4293,27 +4326,12 @@ private:
         DumpFrame(bytes, layout, width, height);
         auto& memory = system.ApplicationMemory();
         if (layout.block_linear) {
+            const bool native = !Tegra::TileOrder::IsSwitch1();
+            Tegra::TileOrder::CheckFormat(Tegra::TileOrder::Use::Video, image_word7 & 0xff, native);
             tiled_bytes.assign(layout.size, 0);
             Tegra::Texture::SwizzleSubrect(tiled_bytes, bytes, 4, layout.width, layout.height, 1,
                                            0, 0, width, height, layout.gob_height_log2, 0,
-                                           static_cast<u32>(layout.pitch), true);
-            if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
-                // Native order: mark the backing (through the device mapping the GPU samples), fenced,
-                // before the bytes (Coh::Ingress C4).
-                if (const auto device =
-                        Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
-                    VideoCommon::Coh::Ingress::MarkDevice(*device, tiled_bytes.size());
-                } else {
-                    // No device mapping yet: mark the backing pages through the process view.
-                    for (u64 at = address & ~u64{0xfff}; at < address + tiled_bytes.size();
-                         at += 0x1000) {
-                        if (const u8* host = memory.GetPointer(at)) {
-                            VideoCommon::Coh::Ingress::MarkHost(host, 1);
-                        }
-                    }
-                    VideoCommon::Coh::Ingress::Fence();
-                }
-            }
+                                           static_cast<u32>(layout.pitch), native);
             // WriteBlock tells the caches of every page one of them counts.
             memory.WriteBlock(address, tiled_bytes.data(), tiled_bytes.size());
             return {width, height};

@@ -99,14 +99,27 @@ void MoveCommands::Make(const Move::Plan& plan, std::span<const Move::Shape> sha
         const u32 target = runs[piece.run].target;
         const Move::Shape& from = shapes[source];
         const Move::Shape& to = shapes[target];
-        if (from.kind == Move::Kind::Bytes) { // (a part of a row, into a pitch image)
-            Rect write = HostRect(to, piece.to_level, piece.to_x, piece.to_y, piece.width, piece.height, resolution);
+        if (from.kind != Move::Kind::Image) { // (a part of a row of guest bytes, or rows of a save: one of the two is a pitch image)
+            u64 start = from.start + piece.from_x;
+            u32 pitch = piece.width;
+            if (from.kind == Move::Kind::Rows) {
+                const Move::RowsOf& rows = from.rows[piece.from_level];
+                pitch = rows.pitch;
+                start += rows.offset + piece.from_layer * rows.layer + u64{piece.from_y} * pitch;
+            }
             const auto [base, slice] = LayerOrSlice(to, piece.to_layer);
-            write.offset.z = slice;
-            keeps.push_back({views[source].buffer, {from.start + piece.from_x, buffer_bytes, piece.width}});
-            Add(write_groups, writes, VkImage{}, views[target].image,
-                VkBufferImageCopy{buffer_bytes, Common::AlignUp(write.extent.width, to.tile.width), 1, {views[target].aspect, piece.to_level, base, 1}, write.offset, write.extent});
-            buffer_bytes += Common::AlignUp(u64{piece.width}, BUFFER_ALIGN);
+            // Rows that lie no whole number of the target's elements apart go one by one
+            const u32 together = pitch % to.bytes == 0 ? piece.height : 1;
+            for (u32 y = 0; y < piece.height; y += together) {
+                Rect write = HostRect(to, piece.to_level, piece.to_x, piece.to_y + y, piece.width, together, resolution);
+                write.offset.z = slice;
+                const u64 bytes = u64{pitch} * (together - 1) + piece.width; // (with what lies between the rows)
+                const u32 row = together == 1 ? piece.width : pitch;
+                keeps.push_back({views[source].buffer, {start + u64{pitch} * y, buffer_bytes, bytes}});
+                Add(write_groups, writes, VkImage{}, views[target].image,
+                    VkBufferImageCopy{buffer_bytes, row / to.bytes * to.tile.width, together * to.tile.height, {views[target].aspect, piece.to_level, base, 1}, write.offset, write.extent});
+                buffer_bytes += Common::AlignUp(bytes, BUFFER_ALIGN);
+            }
             continue;
         }
         Rect read = HostRect(from, piece.from_level, piece.from_x, piece.from_y, piece.width,
@@ -585,7 +598,8 @@ Move::Shape Mover::ShapeOf(const MoveView& view) const {
     shape.start = view.offset;
     shape.identity = reinterpret_cast<u64>(view.buffer);
     for (const VideoCommon::BufferImageCopy& copy : VideoCommon::FullDownloadCopies(*view.save)) {
-        shape.rows.push_back({copy.buffer_offset, Move::LevelBytes(shape, copy.image_subresource.base_level),
+        // (of a pitch image the rows lie as far apart as the guest's)
+        shape.rows.push_back({copy.buffer_offset, shape.pitch != 0 ? shape.pitch : Move::LevelBytes(shape, copy.image_subresource.base_level),
                               copy.buffer_size / Move::LevelLayers(shape, copy.image_subresource.base_level)});
         shape.held = copy.buffer_offset + copy.buffer_size;
     }

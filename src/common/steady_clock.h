@@ -31,4 +31,8 @@ struct RealTimeClock {
     [[nodiscard]] static time_point Now() noexcept;
 };
 
+/// How long the host has slept since it booted. The guest's counter (WallClock) stands still then.
+/// Zero where that is not known.
+[[nodiscard]] std::chrono::nanoseconds HostSuspendedTime() noexcept;
+
 } // namespace Common

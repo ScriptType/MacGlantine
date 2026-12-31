@@ -278,8 +278,10 @@ void RealVfsFilesystem::EvictSingleReferenceLocked() {
         return;
     }
 
-    // Get and remove from list.
-    auto& reference = open_references.back();
+    this->CloseReferenceLocked(open_references.back());
+}
+
+void RealVfsFilesystem::CloseReferenceLocked(FileReference& reference) {
     this->RemoveReferenceFromListLocked(reference);
 
     // Close the file.
@@ -383,7 +385,15 @@ std::size_t RealVfsFile::Write(const u8* data, std::size_t length, std::size_t o
     if (!reference->file || !reference->file->Seek(static_cast<s64>(offset))) {
         return 0;
     }
-    return reference->file->WriteSpan(std::span{data, length});
+    // The stream would keep a small write and find out at the next access that the disk is full.
+    // The Seek before each access hands it over anyway, so this costs no extra call to the host.
+    const size_t written = reference->file->WriteSpan(std::span{data, length});
+    if (written == length && reference->file->Flush()) {
+        return written;
+    }
+    // What the stream still holds would fail every later access: a new one starts clean.
+    base.CloseReferenceLocked(*reference);
+    return written == length ? 0 : written;
 }
 
 bool RealVfsFile::Rename(std::string_view name) {

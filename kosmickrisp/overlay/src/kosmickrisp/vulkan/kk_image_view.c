@@ -202,16 +202,25 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
       }
 
       if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
-         /* For storage images, we can't have any cubes */
-         if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-             view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+         /* Storage uses the sampled layout except for cubes. Each slot
+          * still owns one reference, released separately at finish. */
+         const bool cube = view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                           view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+         if (cube)
             view_layout.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 
-         view->planes[view_plane].mtl_handle_storage =
-            mtl_new_texture_view_with(mtl_handle, &view_layout, true);
-         view->planes[view_plane].storage_gpu_resource_id =
-            mtl_texture_get_gpu_resource_id(
-               view->planes[view_plane].mtl_handle_storage);
+         if (!cube && view->planes[view_plane].mtl_handle_sampled) {
+            view->planes[view_plane].mtl_handle_storage =
+               mtl_retain(view->planes[view_plane].mtl_handle_sampled);
+            view->planes[view_plane].storage_gpu_resource_id =
+               view->planes[view_plane].sampled_gpu_resource_id;
+         } else {
+            view->planes[view_plane].mtl_handle_storage =
+               mtl_new_texture_view_with(mtl_handle, &view_layout, true);
+            view->planes[view_plane].storage_gpu_resource_id =
+               mtl_texture_get_gpu_resource_id(
+                  view->planes[view_plane].mtl_handle_storage);
+         }
       }
 
       if (view->vk.usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |

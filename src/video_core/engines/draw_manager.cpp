@@ -90,6 +90,10 @@ void Maxwell3D::DrawManager::ProcessMethodCall(Maxwell3D& maxwell3d, u32 method,
         DrawArrayInstanced(maxwell3d, maxwell3d.regs.vertex_array_instance_subsequent.topology.Value(), maxwell3d.regs.vertex_array_instance_subsequent.start.Value(), maxwell3d.regs.vertex_array_instance_subsequent.count.Value(), true);
         break;
     }
+    case MAXWELL3D_REG_INDEX(draw_begin_end.index_count):
+        return DrawBeginEnd(maxwell3d, true);
+    case MAXWELL3D_REG_INDEX(draw_begin_end.vertex_count):
+        return DrawBeginEnd(maxwell3d, false);
     case MAXWELL3D_REG_INDEX(draw_texture.src_y0): {
         DrawTexture(maxwell3d);
         break;
@@ -221,6 +225,7 @@ void Maxwell3D::DrawManager::DrawIndex(Maxwell3D& maxwell3d, Maxwell3D::Regs::Pr
     draw_state.base_index = base_index;
     draw_state.base_instance = base_instance;
     ProcessDraw(maxwell3d, true, num_instances);
+    maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true; // (as in DrawIndexSmall)
 }
 
 void Maxwell3D::DrawManager::DrawArrayIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology) {
@@ -230,16 +235,12 @@ void Maxwell3D::DrawManager::DrawArrayIndirect(Maxwell3D& maxwell3d, Maxwell3D::
 }
 
 void Maxwell3D::DrawManager::DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology,
-                                               u32 index_first, u32 index_count, GPUVAddr binding_limit) {
+                                               u32 index_first, u32 index_count) {
     maxwell3d.prep_draw_touched = true;
     draw_state.topology = topology;
     draw_state.index_buffer = maxwell3d.regs.index_buffer;
     draw_state.index_buffer.first = index_first;
     draw_state.index_buffer.count = index_count;
-    if (binding_limit) {
-        draw_state.index_buffer.limit_addr_high = u32(binding_limit >> 32);
-        draw_state.index_buffer.limit_addr_low = u32(binding_limit);
-    }
     ProcessDrawIndirect(maxwell3d);
 }
 
@@ -338,13 +339,59 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d) {
         draw_state.base_instance = maxwell3d.regs.global_base_instance_index;
         draw_state.base_index = maxwell3d.regs.global_base_vertex_index;
         draw_state.index_buffer = maxwell3d.regs.index_buffer;
+        // The inline upload starts at byte zero, independent of the last memory draw.
+        draw_state.index_buffer.first = 0;
         draw_state.index_buffer.count = u32(draw_state.inline_index_draw_indexes.size() / 4);
         draw_state.index_buffer.format = Maxwell3D::Regs::IndexFormat::UnsignedInt;
         maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
         ProcessDraw(maxwell3d, true, 1);
+        maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true; // (as in DrawIndexSmall)
         draw_state.inline_index_draw_indexes.clear();
+        draw_state.draw_mode = DrawMode::General;
+        draw_state.draw_indexed = false;
         break;
     }
+}
+
+void Maxwell3D::DrawManager::DrawBeginEnd(Maxwell3D& maxwell3d, bool indexed) {
+    using InstanceId = Maxwell3D::Regs::Draw::InstanceId;
+    const auto& regs = maxwell3d.regs;
+    const auto& draw = regs.draw_begin_end;
+    const auto id = static_cast<InstanceId>(draw.instance_id.Value());
+    maxwell3d.PrepareNativeDrawBegin(id == InstanceId::First);
+    // Written by GPU commands and not known here yet: the first vertex and count of an array draw,
+    // which this one has registers of its own for, and the bases it reads.
+    const bool was_indexed = std::exchange(draw_state.draw_indexed, true);
+    maxwell3d.PrepareNativeDrawEnd();
+    draw_state.draw_indexed = was_indexed;
+    DrawDeferred(maxwell3d);
+    if (draw.split_mode != 0) [[unlikely]] {
+        static u32 logged{};
+        if (logged++ < 4) {
+            LOG_WARNING(HW_GPU, "Draw in open pieces (split mode {}) drawn as a whole one", draw.split_mode.Value());
+        }
+    }
+    if (id == InstanceId::First) {
+        instance_index = 0;
+    } else if (id == InstanceId::Subsequent) {
+        ++instance_index;
+    }
+    draw_state.draw_mode = DrawMode::General;
+    const u32 instances = draw.instance_iterate ? draw.instance_count : 1;
+    const u32 count = indexed ? draw.index_count : draw.vertex_count;
+    if (count == 0 || instances == 0) {
+        return;
+    }
+    const auto topology = static_cast<Maxwell3D::Regs::PrimitiveTopology>(draw.topology.Value());
+    const u32 base_instance = (draw.ignore_base_instance ? 0 : regs.global_base_instance_index) + instance_index;
+    if (indexed) {
+        maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+        DrawIndex(maxwell3d, topology, draw.index_first, count,
+                  draw.ignore_base_vertex ? 0 : regs.global_base_vertex_index, base_instance, instances);
+    } else {
+        DrawArray(maxwell3d, topology, draw.vertex_first, count, base_instance, instances);
+    }
+    instance_index += instances - 1;
 }
 
 void Maxwell3D::DrawManager::DrawIndexSmall(Maxwell3D& maxwell3d, u32 argument) {
@@ -358,6 +405,8 @@ void Maxwell3D::DrawManager::DrawIndexSmall(Maxwell3D& maxwell3d, u32 argument) 
     draw_state.topology = index_small_params.topology;
     maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
     ProcessDraw(maxwell3d, true, 1);
+    // What is bound now are not the registers' indices. The next draw of those may write no register.
+    maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
 }
 
 void Maxwell3D::DrawManager::DrawTexture(Maxwell3D& maxwell3d) {

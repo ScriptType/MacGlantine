@@ -39,6 +39,7 @@
 #include "common/settings.h"
 #include "common/slot_vector.h"
 #include "shader_recompiler/shader_info.h"
+#include "shader_recompiler/write_bound.h"
 #include "video_core/buffer_cache/buffer_base.h"
 #include "video_core/buffer_cache/mark_ticks.h"
 #include "video_core/buffer_cache/virtual_range_cache.h"
@@ -46,7 +47,6 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_ubo_tags.h"
-#include "video_core/nx2_coh_census.h"
 #include "video_core/nx2_coh_book.h"
 #include "video_core/nx2_coh_book_landing.h"
 #include "video_core/nx2_coh_book_feed.h"
@@ -74,17 +74,13 @@ using BufferId = Common::SlotId;
 using VideoCore::Surface::PixelFormat;
 using namespace Common::Literals;
 
-#ifdef __APPLE__
-constexpr u32 NUM_VERTEX_BUFFERS = 16;
-#else
-constexpr u32 NUM_VERTEX_BUFFERS = 32;
-#endif
+constexpr u32 NUM_VERTEX_BUFFERS = Tegra::Engines::Maxwell3D::Regs::NumVertexArrays;
 constexpr u32 NUM_TRANSFORM_FEEDBACK_BUFFERS = 4;
 constexpr u32 NUM_GRAPHICS_UNIFORM_BUFFERS = 18;
 constexpr u32 NUM_COMPUTE_UNIFORM_BUFFERS = 8;
 constexpr u32 NUM_STORAGE_BUFFERS = Shader::Info::MAX_SSBOS;
 constexpr u32 NUM_COMPUTE_STORAGE_BUFFERS = Shader::Info::MAX_SSBOS;
-constexpr u32 NUM_TEXTURE_BUFFERS = 32;
+constexpr u32 NUM_TEXTURE_BUFFERS = Shader::Info::MAX_TEXEL_BUFFERS;
 constexpr u32 NUM_STAGES = 5;
 
 /// Uploads into idle host-mapped coherent cache buffers are CPU writes, no ring copy. Read-only
@@ -132,9 +128,9 @@ struct Binding {
     /// Storage bindings: a bare native pointer, its size a guess (to the end of the mapping).
     bool native{};
     /// Storage bindings: made from a pointer word a pending direct GPU write may still change
-    /// (deferred pointer, D2 stage 1): it must bind direct, else it is made again after the wait.
+    /// (deferred pointer): it must bind direct, else it is made again after the wait.
     bool deferred{};
-    /// Storage bindings: Shader::ReadBoundClass of the shader's reach (SDR gate counters; 7,
+    /// Storage bindings: Shader::ReadBoundClass of the shader's reach (the s_gate_* counters; 7,
     /// Other, when not known).
     u8 read_class{7};
     /// Storage bindings: where size came from (SizeSource).
@@ -234,7 +230,7 @@ struct DeferredPointer {
     StorageBindingSite site{};
 };
 
-/// EDEN_NX2_SSBO_BIND_MEMO: a storage slot's last decoded binding (StorageBufferBinding), valid
+/// Storage binding memo: a storage slot's last decoded binding (StorageBufferBinding), valid
 /// for the same words and site fields under the same memory manager and GPU mapping generation.
 struct SsboDecodeMemo {
     u64 gpu_generation{}; ///< 0: empty (the GMMU's MemoryManager::MappingGeneration starts at 1)
@@ -253,15 +249,6 @@ struct SsboDecodeMemo {
     bool sized{};
     Binding binding{};
 };
-
-/// EDEN_NX2_SSBO_BIND_MEMO=verify: every field of two storage bindings equal.
-[[nodiscard]] inline bool SameStorageBinding(const Binding& a, const Binding& b) noexcept {
-    return a.device_addr == b.device_addr && a.gpu_addr == b.gpu_addr && a.size == b.size &&
-           a.buffer_id == b.buffer_id && a.segment_first == b.segment_first &&
-           a.segment_count == b.segment_count && a.written_size == b.written_size &&
-           a.direct == b.direct && a.native == b.native &&
-           a.deferred == b.deferred && a.read_class == b.read_class;
-}
 
 static constexpr Binding NULL_BINDING{
     .device_addr = 0,
@@ -412,7 +399,7 @@ public:
     /// as DownloadBufferMemory), 0 if none. Recording thread, cache lock held.
     u64 PendingReadbackTick(DAddr device_addr, u64 size);
 
-    /// The state TransferGpuOwnership decides on, for a debug log; empty if the GPU did not write
+    /// Whose the page is (GPU marks, uses, transfers), for a debug log; empty if the GPU did not write
     /// the page.
     std::string DescribeGpuOwnership(DAddr device_addr, u64 size);
 
@@ -454,6 +441,24 @@ public:
     static void NoteLegacyGpuWrite(Counter site, u64 size);
 
     bool DirectDmaClear(DAddr dest_address, u64 size, u32 value);
+    /// A DMA copy for which the CPU would have to wait for the chip: recorded behind that work, into the target's window. Returns the target's host address,
+    /// for the telling. 0: nothing is noted as written, recorded or told, the copy has to be made as ever.
+    /// `through_memory`: as ever the CPU would read the source from memory, and wait for what it lacks.
+    [[nodiscard]] u64 DirectDmaCopy(DAddr src_address, DAddr dest_address, u64 amount, bool through_memory);
+    /// The same with all who hear of it. False: nothing was done.
+    [[nodiscard]] bool DMACopyDirect(DAddr device_src, DAddr device_dest, GPUVAddr dest_address, u64 amount, bool through_memory);
+#ifdef NX2_COH_DIAG
+    /// One such copy in 64: the target behind it, read back by the chip, and what the CPU's way would have written there (or its source, read back before).
+    struct DmaCheck {
+        Async_Buffer target;
+        std::optional<Async_Buffer> source;
+        std::vector<u8> expected;
+        DAddr dest{};
+        u64 size{}, tick{};
+    };
+    std::deque<DmaCheck> dma_checks;
+    void LookAtDmaChecks();
+#endif
 
     /// A DMA fill of `amount` words at `dst_address` touching direct pages, recorded in place
     /// (DirectDmaClear); `device_addr` gets its device address. False: nothing was done.
@@ -562,7 +567,8 @@ public:
                                   const std::vector<u32>* written_bound = nullptr,
                                   u32 access_size = 0, bool host_base = false,
                                   u8 read_class = 7,
-                                  const std::vector<u32>* read_bound = nullptr);
+                                  const std::vector<u32>* read_bound = nullptr,
+                                  bool short_table = false);
     /// Whose the storage binding is (stage 5: compute; `root`: out of a root table), for the lines of the written ones without a bound.
     void CohDeclare(size_t stage, size_t index, u64 program, const Shader::StorageBufferDescriptor& desc, bool root = false) noexcept {
         const bool table = root || (stage != 5 && desc.indirect_offset != ~0U);
@@ -773,13 +779,10 @@ public:
     /// writing it stays legacy, as the image's copy would go stale and could later be downloaded
     /// over the direct write. Called with the texture cache locked.
     std::function<bool(DAddr, u64)> direct_image_conflict;
-    /// D3.3 S1: the SynchronizeBuffer call in scope is a read-only use (index, vertex, indirect,
+    /// The SynchronizeBuffer call in scope is a read-only use (index, vertex, indirect,
     /// uniform, read-only storage/texel, DMA source): over CPU-hot direct pages it is a shadow
     /// sync (no demote). Writers' syncs always demote.
     bool sync_read_only{};
-    /// EDEN_NX2_SYNC_FAST=verify: the range TryShadowBinding last found clean (bit 2's verdict)
-    /// and left to its caller's SynchronizeBuffer, which must find nothing to upload or demote.
-    std::pair<DAddr, u32> sync_fast_clean_verdict{};
     struct ReadOnlySync {
         ReadOnlySync(bool& flag_, bool on) : flag{flag_}, previous{flag_} {
             flag = on;
@@ -824,30 +827,6 @@ private:
     /// Same answer as GuestBuffersAliasUncached, from the source's cached segments.
     bool GuestBuffersAliasSegments(GPUVAddr source, u32 source_size, GPUVAddr target,
                                    u32 target_size, size_t memory_id, u64 generation) const;
-
-    /// EDEN_NX2_ALIAS_STATS=1: alias proof counters, logged every 600 frames.
-    /// EDEN_NX2_ALIAS_SHADOW=1: every alias answer is compared with GuestBuffersAliasUncached.
-    struct GuestAliasStats {
-        u64 calls{};
-        u64 hits{};
-        u64 miss_new{};        // pair first seen in this window
-        u64 miss_generation{}; // pair proven under an older mapping generation
-        u64 miss_conflict{};   // pair proven under this generation, evicted from its slot
-        u64 segment_hits{};
-        u64 segment_miss_new{};
-        u64 segment_miss_generation{};
-        u64 segment_miss_conflict{};
-        u64 pages_walked{}; // 4 KiB pages of the ranges walked (sources and targets)
-        u64 pages_walked_full{}; // what the full walk of every pair miss would have walked
-        u64 shadow_checks{};
-        u64 shadow_mismatches{};
-        std::array<u64, 7> ssbo_sizes{}; // <=256 B, <=4 KiB, <=64 KiB, <=1 MiB, <8 MiB, 8 MiB, >8 MiB
-        u64 last_generation{};
-        std::unordered_map<u64, u64> pairs;   // key hash -> generation last proven (window)
-        std::unordered_map<u64, u64> sources; // key hash -> generation last walked (window)
-    };
-    mutable GuestAliasStats guest_alias_stats;
-    void LogGuestAliasStats(u64 frames) const;
 
     template <typename Func>
     static void ForEachEnabledBit(std::unsigned_integral auto enabled_mask, Func&& func) {
@@ -993,7 +972,7 @@ private:
     /// Counts and logs a direct to legacy handoff over pending direct GPU writes.
     void NoteHandoffPending(DAddr addr, u64 size, const char* what);
 
-    /// D2: a vertex or index buffer whose pages are all direct already (class G/R, none class
+    /// A vertex or index buffer whose pages are all direct already (class G/R, none class
     /// S) resolves to a window slice, noted class R for the work recorded now: the draw reads
     /// guest memory itself, in GPU order with the writes before it. Pages are never made direct
     /// here. Null when it stays legacy (counted by reason when some page is direct).
@@ -1022,7 +1001,7 @@ private:
         u64 host{};
         u32 written{};
         bool shader_bound{};
-        /// EDEN_NX2_COH: coh_bound_proven as AdmitDirectStorage found it (meaningful for a
+        /// Coh: coh_bound_proven as AdmitDirectStorage found it (meaningful for a
         /// written compute binding: ComputeWrittenSize ran just before)
         bool bound_proven{};
         u64 pass{};
@@ -1041,7 +1020,7 @@ private:
 #ifdef NX2_COH_DIAG
     std::array<std::array<std::array<u64, 9>, NUM_COMPUTE_STORAGE_BUFFERS>, NUM_STAGES + 1> counted_routes{}; ///< Feed::CountRoute only
 #endif
-    /// EDEN_NX2_COH: a direct window bound for writing, with its reach class from the binding
+    /// Coh: a direct window bound for writing, with its reach class from the binding
     /// and its admission (CohBindWritten, no buffer copy to inherit into).
     [[gnu::noinline]] void CohBindDirect(const Binding& binding, u64 written_bytes,
                                          const DirectAdmission& admission, u32 stage) noexcept;
@@ -1167,7 +1146,7 @@ private:
     void DownloadBuffersMemory(std::span<const BufferId> buffer_ids);
 
     /// The latest tick of GPU work that may still write [device_addr, device_addr + size) of
-    /// `buffer`, as TransferGpuOwnership judges it: overlapping GPU-modified marks, unfinished
+    /// `buffer`, for a CPU that wants the page: overlapping GPU-modified marks, unfinished
     /// uses of the range (Buffer::RangeUseTick), and pending transfers into it (inline CPU-wins
     /// uploads, query values). 0 when nothing may.
     [[nodiscard]] u64 ReadbackTick(Buffer& buffer, DAddr device_addr, u64 size);
@@ -1181,7 +1160,7 @@ private:
 
     void DeleteBuffer(BufferId buffer_id, bool do_not_mark = false);
 
-    /// EDEN_NX2_COH: the reach class of the storage binding about to be marked written
+    /// Coh: the reach class of the storage binding about to be marked written
     /// (MarkWrittenBuffer takes and clears them): Binding::size_source, and whether the shader's
     /// own write bound gave the size. Other callers mark exact sizes (the defaults).
     u8 coh_bind_source = 0;
@@ -1189,7 +1168,7 @@ private:
     /// ... and whether it is a bind of the draw or dispatch being set up (reserved, minted at
     /// its commit) or a standalone write (a copy's destination: minted at once).
     bool coh_bind_op = false;
-    /// EDEN_NX2_COH: ComputeWrittenSize's last call evaluated the shader's write bound (the
+    /// Coh: ComputeWrittenSize's last call evaluated the shader's write bound (the
     /// size it returned is a proven reach, shortened or not).
     bool coh_bound_proven = false;
     /// What the pipelines say of each storage binding (stage 5: compute), and why its write bound gave nothing.
@@ -1232,10 +1211,14 @@ private:
         GPUVAddr address;
         u64 size;
     };
+    /// The words of a constant buffer named by a descriptor (Shader::INDIRECT_CBUF_DESCRIPTOR).
+    static RootDescriptor DecodeCbufDescriptor(u64 words) {
+        return {Shader::CbufDescriptorAddress(words), Shader::CbufDescriptorSize(words)};
+    }
     /// `pointer`, when given, receives the pointer the binding was made from (0: none).
     /// `deferred`, when given with site.defer: filled when the pointer word was read before a
     /// pending direct GPU write of it had run (binding.deferred).
-    /// `decode_memo`, when given (EDEN_NX2_SSBO_BIND_MEMO): the slot's last decode, reused for
+    /// `decode_memo`, when given: the slot's last decode, reused for
     /// the same words (still read here) and kept for the next bind.
     template <typename Descriptor = GPUVAddr>
     [[nodiscard]] Binding StorageBufferBinding(Descriptor descriptor, u32 cbuf_index,
@@ -1246,7 +1229,7 @@ private:
                                                SsboDecodeMemo* decode_memo = nullptr) const;
     /// Adds the ssbo_bind_memo_* counts kept since the last call.
     void FlushSsboMemoCounts() const;
-    /// EDEN_NX2_SSBO_BIND_MEMO=verify: counts and logs (the first 16) a reused result unlike the
+    /// The kept range's check (diagnosis builds): counts and logs (the first 16) a reused result unlike the
     /// fresh one.
     void NoteSsboBindMemoMismatch(const char* what, u32 stage, u32 index, const Binding& memo,
                                   const Binding& fresh, bool memo_direct, bool fresh_direct) const;
@@ -1283,7 +1266,7 @@ private:
 
     u32 enabled_vertex_buffers_mask = 0;
     u64 vertex_buffers_serial = 0;
-    std::array<Binding, 32> v_buffer{};
+    std::array<Binding, NUM_VERTEX_BUFFERS> v_buffer{};
 
     boost::container::small_vector<BufferCopy, 4> upload_copies;
 
@@ -1306,14 +1289,13 @@ private:
 
     /// Whether anything uses the read traps ArmReadTraps arms: they are configured
     /// (Core::Memory::ReadTrapsConfigured; reactive flushing has them off) or the provenance
-    /// census traces them (Prov::Enabled). Otherwise ArmReadTraps and ForgetReadTraps return at
+    /// census traces them (Prov::Enabled). Otherwise ArmReadTraps returns at
     /// once and the memo stays empty.
     bool ReadTrapMemoUsed() const;
 
     /// GPU writes that are not downloaded at fences: trap the guest CPU's next read of their
     /// pages, which flushes them once. Only
-    /// the pages of [begin, end) the memo does not cover are armed and added (ForgetReadTraps
-    /// punches page holes into it): the cost is the holes', not the window's.
+    /// the pages of [begin, end) the memo does not cover are armed and added: the cost is the holes', not the window's.
     void ArmReadTraps(DAddr device_addr, u64 size) {
         if (!ReadTrapMemoUsed()) {
             return;
@@ -1347,22 +1329,10 @@ private:
         }
     }
 
-    /// Pages the cache marks CPU-modified may go uncached, which drops their read traps
-    /// (Memory::RasterizerMarkRegionCached): they leave the memo, so ArmReadTraps arms them again.
-    void ForgetReadTraps(DAddr device_addr, u64 size) {
-        if (!ReadTrapMemoUsed()) {
-            return;
-        }
-        const DAddr begin = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
-        const DAddr end = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
-        read_trapped_ranges.Subtract(begin, end - begin);
-        inval_trap_pages.Unmark(begin, end - begin, [](u64) { return false; });
-    }
-
     Common::RangeSet<DAddr> read_trapped_ranges;
     /// The 4 KiB pages read_trapped_ranges covers (under mutex).
     InvalSkip::PageFlags inval_trap_pages{InvalSkip::TrapBit};
-    /// GPU-modified marks whose command buffer may not have run yet (TransferGpuOwnership).
+    /// GPU-modified marks whose command buffer may not have run yet (ReadbackTick).
     MarkTicks gpu_marks;
     /// Per compute storage binding: its StorageBufferDescriptor::written_bound (null: none) and
     /// the pointer the binding was made from, evaluated after the uniform buffers are bound.
@@ -1372,6 +1342,12 @@ private:
         /// The uniform word the binding's pointer was read from (StorageBufferDescriptor).
         u32 cbuf_index;
         u32 cbuf_offset;
+        /// Where the pointer stands in a record in guest memory instead (WriteBoundOp::Record), 0: nowhere.
+        GPUVAddr record{};
+        /// The end of a store through a record for this dispatch (SettleRecordEnd), the whole binding's size included. 0: not looked at yet.
+        u32 settled{};
+        /// ... and the one the last update took it for: a copy's pages were given up to there (DemoteForLegacyWrite).
+        u32 updated{};
     };
     std::array<ComputeWriteBound, NUM_COMPUTE_STORAGE_BUFFERS> compute_write_bounds{};
     /// The same for the graphics stages (draw_write_ids gives the draw's part), and the bytes from
@@ -1391,13 +1367,22 @@ private:
         u32 cbuf_index{};
         u32 cbuf_offset{};
         u32 static_size{};
+        /// A pointer out of a table, only read: where it stands in guest memory (WriteBoundOp::Record), and the size of the whole binding, which the
+        /// draw's own end cuts (TableReadSize). 0: the binding keeps its size.
+        GPUVAddr record{};
+        u32 whole{};
+        /// The binding was made again from the pointer as it stands now (RemakeDeferred).
+        void Remade(GPUVAddr now, u32 size) noexcept {
+            pointer = now;
+            if (record != 0) whole = size;
+        }
     };
     std::array<std::array<ReadBoundSite, NUM_COMPUTE_STORAGE_BUFFERS>, NUM_STAGES + 1>
         read_bound_sites{};
     /// Deferred pointers of the storage bindings (Binding::deferred), by stage and index.
     std::array<std::array<DeferredPointer, NUM_STORAGE_BUFFERS>, NUM_STAGES> deferred_pointers{};
     std::array<DeferredPointer, NUM_COMPUTE_STORAGE_BUFFERS> compute_deferred_pointers{};
-    /// EDEN_NX2_SSBO_BIND_MEMO: each storage slot's memos (stage 5: compute) and its
+    /// Storage binding memo: each storage slot's memos (stage 5: compute) and its
     /// ssbo_bind_memo_* counts (SsboMemoCount), added at Unbind*StorageBuffers (an atomic add
     /// per bind would cost what it saves).
     std::array<std::array<SsboDecodeMemo, NUM_COMPUTE_STORAGE_BUFFERS>, NUM_STAGES + 1>
@@ -1435,7 +1420,7 @@ private:
     };
     std::array<ComputeUniformView, NUM_COMPUTE_UNIFORM_BUFFERS> compute_uniform_views{};
     std::array<std::vector<u8>, NUM_COMPUTE_UNIFORM_BUFFERS> compute_uniform_copies;
-    /// EDEN_NX2_BOOK=decide: offsets [first, second) of such a copy that the buffer copy and memory both had while they were read (Feed::ReadAgreed).
+    /// Offsets [first, second) of such a copy that the buffer copy and memory both had while they were read (Feed::ReadAgreed).
     std::array<std::vector<std::pair<u32, u32>>, NUM_COMPUTE_UNIFORM_BUFFERS> compute_uniform_agreed;
     /// Whether the chip reads these bytes of a synchronized buffer as our copy has them. Without the book: nobody says no here.
     [[nodiscard]] bool UniformAgreed(u32 index, u64 lo, u64 hi) const {
@@ -1450,11 +1435,26 @@ private:
     /// word or grid is missing, even if the program can bound the result without it.
     u32 ComputeWrittenSize(u32 index, const Binding& binding, bool current = false,
                            bool* shader_bound = nullptr, bool* inputs_known = nullptr);
+    /// A word of guest memory, unless the GPU wrote it and memory does not have it yet, or a direct write of it is still pending.
+    [[nodiscard]] std::optional<u32> MemoryWord(DAddr addr);
+    /// A word at `addr` as the dispatch reads it: through the storage binding with the nearest base (the shader's route), behind that binding's lease or
+    /// upload. None: that binding is not one of those before `index`, which are admitted already, or nobody can say what the chip will read.
+    /// `bring`: only bring the word into that binding's buffer copy.
+    [[nodiscard]] std::optional<u32> BoundStorageWord(u32 index, GPUVAddr addr, bool bring = false);
+    /// Rule 3.7q for the ends that rest on a record, while a refusal can still give the slot another way (AdmitComputeStorage): the pointer and the number
+    /// once more, from BoundStorageWord. Another pointer, a larger end, or not to be read there: the whole binding counts as written. It stays so for the
+    /// dispatch. False: a copy's pages were given up for a shorter end, the update has to run again.
+    [[nodiscard]] bool SettleRecordEnd(u32 index);
+    void BringRecordWords();
     /// Bytes from a written graphics storage binding's base the draw's shader can write: its
     /// constant-offset writes, the write bound with this draw's ids and uniforms, else the whole
     /// binding (an unknown id or word, a bound not below the binding's size). An upper limit: the
     /// shader may leave bytes before it unwritten, as with ComputeWrittenSize.
     [[nodiscard]] u32 GraphicsWrittenSize(u32 stage, u32 index, const Binding& binding);
+    /// Bytes from the base of a binding out of a table (ReadBoundSite::whole) that this draw or dispatch (stage 5) can read, by the program's own proof, to
+    /// the end of the page; the whole binding when a value is not known (an indirect draw, a word of the chip's still under way) or the pointer is another one now.
+    [[nodiscard]] u32 TableReadSize(u32 stage, u32 index, const Binding& binding);
+    void CutTableRead(u32 stage, u32 index, Binding& binding);
     /// The highest vertex index the draw set up now can run, from its index bytes in guest memory
     /// (with the base vertex). None: unknown, the whole binding counts as written.
     [[nodiscard]] std::optional<u32> HighestDrawVertex();
@@ -1464,7 +1464,7 @@ private:
     /// limit, and an image landing refused by a write that "may" have happened counts as
     /// finished (Decision::NewGpu), so bytes the shader skips would lose the image's content.
     /// Such a bound narrows the marks alone; images keep the rule for a write of guessed size,
-    /// clipped at the bound. True once a refused image keeps its bytes (plan step 3a).
+    /// clipped at the bound. True once a refused image keeps its bytes.
     static constexpr bool DrawBoundTakesImages = false;
     [[nodiscard]] static bool DrawBoundedForImages(const Binding& binding, u32 written) noexcept {
         return binding.written_size != 0 || (DrawBoundTakesImages && written < binding.size);
@@ -1479,7 +1479,7 @@ private:
     void UseBound(Buffer& buffer, BufferId id, DAddr device_addr, u32 offset, u32 size, bool read = true);
     /// Four words side by side, each as CurrentUniformWord says: its questions are asked once for all of them where one answer holds for all.
     std::array<std::optional<u32>, 4> CurrentUniformWords(u32 stage, u32 index, u32 offset);
-    /// The read reach's uniform words (SDR N4): as CurrentUniformWord, but a uniform buffer with no
+    /// The read reach's uniform words: as CurrentUniformWord, but a uniform buffer with no
     /// GPU-written byte, pending direct write or queued GPU data anywhere in it (checked once an
     /// update pass) is read straight from guest memory.
     std::optional<u32> ReachUniformWord(u32 stage, u32 index, u32 offset);
@@ -1522,9 +1522,8 @@ public:
         u64 primitives{};
     };
     std::optional<DrawWriteIds> draw_write_ids;
-    template <typename WordFn, typename VertexFn>
-    [[nodiscard]] std::optional<u64> DrawEnd(const ComputeWriteBound& bound, const Binding& binding, WordFn&& uniform_word, VertexFn&& highest_vertex);
-    void PaperStream(u32 stream, u64& address, u32& size) const;
+    template <typename WordFn, typename VertexFn, typename RecordFn = Shader::NoRecord>
+    [[nodiscard]] std::optional<u64> DrawEnd(const ComputeWriteBound& bound, const Binding& binding, WordFn&& uniform_word, VertexFn&& highest_vertex, RecordFn&& record = {});
     std::optional<u32> PaperIndex(u32 index);
     std::optional<float> PaperPosition(const Shader::Info::PaperCoordinate& term, u32 vertex);
     bool PaperBytes(DAddr addr, u32 bytes, void* dest, u64 window = 0);

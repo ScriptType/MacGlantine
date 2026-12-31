@@ -29,6 +29,7 @@
 #include "core/core.h"
 #include "common/nx2_frame_timeline.h"
 #include "common/nx2_host_fault.h"
+#include "video_core/nx2_gpu_watch.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
 #include "common/assert.h"
@@ -36,7 +37,6 @@
 #include "common/nx2_sched_class.h"
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
-#include "video_core/nx2_coh_census.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -953,8 +953,6 @@ void Scheduler::DepNoteBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize
                                           unproven};
     VideoCommon::DepCensus::KeyBuffer(access);
     dep_capture.capture->accesses.push_back(access);
-    // EDEN_NX2_COH_CENSUS: which descriptor this was
-    dep_capture.capture->ordinals.push_back(static_cast<u16>(dep_capture.notes));
 }
 
 void Scheduler::DepNoteImage(VkImage image, bool write, u32 level, u32 levels, u32 layer,
@@ -968,108 +966,6 @@ void Scheduler::DepNoteImage(VkImage image, bool write, u32 level, u32 levels, u
     dep_capture.capture->accesses.push_back({reinterpret_cast<u64>(image), level, level_end,
                                              level_end, layer, layer_end,
                                              VideoCommon::DepCensus::Access::Image, write, false});
-    // EDEN_NX2_COH_CENSUS: which descriptor this was
-    dep_capture.capture->ordinals.push_back(static_cast<u16>(dep_capture.notes));
-}
-
-void Scheduler::DepSetSites(const VideoCommon::CohCensus::SiteTable* sites) noexcept {
-    if (dep_capture.capture) {
-        dep_capture.capture->sites = sites;
-    }
-}
-
-void Scheduler::CohClearMasks(const DeferredClear& dc) noexcept {
-    coh_clear_mask = 0;
-    coh_clear_zero_mask = 0;
-    if (!VideoCommon::CohCensus::on) {
-        return;
-    }
-    coh_clear_ops = {};
-    // By image index, as RealizeDeferredClear counts its clear values
-    const RenderPassKey& base = dc.framebuffer->RenderPassKeyBase();
-    u32 count = 0;
-    for (u32 slot = 0; slot < 8; ++slot) {
-        if (base.color_formats[slot] == VideoCore::Surface::PixelFormat::Invalid) {
-            continue;
-        }
-        const auto& color = dc.color_values[slot].color.uint32;
-        coh_clear_mask |= ((dc.color_clear_mask >> slot) & 1U) << count;
-        coh_clear_zero_mask |= (color[0] | color[1] | color[2] | color[3]) == 0 ? 1U << count : 0U;
-        coh_clear_ops[count] = dc.coh_op[slot];
-        coh_clear_values[count] = {color[0], color[1], color[2], color[3]};
-        ++count;
-    }
-    if (base.depth_format != VideoCore::Surface::PixelFormat::Invalid) {
-        coh_clear_mask |= dc.depth_stencil ? 1U << count : 0U;
-        coh_clear_ops[count] = dc.coh_op[8];
-    }
-}
-
-void Scheduler::CohPassMeta(const Framebuffer& framebuffer) noexcept {
-    namespace Census = VideoCommon::CohCensus;
-    if (!Census::on) {
-        return;
-    }
-    try {
-        std::vector<Census::PassMeta> meta;
-        // Each attachment's slot and what its load op does (the images are the valid colour
-        // slots in order, then depth/stencil)
-        const RenderPassKey& key = framebuffer.RenderPassKeyBase();
-        meta.resize(framebuffer.NumImages());
-        u32 index = 0;
-        for (u32 slot = 0; slot < key.color_formats.size() && index < meta.size(); ++slot) {
-            if (key.color_formats[slot] == VideoCore::Surface::PixelFormat::Invalid) {
-                continue;
-            }
-            meta[index].code = Census::MakeSite(Census::KindAttach, 0, slot);
-            ++index;
-        }
-        if (key.depth_format != VideoCore::Surface::PixelFormat::Invalid && index < meta.size()) {
-            meta[index].code = Census::MakeSite(Census::KindAttach, 0, 8);
-            meta[index].coh |= Census::COH_DEPTH;
-        }
-        for (u32 i = 0; i < meta.size(); ++i) {
-            if (((coh_clear_mask >> i) & 1) != 0) {
-                meta[i].coh |= Census::COH_CLEARED | Census::COH_CLEAR_FULL;
-                // (in the block of the store above: the function's shape is the profile's. A
-                // depth attachment takes a colour's words here; the oracle does not read them)
-                meta[i].value = coh_clear_values[i & 7];
-                meta[i].op = i < coh_clear_ops.size() ? coh_clear_ops[i] : 0U;
-                if (((coh_clear_zero_mask >> i) & 1) != 0) {
-                    meta[i].coh |= Census::COH_CLEAR_ZERO;
-                }
-            }
-        }
-        auto command = [meta = std::move(meta),
-                        area = framebuffer.RenderArea()](vk::CommandBuffer) {
-            Census::WorkerPassMeta(meta, area.width, area.height);
-        };
-        RecordCommand(command);
-    } catch (...) {
-    }
-}
-
-void Scheduler::CohDrain() noexcept {
-    namespace Census = VideoCommon::CohCensus;
-    if (!Census::on || !Census::HasPending()) {
-        return;
-    }
-    try {
-        // The oracle orders the commands by these notes: a buffer copy batched before one
-        // is recorded before it, and none recorded later is hoisted to before it (the
-        // batch's slot closes). Only with the census on.
-        FlushBatchedCopies();
-        slot_seq = 0;
-        // ... and none joins the active pass's slot either: those run before the pass's begin,
-        // which is before this note (the begin command keeps the copies already in it)
-        pass_slot = nullptr;
-        auto command = [events = Census::TakePending()](vk::CommandBuffer) {
-            Census::WorkerEvents(events);
-        };
-        // Neither memory access nor a batch end, as the census captures
-        RecordCommand(command);
-    } catch (...) {
-    }
 }
 
 void Scheduler::DepCensusTick() {
@@ -1103,7 +999,6 @@ void Scheduler::DepCensusTick() {
 }
 
 void Scheduler::DepPassAttach(const Framebuffer& framebuffer) {
-    CohPassMeta(framebuffer); // EDEN_NX2_COH_CENSUS
     std::vector<VideoCommon::DepCensus::Access> attachments;
     const auto& images = framebuffer.Images();
     const auto& ranges = framebuffer.ImageRanges();
@@ -1120,8 +1015,6 @@ void Scheduler::DepPassAttach(const Framebuffer& framebuffer) {
                                level_end, r.baseArrayLayer, layer_end,
                                VideoCommon::DepCensus::Access::Image, true, false});
     }
-    coh_clear_mask = 0;
-    coh_clear_zero_mask = 0;
     // Resolve attachments (MSAA resolve shadows) are written too, all of them
     for (const VkImage shadow : framebuffer.ResolveShadowWrites()) {
         if (shadow != VK_NULL_HANDLE) {
@@ -1264,55 +1157,10 @@ u64 DrawsSoFar() {
 }
 } // Anonymous namespace
 
-// One optional run, not part of nx2perf. The recorder owns the sites, the
-// fencing thread the release lag. Both have stopped before the final report.
-struct Scheduler::RideCounts {
-    std::unordered_map<std::string, u64> sites;
-    std::chrono::steady_clock::time_point first{};
-    u64 saves{}, windows{}, handed{}, max_submit_ns{}, released{}, max_ns{};
-    u64 first_picture{};
-};
-
-bool Scheduler::CanRide(bool save) {
-    if (!ride_enabled || !VideoCommon::GpuSplit::IsBackThread() || RecordWindowDepth() != 0) {
-        return false;
-    }
-    if (ride_counts) ++(save ? ride_counts->saves : ride_counts->windows);
-    return true;
-}
-
-void Scheduler::EndFenceEpoch() {
-    // Keep the command boundary (render pass, Z-pass carry, indirect reads,
-    // copy batch). The first debt's age survives every subsequent epoch.
-    if (!EndEpoch()) {
-        submit_owed = Debt::Fence;
-        VideoCommon::GpuSplit::Get().NoteSubmitOwed();
-    }
-}
-
-void Scheduler::FenceQueued(std::chrono::steady_clock::time_point queued) {
-    // The first real fence on the tick has the longest delay to submission.
-    if (ride_counts->first == std::chrono::steady_clock::time_point{}) {
-        ride_counts->first = queued;
-        ride_counts->first_picture = Core::g_nx2_present_count.load(std::memory_order_relaxed);
-    }
-}
-
-void Scheduler::FenceReleased(std::chrono::steady_clock::time_point queued) {
-    const auto lag = std::chrono::steady_clock::now() - queued;
-    ++ride_counts->released;
-    ride_counts->max_ns = (std::max<u64>)(ride_counts->max_ns,
-        std::chrono::duration_cast<std::chrono::nanoseconds>(lag).count());
-}
-
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     : device{device_}, state_tracker{state_tracker_},
       master_semaphore{std::make_unique<MasterSemaphore>(device)},
       command_pool{std::make_unique<CommandPool>(*master_semaphore, device)} {
-    if (const char* env = std::getenv("EDEN_NX2_BOOK_RIDE")) {
-        ride_enabled = env[0] == '1' || env[0] == '2';
-        if (env[0] == '2' || env[0] == '3') ride_counts = std::make_unique<RideCounts>();
-    }
     if (const char* env = std::getenv("EDEN_NX2_BREAK_SITES"); env != nullptr && env[0] == '1') {
         break_site_stats = std::make_unique<BreakSiteStats>();
         Dl_info info{};
@@ -1329,6 +1177,7 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     AllocateWorkerCommandBuffer();
     // A host graphics fault cancels the GPU work and releases every wait for a tick.
     Common::HostFault::SetRelease([this] { return master_semaphore->ReleaseWaiters(); });
+    VideoCommon::GpuWatch::Start();
     worker_thread = std::jthread([this](std::stop_token token) {
         // An error that gets here (out of memory while recording, say) ends the session, not
         // the process: reported (which releases the waits for GPU work), then the chunks are
@@ -1346,17 +1195,6 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
 }
 
 Scheduler::~Scheduler() {
-    if (ride_counts) {
-        u64 submits{};
-        for (const auto& [site, count] : ride_counts->sites) {
-            LOG_INFO(Render_Vulkan, "coh_book ride site={} submits={}", site, count);
-            submits += count;
-        }
-        LOG_INFO(Render_Vulkan, "coh_book ride submits={} save_fences={} window_fences={} "
-                 "handed_ticks={} max_queue_to_submit_ns={} released={} max_queue_to_signal_ns={}",
-                 submits, ride_counts->saves, ride_counts->windows, ride_counts->handed,
-                 ride_counts->max_submit_ns, ride_counts->released, ride_counts->max_ns);
-    }
     Common::HostFault::SetRelease({});
 }
 
@@ -1388,18 +1226,13 @@ void Scheduler::DiscardThread(std::stop_token stop_token) {
     }
 }
 
-u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
-                     std::source_location site) {
+u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
     }
     VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::Flushes);
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     const u64 signal_value = SubmitExecution(signal_semaphore, wait_semaphore);
-    if (ride_counts) {
-        std::string_view file{site.file_name()};
-        ++ride_counts->sites[fmt::format("{}:{}", file.substr(file.rfind('/') + 1), site.line())];
-    }
     AllocateNewContext();
     return signal_value;
 }
@@ -1435,7 +1268,6 @@ bool Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore)
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
     SubmitExecution(signal_semaphore, wait_semaphore);
-    if (ride_counts) ++ride_counts->sites["Finish"];
     const bool reached = Wait(presubmit_tick);
     AllocateNewContext();
     return reached;
@@ -1657,7 +1489,6 @@ void Scheduler::RealizeDeferredClear(VideoCommon::Nx2Perf::BreakReason reason,
     if (base.depth_format != VideoCore::Surface::PixelFormat::Invalid) {
         clear_values[count++] = dc.depth_stencil_value;
     }
-    CohClearMasks(dc); // EDEN_NX2_COH_CENSUS
     const u32 color_discard_mask =
         dc.framebuffer->DiscardsMsaaColor() ? dc.color_clear_mask : 0u;
     const bool depth_stencil_discard =
@@ -1671,8 +1502,6 @@ void Scheduler::RealizeDeferredClear(VideoCommon::Nx2Perf::BreakReason reason,
 
 bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
                                 const VkClearValue& value) {
-    // EDEN_NX2_COH_CENSUS: whose clear it is (a guest clear's operation, or the cache's own)
-    const u32 coh_op = VideoCommon::CohCensus::GuestClearOp(rt_slot);
     if (IsRenderPassActive()) {
         return false;
     }
@@ -1691,12 +1520,10 @@ bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
     deferred_clear.framebuffer = framebuffer;
     deferred_clear.color_clear_mask |= 1u << rt_slot;
     deferred_clear.color_values[rt_slot] = value;
-    deferred_clear.coh_op[rt_slot] = coh_op;
     return true;
 }
 
 bool Scheduler::DeferDepthStencilClear(const Framebuffer* framebuffer, const VkClearValue& value) {
-    const u32 coh_op = VideoCommon::CohCensus::GuestClearOp(8); // EDEN_NX2_COH_CENSUS
     if (IsRenderPassActive()) {
         return false;
     }
@@ -1712,7 +1539,6 @@ bool Scheduler::DeferDepthStencilClear(const Framebuffer* framebuffer, const VkC
     deferred_clear.framebuffer = framebuffer;
     deferred_clear.depth_stencil = true;
     deferred_clear.depth_stencil_value = value;
-    deferred_clear.coh_op[8] = coh_op;
     return true;
 }
 
@@ -2177,18 +2003,6 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     BumpPassWindowSerial();
 
     const u64 signal_value = master_semaphore->NextTick();
-    if (ride_counts && ride_counts->first != std::chrono::steady_clock::time_point{}) {
-        const auto lag = std::chrono::steady_clock::now() - ride_counts->first;
-        ++ride_counts->handed;
-        const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(lag).count();
-        if (ns > ride_counts->max_submit_ns && ns > 4'000'000) {
-            LOG_INFO(Render_Vulkan, "coh_book ride slow tick={} first_picture={} now_picture={} lag_ns={} via={}",
-                     signal_value, ride_counts->first_picture, Core::g_nx2_present_count.load(std::memory_order_relaxed),
-                     ns, Common::MemCensus::Backtrace(1, 10));
-        }
-        ride_counts->max_submit_ns = (std::max)(ride_counts->max_submit_ns, ns);
-        ride_counts->first = {};
-    }
     Common::FrameTimeline::Record(Common::FrameTimeline::Ev::VkFlush, signal_value);
     RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value,
                             this](vk::CommandBuffer cmdbuf) {
@@ -2257,7 +2071,6 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     });
     if (VideoCommon::DepCensus::Enabled()) [[unlikely]] {
         DepCensusTick(); // after the submit: the window holds whole command buffers
-        CohDrain();      // EDEN_NX2_COH_CENSUS: no event waits longer than a submit
     }
     chunk->MarkSubmit();
     DispatchWork();

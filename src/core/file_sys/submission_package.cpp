@@ -131,6 +131,14 @@ std::vector<std::shared_ptr<NCA>> NSP::GetNCAsCollapsed() const {
     return out;
 }
 
+const std::vector<std::shared_ptr<NCA>>& NSP::GetListedContents() const {
+    return listed_contents;
+}
+
+Loader::ResultStatus NSP::GetUnreadStatus() const {
+    return unread_status;
+}
+
 std::multimap<u64, std::shared_ptr<NCA>> NSP::GetNCAsByTitleID() const {
     if (extracted)
         LOG_WARNING(Service_FS, "called on an NSP that is of type extracted.");
@@ -219,6 +227,19 @@ void NSP::InitializeExeFSAndRomFS(const std::vector<VirtualFile>& files) {
     romfs = *iter;
 }
 
+void NSP::NoteUnread(Loader::ResultStatus why) {
+    using Loader::ResultStatus;
+    const auto weight = [](ResultStatus of) {
+        return of == ResultStatus::Success                                    ? 0
+               : of == ResultStatus::ErrorIntegrityVerificationNotImplemented ? 1
+               : Loader::IsMissingKey(of)                                     ? 2
+                                                                              : 3;
+    };
+    if (weight(why) > weight(unread_status)) {
+        unread_status = why;
+    }
+}
+
 void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
     for (const auto& outer_file : files) {
         if (outer_file->GetName().size() < 9 ||
@@ -229,10 +250,14 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
         const auto nca = std::make_shared<NCA>(outer_file);
         if (nca->GetStatus() != Loader::ResultStatus::Success || nca->GetSubdirectories().empty()) {
             program_status[nca->GetTitleId()] = nca->GetStatus();
+            NoteUnread(nca->GetStatus() != Loader::ResultStatus::Success
+                           ? nca->GetStatus()
+                           : Loader::ResultStatus::ErrorBadNCAHeader);
             continue;
         }
 
         const auto section0 = nca->GetSubdirectories()[0];
+        bool has_list = false;
 
         for (const auto& inner_file : section0->GetFiles()) {
             if (inner_file->GetExtension() != "cnmt") {
@@ -240,11 +265,18 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
             }
 
             const CNMT cnmt(inner_file);
+            has_list = cnmt.GetContentRecords().size() == cnmt.GetHeader().number_content_entries;
 
             ncas[cnmt.GetTitleID()][{cnmt.GetType(), ContentRecordType::Meta}] = nca;
 
             for (const auto& rec : cnmt.GetContentRecords()) {
                 const auto id_string = Common::HexToString(rec.nca_id, false);
+                // Delta fragments only shorten a download and are often left out.
+                const auto unread = [&](Loader::ResultStatus why) {
+                    if (rec.type != ContentRecordType::DeltaFragment) {
+                        NoteUnread(why);
+                    }
+                };
                 auto next_file = pfs->GetFile(fmt::format("{}.nca", id_string));
 
                 if (next_file == nullptr) {
@@ -253,6 +285,12 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
                         next_file = Core::Crypto::DecompressNCZ(ncz_file, fmt::format("{}.nca", id_string));
                         if (next_file == nullptr) {
                             LOG_DEBUG(Service_FS, "Skipping solid or unsupported NCZ content {}.ncz", id_string);
+                            // A solid one can be read from its start to its end, by an install.
+                            const bool solid =
+                                Core::Crypto::DecompressNCZForInstall(ncz_file, id_string) != nullptr;
+                            unread(solid
+                                       ? Loader::ResultStatus::ErrorIntegrityVerificationNotImplemented
+                                       : Loader::ResultStatus::ErrorBadNCAHeader);
                             continue;
                         }
                     }
@@ -266,6 +304,7 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
                                     id_string);
                     }
 
+                    unread(Loader::ResultStatus::ErrorNullFile);
                     continue;
                 }
 
@@ -278,8 +317,10 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
 
                 if (next_nca->GetStatus() != Loader::ResultStatus::Success &&
                     next_nca->GetStatus() != Loader::ResultStatus::ErrorMissingBKTRBaseRomFS) {
+                    unread(next_nca->GetStatus());
                     continue;
                 }
+                listed_contents.push_back(next_nca);
 
                 // If the last 3 hexadecimal digits of the CNMT TitleID is 0x800 or is missing the
                 // BKTRBaseRomFS, this is an update NCA. Otherwise, this is a base NCA.
@@ -308,6 +349,9 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
             }
 
             break;
+        }
+        if (!has_list) { // Not there, or it breaks off.
+            NoteUnread(Loader::ResultStatus::ErrorBadNCAHeader);
         }
     }
 }

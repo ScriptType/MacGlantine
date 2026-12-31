@@ -34,6 +34,7 @@
 #include "video_core/cache_types.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/pte_kind.h"
+#include "video_core/nx2_tile_order.h"
 
 namespace VideoCore {
 class RasterizerInterface;
@@ -83,8 +84,14 @@ public:
     void EnableNativeTiling() {
         native_tiling = true;
     }
+    /// The GPU is a Switch 2's: its headers, handles and budgets.
     bool UsesNativeTiling() const {
         return native_tiling;
+    }
+    /// ... and the game's tiled pictures are in its own order (Tegra::TileOrder). One operation asks once; a picture keeps the
+    /// answer it was made with (ImageInfo::native_tiling).
+    bool NativeOrder() const {
+        return native_tiling && !TileOrder::IsSwitch1();
     }
 
     /// Direct guest memory (VideoCommon::Nx2Direct) prefilter: the address space is the
@@ -172,7 +179,7 @@ public:
     /// One store of the emulator over a range of GPU addresses, whoever runs it (the recording
     /// thread, the video unit's). From its making to its end nothing lands on the bytes; at its end
     /// the store takes one number and the caches are told, at every device address of the memory
-    /// (formal-v3/f7-store.tla: cut, store, number, tell, release). Everything that waits comes
+    /// (the order: cut, store, number, tell, release). Everything that waits comes
     /// first: memory for sparse pages and a read-back of the target before it is made, the wait for
     /// direct pages in its constructor (a block write's). Keep it to the copy, with no cache lock held. (An image with
     /// a queued download holds the telling back: the limit named at Coh::StoreCut is here too.)
@@ -323,9 +330,6 @@ public:
     /// Device memory's mapping generation (it changes with every device mapping change), and
     /// whether a backing page of device [addr, addr + size) is unmapped or has more than one
     /// device mapping (the same bytes then also answer to another device address).
-    [[nodiscard]] auto TryPinInline() noexcept {
-        return memory.TryPinInline();
-    }
     [[nodiscard]] u64 DeviceMappingGeneration() const noexcept {
         return memory.MappingGeneration();
     }
@@ -556,7 +560,7 @@ private:
     [[nodiscard]] bool RowsApart(GPUVAddr dest, GPUVAddr src, std::size_t size, u32 rows,
                                  s64 dest_pitch, s64 src_pitch, RowSpans& to);
 
-    Common::ScratchBuffer<u8> ingress_copy; ///< CopyBlock's captured source (Coh::Ingress active), CopyRows'
+    Common::ScratchBuffer<u8> row_copy; ///< The source of CopyBlock and CopyRows, read before the first byte is written
     std::vector<u64> big_entries;
 
     GPUVAddr PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr, size_t size, PTEKind kind, EntryType entry_type);

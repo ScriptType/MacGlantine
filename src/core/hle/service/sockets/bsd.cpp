@@ -22,7 +22,10 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/sockets/bsd.h"
+#include "core/hle/service/sockets/message_buffer.h"
 #include "core/hle/service/sockets/sockets_translate.h"
+#include "core/internal_network/closed_network.h"
+#include "core/internal_network/closed_network_host.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
@@ -47,8 +50,10 @@ bool IsConnectionBased(Type type) {
 
 /// Whether flight mode keeps a socket on the loopback interface, the only one it leaves a
 /// console. Games build socket pairs from loopback TCP sockets with no network at all.
+/// A game in a closed network has no other interface either, for datagrams too.
 bool LoopbackOnly(bool is_connection_based) {
-    return is_connection_based && Settings::values.airplane_mode.GetValue();
+    return Network::ClosedNetwork::Active() ||
+           (is_connection_based && Settings::values.airplane_mode.GetValue());
 }
 
 bool IsLoopback(const Network::SockAddrIn& address) {
@@ -72,6 +77,19 @@ void PushResult(HLERequestContext& ctx, std::pair<s32, Errno> result) {
     rb.Push(ResultSuccess);
     rb.Push<s32>(result.first);
     rb.PushEnum(result.second);
+}
+
+/// The buffer of SendMMsg and RecvMMsg, which the guest declares as one for the answer.
+std::vector<u8> ReadMessages(HLERequestContext& ctx) {
+    std::vector<u8> buffer;
+    if (!ctx.BufferDescriptorB().empty()) {
+        const auto& guest = ctx.BufferDescriptorB()[0];
+        buffer.resize(guest.Size());
+        if (!ctx.GetMemory().ReadBlock(guest.Address(), buffer.data(), buffer.size())) {
+            buffer.clear();
+        }
+    }
+    return buffer;
 }
 
 } // Anonymous namespace
@@ -533,6 +551,157 @@ void BSD_USA::SendTo(HLERequestContext& ctx) {
                      });
 }
 
+void BSD_USA::SendMMsg(HLERequestContext& ctx) {
+    IPC::RequestParser rp{ctx};
+    const s32 fd = rp.Pop<s32>();
+    const u32 count = rp.Pop<u32>();
+    const u32 flags = rp.Pop<u32>();
+
+    LOG_DEBUG(Service, "called. fd={} count={} flags={:#x}", fd, count, flags);
+
+    // The buffer goes both ways: the length sent of each message is written into it.
+    std::vector<u8> buffer = ReadMessages(ctx);
+    const auto result = SendMMsgImpl(fd, count, flags & Network::FLAG_MSG_DONTWAIT, buffer);
+    if (result.first > 0) {
+        ctx.WriteBuffer(buffer);
+    }
+    PushResult(ctx, result);
+}
+
+std::pair<s32, Errno> BSD_USA::SendMMsgImpl(s32 fd, u32 count, u32 flags, std::span<u8> buffer) {
+    GuestMessages messages{buffer};
+    std::vector<u8> data;
+    s32 sent = 0;
+    // An error counts only if it meets the first message.
+    const auto end = [&sent](Errno error) {
+        return sent > 0 ? std::pair{sent, Errno::SUCCESS} : std::pair{-1, error};
+    };
+    for (u32 i = 0; i < count; ++i) {
+        const auto message = messages.Next();
+        if (!message || (!message->name.empty() && message->name.size() < 16)) {
+            return end(Errno::INVAL);
+        }
+        if (!message->control.empty()) {
+            LOG_WARNING(Service, "SendMMsg: control data is not sent, fd={}", fd);
+        }
+        data.clear();
+        for (const auto part : message->parts) {
+            data.insert(data.end(), part.begin(), part.end());
+        }
+        const auto [size, error] = message->name.empty()
+                                       ? SendImpl(fd, flags, data)
+                                       : SendToImpl(fd, flags, data, message->name);
+        if (error != Errno::SUCCESS) {
+            return end(error);
+        }
+        PutValue(message->length, static_cast<u32>(size));
+        ++sent;
+        if (static_cast<size_t>(size) < data.size()) {
+            break; // the rest of this one goes first
+        }
+    }
+    return {sent, Errno::SUCCESS};
+}
+
+void BSD_USA::RecvMMsg(HLERequestContext& ctx) {
+    struct InputParameters {
+        s32 fd;
+        u32 count;
+        u32 flags;
+        INSERT_PADDING_WORDS(1);
+        s64 timeout_s;
+        s64 timeout_ns;
+    };
+    static_assert(sizeof(InputParameters) == 0x20);
+
+    IPC::RequestParser rp{ctx};
+    const auto input = rp.PopRaw<InputParameters>();
+    const auto timeout = std::chrono::seconds{input.timeout_s} + std::chrono::nanoseconds{input.timeout_ns};
+    const bool timed = timeout.count() > 0;
+
+    LOG_DEBUG(Service, "called. fd={} count={} flags={:#x} timeout={}s+{}ns", input.fd, input.count,
+              input.flags, input.timeout_s, input.timeout_ns);
+
+    // As in ReceiveWork, for one message after the other. Only the first is waited for.
+    auto call = TakeDeferredCall(ctx);
+    const auto descriptor = CopySocketDescriptor(input.fd);
+    const u64 seen =
+        descriptor ? descriptor->state->changes.load(std::memory_order_acquire) : u64{0};
+    if (!descriptor || descriptor->state->closed || (call && call->state != descriptor->state)) {
+        return PushResult(ctx, {-1, Errno::BADF});
+    }
+    const u32 flags = (input.flags & Network::FLAG_MSG_PEEK) |
+                      (descriptor->socket->IsOpened() ? Network::FLAG_MSG_DONTWAIT : 0);
+
+    std::vector<u8> buffer = ReadMessages(ctx);
+    GuestMessages messages{buffer};
+    GuestMessageWriter answer;
+    std::vector<u8> data;
+    s32 received = 0;
+    Errno error = Errno::SUCCESS;
+    while (static_cast<u32>(received) < input.count) {
+        const auto message = messages.Next();
+        if (!message) {
+            error = Errno::INVAL;
+            break;
+        }
+        size_t room = 0;
+        for (const auto part : message->parts) {
+            room += part.size();
+        }
+        data.resize(room);
+        // A connection has no address for each message.
+        std::vector<u8> name(descriptor->is_connection_based ? 0 : message->name.size());
+        s32 size;
+        std::tie(size, error) = name.size() >= 16
+                                    ? RecvFromImpl(*descriptor, flags, data, name)
+                                    : Translate(descriptor->socket->Recv(flags, data));
+        if (error != Errno::SUCCESS) {
+            break;
+        }
+        std::span<const u8> left{data.data(), static_cast<size_t>(size)};
+        for (const auto part : message->parts) {
+            const size_t here = (std::min)(part.size(), left.size());
+            std::copy_n(left.begin(), here, part.begin());
+            left = left.subspan(here);
+        }
+        answer.Add(name, *message, static_cast<u32>(size));
+        ++received;
+    }
+
+    if (received == 0 && error == Errno::AGAIN) {
+        const bool waits = timed || ((input.flags & Network::FLAG_MSG_DONTWAIT) == 0 &&
+                                     (descriptor->flags & Network::FLAG_O_NONBLOCK) == 0);
+        if (waits && !call) {
+            call = std::make_shared<DeferredCall>();
+            call->state = descriptor->state;
+            if (timed) {
+                call->deadline = PollNotifier::Clock::now() +
+                                 std::chrono::duration_cast<PollNotifier::Clock::duration>(
+                                     (std::min<std::chrono::nanoseconds>)(timeout, std::chrono::hours{24}));
+            }
+        }
+        if (waits && PollNotifier::Clock::now() >= call->deadline) {
+            return PushResult(ctx, {0, Errno::SUCCESS});
+        }
+        if (waits) {
+            if (Defer(ctx, call, {{.changes = {descriptor->state, &descriptor->state->changes},
+                                   .seen = seen,
+                                   .socket = descriptor->socket,
+                                   .events = Network::PollEvents::In}})) {
+                return;
+            }
+            error = Errno::INTR;
+        }
+    }
+    if (received > 0) {
+        ctx.WriteBuffer(answer.Bytes());
+    }
+    // An error counts only if it meets the first message.
+    PushResult(ctx, received > 0 || error == Errno::SUCCESS ? std::pair{received, Errno::SUCCESS}
+                                                            : std::pair{-1, error});
+}
+
 void BSD_USA::Write(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     const s32 fd = rp.Pop<s32>();
@@ -898,6 +1067,21 @@ Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {
     auto addr_in = GetValue<SockAddrIn>(addr);
     const auto host_addr = Translate(addr_in);
     if (LoopbackOnly(descriptor->is_connection_based) && !IsLoopback(host_addr)) {
+        if (const auto* const server = Network::ClosedNetwork::ServerAt(host_addr.ip);
+            server != nullptr && Network::ClosedNetwork::Active()) {
+            auto* const host = system.GetClosedNetworkHost();
+            const bool answers = host != nullptr && host_addr.portno == Network::ClosedNetwork::Port;
+            LOG_INFO(Service, "closed network: fd={} asks for {} port {}{}", fd, server->domain,
+                     host_addr.portno, answers ? "" : ", nothing answers there");
+            if (!answers) {
+                return Errno::CONNREFUSED;
+            }
+            const Errno result = Translate(host->Connect(*descriptor->socket, *server, host_addr));
+            // The calls that wait on the socket look at the one that is there now.
+            descriptor->state->changes.fetch_add(1, std::memory_order_release);
+            notifier->NotifyChange();
+            return result == Errno::ISCONN ? Errno::SUCCESS : result;
+        }
         return Errno::NETUNREACH;
     }
 
@@ -1005,30 +1189,33 @@ Errno BSD_USA::GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8
         return Errno::BADF;
     }
 
-    if (level != static_cast<u32>(SocketLevel::SOCKET)) {
-        UNIMPLEMENTED_MSG("Unknown getsockopt level");
-        return Errno::SUCCESS;
-    }
-
     Network::SocketBase* const socket = descriptor->socket.get();
 
-    switch (optname) {
-    case OptName::ERROR_: {
-        auto [pending_err, getsockopt_err] = socket->GetPendingError();
-        if (getsockopt_err == Network::Errno::SUCCESS) {
-            Errno translated_pending_err = Translate(pending_err);
-            ASSERT_OR_EXECUTE_MSG(
-                optval.size() == sizeof(Errno), { return Errno::INVAL; },
-                "Incorrect getsockopt option size");
-            optval.resize(sizeof(Errno));
-            PutValue(optval, translated_pending_err);
+    if (level != static_cast<u32>(SocketLevel::SOCKET) || optname != OptName::ERROR_) {
+        // gRPC sets TCP_NODELAY and SO_REUSEADDR on a new connection's socket, reads them back and gives the socket up
+        // unless they are set (upstream found it too).
+        DescriptorState& state = *descriptor->state;
+        std::scoped_lock lock{state.options_mutex};
+        const auto option = state.options.find({level, static_cast<u32>(optname)});
+        if (option == state.options.end()) {
+            LOG_WARNING(Service, "(STUBBED) getsockopt level={:#x} optname={:#x} was never set", level, optname);
+            return Errno::SUCCESS;
         }
-        return Translate(getsockopt_err);
-    }
-    default:
-        UNIMPLEMENTED_MSG("Unimplemented optname={}", optname);
+        optval.resize((std::min)(optval.size(), option->second.size()));
+        std::copy_n(option->second.begin(), optval.size(), optval.begin());
         return Errno::SUCCESS;
     }
+
+    auto [pending_err, getsockopt_err] = socket->GetPendingError();
+    if (getsockopt_err == Network::Errno::SUCCESS) {
+        Errno translated_pending_err = Translate(pending_err);
+        ASSERT_OR_EXECUTE_MSG(
+            optval.size() == sizeof(Errno), { return Errno::INVAL; },
+            "Incorrect getsockopt option size");
+        optval.resize(sizeof(Errno));
+        PutValue(optval, translated_pending_err);
+    }
+    return Translate(getsockopt_err);
 }
 
 Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<const u8> optval) {
@@ -1037,9 +1224,17 @@ Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<cons
         return Errno::BADF;
     }
 
+    {
+        std::scoped_lock lock{descriptor->state->options_mutex};
+        descriptor->state->options[{level, static_cast<u32>(optname)}] = {optval.begin(), optval.end()};
+    }
+
     if (level != static_cast<u32>(SocketLevel::SOCKET)) {
         LOG_WARNING(Service, "(STUBBED) setsockopt with level={}, optname={}", level, optname);
         return Errno::SUCCESS;
+    }
+    if (optname == OptName::NN_LINGER || optname == OptName::NN_SHUTDOWN_EXEMPT) {
+        return Errno::SUCCESS; // what happens to the socket when the console sleeps or the program ends
     }
 
     Network::SocketBase* const socket = descriptor->socket.get();
@@ -1140,6 +1335,9 @@ std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8>
         auto guest_addr_in = GetValue<SockAddrIn>(addr);
         addr_in = Translate(guest_addr_in);
         p_addr_in = &addr_in;
+        if (LoopbackOnly(descriptor->is_connection_based) && !IsLoopback(addr_in)) {
+            return {-1, Errno::NETUNREACH};
+        }
     }
 
     return Translate(descriptor->socket->SendTo(flags, message, p_addr_in));
@@ -1284,8 +1482,8 @@ BSD_USA::BSD_USA(Core::System& system_, const char* name, bool is_user_,
         {26, &BSD_USA::Close, "Close"},
         {27, &BSD_USA::DuplicateSocket, "DuplicateSocket"},
         {28, nullptr, "GetResourceStatistics"},
-        {29, nullptr, "RecvMMsg"}, //3.0.0+
-        {30, nullptr, "SendMMsg"}, //3.0.0+
+        {29, &BSD_USA::RecvMMsg, "RecvMMsg"}, //3.0.0+
+        {30, &BSD_USA::SendMMsg, "SendMMsg"}, //3.0.0+
         {31, &BSD_USA::CreateEventFd, "EventFd"}, //7.0.0+
         {32, nullptr, "RegisterResourceStatisticsName"}, //7.0.0+
         {33, nullptr, "RegisterClientShared"}, //10.0.0+

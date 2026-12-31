@@ -29,17 +29,6 @@
 
 namespace Tegra {
 
-/// EDEN_NX2_ROOT_TABLES (on; 0: off): the 3D engine's root tables are streamed as constant bank
-/// 17 while the game binds no buffer there (BufferCache::BindRootTableUniform), and graphics
-/// programs that read tables 1-7 are lowered to it (LoweringOptions::root_tables). Off: the bank
-/// reads zeros and such programs are rejected.
-namespace Nx2RootTables {
-inline const bool on = [] {
-    const char* const value = std::getenv("EDEN_NX2_ROOT_TABLES");
-    return value == nullptr || !Common::Nx2EnvOff(value);
-}();
-} // namespace Nx2RootTables
-
 // Set once a Switch 2 (Ampere, NVN2) driver is talking to the GPU. Its command streams use
 // Ampere classes and the Turing+ macro ISA, which Eden's Maxwell engines don't implement.
 inline std::atomic<bool> g_nx2_ampere{false};

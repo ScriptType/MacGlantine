@@ -96,6 +96,9 @@ bool WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, S
         cmdbuf.ClearAttachments({clear_attachment}, {clear_rect});
 
         for (size_t i = 0; i < layer_count; i++) {
+            if (descriptor_sets[i] == VK_NULL_HANDLE) {
+                continue; // (Layer::ConfigureDraw left it out)
+            }
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipelines[i]);
             cmdbuf.PushConstants(graphics_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
                                  push_constants[i]);

@@ -534,7 +534,15 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             return NvResult::BadParameter;
         }
 
-        if (!syncpoint_manager.IsFenceSignalled(params.fence)) {
+        const auto id = static_cast<u32>(params.fence.id);
+        if (id >= NvCore::SyncpointManager::SyncpointCount) {
+            LOG_ERROR(Service_NVDRV, "Submission waits for unknown fence ({}, {})", params.fence.id,
+                      params.fence.value);
+            return NvResult::BadParameter; // before anything is queued
+        }
+        // Fence (0, 0) is "nothing to wait for": number 0 is never given out.
+        const bool nothing = id == 0 && params.fence.value == 0 && !syncpoint_manager.IsSyncpointAllocated(0);
+        if (!nothing && !syncpoint_manager.IsFenceSignalled(params.fence)) {
             enqueue(Tegra::CommandList{BuildWaitCommandList(params.fence)}, "wait");
         }
     }

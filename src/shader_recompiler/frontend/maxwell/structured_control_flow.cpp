@@ -442,6 +442,14 @@ private:
             local_labels.emplace(&block, label_it);
             ++label_id;
         }
+        if (Flow::Block& lowest{*function.blocks.begin()}; function.entry_block != &lowest) {
+            // Jump over the blocks below the entry point: they would run first.
+            Statement* const always_cond{pool.Create(Identity{}, IR::Condition{true}, &root_stmt)};
+            gotos.push_back(root.insert(
+                local_labels.at(&lowest),
+                *pool.Create(Goto{}, always_cond, local_labels.at(function.entry_block),
+                             &root_stmt)));
+        }
         for (Flow::Block& block : function.blocks) {
             const Node label{local_labels.at(&block)};
             // Insertion point

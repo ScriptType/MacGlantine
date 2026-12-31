@@ -43,8 +43,10 @@ u32 GetBytesPerPixel(const Tegra::FramebufferConfig& framebuffer) {
 }
 
 std::size_t GetSizeInBytes(const Tegra::FramebufferConfig& framebuffer) {
-    return static_cast<std::size_t>(framebuffer.stride) *
-           static_cast<std::size_t>(framebuffer.height) * GetBytesPerPixel(framebuffer);
+    // Vulkan reads packed rows (bufferRowLength = 0). Changing the guest tile pitch
+    // must not move any in-flight slot. Keep even an odd RGB565 image aligned.
+    const std::size_t bytes = std::size_t{framebuffer.width} * framebuffer.height * GetBytesPerPixel(framebuffer);
+    return (bytes + 3) & ~std::size_t{3};
 }
 
 VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
@@ -142,7 +144,9 @@ bool Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     };
 
     if (!use_accelerated) {
-        UpdateRawImage(framebuffer, image_index);
+        if (!UpdateRawImage(framebuffer, image_index)) [[unlikely]] {
+            return true; // nothing of it to show: this layer is left out, the others are drawn
+        }
     }
 
     VkImage source_image = texture_info ? texture_info->image : *raw_images[image_index];
@@ -187,7 +191,14 @@ bool Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     };
 
     if (!hdr_output) {
-        if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
+        // FSR is an upscaler. For a smaller window keep the original crop and
+        // let the existing bilinear presentation pass sample it directly.
+        const bool spatial_fsr = std::holds_alternative<FSR>(sr_filter) ||
+                                 std::holds_alternative<FSR3>(sr_filter);
+        if (spatial_fsr && (crop_rect.GetWidth() * scaled_width > layout.screen.GetWidth() + 0.5f ||
+                            crop_rect.GetHeight() * scaled_height > layout.screen.GetHeight() + 0.5f)) {
+            LOG_DEBUG(Render_Vulkan, "Presenting a reduced FSR picture with bilinear filtering");
+        } else if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
             source_image_view = fsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
         } else if (auto* sgsr = std::get_if<SGSR>(&sr_filter)) {
@@ -408,7 +419,7 @@ void Layer::UpdateDescriptorSet(const Device& device, VkImageView image_view, Vk
     device.GetLogical().UpdateDescriptorSets(std::array{sampler_write}, {});
 }
 
-void Layer::UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t image_index) {
+bool Layer::UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t image_index) {
     const std::span<u8> mapped_span = buffer.Mapped();
 
     const u64 image_offset = GetRawImageOffset(framebuffer, image_index);
@@ -421,12 +432,30 @@ void Layer::UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t i
     const u32 bytes_per_pixel = GetBytesPerPixel(framebuffer);
     const u64 linear_size{GetSizeInBytes(framebuffer)};
     const u64 tiled_size{Tegra::RawPictureSize(framebuffer)};
-    if (host_ptr) {
-        Tegra::Texture::UnswizzleTexture(
-            mapped_span.subspan(image_offset, linear_size), std::span(host_ptr, tiled_size),
-            bytes_per_pixel, framebuffer.width, framebuffer.height, 1, Tegra::RawBlockHeightLog2, 0, 1, framebuffer.native_tiling);
-        buffer.Flush();  // Ensure host writes are visible before the GPU copy.
+    if (!host_ptr || image_offset > mapped_span.size() || linear_size > mapped_span.size() - image_offset ||
+        !Tegra::Texture::HasRuns(bytes_per_pixel, framebuffer.stride, 0, framebuffer.width)) [[unlikely]] {
+        static u32 logged{};
+        if (logged++ < 8) {
+            LOG_ERROR(Render_Vulkan, "Invalid raw picture {}x{} stride {} at slot {}, layer left out",
+                      framebuffer.width, framebuffer.height, framebuffer.stride, image_index);
+        }
+        return false;
     }
+    const auto linear = mapped_span.subspan(image_offset, linear_size);
+    const std::span tiled{host_ptr, tiled_size};
+    if (framebuffer.stride == framebuffer.width) {
+        Tegra::Texture::UnswizzleTexture(linear, tiled, bytes_per_pixel, framebuffer.width,
+                                         framebuffer.height, 1, Tegra::RawBlockHeightLog2, 0, 1,
+                                         framebuffer.native_tiling);
+    } else {
+        LOG_DEBUG(Render_Vulkan, "Raw picture {}x{} stride {} at slot {}", framebuffer.width,
+                  framebuffer.height, framebuffer.stride, image_index);
+        Tegra::Texture::UnswizzleSubrect(linear, tiled, bytes_per_pixel, framebuffer.stride,
+                                         framebuffer.height, 1, 0, 0, framebuffer.width,
+                                         framebuffer.height, Tegra::RawBlockHeightLog2, 0,
+                                         framebuffer.width * bytes_per_pixel, framebuffer.native_tiling);
+    }
+    buffer.Flush();  // Ensure host writes are visible before the GPU copy.
 
     const VkBufferImageCopy copy{
         .bufferOffset = image_offset,
@@ -485,6 +514,7 @@ void Layer::UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t i
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, write_barrier);
     });
+    return true;
 }
 
 } // namespace Vulkan

@@ -11,9 +11,9 @@
 
 #include "common/common_types.h"
 
-// EDEN_NX2_DEP_CENSUS=<file> (diagnostic, off by default; depcensus 2026-12-03): once <file>
-// exists (the harness's perf trigger, the same file as KK's MESA_KK_STATS_SEQ_TRIGGER, KK patches
-// 0209/0210), the next ~12 presents of recorded GPU work are written to <file>.dep.jsonl, one
+// EDEN_NX2_DEP_CENSUS=<file> (diagnostic, off by default; needs EDEN_NX2_DEP_EDGES=off, whose default full takes the machinery): once <file>
+// exists (the perf trigger, the same file as KosmicKrisp's MESA_KK_STATS_SEQ_TRIGGER),
+// the next ~12 presents of recorded GPU work are written to <file>.dep.jsonl, one
 // line per operation in recording order: a render pass instance, or one command outside a pass
 // (dispatch, copy, fill, clear, blit, resolve, query copy or reset). Each line holds the
 // operation's tag and the resources it reads and writes: buffer byte ranges (with the provable

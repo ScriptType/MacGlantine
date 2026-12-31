@@ -91,11 +91,12 @@ Result ValidateRequest(std::span<const u32> words, bool domain, RequestShape sha
         R_UNLESS(words.size() > offset, ResultInvalidArgument);
         IPC::HandleDescriptorHeader handles{};
         handles.raw_high = words[offset++];
-        R_UNLESS(handles.send_current_pid == 0 && handles.num_handles_to_move == 0 &&
+        R_UNLESS((handles.send_current_pid != 0) == shape.send_pid &&
+                     handles.num_handles_to_move == 0 &&
                      handles.num_handles_to_copy == shape.copy_handles, ResultInvalidHandle);
-        offset += shape.copy_handles;
+        offset += (shape.send_pid ? 2 : 0) + shape.copy_handles;
     } else {
-        R_UNLESS(shape.copy_handles == 0, ResultInvalidHandle);
+        R_UNLESS(shape.copy_handles == 0 && !shape.send_pid, ResultInvalidHandle);
     }
     const u32 nx = header.num_buf_x_descriptors;
     const u32 na = header.num_buf_a_descriptors;
@@ -747,7 +748,10 @@ IClientSession::IClientSession(Core::System& system_, std::shared_ptr<HardwareAu
     static const FunctionInfo functions[] = {
         {0, &IClientSession::Dispatch, "GetInstanceSize"},
         {1, &IClientSession::Dispatch, "GetManagerSize"},
+        {2, &IClientSession::Dispatch, "GetInstanceSizeEx"},
+        {3, &IClientSession::Dispatch, "GetManagerSizeEx"},
         {10, &IClientSession::Dispatch, "OpenManager"},
+        {11, &IClientSession::Dispatch, "OpenManagerEx"},
     };
     RegisterHandlers(functions);
 }
@@ -767,9 +771,24 @@ void IClientSession::Dispatch(HLERequestContext& ctx) {
                 CmifReplyWrap<true, &IClientSession::GetManagerSize>(ctx);
             }
             break;
+        case 2:
+            if (GuardHardwareAudioCodecRequest(ctx, {4, 0, Hwacod::InputBuffer::Parameter})) {
+                CmifReplyWrap<true, &IClientSession::GetInstanceSizeEx>(ctx);
+            }
+            break;
+        case 3:
+            if (GuardHardwareAudioCodecRequest(ctx, {8, 0, Hwacod::InputBuffer::None})) {
+                CmifReplyWrap<true, &IClientSession::GetManagerSizeEx>(ctx);
+            }
+            break;
         case 10:
             if (GuardHardwareAudioCodecRequest(ctx, {0x80, 2, Hwacod::InputBuffer::None})) {
                 CmifReplyWrap<true, &IClientSession::OpenManager>(ctx);
+            }
+            break;
+        case 11:
+            if (GuardHardwareAudioCodecRequest(ctx, {0x90, 2, Hwacod::InputBuffer::None, true})) {
+                CmifReplyWrap<true, &IClientSession::OpenManagerEx>(ctx);
             }
             break;
         }
@@ -788,6 +807,17 @@ Result IClientSession::GetManagerSize(Out<u32> bytes, u32 io_count) {
     R_RETURN(Hwacod::GetManagerSize(io_count, *bytes));
 }
 
+Result IClientSession::GetInstanceSizeEx(Out<u32> bytes,
+                                         InBuffer<BufferAttr_HipcPointer> parameters, u32 version) {
+    LOG_DEBUG(Service_Audio, "hwacod instance size: version={}", version);
+    R_RETURN(GetInstanceSize(bytes, parameters));
+}
+
+Result IClientSession::GetManagerSizeEx(Out<u32> bytes, u32 io_count, u32 version) {
+    LOG_INFO(Service_Audio, "hwacod manager size: io={} version={}", io_count, version);
+    R_RETURN(GetManagerSize(bytes, io_count));
+}
+
 Result IClientSession::OpenManager(
     Out<u32> tag, OutCopyHandle<Kernel::KReadableEvent> event,
     Out<SharedPointer<IHardwareAudioCodecManagerSession>> child, Hwacod::SharedMemoryWire layout,
@@ -800,6 +830,18 @@ Result IClientSession::OpenManager(
     *event = manager->GetEvent();
     *child = std::move(manager);
     R_SUCCEED();
+}
+
+Result IClientSession::OpenManagerEx(
+    Out<u32> tag, OutCopyHandle<Kernel::KReadableEvent> event,
+    Out<SharedPointer<IHardwareAudioCodecManagerSession>> child, Hwacod::SharedMemoryWire layout,
+    u32 version, u64 transfer_size, u64 process_address, u64 process_size, u64 properties,
+    ClientProcessId, InCopyHandle<Kernel::KTransferMemory> transfer,
+    InCopyHandle<Kernel::KProcess> process) {
+    LOG_INFO(Service_Audio, "hwacod open manager: version={} layout={} properties={:#x}", version,
+             layout.version, properties);
+    R_RETURN(OpenManager(tag, event, child, layout, transfer_size, process_address, process_size,
+                         properties, transfer, process));
 }
 
 }

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The words and bits of pages: how a store tells the book without its lock where one view alone has the page (RULES-BOOK.md, "Page
-// mask"; model: formal-v3/f10-book-mask). Two stores into one page never run at once: each holds the page's stripe from its bytes
+// The words and bits of pages: how a store tells the book without its lock where one view alone has the page (the page
+// mask). Two stores into one page never run at once: each holds the page's stripe from its bytes
 // until it is told (order 1). Everything here but LeaveBits runs under the book's lock.
 
 Book::Ink* Book::InkOf(u64 page) const noexcept {
@@ -69,6 +69,7 @@ bool Book::LeaveBits(u32 word, u64 page, u64 lo, u64 hi) noexcept {
     Entry& e = chunks[(word >> 8) / Chunk].load(std::memory_order_acquire)[(word >> 8) % Chunk];
     e.alone.store(false, std::memory_order_seq_cst);
     e.stale.store(true, std::memory_order_seq_cst);
+    for (u32 i = 0; fault == Plant::PassBlind && i < 4; ++i) std::this_thread::yield(); // (held between its two steps)
     if (fault != Plant::MarkBeforeBits && all_of) { // (behind the bits: whoever says it later sees them)
         for (u32 i = 0; fault == Plant::BlockPassed && i < 4; ++i) std::this_thread::yield();
         const bool marked = all_of[page].load(std::memory_order_seq_cst) != 0;
@@ -201,10 +202,33 @@ void Book::TakeBits(u64 page, F&& each, bool mixed) noexcept {
     if (run.lo < run.hi) each(run.lo, run.hi);
 }
 
-/// The same for pages [first, last), all in one Ink. `fetched`: by the one they name.
+/// Whether a Take by k has nothing to bring on a mixed page that names k. k's mark covers every byte of the page: k has it in the stretches, or has fetched it over
+/// a hole there; who takes one from k under the lock takes the mark in the same hold. It does not cover a store without the lock, which leaves its bits first and
+/// clears the mark last: between the two the mark still stands, so the store bit is asked after it. A store that comes later still says `stale` behind this Take.
+/// Under the lock, both in one go and anew after each pause. The whole key: the word would also fit a view that had the slot before.
+bool Book::PassesOver(Key k, u64 page) noexcept {
+    if (!all_of || all_of[page].load(std::memory_order_seq_cst) != k) return false;
+    const bool stored = InkOf(page)->dirty[0].load(std::memory_order_seq_cst) >> page % InkPages & 1;
+#ifdef NX2_COH_DIAG
+    counts.pass_stored += stored;
+    if (stored && plant.load(std::memory_order_relaxed) != Plant::PassBlind) return false;
+    if (counts.passed++ % PassLook == 0) { // against the stretches and the bits. (A store that came since the look above is no fault)
+        bool lacks = false;
+        Visit(page << page_bits, (page + 1) << page_bits, [&](u64, u64, const Stretch& s) { return !(lacks = !s.hold.Has(k)); });
+        ++counts.pass_looked;
+        counts.pass_wrong += lacks && (stored || !(InkOf(page)->dirty[0].load(std::memory_order_seq_cst) >> page % InkPages & 1));
+    }
+    return true;
+#else
+    return !stored;
+#endif
+}
+
+/// The same for pages [first, last), all in one Ink and of one name. `fetched`: by the one they name.
 template <class F>
 void Book::TakeAll(u64 first, u64 last, F&& each, bool fetched) noexcept {
     const Ink& ink = *InkOf(first);
+    const Key k = PageOwner(first);
     for (u64 page = first; page < last;) {
         const u64 left = (ink.dirty[0].load() | (fetched ? ink.mixed : 0)) >> page % 64;
         if (left == 0) {
@@ -212,7 +236,7 @@ void Book::TakeAll(u64 first, u64 last, F&& each, bool fetched) noexcept {
             continue;
         }
         page += static_cast<u64>(std::countr_zero(left));
-        if (page < last) {
+        if (page < last && !(fetched && PassesOver(k, page))) {
             TakeBits(page, [&](u64 lo, u64 hi) {
                 if (fetched) Share(page, lo, hi);
                 each(lo, hi);

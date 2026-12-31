@@ -401,6 +401,8 @@ public:
     Id load_global_func_u32{};
     Id load_global_func_u32x2{};
     Id load_global_func_u32x4{};
+    Id write_global_func_u8{}; ///< Only for a program with such a store, on a host with the view
+    Id write_global_func_u16{};
     Id write_global_func_u32{};
     Id write_global_func_u32x2{};
     Id write_global_func_u32x4{};

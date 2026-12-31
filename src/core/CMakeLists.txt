@@ -489,6 +489,8 @@ add_library(core STATIC
     hle/service/am/service/library_applet_self_accessor.h
     hle/service/am/service/lock_accessor.cpp
     hle/service/am/service/lock_accessor.h
+    hle/service/am/service/movie_writer.cpp
+    hle/service/am/service/movie_writer.h
     hle/service/am/service/overlay_functions.cpp
     hle/service/am/service/overlay_functions.h
     hle/service/am/service/overlay_applet_proxy.cpp
@@ -1087,6 +1089,7 @@ add_library(core STATIC
     hle/service/sockets/bsd.cpp
     hle/service/sockets/bsd.h
     hle/service/sockets/event_fd.h
+    hle/service/sockets/message_buffer.h
     hle/service/sockets/nsd.cpp
     hle/service/sockets/nsd.h
     hle/service/sockets/poll_notifier.cpp
@@ -1149,6 +1152,13 @@ add_library(core STATIC
     hle/service/i2c/i2c.h
     hle/service/wlan/wlan.cpp
     hle/service/wlan/wlan.h
+    internal_network/closed_network.h
+    internal_network/closed_network_answers.cpp
+    internal_network/closed_network_answers.h
+    internal_network/closed_network_host.cpp
+    internal_network/closed_network_host.h
+    internal_network/closed_network_identity.cpp
+    internal_network/closed_network_identity.h
     internal_network/emu_net_state.cpp
     internal_network/emu_net_state.h
     internal_network/network.cpp
@@ -1254,6 +1264,7 @@ endif()
 target_link_libraries(core PRIVATE
     OpenSSL::SSL
     fmt::fmt
+    nghttp2_static
     nlohmann_json::nlohmann_json
     RenderDoc::API
     ZLIB::ZLIB)
@@ -1320,6 +1331,10 @@ endif()
 
 if (TARGET OpenSSL::SSL)
     target_sources(core PRIVATE hle/service/ssl/ssl_backend_openssl.cpp)
+    if (APPLE)
+        target_sources(core PRIVATE hle/service/ssl/mac_roots.cpp hle/service/ssl/mac_roots.h)
+        target_link_libraries(core PRIVATE "-framework CoreFoundation" "-framework Security")
+    endif()
     target_link_libraries(core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 else()
     target_sources(core PRIVATE hle/service/ssl/ssl_backend_none.cpp)

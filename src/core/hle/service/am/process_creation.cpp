@@ -108,6 +108,8 @@ std::unique_ptr<Process> CreateApplicationProcess(std::vector<u8>& out_control, 
         launch.update_storage_id = GetStorageIdForFrontendSlot(storage.GetSlotForEntry(FileSys::GetUpdateTitleID(launch.title_id), FileSys::ContentRecordType::Program));
 
         system.GetARPManager().Register(launch.title_id, launch, out_control);
+        // Started from the home menu. One from the library is put there by System::Load.
+        system.EnterClosedNetwork(launch.title_id);
         return process;
     }
     return nullptr;

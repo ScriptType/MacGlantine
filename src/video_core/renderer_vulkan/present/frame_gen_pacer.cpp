@@ -5,6 +5,7 @@
 #include <cmath>
 #include <utility>
 
+#include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/renderer_vulkan/present/frame_gen_pacer.h"
 
@@ -18,6 +19,7 @@ constexpr f32 INTERVAL_SMOOTHING = 0.25f;
 constexpr f32 MINIMUM_BASE_RATE = 10.0f;
 constexpr f32 BURST_CADENCE_RATIO = 3.0f;
 constexpr f32 BURST_TARGET_RATIO = 2.0f;
+constexpr auto MAX_BURST_DURATION = std::chrono::milliseconds(100);
 constexpr f32 PROBE_THROUGHPUT_TOLERANCE = 0.95f;
 constexpr f32 PROBE_BASE_COLLAPSE_RATIO = 0.70f;
 constexpr f32 PROBE_MARGINAL_GAIN = 1.15f;
@@ -77,11 +79,18 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity) {
             burst_threshold = std::max(burst_threshold, target_rate * BURST_TARGET_RATIO);
         }
         if (1.0f / interval_seconds > burst_threshold) {
-            DeferEvaluations(interval);
-            output_credit = 0.0f;
-            return {};
+            // A sustained increase is a new cadence, not a series of short bursts.
+            burst_duration += interval;
+            if (burst_duration < MAX_BURST_DURATION) {
+                DeferEvaluations(interval);
+                output_credit = 0.0f;
+                return {};
+            }
+            LOG_DEBUG(Render_Vulkan, "Frame generation: learning new cadence after a sustained burst");
+            smoothed_interval = 0.0f;
         }
     }
+    burst_duration = {};
 
     if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
         Stabilize(now);
@@ -214,6 +223,7 @@ void FrameGenPacer::DeferEvaluations(Clock::duration amount) {
 }
 
 void FrameGenPacer::Stabilize(Clock::time_point now) {
+    burst_duration = {};
     stable_until = now + STABILIZATION_DURATION;
     probe_until.reset();
     deficit_since.reset();
@@ -222,6 +232,7 @@ void FrameGenPacer::Stabilize(Clock::time_point now) {
 }
 
 void FrameGenPacer::Reset() {
+    burst_duration = {};
     last_frame.reset();
     stable_until.reset();
     probe_until.reset();

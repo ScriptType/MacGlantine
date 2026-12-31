@@ -31,7 +31,7 @@ public:
         std::function<void()> first_frame;
         /// The window's close button.
         std::function<void()> close_requested;
-        std::function<void(const std::string& path)> screenshot_saved;
+        std::function<void(const std::string& path)> screenshot_saved; ///< "": it was not
         /// A session runs and is not paused (input capture follows it).
         std::function<bool()> game_running;
     };

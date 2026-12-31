@@ -30,6 +30,7 @@ void SetupDirtyVertexBuffers(Maxwell3D::DirtyState::Tables& tables) {
 
 void SetupIndexBuffer(Maxwell3D::DirtyState::Tables& tables) {
     FillBlock(tables[0], OFF(index_buffer), NUM(index_buffer), IndexBuffer);
+    FillBlock(tables[0], Maxwell3D::Regs::NativeIndexSize, 2, IndexBuffer);
 }
 
 void SetupDirtyDescriptors(Maxwell3D::DirtyState::Tables& tables) {
@@ -49,6 +50,12 @@ void SetupDirtyRenderTargets(Maxwell3D::DirtyState::Tables& tables) {
 
     tables[0][OFF(rt_control)] = RenderTargets;
     tables[1][OFF(rt_control)] = RenderTargetControl;
+    // One register has the sample count of all targets.
+    tables[0][OFF(anti_alias_samples_mode)] = RenderTargets;
+    tables[1][OFF(anti_alias_samples_mode)] = RenderTargetControl;
+    // (the buffer cache asks whether the targets of the draw are the bound ones)
+    tables[0][OFF(rt_layer)] = RenderTargets;
+    tables[1][OFF(rt_layer)] = RenderTargetControl;
 
     static constexpr std::array zeta_flags{ZetaBuffer, RenderTargets};
     for (std::size_t i = 0; i < std::size(zeta_flags); ++i) {

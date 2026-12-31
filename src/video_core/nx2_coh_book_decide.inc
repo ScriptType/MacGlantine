@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// EDEN_NX2_BOOK=decide (nx2_book_door.h): what the caches ask the book, and what they bring by their own ways when it says so. The rules
-// are RULES-BOOK.md 3.7a, the letters below are its. Included by the feed. Nothing here emits; no cache is called but through the page
+// The book decides (nx2_book_door.h): what the caches ask the book, and what they bring by their own ways when it says so. The letters
+// below are its rules (nx2_coh_book.h). Included by the feed. Nothing here emits; no cache is called but through the page
 // gate's count, which the renderer registers once (SetGate).
 
 namespace {
@@ -907,7 +907,7 @@ bool PlantUnmapped(const void* ticket) noexcept {
     SaveUnlanded(ticket, Unlanded::Planted);
     return true;
 }
-u64 LandTicket(const void* ticket, u64 begin, u64 end, const u8* data, bool ingress, bool keep_x8) noexcept try {
+u64 LandTicket(const void* ticket, u64 begin, u64 end, const u8* data, bool keep_x8) noexcept try {
     struct Brings {
         Name save{};
         std::vector<SavePart> parts; ///< Places, and where their bytes stand in `data`
@@ -968,10 +968,6 @@ u64 LandTicket(const void* ticket, u64 begin, u64 end, const u8* data, bool ingr
                 The().Landing(b.save, lo, hi, awaited);
                 for (const Range& d : awaited) {
                     came += d.hi - d.lo;
-                    if (ingress) {
-                        Coh::Ingress::MarkHost(backing + d.lo, d.hi - d.lo);
-                        Coh::Ingress::Fence();
-                    }
                     land(d.lo, d.hi, exact_from);
                     if (SaveReads::on) SaveReads::Wrote(d.lo, begin + at + (d.lo - r.lo), d.hi - d.lo);
                 }
@@ -1038,6 +1034,28 @@ bool CaptureMirror(u64 buffer, u64 begin, u64 end,
     });
     return ok;
 }
+bool BufferHolds(u64 handle, u64 begin, u64 end) noexcept {
+    Name name;
+    std::vector<Part> parts;
+    {
+        std::scoped_lock lock{names_mutex};
+        const Entry* const e = Find(handle);
+        if (!e || e->what != What::Buffer) return false;
+        name = e->name;
+        parts = Within(*e, begin, end);
+    }
+    return SizeOf(parts) == end - begin && The().HoldsAll(name, parts);
+}
+#ifdef NX2_COH_DIAG
+bool PlantsDma(bool tell) noexcept {
+    return Planted(tell ? Fault::DmaTell : Fault::DmaLease);
+}
+bool OnlyMemoryHas(u64 begin, u64 end) noexcept {
+    bool only = true;
+    LookAt(begin, end, [&](u64, const Book::Piece& p) { only = only && p.what.hold.count == 1 && p.what.hold.Has(Memory) && p.what.due.size() == 0; });
+    return only;
+}
+#endif
 void CopyOwes(u64 begin, u64 end) noexcept {
     ForPlaces(begin, end, [](u64 device, u64 place, u64 size) { SaveReads::Wrote(place, device, size); });
 }
@@ -1079,6 +1097,9 @@ bool Running() noexcept {
 }
 void StoredAt(u64 place, u64 size, u64 device) noexcept {
     if (!Running() || !size || place >= backing_size || size > backing_size - place || TellsReport(place, place + size)) return;
+#ifdef NX2_COH_DIAG
+    if (t_store_drill && t_store_drill->lose) [[unlikely]] return;
+#endif
     if (!device) ++decided.stored_unmapped;
     if (device && GateCount(device / PageSize) && plants[static_cast<size_t>(Fault::OpStore)].on &&
         ViewsHave(place, place + size) && Planted(Fault::OpStore)) return;
@@ -1104,9 +1125,6 @@ bool RowUnheard(u64 page, [[maybe_unused]] u64 device, [[maybe_unused]] std::spa
 #else
     return The().Unheard(page);
 #endif
-}
-void OrderAtDoor() noexcept {
-    ++decided.order_at_door;
 }
 bool Current(u64 handle) noexcept {
     std::scoped_lock lock{names_mutex};
@@ -1150,12 +1168,6 @@ u64 NewestBytes(u64 handle) noexcept {
         for (const Book::Piece& p : pieces) bytes += p.what.hold.Has(name | part.edge) ? p.hi - p.lo : 0;
     }
     return bytes;
-}
-u64 SoleBytes(u64 handle) noexcept {
-    const auto [name, parts] = AllOf(handle);
-    std::vector<Range> sole;
-    The().SoleIn(name, parts, sole);
-    return std::accumulate(sole.begin(), sole.end(), u64{0}, [](u64 sum, const Range& r) { return sum + (r.hi - r.lo); });
 }
 #endif
 bool NeverSaved(u64 handle) noexcept {
@@ -1400,7 +1412,6 @@ static void ReportUnplaced() {
 }
 
 static void ReportDecided() {
-    if (!BookDoor::decide) return;
 #ifdef NX2_COH_DIAG
     ReportWindows();
     ReportOthers();

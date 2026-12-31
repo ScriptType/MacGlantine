@@ -17,7 +17,7 @@ struct nir_shader;
 
 /* Bumped whenever the AIR a given NIR turns into changes. Part of the AIR
  * library key, so libraries of an older emitter are never reused. */
-#define NIR_TO_AIR_VERSION 5
+#define NIR_TO_AIR_VERSION 6
 
 struct nir_to_air_options {
    /* The workarounds nir_to_msl would apply, so that both paths compute the

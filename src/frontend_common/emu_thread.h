@@ -50,7 +50,8 @@ public:
     ~EmuThread();
 
     /// Runs or pauses emulation; pausing returns once the cores have stopped (at once when the
-    /// thread has not reached its loop yet, or has been asked to stop).
+    /// thread has not reached its loop yet, has been asked to stop, or the graphics chip stands
+    /// still).
     void SetRunning(bool should_run);
     bool IsRunning() const {
         return should_run;
@@ -78,6 +79,9 @@ public:
 
 private:
     void Run(std::stop_token stop_token);
+    /// should_run_mutex; without it when the graphics chip stands still, as the thread may hold it
+    /// in a pause that never ends.
+    std::unique_lock<std::mutex> LockRun();
     static void Ended(void* self);
     void ReloadDiskShaderCache(u64 program_id, std::stop_token stop_token);
 

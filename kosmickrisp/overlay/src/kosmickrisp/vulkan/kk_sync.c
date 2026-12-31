@@ -7,6 +7,7 @@
 #include "kk_sync.h"
 
 #include "kk_device.h"
+#include "kk_record.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 
@@ -20,6 +21,7 @@ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
    struct kk_device *dev = container_of(device, struct kk_device, vk);
    timeline->mtl_handle = mtl_new_shared_event(dev->mtl_handle);
    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
+   timeline->record_event = kk_record_event_add();
 
    return VK_SUCCESS;
 }
@@ -49,6 +51,7 @@ kk_timeline_get_value(struct vk_device *device, struct vk_sync *sync,
    struct kk_sync_timeline *timeline =
       container_of(sync, struct kk_sync_timeline, base);
    *value = mtl_shared_event_get_signaled_value(timeline->mtl_handle);
+   kk_record_seen(timeline->record_event, *value);
    return VK_SUCCESS;
 }
 
@@ -78,6 +81,15 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
    }
    int completed = mtl_shared_event_wait_until_signaled_value(
       timeline->mtl_handle, wait_value, timeout_ms);
+
+   if (completed) {
+      kk_record_seen(timeline->record_event, wait_value);
+   } else if (timeline->record_event) {
+      /* The wait may have been for a value further on */
+      kk_record_seen(timeline->record_event,
+                     mtl_shared_event_get_signaled_value(timeline->mtl_handle));
+      kk_record_asked(timeline->record_event);
+   }
 
    return completed != 0 ? VK_SUCCESS : VK_TIMEOUT;
 }

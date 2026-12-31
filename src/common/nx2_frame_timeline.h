@@ -9,7 +9,7 @@
 #include "common/common_types.h"
 
 // EDEN_NX2_FRAME_TIMELINE=1 (diagnostic only): a timeline of the handoffs that make up a guest
-// frame, for a critical-path analysis (tools/nx2_frame_timeline.py). Guest thread waits and wakes
+// frame, for a critical-path analysis (tools/nx2/frame_timeline.py). Guest thread waits and wakes
 // (with the SVC and the waker), scheduling, HLE requests, GPFIFO pushes, the GPU thread's command
 // processing, Vulkan submits and completions, syncpoint increments and the present phases go into
 // one bounded ring of 32-byte records stamped with mach_absolute_time. Recording stops at the end

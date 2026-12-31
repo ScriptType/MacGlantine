@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <boost/container/small_vector.hpp>
+
 #include "common/nx2_frame_timeline.h"
 #include "common/assert.h"
 #include "common/common_types.h"
@@ -77,8 +79,10 @@ void KSynchronizationObject::Finalize(KernelCore& kernel) {
 Result KSynchronizationObject::Wait(KernelCore& kernel, s32* out_index,
                                     KSynchronizationObject** objects, const s32 num_objects,
                                     s64 timeout) {
-    // Allocate space on stack for thread nodes.
-    std::array<ThreadListNode, Svc::ArgumentHandleCountMax> thread_nodes;
+    // Allocate space on stack for thread nodes. Only a service's own wait can need more than a
+    // guest's; the nodes are linked by address, so the size is fixed before the first link.
+    boost::container::small_vector<ThreadListNode, Svc::ArgumentHandleCountMax> thread_nodes(
+        static_cast<size_t>(num_objects));
 
     // Prepare for wait.
     KThread* thread = GetCurrentThreadPointer(kernel);

@@ -254,7 +254,7 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     /// timestamp, into guest memory.
     void WriteReport(StreamerInterface* streamer, QueryBase* query_base,
                      QueryCacheBase<Traits>::QueryLocation query_location, u8* pointer,
-                     u8* pointer_timestamp, DAddr cpu_addr, bool is_synced) {
+                     u8* pointer_timestamp, DAddr cpu_addr, u32 payload, bool is_synced) {
         const BookReport book{query_base, cpu_addr};
         const u64 trace = BookDoor::trace_draw && query_location.stream_id.Value() ==
                              static_cast<u32>(QueryType::ZPassPixelCount64) ? BookDoor::TracePicture() : 0;
@@ -291,7 +291,8 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
         query_base->value += streamer->GetAmendValue();
         streamer->SetAccumulationValue(query_base->value);
         // Phantom samples count for the guest only, never in the carried count.
-        const u64 reported = query_base->value + query_base->phantom;
+        const u64 count = query_base->value + query_base->phantom;
+        const u64 reported = is(QueryFlagBits::IsPayloadFirst) ? payload | (count << 32) : count;
 #ifdef NX2_COH_DIAG
         result = reported;
         route = is(QueryFlagBits::IsDirectWritten) ? "direct" : "superseded";
@@ -454,6 +455,12 @@ void QueryCacheBase<Traits>::BindToChannel(s32 id) {
 }
 
 template <typename Traits>
+void QueryCacheBase<Traits>::EraseChannel(s32 id) {
+    VideoCommon::ChannelSetupCaches<VideoCommon::ChannelInfo>::EraseChannel(id);
+    impl->runtime.Bind3DEngine(maxwell3d);
+}
+
+template <typename Traits>
 void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type,
                                            QueryPropertiesFlags flags, u32 payload, u32 subreport) {
     // Little work per report on the recording thread (the GPU back thread with GpuSplit; OoT's heavy view records ~2,600 reports
@@ -480,6 +487,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         LOG_INFO(HW_GPU, "nx2 report addr={:#x} type={} flags={:#x} payload={:#x} as={} device={:#x}", addr,
                  static_cast<u32>(counter_type), static_cast<u32>(flags), payload, gpu_memory->GetID(),
                  gpu_memory->GpuToCpuAddress(addr).value_or(0));
+    }
+    // The 32-bit pixel count is the 64-bit one's low half: alone, or in four words behind the
+    // payload (payload, count, timestamp). Drivers wait for their payload there.
+    const bool payload_first = has_timestamp && counter_type == QueryType::ZPassPixelCount;
+    if (counter_type == QueryType::ZPassPixelCount) {
+        counter_type = QueryType::ZPassPixelCount64;
     }
     size_t streamer_id = static_cast<size_t>(counter_type);
     auto* streamer = impl->streamers[streamer_id];
@@ -526,7 +539,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     if (tells_done) {
         impl->rasterizer.BringOwed(cpu_addr, extent);
     }
-    // EDEN_NX2_COH: the report is the guest write.
+    // Coh: the report is the guest write.
     const u64 seq = Coh::EmitReport(cpu_addr, has_timestamp);
     if (tells_done) {
         bool hold = impl->rasterizer.NextDone() != VideoCore::DoneMode::Now;
@@ -557,6 +570,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     if (is_fence) {
         query->SetFlags(QueryFlagBits::IsFence);
     }
+    if (payload_first) {
+        query->SetFlags(QueryFlagBits::IsPayloadFirst);
+    }
     if (tells_done) {
         query->SetFlags(QueryFlagBits::IsNoHostCopy);
     }
@@ -569,7 +585,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     };
     u8* pointer = Common::GuestBytes::Landing(impl->device_memory.template GetPointer<u8>(cpu_addr));
     u8* pointer_timestamp = Common::GuestBytes::Landing(impl->device_memory.template GetPointer<u8>(cpu_addr + 8));
-    bool is_synced = (Settings::IsGPUFenceBehaviorDefault() ? !Settings::IsGPULevelHigh() : !Settings::IsGPUFenceBehaviorBalanced() && !Settings::IsGPUFenceBehaviorAccurate()) && is_fence;
+    // (A counter's value is never there inside the call: its fence comes behind it, fence_after.)
+    bool is_synced = (Settings::IsGPUFenceBehaviorDefault() ? !Settings::IsGPULevelHigh() : !Settings::IsGPUFenceBehaviorBalanced() && !Settings::IsGPUFenceBehaviorAccurate()) && is_fence &&
+                     counter_type == QueryType::Payload;
     typename QueryCacheBaseImpl::ReportOp* const fast_op = impl->AcquireReportOp();
     *fast_op = {streamer, query, pointer, pointer_timestamp, cpu_addr, query_location, payload,
                 is_synced, false, nullptr};
@@ -592,7 +610,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         }
 #endif
         impl->WriteReport(fast_op->streamer, fast_op->query, fast_op->location, fast_op->pointer,
-                          fast_op->pointer_timestamp, fast_op->cpu_addr, fast_op->is_synced);
+                          fast_op->pointer_timestamp, fast_op->cpu_addr, fast_op->payload,
+                          fast_op->is_synced);
         if (fast_op->release) {
             LeaveRelease(fast_op->cpu_addr, fast_op->payload);
         }
@@ -612,7 +631,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     // SignalFence takes `operation` after CommitAsyncFlushes queued PresyncWrites' (the replica
     // carrying the count into amend_value), and the operation added the count twice. The fence
     // is made once the report is registered: its UnregisterPending frees the report.
-    const bool fence_after = is_fence && counter_type != QueryType::Payload && !is_synced;
+    const bool fence_after = is_fence && counter_type != QueryType::Payload;
     // The CPU writes the value (not the GPU so far). On the fencing thread, over a pending window
     // read (BufferCache::BindWindowUniform) or an older pending direct write of the same bytes,
     // its fence must not be released before that work has run.
@@ -652,7 +671,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             const typename QueryCacheBaseImpl::BookReport book{query, cpu_addr};
             if (!gpu_written) {
                 // Published now, before the recorded work is submitted: as at a fence, the
-                // leases that work installed hold on every vCPU first (SDR I3).
+                // leases that work installed hold on every vCPU first.
                 impl->rasterizer.AcknowledgeDirectLeases();
             }
             if (!gpu_written &&
@@ -952,38 +971,6 @@ auto QueryCacheBase<Traits>::FindPendingReportWrites(Tegra::MemoryManager& memor
         }
     }
     return result;
-}
-
-template <typename Traits>
-bool QueryCacheBase<Traits>::CpuReportPending(DAddr addr, u64 size) {
-    const u32 released = fences_released.load(std::memory_order_acquire);
-    if (!SeqPending(newest_report_seq.load(std::memory_order_relaxed), released)) {
-        return false;
-    }
-    std::scoped_lock lock{report_writes_mutex};
-    ApplyReportWriteBatchLocked();
-    auto it = report_writes.lower_bound(addr >= MaxReportExtent - 1 ? addr - (MaxReportExtent - 1)
-                                                                    : 0);
-    for (; it != report_writes.end() && it->first < addr + size; ++it) {
-        const ReportWrite& write = it->second;
-        if (it->first + write.extent <= addr || !SeqPending(write.seq, released)) {
-            continue;
-        }
-        if (write.location == NoReportLocation) {
-            return true;
-        }
-        QueryLocation location;
-        location.raw = write.location;
-        // Pending, so not reused. An older report to the slot is IsRewritten by the newest one:
-        // over direct pages its value is not written.
-        QueryBase* const query = impl->ObtainQuery(location);
-        if (query == nullptr || query->guest_address != it->first ||
-            False(std::atomic_ref{query->flags}.load(std::memory_order_relaxed) &
-                  QueryFlagBits::IsDirectWritten)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 template <typename Traits>
@@ -1453,6 +1440,9 @@ bool QueryCacheBase<Traits>::SemiFlushQueryDirty(QueryCacheBase<Traits>::QueryLo
         if (True(query_base->flags & QueryFlagBits::IsDirectWritten) ||
             Nx2Direct::Pages::AnyIn(query_base->guest_address, 8)) [[unlikely]] {
             return false;
+        }
+        if (True(query_base->flags & QueryFlagBits::IsPayloadFirst)) [[unlikely]] {
+            return true; // not the bare value where the payload goes: its fence brings both
         }
         auto* ptr = Common::GuestBytes::Landing(impl->device_memory.template GetPointer<u8>(query_base->guest_address));
         const CohBook::Feed::ReportOf book{reinterpret_cast<u64>(query_base)}; // (its own operation writes all of it again)

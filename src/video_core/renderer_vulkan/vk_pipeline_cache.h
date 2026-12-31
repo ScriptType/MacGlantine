@@ -115,17 +115,12 @@ struct ShaderPools {
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_block{32};
 };
 
-/// EDEN_NX2_BUILD_ADMISSION (default on): the pipeline builds a draw or dispatch waits for come
-/// first (vk_pipeline_cache.cpp).
-[[nodiscard]] bool BuildAdmission() noexcept;
-
-
 /// Async shader building dropped a draw of `pipeline`: the pair ledger notes it, and under
-/// BuildAdmission its build is hurried after a second (GraphicsPipeline::NoteDroppedDraw). Out
+/// build admission its build is hurried after a second (GraphicsPipeline::NoteDroppedDraw). Out
 /// of line for RasterizerVulkan::PrepareDraw.
 void NoteDroppedUnbuiltDraw(GraphicsPipeline& pipeline) noexcept;
 
-/// Pair ledger (EDEN_NX2_PAIR_DROP, vk_pipeline_cache.cpp), for every native draw right before
+/// Pair ledger (vk_pipeline_cache.cpp), for every native draw right before
 /// RasterizerVulkan::PrepareDraw's unbuilt-draw decision: when the draw belongs to an object
 /// whose other pass was dropped, a built `pipeline` counts as unbuilt for that decision
 /// (GraphicsPipeline::SuspendForPairDrop). Out of line and without a result: PrepareDraw keeps
@@ -195,7 +190,7 @@ void EndPairDropIf(bool kept) noexcept;
 }
 
 /// Unbuilt-pipeline draw skip, and the depth/stencil modification mark of a draw
-/// (UpdateRenderTargets, EDEN_NX2_DS_READONLY_NOMOD): whether a draw with these registers writes
+/// (UpdateRenderTargets): whether a draw with these registers writes
 /// its depth/stencil target (depth test and depth writes on, or WritesStencil). It must never
 /// miss a host write: a missed one leaves a sampled alias of the target stale.
 [[nodiscard]] inline bool WritesDepthStencil(const Tegra::Engines::Maxwell3D::Regs& regs) {
@@ -497,8 +492,7 @@ private:
                                                            Shader::Environment& env,
                                                            PipelineStatistics* statistics,
                                                            bool build_in_parallel,
-                                                           std::shared_ptr<VideoCommon::PipelineLog::Build> build_log = {},
-                                                           bool* missing_layout = nullptr);
+                                                           std::shared_ptr<VideoCommon::PipelineLog::Build> build_log = {});
 
     void SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                       const vk::PipelineCache& pipeline_cache, u32 cache_version);

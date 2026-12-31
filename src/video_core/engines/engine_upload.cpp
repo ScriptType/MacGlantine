@@ -16,7 +16,7 @@
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_store_rect.h"
-#include "video_core/nx2_coh_ingress.h"
+#include "video_core/nx2_tile_order.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/textures/decoders.h"
@@ -111,8 +111,7 @@ void State::ProcessData(std::span<const u8> read_buffer) {
         prep->UploadBlockLinear(regs, read_buffer);
     } else {
         VideoCommon::LandHeldIn(*rasterizer, memory_manager, regs.dest.Address(), BlockLinearSize(regs), VideoCommon::GateDiag::Key::HeldWaitTarget);
-        WriteBlockLinear(memory_manager, regs, read_buffer, tmp_buffer,
-                         MaxwellOrderAt(*rasterizer, regs));
+        WriteBlockLinear(memory_manager, regs, read_buffer, tmp_buffer);
     }
 }
 
@@ -125,12 +124,6 @@ u32 BlockLinearBppShift(const Registers& regs) {
 }
 } // Anonymous namespace
 
-bool State::MaxwellOrderAt(VideoCore::RasterizerInterface& rasterizer, const Registers& regs) {
-    return VideoCommon::Coh::Ingress::active &&
-           VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
-           rasterizer.AccessAccelerateDMA().MaxwellOrderAt(regs.dest.Address(), BlockLinearSize(regs));
-}
-
 std::size_t State::BlockLinearSize(const Registers& regs) {
     const u32 bpp_shift = BlockLinearBppShift(regs);
     return Tegra::Texture::CalculateSize(true, 1U << bpp_shift, regs.dest.width >> bpp_shift,
@@ -140,7 +133,7 @@ std::size_t State::BlockLinearSize(const Registers& regs) {
 
 void State::WriteBlockLinear(MemoryManager& memory_manager, const Registers& regs,
                              std::span<const u8> read_buffer,
-                             Common::ScratchBuffer<u8>& tmp_buffer, bool maxwell) {
+                             Common::ScratchBuffer<u8>& tmp_buffer) {
     const GPUVAddr address{regs.dest.Address()};
     u32 width = regs.dest.width;
     u32 x_elements = regs.line_length_in;
@@ -151,30 +144,20 @@ void State::WriteBlockLinear(MemoryManager& memory_manager, const Registers& reg
     x_offset >>= bpp_shift;
     const u32 bytes_per_pixel = 1U << bpp_shift;
     const std::size_t dst_size = BlockLinearSize(regs);
-    // Coh::Ingress: Maxwell when every live image over the destination is (the caller asked
-    // the texture cache); a native write marks its destination before the bytes.
-    bool late = false;
-    SCOPE_EXIT { // after `tmp` wrote: pages the write gave memory (Nx2BackSparseWrite)
-        if (late) [[unlikely]] (void)VideoCommon::Coh::Ingress::MarkGpu(memory_manager, address, dst_size);
-    };
-    if (VideoCommon::Coh::Ingress::active && !maxwell) [[unlikely]] {
-        late = VideoCommon::Coh::Ingress::MarkGpu(memory_manager, address, dst_size);
-    }
-#ifdef NX2_COH_DIAG
-    if (VideoCommon::Coh::Ingress::active && maxwell) VideoCommon::Coh::Ingress::NoteMaxwellWrite(memory_manager, address, dst_size);
-#endif
-
-    const bool native = memory_manager.UsesNativeTiling() && !maxwell;
+    const bool native = memory_manager.NativeOrder();
+    TileOrder::Check(TileOrder::Use::Upload, address, native);
+    // The slice of a volume the lines begin in. One the surface does not have is ignored.
+    const u32 slice = regs.dest.layer < regs.dest.depth ? regs.dest.layer : 0;
     VideoCommon::StoreRect::Store<Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>(
         memory_manager, address, dst_size, Tegra::Texture::HasRuns(bytes_per_pixel, width, x_offset, x_elements), tmp_buffer,
         [&](VideoCommon::StoreRect::Runs& runs) {
             Tegra::Texture::SwizzledRuns(runs, bytes_per_pixel, width, regs.dest.height, regs.dest.depth, x_offset, regs.dest.y, x_elements,
-                                         regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(), native);
+                                         regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(), native, slice);
         },
         [&](std::span<u8> surface) {
             Tegra::Texture::SwizzleSubrect(surface, read_buffer, bytes_per_pixel, width, regs.dest.height, regs.dest.depth, x_offset,
                                            regs.dest.y, x_elements, regs.line_count, regs.dest.BlockHeight(), regs.dest.BlockDepth(),
-                                           regs.line_length_in, native);
+                                           regs.line_length_in, native, slice);
         });
 }
 

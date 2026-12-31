@@ -24,7 +24,16 @@ namespace Service::AM {
 
 namespace {
 
-bool ShouldCreateGuestApplet(AppletId applet_id) {
+bool ShouldCreateGuestApplet(AppletId applet_id, const Applet& caller) {
+    // The firmware's applets are Switch 1 programs. Over a Switch 2 game their command streams
+    // would run as the game's class does (Tegra::g_nx2_ampere is one flag for all channels):
+    // garbage in the applet, and the game's picture stands still. Our own answer instead.
+    if (const auto* process = caller.process ? caller.process->GetHandle() : nullptr;
+        process != nullptr && process->IsSwitch2()) {
+        LOG_INFO(Service_AM, "Applet {} of a Switch 2 game: answered by MacGlantine", applet_id);
+        return false;
+    }
+
 #define X(Name, name)                                                                              \
     if (applet_id == AppletId::Name &&                                                             \
         Settings::values.name##_applet_mode.GetValue() != Settings::AppletMode::LLE) {             \
@@ -195,7 +204,7 @@ Result ILibraryAppletCreator::CreateLibraryApplet(
     applet_id = FromNx2AppletId(applet_id);
 
     std::shared_ptr<ILibraryAppletAccessor> library_applet;
-    if (ShouldCreateGuestApplet(applet_id)) {
+    if (ShouldCreateGuestApplet(applet_id, *m_applet)) {
         library_applet =
             CreateGuestApplet(system, m_window_system, m_applet, applet_id, library_applet_mode);
     }
@@ -222,7 +231,7 @@ Result ILibraryAppletCreator::CreateLibraryAppletEx(
     applet_id = FromNx2AppletId(applet_id);
 
     std::shared_ptr<ILibraryAppletAccessor> library_applet;
-    if (ShouldCreateGuestApplet(applet_id)) {
+    if (ShouldCreateGuestApplet(applet_id, *m_applet)) {
         library_applet =
             CreateGuestApplet(system, m_window_system, m_applet, applet_id, library_applet_mode);
     }

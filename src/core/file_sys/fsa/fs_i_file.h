@@ -140,22 +140,28 @@ private:
     }
 
     Result DoFlush() {
-        // Exists for SDK compatibiltity -- No need to flush file.
+        // Exists for SDK compatibiltity -- RealVfsFile::Write hands every write to the host.
         R_SUCCEED();
     }
 
     Result DoWrite(s64 offset, const void* buffer, size_t size, const WriteOption& option) {
         const std::size_t written = backend->Write(static_cast<const u8*>(buffer), size, offset);
-
-        ASSERT_MSG(written == size,
-                   "Could not write all bytes to file (requested={:016X}, actual={:016X}).", size,
-                   written);
-
+        if (written != size) {
+            // Told to the game: with success it believes it has saved. A write inside the file
+            // needs room as well: its blocks are shared with the copies of the save history.
+            LOG_ERROR(Service_FS, "Wrote {:#x} of {:#x} bytes at {:#x} of {}: is the disk full?",
+                      written, size, offset, backend->GetName());
+            R_THROW(ResultUsableSpaceNotEnough);
+        }
         R_SUCCEED();
     }
 
     Result DoSetSize(s64 size) {
-        backend->Resize(size);
+        if (!backend->Resize(size)) {
+            LOG_ERROR(Service_FS, "Could not resize {} to {:#x} bytes: is the disk full?",
+                      backend->GetName(), size);
+            R_THROW(ResultUsableSpaceNotEnough);
+        }
         R_SUCCEED();
     }
 

@@ -4,8 +4,10 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <charconv>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/string_util.h"
@@ -15,6 +17,7 @@
 #include "core/hle/service/sockets/sfdnsres.h"
 #include "core/hle/service/sockets/sockets.h"
 #include "core/hle/service/sockets/sockets_translate.h"
+#include "core/internal_network/closed_network.h"
 #include "core/internal_network/network.h"
 #include "core/memory.h"
 
@@ -94,12 +97,50 @@ static const constexpr std::array blockedDomains = {
     "api.epicgames.dev", // marvel cosmic invasion +?
     "minecraftservices.com",
     "508223012e5a5ff19f30a391b2bdadc0.my.2k.com", // Civilization 5
+    "phx-redirect-nt.fromsoftware-game.net", // The Duskbloods Network Test, which has servers of its own here (closed_network.h)
+    "phx-ping-nt.fromsoftware-game.net",
 };
 
 static bool IsBlockedHost(const std::string& host) {
     return std::any_of(
         blockedDomains.begin(), blockedDomains.end(),
         [&host](const std::string& domain) { return host.find(domain) != std::string::npos; });
+}
+
+/// The addresses of a name, for both kinds of request.
+static std::variant<std::vector<Network::AddrInfo>, GetAddrInfoError> LookUp(
+    const std::string& host, const std::optional<std::string>& service) {
+    if (Network::ClosedNetwork::Active()) {
+        const auto address = Network::ClosedNetwork::Resolve(host);
+        LOG_INFO(Network, "closed network: {} {}", host,
+                 address ? Network::IPv4AddressToString(*address) : "has no address");
+        if (!address) {
+            return GetAddrInfoError::NODATA;
+        }
+        u16 port = 0;
+        if (service == "https") {
+            port = 443;
+        } else if (service) {
+            std::from_chars(service->data(), service->data() + service->size(), port);
+        }
+        return std::vector{Network::AddrInfo{
+            .family = Network::Domain::INET,
+            .socket_type = Network::Type::STREAM,
+            .protocol = Network::Protocol::TCP,
+            .addr = {.family = Network::Domain::INET, .ip = *address, .portno = port},
+            .canon_name = std::nullopt,
+        }};
+    }
+    // Prevent resolution of Nintendo servers
+    if (IsBlockedHost(host)) {
+        LOG_WARNING(Network, "Resolution of hostname {} requested, returning EAI_AGAIN", host);
+        return GetAddrInfoError::AGAIN;
+    }
+    auto result = Network::GetAddressInfo(host, service);
+    if (auto* const addresses = std::get_if<std::vector<Network::AddrInfo>>(&result)) {
+        return std::move(*addresses);
+    }
+    return Translate(std::get<Network::GetAddrInfoError>(result));
 }
 
 static NetDbError GetAddrInfoErrorToNetDbError(GetAddrInfoError result) {
@@ -202,21 +243,14 @@ static std::pair<u32, GetAddrInfoError> GetHostByNameRequestImpl(HLERequestConte
     const std::string host = Common::StringFromBuffer(host_buffer);
     // For now, ignore options, which are in input buffer 1 for GetHostByNameRequestWithOptions.
 
-    // Prevent resolution of Nintendo servers
-    if (IsBlockedHost(host)) {
-        LOG_WARNING(Network, "Resolution of hostname {} requested, returning EAI_AGAIN", host);
-        return {0, GetAddrInfoError::AGAIN};
-    }
-
-    auto res_v = Network::GetAddressInfo(host, /*service*/ std::nullopt);
+    auto res_v = LookUp(host, /*service*/ std::nullopt);
     if (auto* res = std::get_if<std::vector<Network::AddrInfo>>(&res_v)) {
         const std::vector<u8> data = SerializeAddrInfoAsHostEnt(*res, host);
         const u32 data_size = u32(data.size());
         ctx.WriteBuffer(data, 0);
         return {data_size, GetAddrInfoError::SUCCESS};
     }
-    auto* err = std::get_if<Network::GetAddrInfoError>(&res_v);
-    return {0, Translate(*err)};
+    return {0, std::get<GetAddrInfoError>(res_v)};
 }
 
 void SFDNSRES::GetHostByNameRequest(HLERequestContext& ctx) {
@@ -318,12 +352,6 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
     const auto host_buffer = ctx.ReadBuffer(0);
     const std::string host = Common::StringFromBuffer(host_buffer);
 
-    // Prevent resolution of Nintendo servers
-    if (IsBlockedHost(host)) {
-        LOG_WARNING(Network, "Resolution of hostname {} requested, returning EAI_AGAIN", host);
-        return {0, GetAddrInfoError::AGAIN};
-    }
-
     std::optional<std::string> service = std::nullopt;
     if (ctx.CanReadBuffer(1)) {
         const std::span<const u8> service_buffer = ctx.ReadBuffer(1);
@@ -332,15 +360,14 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
 
     // Serialized hints are also passed in a buffer, but are ignored for now.
 
-    auto res_v = Network::GetAddressInfo(host, service);
+    auto res_v = LookUp(host, service);
     if (auto* res = std::get_if<std::vector<Network::AddrInfo>>(&res_v)) {
         const std::vector<u8> data = SerializeAddrInfo(*res, host);
         const u32 data_size = u32(data.size());
         ctx.WriteBuffer(data, 0);
         return {data_size, GetAddrInfoError::SUCCESS};
     }
-    auto* err = std::get_if<Network::GetAddrInfoError>(&res_v);
-    return {0, Translate(*err)};
+    return {0, std::get<GetAddrInfoError>(res_v)};
 }
 
 void SFDNSRES::GetAddrInfoRequest(HLERequestContext& ctx) {

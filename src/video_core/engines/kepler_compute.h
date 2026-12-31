@@ -68,15 +68,11 @@ public:
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
     u32 TraceNativeMacroReadback(u32 method);
 
-    /// The channel's MME data RAM, shared with its 3D engine.
-    void SetNativeDataRam(std::array<u32, 0xc00>* data_ram,
-                         std::shared_ptr<VideoCore::NativeIndirectBuffer>* dimensions = nullptr) {
-        native_data_ram = data_ram;
-        native_indirect_dimensions = dimensions;
-    }
     bool TryNativeGpuMacroParameters(u32 method, GPUVAddr source, u32 count);
-    void SetNativeMacroMode(MacroEngine* shared_macro, std::span<u32> positions, NativeMacroContext* context = nullptr) {
-        if (native_context != context) native_compute_uploaded = false;
+    /// The channel's MME RAM, indirect grid and pending draw belong to its 3D engine.
+    void SetNativeMacroMode(Maxwell3D& engine, MacroEngine* shared_macro, std::span<u32> positions,
+                            NativeMacroContext* context) {
+        native_mme = &engine;
         native_context = context;
         native_mode = shared_macro != nullptr;
         upload_state.SetNativePartialTransfers(native_mode);
@@ -285,7 +281,6 @@ private:
     void LookaheadNoteDispatch(const NativeQmdScheduler::Descriptor& descriptor) noexcept;
     bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor,
                                std::optional<GPUVAddr> indirect_grid = std::nullopt);
-    bool MaterializeNativeIndirectDimensions();
     bool MaterializeNativeInlineDimensions();
     u32 ReadNativeRegister(u32 address);
     void FlushUploadWords();
@@ -307,8 +302,7 @@ private:
     bool UpscaleInsteadOfNativeProgram();
     bool ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call);
     NativeQmdScheduler native_qmd;
-    std::array<u32, 0xc00>* native_data_ram{};
-    std::shared_ptr<VideoCore::NativeIndirectBuffer>* native_indirect_dimensions{};
+    Maxwell3D* native_mme{};
     std::shared_ptr<VideoCore::NativeIndirectBuffer> native_inline_dimensions;
     /// Which of registers 0xd4..0xd6 native_inline_dimensions still stands for (bit i: 0xd4 + i);
     /// a write of one by anything but the dimensions themselves takes it out.
@@ -325,7 +319,6 @@ private:
     bool native_readback_dumped{};
     bool native_mode{};
     NativeMacroContext* native_context{};
-    bool native_compute_uploaded{};
     MacroEngine* native_macro{};
     std::array<u32, 0x1000> native_registers{};
     /// Native methods that only store their value (no macro, QMD, upload, semaphore or code

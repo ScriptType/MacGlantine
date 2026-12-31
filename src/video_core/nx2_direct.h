@@ -22,7 +22,7 @@
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/nx2_range_summary.h"
 
-// Direct guest memory, phase D1: storage buffers bind host-imported windows
+// Direct guest memory: storage buffers bind host-imported windows
 // over the guest DRAM backing (VK_EXT_external_memory_host) instead of buffer cache copies, so
 // guest memory is the one copy of their bytes.
 //
@@ -34,7 +34,6 @@
 // until the writing tick really completed, GPU-read ones (class R) for writes while reads are in
 // flight; a fault waits for exactly that work, a write into class R demotes it to the legacy copy
 // (class S). Fences stay as they are (Vulkan::DirectMemory).
-// EDEN_NX2_DIRECT_RO_ONLY=1   only read-only storage bindings go direct (written ones stay legacy)
 // EDEN_NX2_DIRECT_WINDOW=N    window granularity in bytes (K/M suffix), default 2M; a multiple of
 //                             the host page (16 KiB)
 // EDEN_NX2_DIRECT_MAX_MB=N    live window bytes before least recently used ones retire (default an
@@ -44,7 +43,6 @@ namespace VideoCommon::Nx2Direct {
 
 struct Config {
     bool enabled{};
-    bool ro_only{};
     u64 window_size{};
     u64 max_live_bytes{};
 };
@@ -66,8 +64,6 @@ inline const Config& Get() {
                              "run on the hypervisor");
         }
         Common::Nx2Direct::g_direct_latched.store(c.enabled);
-        const char* ro_only = std::getenv("EDEN_NX2_DIRECT_RO_ONLY");
-        c.ro_only = ro_only != nullptr && ro_only[0] == '1';
         c.window_size = 2_MiB;
         if (const char* window = std::getenv("EDEN_NX2_DIRECT_WINDOW")) {
             char* end = nullptr;
@@ -103,7 +99,7 @@ inline bool Enabled() {
     return on;
 }
 
-/// Direct pages: 4 KiB device pages whose bytes live only in guest memory (sticky in D1). The
+/// Direct pages: 4 KiB device pages whose bytes live only in guest memory (sticky). The
 /// buffer cache never write-protects them and never treats its copies of them as current.
 /// One bit per page over the 2^36 bytes of device address space, laid out like the buffer
 /// cache's word managers (64 pages a word).
@@ -191,7 +187,7 @@ public:
         if (!demoted_any.load(std::memory_order_acquire) || size == 0) [[likely]] {
             return false;
         }
-        // Only the 2 MiB blocks that ever had a demoted page are walked (SDR N4).
+        // Only the 2 MiB blocks that ever had a demoted page are walked.
         const u64 end = addr + size;
         for (u64 block = addr >> BLOCK_BITS;
              block <= (end - 1) >> BLOCK_BITS && (block >> 6) < NUM_BLOCK_WORDS; ++block) {
@@ -254,8 +250,8 @@ public:
         Lease,       ///< A lease that could not be installed on the resolved backing
     };
 
-    /// Demotes the pages of [addr, addr + size) to class S: no longer direct (sticky; D3.3 makes
-    /// the sources expire instead). Any thread (the guest's fault path).
+    /// Demotes the pages of [addr, addr + size) to class S: no longer direct (sticky).
+    /// Any thread (the guest's fault path).
     static void Demote(u64 addr, u64 size, Source source) {
         if (size == 0 || !words) {
             return;
@@ -298,7 +294,7 @@ public:
 
     /// Takes the pages of [addr, addr + size) out of direct (plain again, convertible later):
     /// their device mapping no longer reaches memory a lease protects (a device Map to another
-    /// owner, a stale bit HostRange or EnsureDirect found). Demoted bits stay. Any thread.
+    /// owner, a stale bit HostRange found). Demoted bits stay. Any thread.
     /// Returns how many pages were direct; only those bump
     /// direct_state_gen.
     static u64 Retire(u64 addr, u64 size) {
@@ -449,7 +445,7 @@ private:
 
 inline void Pages::DemoteFor(u64 addr, u64 size, const char* why, u64 detail, Source source) {
     // Book windows never mark a page direct. A fault on their R lease still demotes it.
-    if (!AnyIn(addr, size) && !(BookDoor::decide && (source == Source::RFault || source == Source::HostR))) {
+    if (!AnyIn(addr, size) && source != Source::RFault && source != Source::HostR) {
         return;
     }
     static std::atomic<u32> logged{};

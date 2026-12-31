@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <utility>
 
 #include "common/logging.h"
@@ -47,6 +48,13 @@ PartitionFilesystem::PartitionFilesystem(VirtualFile file) {
     std::size_t metadata_size =
         sizeof(Header) + (pfs_header.num_entries * entry_size) + pfs_header.strtab_size;
 
+    // Both numbers are the file's: checked before a buffer of that size is made.
+    if (metadata_size > file->GetSize() ||
+        pfs_header.num_entries > (std::numeric_limits<u16>::max)()) {
+        status = Loader::ResultStatus::ErrorIncorrectPFSFileSize;
+        return;
+    }
+
     // Actually read in now...
     std::vector<u8> file_data = file->ReadBytes(metadata_size);
     const std::size_t total_size = file_data.size();
@@ -64,6 +72,10 @@ PartitionFilesystem::PartitionFilesystem(VirtualFile file) {
         FSEntry entry;
 
         memcpy(&entry, &file_data[entries_offset + (i * entry_size)], sizeof(FSEntry));
+        if (entry.strtab_offset >= pfs_header.strtab_size) {
+            status = Loader::ResultStatus::ErrorIncorrectPFSFileSize;
+            return;
+        }
         std::string name(
             reinterpret_cast<const char*>(&file_data[strtab_offset + entry.strtab_offset]));
 

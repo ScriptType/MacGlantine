@@ -26,6 +26,9 @@ void eg_shell_settings_changed(void);
 void eg_shell_modal_changed(bool active);
 /// Dock icon clicked / app activated: show the Library window if no window is visible.
 void eg_shell_reopen(void);
+/// A game file was opened in Finder (it is in the library's list already): play it, unless a game
+/// is active.
+void eg_shell_open_game(const char* path);
 /// level: 0 info, 1 warning, 2 error.
 void eg_shell_message(int32_t level, const char* text);
 
@@ -44,6 +47,7 @@ void eg_shell_shaders_building(int32_t count);
 /// of the last stats interval. Sent with the app's 500 ms stats tick, only while the game runs
 /// and the performance HUD is on (ui.hud_performance). frame_ms may be NaN after a stall.
 void eg_shell_stats(double fps, double frame_ms, double speed);
+/// path: "" if the screenshot could not be saved.
 void eg_shell_screenshot_saved(const char* path);
 /// eg_session_capture_cover: the picture (a temporary JPEG the shell deletes; "" = none).
 void eg_shell_cover_captured(const char* path);
@@ -54,6 +58,7 @@ void eg_shell_load_failed(const char* json);
 void eg_shell_guest_error(const char* text);
 /// The host stops the game after a graphics fault (Common::HostFault::Kind: 1 device lost, 2 out
 /// of graphics memory): the shell says so once the game is gone and offers Low memory mode.
+/// 3: the graphics chip stands still; no offer, the Mac has to be restarted.
 void eg_shell_graphics_fault(int32_t kind);
 /// The emulation thread had to be terminated: offer a relaunch.
 void eg_shell_relaunch_needed(const char* text);
@@ -92,7 +97,7 @@ void eg_shell_pad_step(int32_t step);
 /// the controller's name. (A reconnected pad takes its seat again without an event.)
 void eg_shell_seat_lost(int32_t player, const char* name);
 
-// ---- Dock menu and Spotlight (comfort P2, P7) ----
+// ---- Dock menu and Spotlight ----
 /// The Dock icon's menu (applicationDockMenu:): an NSMenu*, kept alive by the shell until the next
 /// call; NULL: no menu of the app's own. Built on every call (AppKit asks at each right-click).
 void* eg_shell_dock_menu(void);

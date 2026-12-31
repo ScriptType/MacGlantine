@@ -319,6 +319,18 @@ constexpr std::array<const char*, 71> RESULT_MESSAGES{
     "it.",
 };
 
+bool IsMissingKey(ResultStatus status) {
+    switch (status) {
+    case ResultStatus::ErrorMissingHeaderKey:
+    case ResultStatus::ErrorMissingKeyAreaKey:
+    case ResultStatus::ErrorMissingTitlekey:
+    case ResultStatus::ErrorMissingTitlekek:
+        return true;
+    default:
+        return false;
+    }
+}
+
 std::string GetResultStatusString(ResultStatus status) {
     return RESULT_MESSAGES.at(static_cast<std::size_t>(status));
 }

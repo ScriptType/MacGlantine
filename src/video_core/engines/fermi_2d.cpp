@@ -5,15 +5,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <bit>
 #include <cstdlib>
+#include <optional>
 #include "common/assert.h"
 #include "common/logging.h"
 #include "video_core/nx2_held_done.h"
 #include "video_core/draw_prep.h"
 #include "video_core/engines/fermi_2d.h"
+#include "video_core/engines/maxwell_dma.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_perf_counters.h"
+#include "video_core/nx2_store_rect.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/surface.h"
 #include "video_core/textures/decoders.h"
@@ -149,10 +153,44 @@ void Fermi2D::Blit() {
         config.src_x0 = 0;
     }
 
-    if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config)) {
+    if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config) && !CopyPiece(src, config)) {
         VideoCommon::Nx2Perf::Add(VideoCommon::Nx2Perf::Counter::SwBlitFallback);
-        sw_blitter->Blit(src, regs.dst, config, rasterizer); // false: refused (sw_blit_refused, logged there)
+        sw_blitter->Blit(src, regs.dst, config); // false: refused (sw_blit_refused, logged there)
     }
+}
+
+namespace {
+/// Where the rectangle's bytes lie in the surface: offset and size, if they are one piece of it (the runs the software blitter writes).
+std::optional<std::pair<u32, u32>> OnePiece(const Fermi2D::Surface& surface, u32 bytes_per_pixel, u32 x, u32 y, u32 width, u32 height, bool native) {
+    VideoCommon::StoreRect::Runs runs;
+    u64 size = 0;
+    if (surface.linear == Fermi2D::MemoryLayout::BlockLinear) {
+        if (!HasRuns(bytes_per_pixel, surface.width, x, width)) return std::nullopt;
+        size = CalculateSize(true, bytes_per_pixel, surface.width, surface.height, surface.depth, surface.block_height, surface.block_depth);
+        SwizzledRuns(runs, bytes_per_pixel, surface.width, surface.height, surface.depth, x, y, width, height, surface.block_height, surface.block_depth, native);
+    } else {
+        size = u64{surface.pitch} * surface.height;
+        VideoCommon::StoreRect::Rows(runs, u64{surface.pitch} * y + u64{bytes_per_pixel} * x, surface.pitch, u64{width} * bytes_per_pixel, height, size);
+    }
+    if (runs.size() != 1 || runs.front().second != u64{width} * height * bytes_per_pixel || u64{runs.front().first} + runs.front().second > size) return std::nullopt;
+    return runs.front();
+}
+} // Anonymous namespace
+
+bool Fermi2D::CopyPiece(const Surface& src, const Config& config) {
+    constexpr u64 RowPiece = 16; // So many bytes of a row follow each other in a tiled surface. More rows or longer ones lie in another order there.
+    const Surface& dst = regs.dst;
+    const s64 width = s64{config.src_x1} - config.src_x0, height = s64{config.src_y1} - config.src_y0;
+    // The software blitter moves the bytes as they are only in this case. Everything else converts or scales, and stays with it.
+    if (src.format != dst.format || config.src_x0 < 0 || config.src_y0 < 0 || config.dst_x0 < 0 || config.dst_y0 < 0 || width <= 0 || height <= 0 ||
+        s64{config.dst_x1} - config.dst_x0 != width || s64{config.dst_y1} - config.dst_y0 != height) return false;
+    const u32 bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));
+    const bool pitch = src.linear == MemoryLayout::Pitch && dst.linear == MemoryLayout::Pitch;
+    if (!std::has_single_bit(bytes_per_pixel) || (!pitch && (height != 1 || static_cast<u64>(width) * bytes_per_pixel > RowPiece))) return false;
+    const bool native = memory_manager.NativeOrder();
+    const auto from = OnePiece(src, bytes_per_pixel, config.src_x0, config.src_y0, static_cast<u32>(width), static_cast<u32>(height), native);
+    const auto to = from ? OnePiece(dst, bytes_per_pixel, config.dst_x0, config.dst_y0, static_cast<u32>(width), static_cast<u32>(height), native) : std::nullopt;
+    return to && rasterizer->AccessAccelerateDMA().BufferCopyInPlace(src.Address() + from->first, dst.Address() + to->first, from->second);
 }
 
 } // namespace Tegra::Engines

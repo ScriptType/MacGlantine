@@ -11,9 +11,8 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/scratch_buffer.h"
-#include "video_core/nx2_coh_ingress.h"
+#include "video_core/nx2_tile_order.h"
 #include "video_core/engines/maxwell_dma.h"
-#include "video_core/rasterizer_interface.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/engines/sw_blitter/converter.h"
 #include "video_core/guest_memory.h"
@@ -137,7 +136,6 @@ void ProcessPitchLinear(std::span<const u8> input, std::span<u8> output, size_t 
 
 struct SoftwareBlitEngine::BlitEngineImpl {
     Common::ScratchBuffer<u8> tmp_buffer;
-    std::vector<u8> order_buffer; ///< Coh::Ingress: a Maxwell source's bytes, read before its walk
     Common::ScratchBuffer<u8> src_buffer;
     Common::ScratchBuffer<u8> dst_buffer;
     Common::ScratchBuffer<f32> intermediate_src;
@@ -191,7 +189,7 @@ void SoftwareBlitEngine::TickFrame() {
 }
 
 bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
-                              Fermi2D::Config& config, VideoCore::RasterizerInterface* rasterizer) {
+                              Fermi2D::Config& config) {
     // A blit that used scratch over 8 MiB stamps last_large; TickFrame frees that scratch a
     // second after the last such blit. Each blit resizes what it uses, so the sizes are reset
     // here: they show only the next blit's use. Declared after the lock and before the guest
@@ -217,7 +215,7 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
             return CalculateSize(true, bytes_per_pixel, surface.width, surface.height,
                                  surface.depth, surface.block_height, surface.block_depth);
         }
-        return static_cast<size_t>(surface.pitch * surface.height);
+        return size_t{surface.pitch} * surface.height;
     };
 
     const u32 src_extent_x = config.src_x1 - config.src_x0;
@@ -225,6 +223,15 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
 
     const u32 dst_extent_x = config.dst_x1 - config.dst_x0;
     const u32 dst_extent_y = config.dst_y1 - config.dst_y0;
+    if (config.src_x1 <= config.src_x0 || config.src_y1 <= config.src_y0 || config.dst_x1 <= config.dst_x0 || config.dst_y1 <= config.dst_y0) [[unlikely]] {
+        // Nothing to copy, or a mirrored one (only the GPU does those): as an extent that would be 4 billion rows.
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_ERROR(HW_GPU, "Software blit refused: {} x {} to {} x {}", static_cast<s32>(src_extent_x), static_cast<s32>(src_extent_y),
+                      static_cast<s32>(dst_extent_x), static_cast<s32>(dst_extent_y));
+        }
+        return false;
+    }
     // The byte sizes below drive this copy's row arithmetic, the destination's its writes: a
     // guessed four bytes per pixel for an undecodable format writes past the bounded spans. The
     // copy is refused instead (counted; the first few formats logged).
@@ -247,8 +254,8 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_buffer(
         memory_manager, src.Address(), src_size, &impl->tmp_buffer);
 
-    const size_t src_copy_size = src_extent_x * src_extent_y * src_bytes_per_pixel;
-    const size_t dst_copy_size = dst_extent_x * dst_extent_y * dst_bytes_per_pixel;
+    const size_t src_copy_size = size_t{src_extent_x} * src_extent_y * src_bytes_per_pixel;
+    const size_t dst_copy_size = size_t{dst_extent_x} * dst_extent_y * dst_bytes_per_pixel;
 
     impl->src_buffer.resize_destructive(src_copy_size);
 
@@ -281,27 +288,14 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     };
 
     // Do actual Blit
+    const bool native = memory_manager.NativeOrder();
 
     impl->dst_buffer.resize_destructive(dst_copy_size);
     if (src.linear == Fermi2D::MemoryLayout::BlockLinear) {
-        // Coh::Ingress: a Maxwell source only if every live image over it is and, its bytes read,
-        // the verdict of a load says so (read, fence, walk).
-        bool src_maxwell =
-            VideoCommon::Coh::Ingress::active && rasterizer &&
-            VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
-            rasterizer->AccessAccelerateDMA().MaxwellOrderAt(src.Address(), src_size);
-        std::span<const u8> source = tmp_buffer;
-        if (src_maxwell) [[unlikely]] { // the span may be live memory: copy, then walk
-            impl->order_buffer.assign(source.begin(), source.end());
-            source = impl->order_buffer;
-            src_maxwell = VideoCommon::Coh::Ingress::ContentMaxwell(
-                memory_manager, src.Address(), src_size, src_bytes_per_pixel, src.width, src.height,
-                src.depth, src.block_height, src.block_depth, impl->order_buffer);
-        }
-        UnswizzleSubrect(impl->src_buffer, source, src_bytes_per_pixel, src.width, src.height,
+        TileOrder::Check(TileOrder::Use::Blit, src.Address(), native);
+        UnswizzleSubrect(impl->src_buffer, tmp_buffer, src_bytes_per_pixel, src.width, src.height,
                          src.depth, config.src_x0, config.src_y0, src_extent_x, src_extent_y,
-                         src.block_height, src.block_depth, src_extent_x * src_bytes_per_pixel,
-                         memory_manager.UsesNativeTiling() && !src_maxwell);
+                         src.block_height, src.block_depth, src_extent_x * src_bytes_per_pixel, native);
     } else {
         ProcessPitchLinear<false>(tmp_buffer, impl->src_buffer, src_extent_x, src_extent_y,
                                   src.pitch, config.src_x0, config.src_y0, src_bytes_per_pixel);
@@ -319,24 +313,8 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
     }
 
     const size_t dst_size = get_surface_size(dst, dst_bytes_per_pixel);
-    // Coh::Ingress: Maxwell when every live image over the destination is; a native write
-    // marks its destination before the bytes.
-    bool maxwell = false;
-    bool late = false;
-    SCOPE_EXIT { // after `tmp_buffer2` wrote: pages the write gave memory
-        if (late) [[unlikely]] (void)VideoCommon::Coh::Ingress::MarkGpu(memory_manager, dst.Address(), dst_size);
-    };
-    if (VideoCommon::Coh::Ingress::active && dst.linear == Fermi2D::MemoryLayout::BlockLinear)
-        [[unlikely]] {
-        maxwell = rasterizer && VideoCommon::Coh::Ingress::maxwell_images.load(std::memory_order_relaxed) &&
-                  rasterizer->AccessAccelerateDMA().MaxwellOrderAt(dst.Address(), dst_size);
-        if (!maxwell) late = VideoCommon::Coh::Ingress::MarkGpu(memory_manager, dst.Address(), dst_size);
-#ifdef NX2_COH_DIAG
-        if (maxwell) VideoCommon::Coh::Ingress::NoteMaxwellWrite(memory_manager, dst.Address(), dst_size);
-#endif
-    }
     const bool tiled = dst.linear == Fermi2D::MemoryLayout::BlockLinear;
-    const bool native = memory_manager.UsesNativeTiling() && !maxwell;
+    if (tiled) TileOrder::Check(TileOrder::Use::Blit, dst.Address(), native);
     VideoCommon::StoreRect::Store<Tegra::Memory::GuestMemoryFlags::SafeReadWrite>(
         memory_manager, dst.Address(), dst_size, tiled ? HasRuns(dst_bytes_per_pixel, dst.width, config.dst_x0, dst_extent_x) : std::has_single_bit(dst_bytes_per_pixel), impl->tmp_buffer,
         [&](VideoCommon::StoreRect::Runs& runs) {

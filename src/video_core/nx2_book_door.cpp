@@ -41,7 +41,7 @@ void Stored(u64 begin, u64 end, u64 number) noexcept {
 }
 
 bool Active() noexcept {
-    return decide && Feed::Running();
+    return Feed::Running();
 }
 
 void StoredPhysical(const u8* at, u64 size, u64 device, [[maybe_unused]] u64 number) noexcept {

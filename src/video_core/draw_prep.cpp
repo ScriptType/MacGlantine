@@ -51,6 +51,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/shader_environment.h"
+#include "video_core/storage_table.h"
 #include "video_core/nx2_coh.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_gpu_census.h"
@@ -340,7 +341,7 @@ struct Signature {
         u8 stage;
         u8 cbuf_index;
         u32 cbuf_offset;
-        // Table offsets use 22 bits. Tag a direct bank-17 slot here so the common guest
+        // Table offsets and packed paths leave ~1U free. Tag a direct bank-17 slot so the common guest
         // path still reads the offset pair together and only tests against ~0U.
         static constexpr u32 RootDirect = ~1U;
         u32 indirect_offset;
@@ -3479,7 +3480,7 @@ void PrepChannel::UrgentCall(const Func& func, bool native, u32 site) {
 
 bool PrepChannel::FrontClean(DAddr addr, u64 size) {
     // The back's own question (RasterizerVulkan::MustFlushRegion): does a buffer copy have bytes that memory lacks, and are recorded direct
-    // writes still pending? The order counts (f10-book-front): the reader drained to the queued writers over the range first (FrontRead), so the
+    // writes still pending? The order counts: the reader drained to the queued writers over the range first (FrontRead), so the
     // book has been told of them; then the book; then the direct writes; then the read. Unsure: dirty.
     const bool clean = !CohBook::Feed::BuffersOwe(addr, size);
     return clean && real.DirectWritesQuiet(addr, size);
@@ -4171,10 +4172,10 @@ std::optional<AddrRange> PrepChannel::PredictStorage(GPUVAddr cbuf_address, u32 
     GPUVAddr ssbo_addr = cbuf_address + cbuf_offset;
     if (indirect_offset != ~0U) {
         const GPUVAddr holder = ReadFront64(ssbo_addr);
-        if (holder == 0) {
+        ssbo_addr = StorageTableEntry(memory_manager, holder, indirect_offset,
+                                      [&](u64 at) { return ReadFront64(at); });
+        if (!ssbo_addr)
             return std::nullopt;
-        }
-        ssbo_addr = holder + indirect_offset;
     }
     return PredictPointer(ReadFront64(ssbo_addr), written_size);
 }
@@ -4287,18 +4288,19 @@ void PrepChannel::PredictGraphics(Footprint& footprint) {
         } else if (slot.cbuf_index == Maxwell3D::RootTables::Bank && !cbuf.enabled) [[unlikely]] {
             const auto root = ReadRootTable<u64>(f3.root_tables, slot.cbuf_offset);
             const bool indirect = slot.indirect_offset != Signature::Slot::RootDirect;
-            if (!Tegra::Nx2RootTables::on || !root ||
-                (*root && indirect && (*root + slot.indirect_offset < *root ||
-                 !memory_manager.IsFullyMappedRange(*root + slot.indirect_offset, sizeof(u64))))) {
+            const u64 entry =
+                root && *root && indirect
+                    ? StorageTableEntry<true>(memory_manager, *root, slot.indirect_offset,
+                                              [&](u64 at) { return ReadFront64(at); })
+                    : 0;
+            if (!root || (*root && indirect && !entry)) {
                 const u8 bit = static_cast<u8>(1U << slot.stage);
                 sent->stale_unknown |= bit;
                 sent->stale_lost |= bit;
                 continue;
             }
-            // Only the indirect entry is guest memory: use the same overlay as an ordinary slot.
-            const GPUVAddr pointer = *root && indirect
-                                         ? ReadFront64(*root + slot.indirect_offset)
-                                         : *root;
+            // Each indirect entry is guest memory: use the same overlay as an ordinary slot.
+            const GPUVAddr pointer = entry ? ReadFront64(entry) : *root;
             range = PredictPointer(pointer, slot.written_size);
         } else {
             const u32 offset = slot.indirect_offset == Signature::Slot::RootDirect
@@ -5074,6 +5076,50 @@ void PrepChannel::Reduction(GPUVAddr address, u32 payload, u32 op) {
     }
 }
 
+void PrepChannel::MmeStore(Tegra::Engines::Maxwell3D& engine, GPUVAddr address,
+                           std::span<const u32> words, std::optional<u32> reduction) {
+    PrepChannel* const prep = engine.prep;
+    auto& rasterizer = prep ? prep->real : engine.Rasterizer();
+    const auto apply = [&rasterizer, &memory = engine.GetMemoryManager(), address,
+                        reduction](std::span<const u8> stored) {
+        LandHeldIn(rasterizer, memory, address, stored.size(), GateDiag::Key::HeldWaitTarget);
+        if (!reduction) {
+            memory.WriteBlock(address, stored.data(), stored.size());
+            return;
+        }
+        // A report still owed at a fence is not a held word. As for an MME read, land
+        // that report first; if it has no fence yet, make one on the recording thread.
+        if (rasterizer.WaitQueryWrites(memory, address, sizeof(u32)).unfenced) {
+            rasterizer.SignalFence([] {});
+            rasterizer.WaitQueryWrites(memory, address, sizeof(u32));
+        }
+        // Unlike a semaphore release the result is needed at this point, not at a fence.
+        if (memory.IsMemoryDirty(address, sizeof(u32), CacheType::BufferCache)) {
+            memory.FlushRegion(address, sizeof(u32), CacheType::BufferCache);
+        }
+        u32 operand;
+        std::memcpy(&operand, stored.data(), sizeof(operand));
+        const auto word = memory.ReduceWord(address, [op = *reduction, operand](u32 old) {
+            return Reduce(op, old, operand);
+        });
+        if (word) {
+            if (const auto device = ReducedAt(memory, address)) {
+                Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*device, word->second);
+            }
+        }
+    };
+    const std::span<const u8> data{reinterpret_cast<const u8*>(words.data()), words.size_bytes()};
+    if (!prep) {
+        return apply(data);
+    }
+    // Emit copies the words now. A later front read may overlay a store, never an operand.
+    Footprint footprint;
+    footprint.type = reduction ? FootType::Writer : FootType::Store;
+    footprint.ranges.emplace_back(address, address + data.size());
+    prep->next_origin = static_cast<u8>(Origin::Dma);
+    prep->Emit(Kind::Other, apply, data, &footprint);
+}
+
 void PrepChannel::CbData(GPUVAddr address, const u32* words, size_t bytes) {
     const std::span<const u8> data{reinterpret_cast<const u8*>(words), bytes};
     auto& ops = sent->ops;
@@ -5157,10 +5203,10 @@ void PrepChannel::RenderEnable(u32 mode, GPUVAddr address) {
          {}, nullptr);
 }
 
-void PrepChannel::DmaLaunch(const MaxwellDMA& dma) {
+void PrepChannel::DmaLaunch(const MaxwellDMA& dma, Tegra::Engines::DmaLineOrder order) {
     using LaunchDMA = MaxwellDMA::LaunchDMA;
     constexpr size_t RegBytes =
-        offsetof(MaxwellDMA::Regs, src_params) + sizeof(MaxwellDMA::Regs::src_params);
+        offsetof(MaxwellDMA::Regs, dst_origin_y) + sizeof(MaxwellDMA::Regs::dst_origin_y);
     const auto& regs = dma.regs;
     const auto& launch = regs.launch_dma;
     // A one-word semaphore writes its 32-bit payload, a four-word one the payload and a timestamp
@@ -5168,22 +5214,10 @@ void PrepChannel::DmaLaunch(const MaxwellDMA& dma) {
     const u64 semaphore_bytes =
         launch.semaphore_type == LaunchDMA::SemaphoreType::RELEASE_ONE_WORD_SEMAPHORE ? 4 : 16;
     Footprint footprint;
-    if (launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH) {
-        // As the census: the rows written (a remapped copy's components counted).
-        const u64 rows = launch.multi_line_enable ? (std::max<u32>)(regs.line_count, 1) : 1;
-        const u64 line_bytes =
-            launch.remap_enable ? u64{regs.line_length_in} *
-                                      (regs.remap_const.component_size_minus_one + 1) *
-                                      (regs.remap_const.num_dst_components_minus_one + 1)
-                                : u64{regs.line_length_in};
-        // The pitch is signed: rows of a flipped copy go down from the first one.
-        const s64 span = static_cast<s64>(rows - 1) * s64{regs.pitch_out};
-        const GPUVAddr dst = GPUVAddr(regs.offset_out);
-        if (span >= 0) {
-            footprint.Add(dst, dst + static_cast<u64>(span) + line_bytes);
-        } else {
-            footprint.Add(dst - static_cast<u64>(-span), dst + line_bytes);
-        }
+    if (launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH || !launch.multi_line_enable) {
+        // One line goes by the page kinds, whatever layout the launch names.
+        const auto [begin, size] = dma.RowBytes(true, order);
+        footprint.Add(begin, begin + size);
         if (launch.semaphore_type != LaunchDMA::SemaphoreType::NONE) {
             const GPUVAddr semaphore = regs.semaphore.address;
             footprint.Add(semaphore, semaphore + semaphore_bytes);
@@ -5204,9 +5238,9 @@ void PrepChannel::DmaLaunch(const MaxwellDMA& dma) {
         sent->ubo.TagAll();
     }
     Emit(Kind::Other,
-         [this](std::span<const u8> stored) {
+         [this, order](std::span<const u8> stored) {
              std::memcpy(&back_dma->regs, stored.data(), stored.size());
-             back_dma->Launch();
+             back_dma->Execute(order);
          },
          data, &footprint);
 }
@@ -5240,8 +5274,7 @@ void PrepChannel::UploadBlockLinear(const Tegra::Engines::Upload::Registers& reg
              LandHeldIn(real, memory_manager, regs.dest.Address(), Tegra::Engines::Upload::State::BlockLinearSize(regs),
                         GateDiag::Key::HeldWaitTarget);
              Tegra::Engines::Upload::State::WriteBlockLinear(
-                 memory_manager, regs, stored, sent->upload_scratch,
-                 Tegra::Engines::Upload::State::MaxwellOrderAt(real, regs));
+                 memory_manager, regs, stored, sent->upload_scratch);
          },
          data, &footprint);
 }

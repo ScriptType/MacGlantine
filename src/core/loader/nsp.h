@@ -21,6 +21,10 @@ namespace Loader {
 
 class AppLoader_NCA;
 
+/// Before the contents a package lists are checked: Success, or why that would not be enough. One
+/// that is missing or cannot be read is not among them, and the rest alone would pass.
+ResultStatus CheckPackageReadable(const FileSys::NSP& nsp);
+
 /// Loads an XCI file
 class AppLoader_NSP final : public AppLoader {
 public:

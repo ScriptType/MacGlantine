@@ -152,7 +152,7 @@ bool BookOpLooks::Copy(Look& look, Image* image, Buffer* buffer, u64 begin, u64 
     }
     view.size = size;
     if (size == 0 || size > MostBytes || waiting.size() >= MostWaiting || !staging_pool.HasRoom(size)) return false;
-    const VideoCommon::EntryCheck::NoSave own{VideoCommon::EntryCheck::Reader::Diagnosis}; // (no save of the old rules)
+    const VideoCommon::EntryCheck::NoSave own{VideoCommon::EntryCheck::Reader::Diagnosis}; // (no save of the caches)
     view.ref = staging_pool.Request(size, MemoryUsage::Download, true);
     const VkMemoryBarrier barrier{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

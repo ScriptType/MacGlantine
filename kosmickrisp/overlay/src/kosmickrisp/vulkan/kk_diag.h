@@ -15,6 +15,7 @@
  *   kkairdiag  every AIR decline or rejection (no first-per-reason filter)
  *   kkflat     every 600 presents: last-vertex draws with flat inputs by what
  *              their flat values depend on, and the flat check's counters
+ *   kkhold     the start and the end of MESA_KK_DIAG_HOLD
  */
 
 #ifndef KK_DIAG_H
@@ -103,6 +104,23 @@ void kk_diag_air(const char *kind, const char *reason, const char *detail,
                  uint64_t hash);
 
 void kk_diag_present(void);
+
+/* MESA_KK_DIAG_HOLD=MS@PICTURE: once, from the first submit after that many
+ * presents that commits work of its own, a chip that stands still for the
+ * watchdog that reads the commit record. Up to 3500 ms the queue waits for an
+ * event: commits are handed over and do not finish. Metal gives such a wait up
+ * 4 s after the call, so above that (at most 16000 ms) the chip works on and
+ * only the record is not told: finished commits from that submit on and
+ * signals seen. Everybody else gets both as ever. From 11500 ms on the queue
+ * also waits for an event, from its first submit after 8000 ms until 11500
+ * ms: at the watchdog's 10 s real waits hang on the chip. */
+struct kk_queue;
+struct kk_record_row;
+struct vk_queue_submit;
+void kk_diag_hold(struct kk_queue *queue, const struct vk_queue_submit *submit);
+/* kk_record_done and kk_record_seen: true when it is told later */
+bool kk_diag_withhold_done(struct kk_record_row *row);
+bool kk_diag_withhold_seen(uint16_t event, uint64_t value);
 
 #endif /* KK_DIAG */
 

@@ -16,6 +16,10 @@ namespace Core {
 class System;
 }
 
+namespace Service::PSC::Time {
+class ServiceManager;
+}
+
 namespace Service::Glue::Time {
 class StandardSteadyClockResource {
 public:
@@ -30,12 +34,17 @@ public:
     bool GetResetDetected();
     Result SetCurrentTime();
     Result GetRtcTimeInSeconds(s64& out_time);
-    void UpdateTime();
+    Result UpdateTime();
+
+    /// Reads the host's time again and gives it to the clock the games read. The only way there:
+    /// the time worker's updates and Core::System's RefreshTime meet here.
+    void Publish(Service::PSC::Time::ServiceManager& time_m);
 
 private:
     Core::System& m_system;
 
     std::mutex m_mutex;
+    std::mutex m_publish_mutex;
     Service::PSC::Time::ClockSourceId m_clock_source_id{};
     s64 m_time{};
     Result m_set_time_result;

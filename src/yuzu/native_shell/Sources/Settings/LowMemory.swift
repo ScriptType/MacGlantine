@@ -93,11 +93,13 @@ extension SettingsModel {
 extension Shell {
     /// The host stopped the game after a graphics fault: said once the game is gone.
     /// outOfMemory: graphics memory ran out; otherwise the device was lost for another reason,
-    /// and the sheet does not claim a cause.
-    func graphicsFault(outOfMemory: Bool) {
+    /// and the sheet does not claim a cause. chipStands: the graphics chip does not respond, for
+    /// any app; the sheet offers nothing.
+    func graphicsFault(outOfMemory: Bool, chipStands: Bool) {
         pendingGraphicsFault = true
         pendingFaultOutOfMemory = outOfMemory
-        Log.write("graphics fault (\(outOfMemory ? "out of memory" : "device lost")): the game is being stopped")
+        pendingFaultChipStands = chipStands
+        Log.write("graphics fault (\(chipStands ? "chip stands still" : outOfMemory ? "out of memory" : "device lost")): the game is being stopped")
         showPendingLowMemoryOffer()
     }
 
@@ -108,7 +110,12 @@ extension Shell {
         if pendingGraphicsFault {
             pendingGraphicsFault = false
             pendingAbnormalRunOffer = false
-            if pendingFaultOutOfMemory {
+            if pendingFaultChipStands {
+                let stop = "MacGlantine stopped the game. Save your work in other apps, quit MacGlantine, then restart the Mac."
+                offerLowMemory(
+                    afterFault: true, title: "The graphics chip stopped responding",
+                    text: stop, stopText: stop, offerable: false)
+            } else if pendingFaultOutOfMemory {
                 offerLowMemory(
                     afterFault: true, title: "Out of graphics memory",
                     text: "MacGlantine stopped the game to prevent a crash. Low memory mode uses much less memory at reduced texture quality.",

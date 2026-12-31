@@ -20,9 +20,7 @@ class JoyconPoller {
 public:
     JoyconPoller(ControllerType device_type_, JoyStickCalibration left_stick_calibration_,
                  JoyStickCalibration right_stick_calibration_,
-                 MotionCalibration motion_calibration_);
-
-    void SetCallbacks(const JoyconCallbacks& callbacks_);
+                 MotionCalibration motion_calibration_, const JoyconCallbacks& callbacks_);
 
     /// Handles data from passive packages
     void ReadPassiveMode(std::span<u8> buffer);

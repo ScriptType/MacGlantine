@@ -44,6 +44,22 @@ constexpr u32 Hash(TextureFormat format, ComponentType component, bool is_srgb =
 PixelFormat PixelFormatFromTextureInfo(TextureFormat format, ComponentType red, ComponentType green,
                                        ComponentType blue, ComponentType alpha,
                                        bool is_srgb) noexcept {
+    // A header has a type for each of four channels. Those a format does not store mean nothing, and some games write another type there.
+    switch (format) {
+    case TextureFormat::R8:
+    case TextureFormat::R16:
+    case TextureFormat::R32:
+        green = red;
+        [[fallthrough]];
+    case TextureFormat::G8R8:
+    case TextureFormat::R16G16:
+    case TextureFormat::R32G32:
+        blue = red;
+        alpha = red;
+        break;
+    default:
+        break;
+    }
     switch (Hash(format, red, green, blue, alpha, is_srgb)) {
     case Hash(TextureFormat::A8B8G8R8, UNORM):
         return PixelFormat::A8B8G8R8_UNORM;

@@ -17,9 +17,6 @@ struct Partial {
     u32 unknown;
 };
 
-constexpr Partial Known(u32 bits) {
-    return {bits, 0};
-}
 constexpr Partial UNKNOWN{0, ~0U};
 
 /// Unknown bits of a sum, difference or product: from the lowest unknown operand bit upwards.

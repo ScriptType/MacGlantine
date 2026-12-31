@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// One operation wrote one place through several outputs (RULES-BOOK.md, W4). One dispatch for each output, in the order of writing: where a
+// One operation wrote one place through several outputs (rule W4 of the book). One dispatch for each output, in the order of writing: where a
 // whole texel of it is another one than before the operation, its bytes are the newest so far (renderer_vulkan/vk_book_merge.h).
 
 #version 450

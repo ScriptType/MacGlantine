@@ -8,6 +8,7 @@
 
 #include "common/common_types.h"
 #include "core/core.h"
+#include "core/crypto/key_manager.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
@@ -152,14 +153,35 @@ AppLoader_NSP::LoadResult AppLoader_NSP::Load(Kernel::KProcess& process, Core::S
     return result;
 }
 
+ResultStatus CheckPackageReadable(const FileSys::NSP& nsp) {
+    // Without this key every header looks damaged.
+    if (!Core::Crypto::KeyManager::Instance().HasKey(Core::Crypto::S256KeyType::Header)) {
+        return ResultStatus::ErrorMissingHeaderKey;
+    }
+    if (const auto status = nsp.GetUnreadStatus(); status != ResultStatus::Success) {
+        return status;
+    }
+    if (nsp.GetListedContents().empty()) {
+        // No list at all, or a list of nothing that could be checked.
+        return nsp.GetNCAsCollapsed().empty()
+                   ? ResultStatus::ErrorIntegrityVerificationFailed
+                   : ResultStatus::ErrorIntegrityVerificationNotImplemented;
+    }
+    return ResultStatus::Success;
+}
+
 ResultStatus AppLoader_NSP::VerifyIntegrity(std::function<bool(size_t, size_t)> progress_callback) {
     // Extracted-type NSPs can't be verified.
     if (nsp->IsExtractedType()) {
         return ResultStatus::ErrorIntegrityVerificationNotImplemented;
     }
 
+    if (const auto readable = CheckPackageReadable(*nsp); readable != ResultStatus::Success) {
+        return readable;
+    }
+
     // Get list of all NCAs.
-    const auto ncas = nsp->GetNCAsCollapsed();
+    const auto& ncas = nsp->GetListedContents();
 
     size_t total_size = 0;
     size_t processed_size = 0;

@@ -11,12 +11,16 @@
 #include <crt_externs.h>
 #include <unistd.h>
 
+#include "common/nx2_host_fault.h"
 #include "common/nx2_switches.h"
 #include "native_host/open_instance.h"
 
 namespace NativeHost {
 
 std::string WhyNotOpen(const Common::StartRequest& request) {
+    if (Common::HostFault::Standstill()) {
+        return chip_stands;
+    }
     NSURL* const bundle = NSBundle.mainBundle.bundleURL;
     if (![bundle.pathExtension isEqualToString:@"app"] ||
         access(NSBundle.mainBundle.executablePath.fileSystemRepresentation, X_OK) != 0) {

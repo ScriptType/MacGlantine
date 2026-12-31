@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 
 #include "common/assert.h"
 #include "common/common_types.h"
@@ -113,6 +114,14 @@ VirtualDir SaveDataFactory::Open(SaveDataSpaceId space, const SaveDataAttribute&
     }
 
     return out;
+}
+
+bool SaveDataFactory::HasCacheStorage(u64 title_id) const {
+    // A game that opens it with title 0 has it there.
+    return std::ranges::any_of(std::array{title_id, u64{0}}, [this](u64 id) {
+        return dir->GetDirectoryRelative(
+                   ResolvePath(SaveDataSpaceId::User, SaveDataType::Cache, id, {}, 0)) != nullptr;
+    });
 }
 
 VirtualDir SaveDataFactory::GetSaveDataSpaceDirectory(SaveDataSpaceId space) const {

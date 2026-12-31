@@ -656,12 +656,15 @@ TEST_CASE("Star Fox uniform TXD rejects unsupported modes and reserved register 
         CHECK_FALSE(lowered);
         CHECK(lowered.instructions.empty());
     }
+    // Coordinates in R212 to R214 with UR28 in use, whose mirror would lie in R214: the mirrors move
+    // below the group, and it is copied from the shadow bank.
     auto instruction = CapturedGradients[1];
     SetBits(instruction, 40, 6, 28);
     SetBits(instruction, 24, 8, 212);
     const auto lowered = LowerToMaxwell(std::array{instruction, Exit});
-    CHECK_FALSE(lowered);
-    CHECK(lowered.instructions.empty());
+    CHECK(lowered);
+    CHECK(std::ranges::count(lowered.instructions,
+                             Shader::Ampere::NativeRegisterCopy(0, 208, 1, 212)) == 1);
 }
 
 TEST_CASE("Star Fox dual predicate LUT snapshots aliased inputs and execution predicates",

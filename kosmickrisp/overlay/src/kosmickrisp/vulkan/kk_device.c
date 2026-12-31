@@ -1603,6 +1603,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    struct kk_device *dev;
 
    kk_stats_init();
+   kk_record_init();
 
    dev = vk_zalloc2(&pdev->vk.instance->alloc, pAllocator, sizeof(*dev), 8,
                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);

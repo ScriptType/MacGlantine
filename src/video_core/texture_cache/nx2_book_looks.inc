@@ -176,12 +176,6 @@ bool TextureCache<P>::BookAllClosed(std::span<const u64> pages) {
     return true;
 }
 
-template <class P>
-void TextureCache<P>::BookGiveUp(DAddr page) {
-    if (const u8* const host = device_memory.template GetPointer<u8>(page)) CohBook::Feed::SavesGiveUp(static_cast<u64>(host - Common::PageGate::g_backing) >> Core::DEVICE_PAGEBITS);
-    CohBook::Feed::GateGiveUp(page >> Core::DEVICE_PAGEBITS, [this](u64 device, u64 size, s32 delta) { BookCount(device, size, delta); });
-}
-
 /// Before anything of the image goes: its bytes nobody else has are saved (G).
 template <class P>
 void TextureCache<P>::BookLeaves(Image& image, bool readable) {
@@ -207,7 +201,10 @@ bool TextureCache<P>::ClearReachesAll(u32 cleared, u32 width, u32 height) const 
         const auto [samples_x, samples_y] = SamplesLog2(slot_images[view.image_id].info.num_samples); // (the area is in pixels)
         u32 w = view.size.width >> samples_x, h = view.size.height >> samples_y;
         if (render_targets.is_rescaled) w = Settings::values.resolution_info.ScaleUp(w), h = Settings::values.resolution_info.ScaleUp(h);
-        if (width >= w && height >= h) continue;
+        // (a part of a volume is told as all of it, where the places of its texels are not known)
+        const Extent3D& size = slot_images[view.image_id].info.size;
+        const bool part = slot_images[view.image_id].info.type == ImageType::e3D && static_cast<u32>(view.range.extent.layers) < (std::max)(size.depth >> view.range.base.level, 1U);
+        if (width >= w && height >= h && !part) continue;
         CohBook::Feed::ShortClear(view.gpu_addr, w, h, width, height);
         return false;
     }

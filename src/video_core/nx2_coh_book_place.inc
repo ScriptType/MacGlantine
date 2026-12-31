@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Where an image is: only the bytes it can show (RULES-BOOK.md, "Place of an entry").
+// Where an image is: only the bytes it can show.
 
 static void Place(u64 handle, const Range& gone, Unplaced why);
 static void CountUnplaced(Name view, std::span<const Part> lost, Unplaced why) noexcept; ///< (nx2_coh_book_decide.inc)

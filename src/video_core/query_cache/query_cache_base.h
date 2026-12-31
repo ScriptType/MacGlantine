@@ -185,11 +185,6 @@ public:
     PendingReportRead FindPendingReportWrites(Tegra::MemoryManager& memory, GPUVAddr addr,
                                               u64 size);
 
-    /// A report value the CPU still has to write lands in device [addr, addr + size): one with a
-    /// fence not released yet whose value the GPU did not copy into guest memory in stream
-    /// (IsDirectWritten). The thread that records reports; its lock is a leaf.
-    [[nodiscard]] bool CpuReportPending(DAddr addr, u64 size);
-
     /// FenceManager, for the fence made now: the CPU writes one of its reports into bytes a draw
     /// may still have to read through a direct window, or an older direct GPU write still has to
     /// write. The host GPU must pass that fence.
@@ -273,6 +268,9 @@ public:
     }
 
     void BindToChannel(s32 id) override;
+
+    /// Erases the channel, and the runtime's 3D engine with it if it was the bound one.
+    void EraseChannel(s32 id);
 
 protected:
     template <bool remove_from_cache, typename Func>
@@ -381,7 +379,7 @@ protected:
     /// Releases not written to guest memory yet (PendingRelease). Written on the GPU thread,
     /// erased by the fence that writes them. With EDEN_NX2_HELD_DONE the last write to come
     /// erases: a word can go down and come back to a value still on its way
-    /// (formal-v3/few-down.txt). Without it any write of the entry's value does.
+    /// (checked with a TLA+ model). Without it any write of the entry's value does.
     struct OwedRelease {
         u32 value{};  ///< the newest
         u32 writes{}; ///< to come, one LeaveRelease each, also if refused; asked with the switch on

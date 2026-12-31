@@ -47,7 +47,7 @@ enum class Refusal : u8 {
     Order,     ///< the two have another order of bytes in a GOB
     Cut,       ///< the run or an edge cuts an element of the other image
     Many,      ///< so many rectangles that the compute way is cheaper
-    Kind,      ///< a buffer or a save
+    Kind,      ///< a buffer or a save, and no pitch image
     Planes,    ///< depth with stencil from or to anything that has not the same two planes texel by texel
     Count,
 };

@@ -64,7 +64,7 @@ inline Counters counters;
 
 static_assert(counter_names.back() != nullptr, "every counter needs a name");
 
-/// D3.2 census from boot: these counters summed since start (`nx2census` lines on stderr every
+/// Census from boot: these counters summed since start (`nx2census` lines on stderr every
 /// 600 presents and at exit, with the perf trigger set), no measurement window needed.
 inline constexpr std::array census_counters{
     Counter::LegacyGpuWriteStorage,
@@ -292,16 +292,6 @@ inline std::atomic<u64> window_begin_ns{};
 /// Same for the window's last present; the per-thread CPU time report waits for it.
 inline std::atomic<u64> window_end_ns{};
 
-// Identical straight-line increments in training, timing and sample boots.
-using Common::SchedClass::CohSite;
-template <CohSite site>
-inline void CountCohSite(u64 work = 0, u64 extent = 0) noexcept {
-    auto& row = Common::SchedClass::t_coh_site<site>;
-    ++row.calls;
-    row.work += work;
-    row.extent += extent;
-}
-
 /// Raises a per-frame maximum counter (the frame report starts it over).
 inline void RaiseMax(Counter counter, u64 value) {
     auto& max = counters.values[static_cast<size_t>(counter)];
@@ -335,85 +325,25 @@ inline void Add(Counter counter, u64 amount = 1) {
 /// Guest pointer memo: graphics configure's handle words (per stage, the last 4 KiB page) and the
 /// TIC/TSC tables (per table, one entry per 4 KiB page) find the host pointer of their read
 /// through a memo kept for one mapping generation (Tegra::MemoryManager::MemoRead, which falls
-/// back to a plain read). EDEN_NX2_GUEST_PTR_MEMO=verify (diagnostic): both reads, compared, the
-/// plain one used.
-inline const bool guest_ptr_memo_verify = [] {
-    const char* const value = std::getenv("EDEN_NX2_GUEST_PTR_MEMO");
-    return value != nullptr && std::string_view{value} == "verify";
-}();
-
-/// EDEN_NX2_GUEST_PTR_MEMO=verify: logs the first 16 mismatches (first 8 bytes of each read).
-inline void GuestPtrMemoMismatchLog(u64 gpu_addr, const char* what, u64 detail, u64 memo_bytes,
-                                    u64 old_bytes) {
-    static std::atomic<u32> logged{};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-        LOG_ERROR(HW_GPU, "guest_ptr_memo mismatch at {:#x} ({} {}): memo {:#018x} read {:#018x}",
-                  gpu_addr, what, detail, memo_bytes, old_bytes);
-    }
-}
-
-/// Beside each TIC/TSC table an ID array indexed like it (DescriptorTable::ids) holds the image
-/// view / sampler ID of each entry, read for an unchanged entry instead of a per-channel hash
-/// map. EDEN_NX2_DESC_ID_CACHE=verify (diagnostic): the map (image_view_ids, sampler_ids) is kept
-/// and used, the array compared with it on every read.
-inline const bool desc_id_cache_verify = [] {
-    const char* const value = std::getenv("EDEN_NX2_DESC_ID_CACHE");
-    return value != nullptr && std::string_view{value} == "verify";
-}();
-
-/// EDEN_NX2_DESC_ID_CACHE=verify: logs the first 16 mismatches.
-inline void DescIdCacheMismatchLog(const char* what, bool compute, u32 index, u64 table_addr,
-                                   u32 map_id, u32 array_id) {
-    static std::atomic<u32> logged{};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-        LOG_ERROR(HW_GPU,
-                  "desc_id_cache mismatch: {} compute={} index={} table={:#x} map={:#x} "
-                  "array={:#x}",
-                  what, compute, index, table_addr, map_id, array_id);
-    }
-}
-
+/// back to a plain read).
 
 /// Storage binding memo: per storage slot (graphics stage
-/// or compute, and index) the previous bind's binding and direct decision are reused while
-/// nothing they depend on changed. The pointer and size words are read each time as before (same
+/// or compute, and index) the previous bind's decoded binding is reused while
+/// nothing it depends on changed. The pointer and size words are read each time (same
 /// reader site, waits and SettleDeferredPointer); a bind with the same words and site fields
 /// under the same memory manager and GPU mapping generation reuses the decoded binding
-/// (BufferCache::StorageBufferBinding, ssbo_bind_memo_decode_hits); a resolve of the same binding
-/// that went direct before, under unchanged GPU and device mapping generations and
-/// direct_state_gen, binds direct again without TryDirectStorage (a written one asks
-/// direct_image_conflict again; ssbo_bind_memo_hits / _misses). Legacy (demoted, shadow,
-/// write-back) and deferred bindings are always resolved as before. A reused decision still
-/// marks its window used (ssbo_bind_memo_touch); lease notes (DirectMemory::NoteGpuAccess) are
-/// made as before. A slot whose decision memo had no hit in 64 of its own misses in a row
-/// (another range or write flag, not direct, deferred, image conflict; not generation bumps)
-/// keeps no memo (no decode or decision lookups or stores) for its next 64 resolves, doubled
-/// up to 1024 while it does not hit in between (ssbo_bind_memo_backoff): always-demoted compute
-/// slots never hit and are slower with it. EDEN_NX2_SSBO_BIND_MEMO=verify (diagnostic): the old
-/// path is taken and the reused binding / decision compared with it (ssbo_bind_memo_mismatch,
-/// the first 16 logged), backoff counted but not applied (ssbo_bind_memo_backoff_lost: the hits
-/// it would have cost).
-inline const bool ssbo_bind_memo_verify = [] {
-    const char* const value = std::getenv("EDEN_NX2_SSBO_BIND_MEMO");
-    return value != nullptr && std::string_view{value} == "verify";
-}();
-
-/// Sync fast path: TryShadowBinding asks the book before the busy test, and a range that lacks nothing is not synchronized.
-/// EDEN_NX2_SYNC_FAST=verify (diagnostic): the old paths, each fast verdict checked against them
-/// (the first 16 failures logged).
-inline const bool sync_fast_verify = [] {
-    const char* const value = std::getenv("EDEN_NX2_SYNC_FAST");
-    return value != nullptr && std::string_view{value} == "verify";
-}();
-
-/// EDEN_NX2_SYNC_FAST=verify: a fast verdict the old path contradicted (the first 16 logged).
-inline void SyncFastVerifyFail(const char* what, u64 addr, u64 size) {
-    static std::atomic<u32> logged{};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-        LOG_ERROR(HW_GPU, "sync_fast verify: {} at {:#x}+{:#x}", what, addr, size);
-    }
-}
-
+/// (BufferCache::StorageBufferBinding, ssbo_bind_memo_decode_hits).
+/// Whether the binding goes direct is decided anew at each bind (TryDirectStorage).
+///
+/// There was a second memo, of the direct decision, with a backoff for slots that
+/// never hit.
+/// It is gone. Its counters are still printed
+/// and stay 0:
+///   ssbo_bind_memo_hits
+///   ssbo_bind_memo_misses
+///   ssbo_bind_memo_touch
+///   ssbo_bind_memo_backoff
+///   ssbo_bind_memo_backoff_lost
 /// EDEN_NX2_WAKE_STAMPS=1 with the perf trigger (diagnostic): a guest thread's hand-off to a
 /// core, in five cntvct_el0 stamps: (a) it is made runnable from a wait (KThread::SetState, where
 /// the frame timeline's READY segment starts), (b) the first PhysicalCore::Interrupt of its core
@@ -648,7 +578,7 @@ inline u64 PushSyncNotifyStamp(u64 fence) {
     return entry.fence.load(std::memory_order_relaxed) == fence ? stamp : 0;
 }
 
-/// P1 wake: the tick waits' sites, each with WakeSiteCounters counters from WkGuestWaits.
+/// The tick waits' sites, each with WakeSiteCounters counters from WkGuestWaits.
 enum class WakeSite : u32 {
     Guest,   ///< DirectMemory::WaitTickFromGuest (a guest fault on GPU-owned memory)
     Retire,  ///< DirectMemory::WaitBacking (a new mapping over in-flight GPU work)
@@ -952,7 +882,7 @@ inline void SameAsPrevious(BreakReason reason) {
 static_assert(static_cast<u32>(Counter::LcRoundOther) - static_cast<u32>(Counter::LcRoundUboGfx) +
                   1 ==
               static_cast<u32>(UploadSite::Count));
-/// legacycost: a kick round (Hv::Vm::MarkCached took guest access away), by the upload site
+/// A kick round (Hv::Vm::MarkCached took guest access away), by the upload site
 /// (lc_round_*).
 inline void LcRound() {
     Add(static_cast<Counter>(static_cast<u32>(Counter::LcRoundUboGfx) +

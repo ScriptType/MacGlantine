@@ -230,13 +230,18 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
         (f32)args.source_sample_rate / (f32)args.target_sample_rate * (f32)args.pitch)};
     const auto size_required{fraction + remaining_sample_count * sample_rate_ratio};
 
-    if (size_required < 0) {
+    // The pitch is the game's: with a negative one, or a ratio that rounds to zero (a divisor
+    // below), or one the buffer is too small for, the voice plays silence. The voices share this
+    // mix buffer: unwritten, it plays the voice before once more.
+    if (sample_rate_ratio <= 0 || size_required < 0) {
+        std::ranges::fill(args.output, 0);
         return;
     }
 
     // 0 -> 4, 1 -> 8, 2 -> 4
     auto pitch = u32((0x040804ul >> (u32(args.src_quality) * 8)) & 0xfful);
-    if (u32(pitch + size_required.to_int_floor()) > TempBufferSize) {
+    if (pitch + size_required.to_long_floor() > s64{TempBufferSize}) {
+        std::ranges::fill(args.output, 0);
         return;
     }
 

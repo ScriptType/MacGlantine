@@ -74,7 +74,6 @@ struct Result {
     u32 known{};      ///< Of those, in the title's cache already or built by an earlier step
     u32 built{};      ///< Built by this step
     u32 failed{};     ///< Not lowered, not translated or not compiled (not tried again)
-    u32 missing_layout{}; ///< Needs a live dispatch QMD before it can be translated
     u32 left{};       ///< Not reached (skip or stop)
     double seconds{}; ///< The whole step
 };
@@ -94,6 +93,9 @@ struct GameFile {
 /// A native compute program as the game files hold it.
 struct ComputeProgram {
     std::vector<u8> code;
+    /// The program's own constants (jump tables, literals), which the game binds as constant
+    /// buffer 1: size and place in the control section at 60 and 64
+    std::vector<u8> constants;
     std::array<u32, 3> workgroup_size{};
     u32 shared_memory_size{};
     u32 local_memory_size{};
@@ -172,14 +174,13 @@ bool WriteMarker(const std::filesystem::path& path, const Marker& marker);
 /// A program from the game files for translation: every question about guest state gets the
 /// answer that fits most programs (measured on recorded programs: constant buffer 0 holds
 /// handles and storage pointers, the others plain values; textures have a float format and are
-/// 2D arrays in compute programs, 2D in the others). Constant buffer 1 of a task, mesh or
-/// fragment program is the program's constant block.
+/// 2D arrays in compute programs, 2D in the others). Constant buffer 1 is the program's own
+/// constant block. `program` outlives the environment.
 class GuessEnvironment final : public Shader::Environment {
 public:
     GuessEnvironment(std::shared_ptr<const LoweredNativeCode> lowered,
                      const ComputeProgram& program);
-    /// `program` outlives the environment. `mesh_registers`: MeshRegisters (task and mesh
-    /// programs).
+    /// `mesh_registers`: MeshRegisters (task and mesh programs).
     GuessEnvironment(std::shared_ptr<const LoweredNativeCode> lowered,
                      const GraphicsProgram& program, Shader::Stage stage,
                      const std::array<u32, 3>& mesh_registers);
@@ -189,10 +190,13 @@ public:
     [[nodiscard]] bool IsNativeProgram() const override;
     [[nodiscard]] bool HasNativeInstructions() const override;
     [[nodiscard]] bool IsCbufStorageBufferPointer(u32 index, u32) override {
-        return index == 0;
+        return IsPointerBank(index);
     }
     [[nodiscard]] bool IsCbufIndirectStorageBufferPointer(u32 index, u32, u32) override {
-        return index == 0;
+        return IsPointerBank(index);
+    }
+    [[nodiscard]] bool GuessMorePointers() override {
+        return stage == Shader::Stage::Compute && refused_pointer && !std::exchange(all_banks, true);
     }
     [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
     [[nodiscard]] Shader::TextureType ReadTextureType(u32) override {
@@ -214,9 +218,10 @@ public:
     [[nodiscard]] u32 LocalMemorySize() const override {
         return local_memory_size;
     }
-    // Game-file programs contain no dispatch QMD. Warm only layout-independent translations.
+    /// The dispatch says how local memory is split, the files do not: all of it low, as the
+    /// recorded dispatches of game-file programs have it.
     [[nodiscard]] std::optional<u32> LocalMemoryHighSize() const override {
-        return std::nullopt;
+        return 0;
     }
     [[nodiscard]] u32 SharedMemorySize() const override {
         return shared_memory_size;
@@ -233,12 +238,24 @@ public:
     void Dump(u64, u64) override {}
 
 private:
+    /// Pointers stand in buffer 0; with `all_banks` in every buffer but the program's constants
+    /// (The Duskbloods keeps tables of pointers in buffer 3).
+    [[nodiscard]] bool IsPointerBank(u32 index) {
+        if (index == 0 || (all_banks && index != 1)) {
+            return true;
+        }
+        refused_pointer |= index != 1;
+        return false;
+    }
+
     std::shared_ptr<const LoweredNativeCode> lowered;
     std::span<const u8> constants; ///< The stored part of the constant block
     std::array<u32, 3> workgroup_size{};
     u32 local_memory_size{};
     u32 shared_memory_size{};
     u32 texture_bound{};
+    bool refused_pointer{}; ///< A word of another buffer than 0 was asked for
+    bool all_banks{};
 };
 
 } // namespace VideoCommon::ShaderPrecache

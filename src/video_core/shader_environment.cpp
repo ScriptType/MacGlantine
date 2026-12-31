@@ -385,7 +385,7 @@ std::shared_ptr<const LoweredNativeCode> LowerNativeGraphicsFile(
     Shader::ProgramHeader header;
     std::memcpy(&header, native_program.data(), sizeof(header));
     return LowerNativeFile(native_program.subspan(NativeGraphicsHeaderBytes), header,
-                           NativeGraphicsHeaderBytes, Tegra::Nx2RootTables::on);
+                           NativeGraphicsHeaderBytes, true);
 }
 
 std::optional<u64> GenericEnvironment::Analyze() {
@@ -718,7 +718,7 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     // .native_code_address: a geometry program's program counter load (0x34e) reads the
     // address of its own instruction; without it the program is rejected.
     // .root_tables: graphics stages get NVN2's root tables 1-7 streamed behind table 0 in bank 17
-    // (EDEN_NX2_ROOT_TABLES); compute dispatches bind no root tables, so compute programs that read
+    // (BufferCache::BindRootTableUniform); compute dispatches bind no root tables, so compute programs that read
     // them stay rejected.
     // Use the resolved stage: a native mesh shader can occupy the tessellation slot.
     using Shader::Ampere::TessellationStage;
@@ -730,7 +730,7 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     auto lowered = Shader::Ampere::LowerToMaxwell(
         native, {.geometry = stage == Shader::Stage::Geometry,
                  .tensor = true,
-                 .root_tables = stage != Shader::Stage::Compute && Tegra::Nx2RootTables::on,
+                 .root_tables = stage != Shader::Stage::Compute,
                  .native_code_address = program_base + native_header_size,
                  .tessellation_stage = tessellation_stage});
     // EDEN_NX2_REJECT=<hex address>,...: treat these programs as rejected (to find which newly
@@ -1053,15 +1053,15 @@ u32 GraphicsEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
             if (!bytes.empty() && cbuf_offset % 4 == 0 && cbuf_offset <= bytes.size() - 4) {
                 std::memcpy(&word.emplace(), bytes.data() + cbuf_offset, sizeof(u32));
             }
-        } else if (Tegra::Nx2RootTables::on) {
+        } else {
             word = ReadRootTable<u32>(maxwell3d->root_tables, cbuf_offset);
         }
-        // Before the first upload (or with root tables off), table 0 translated as the
+        // Before the first upload, table 0 translated as the
         // ordinary disabled bank: an empty detached copy, or its prior live word in range.
         if (!word && cbuf_offset < RootTables::TableBytes) {
             if (snapshot && snapshot->const_buffers[cbuf_index].bytes.empty()) {
                 word = 0;
-            } else if (!snapshot && (!Tegra::Nx2RootTables::on || !maxwell3d->root_tables.loaded)) {
+            } else if (!snapshot && !maxwell3d->root_tables.loaded) {
                 const auto& cbuf = maxwell3d->state.shader_stages[stage_index].const_buffers[cbuf_index];
                 word = cbuf_offset < cbuf.size ? gpu_memory->Read<u32>(cbuf.address + cbuf_offset) : 0;
             }
@@ -1238,7 +1238,7 @@ bool GraphicsEnvironment::Detach(std::shared_ptr<const TexturePool>* late_pool) 
         gpu_memory->ReadBlockUnsafe(live.address, copied.bytes.data(), copied.bytes.size());
     }
     auto& bank = copy.const_buffers[Tegra::Engines::Maxwell3D::RootTables::Bank];
-    if (!bank.enabled && Tegra::Nx2RootTables::on && maxwell3d->root_tables.loaded) {
+    if (!bank.enabled && maxwell3d->root_tables.loaded) {
         const auto& words = maxwell3d->root_tables.words;
         bank.bytes.resize(sizeof(words));
         std::memcpy(bank.bytes.data(), words.data(), sizeof(words));

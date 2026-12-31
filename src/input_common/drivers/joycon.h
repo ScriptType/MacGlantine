@@ -14,7 +14,6 @@
 #include "input_common/input_engine.h"
 
 namespace InputCommon::Joycon {
-using SerialNumber = std::array<u8, 15>;
 struct Battery;
 struct Color;
 struct MotionData;

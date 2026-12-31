@@ -14,13 +14,13 @@
 #include "common/spin_recursive_mutex.h"
 #include "video_core/nx2_perf_counters.h"
 
-// EDEN_NX2_GPU_CENSUS=1 with the perf trigger (step G, counters only): which emulator site opens
+// EDEN_NX2_GPU_CENSUS=1 with the perf trigger (counters only): which emulator site opens
 // each compute encoder KosmicKrisp makes for copies and other compute work, and why adjacent
 // guest dispatches keep their barrier. The scheduler names a site for the work it records next
 // (Scheduler::CensusSite: the caller of RequestOutsideRenderPassOperationContext, its BreakReason
 // and the thread's UploadSite/BreakSite scope; a dispatch's pre-barrier class); a command in the
-// chunk hands the id to the driver on the worker thread, whose MESA_KK_CENSUS=1 counters (KK
-// patch 0164) are read per present into `gc_*` keys of the `nx2perf frame` line. Every 300 frames
+// chunk hands the id to the driver on the worker thread, whose MESA_KK_CENSUS=1 counters
+// are read per present into `gc_*` keys of the `nx2perf frame` line. Every 300 frames
 // of the window an `nx2perf gpu_census` line lists the top sites by name.
 //
 // Downloads (gc_dl_* keys): the GPU-written buffer ranges copied back to guest memory at fences
@@ -28,7 +28,7 @@
 // writes them into guest memory under buffer_cache.mutex), and the GPU write marks that queued
 // them, by site, in the `dl:` part of the `nx2perf gpu_census` line; its `rb:` part lists the
 // top readback ranges, its `dlcpu:` part the top 8 stage:shader of the marks made through the
-// CPU-read rule (cpu_read_ranges) by count, each with marks and KiB per frame and the device page
+// CPU-read rule by count, each with marks and KiB per frame and the device page
 // it marks most (`page=<addr> page_n=<marks/frame>`). Also MaxContinuousRange's cache, fence
 // signals and query reports.
 //
@@ -169,7 +169,7 @@ enum class Key : u8 {
     BindRefreshDraws, ///< bind_refresh_draws: configures with at least one
     BindPayloadReused, ///< bind_payload_reused: configures whose descriptor payload equals the
                        ///< pipeline's previous draw's
-    // Step 8c, GPU writes over Preflushable pages without AsyncBufferDownloads (QueueDownload,
+    // Step 8c, GPU writes over Preflushable pages without AsyncBufferDownloads (BufferCache,
     // which queues the whole written range; with download pages (reactive flushing) only the
     // reader pages).
     DlpQueuedBytes,   ///< dlp_queued_bytes: their bytes in Preflushable pages
@@ -199,7 +199,7 @@ enum class Key : u8 {
     McrShBigWalkHits,  ///< mcr_sh_big_walk_hits: 2048 x 2, old index
     McrShOnWalkHits,   ///< mcr_sh_on_walk_hits: 2048 x 2, mixed index (the real table)
     McrShNearWalkHits, ///< mcr_sh_near_walk_hits: 16384 x 4, mixed index (asked before at all)
-    // The dlpages tripwire (GapPagesSet, NoteUnsafeRead), with and without download pages.
+    // The dlpages tripwire (NoteUnsafeRead), with and without download pages.
     DlpGapSetPages,   ///< dlp_gap_set_pages: pages that became gap pages
     DlpGapClearPages, ///< dlp_gap_clear_pages: gap pages a flush, transfer, CPU store or
                       ///< eviction cleared
@@ -220,9 +220,9 @@ enum class Key : u8 {
                                 ///< (BufferCache::WriteMemory) covers only partly: it marks the
                                 ///< page CPU-modified while its other GPU bytes are not landed
     DlpPromotedPages, ///< dlp_promoted_pages: gap pages a partial write noted as CPU-read
-                      ///< (BufferCache::PromotePartialWrite)
+                      ///< (nothing counts this any more)
     DlpOwedGapBytes, ///< dlp_owed_gap_bytes: download-pages writes left unqueued over a
-                     ///< range an older fence still owed (BufferCache::GuardOwedGap)
+                     ///< range an older fence still owed (nothing counts this any more)
     Count,
 };
 
@@ -314,13 +314,6 @@ struct Scope {
 /// gc_dl_fence_wait_ns_{other,back,front,vcpu}.
 Common::SpinRecursiveMutex::WaitStats& FenceWaitStats();
 
-/// A GPU write mark at `location` over [addr, addr + size) added `bytes` (not queued yet) to the
-/// ranges downloaded at the next fence; `stage`: BufferCache::nx2_mark_stage, `cpu_read`: only
-/// as pages the guest CPU read (cpu_read_ranges), else as every GPU write there
-/// (AsyncBufferDownloads, Preflushable); `cs_hash`: the compute shader of a compute mark.
-void NoteDownloadMark(std::source_location location, u32 stage, bool cpu_read, u64 addr,
-                      u64 size, u64 bytes, u64 cs_hash);
-
 /// A legacy compute writer's mark (BufferCache::BindHostComputeStorageBuffers, single-range
 /// bindings; multi-range ones mark per segment and are not counted): `written` of the
 /// binding's `binding_size` bytes, the extent's source (SizeSource: exact size word, shader
@@ -332,12 +325,11 @@ void NoteWriterMark(u64 cs_hash, u32 slot, u8 source, u64 written, u64 binding_s
 void NoteDownloadCopies(std::span<const std::pair<u64, u64>> copies);
 
 /// The dlpages tripwire. Gap pages: pages of a GPU write over a Preflushable page
-/// (BufferCache::QueueDownload, without AsyncBufferDownloads) that are neither Preflushable nor
+/// (without AsyncBufferDownloads) that are neither Preflushable nor
 /// CPU-read, which download pages leave GPU-modified instead of landing them at the
 /// fence. Kept with and without download pages (without, they still land; a read of one counts
 /// as it would with them) in a lock-free bitmap over the device address space, only with On().
-/// GapPagesSet: the pages [addr, addr + size) touches become gap pages.
-void GapPagesSet(u64 addr, u64 size);
+/// Nobody sets one any more, so the tripwire finds nothing.
 
 /// The pages a flush, ownership transfer, CPU store or eviction of [addr, addr + size) landed
 /// are no gap pages any more: every page it touches, or with `whole_pages` only those it covers.

@@ -988,9 +988,6 @@ struct Values {
     // Per-game overrides
     bool use_squashed_iterated_blend;
 
-    Setting<HintedTextureLayout, true> hinted_texture_layout{
-        linkage, HintedTextureLayout::Auto, "hinted_texture_layout", Category::RendererAdvanced};
-
     /// The finished picture's image without the format-view flag, so that Metal can compress it.
     /// Auto: only on Macs before the M5. Read when a game starts.
     Setting<OutputImageCompression, true> output_image_compression{

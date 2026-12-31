@@ -67,9 +67,18 @@ Result DatabaseManager::Initialize(DatabaseSessionMetadata& metadata, bool& is_d
         is_database_broken = true;
     }
 
+    // The next save starts a new list; the file that could not be read stays beside it.
+    const auto keep_unreadable = [this] {
+        auto unreadable = system_save_dir / DbFileName;
+        unreadable += ".unreadable";
+        std::error_code error;
+        std::filesystem::rename(system_save_dir / DbFileName, unreadable, error);
+    };
+
     if (is_database_broken) {
         // Dragons happen here for simplicity just clean the database
-        LOG_ERROR(Service_Mii, "Mii database is corrupted");
+        LOG_ERROR(Service_Mii, "Mii database is corrupted, kept as {}.unreadable", DbFileName);
+        keep_unreadable();
         database.CleanDatabase();
         return ResultUnknown;
     }
@@ -77,7 +86,9 @@ Result DatabaseManager::Initialize(DatabaseSessionMetadata& metadata, bool& is_d
     const auto result = database.CheckIntegrity();
 
     if (result.IsError()) {
-        LOG_ERROR(Service_Mii, "Mii database is corrupted {:#0x}", result.raw);
+        LOG_ERROR(Service_Mii, "Mii database is corrupted {:#0x}, kept as {}.unreadable",
+                  result.raw, DbFileName);
+        keep_unreadable();
         database.CleanDatabase();
         return ResultSuccess;
     }
@@ -388,31 +399,24 @@ void DatabaseManager::Format(DatabaseSessionMetadata& metadata) {
 Result DatabaseManager::SaveDatabase() {
     // TODO: Replace unknown error codes with proper FS error codes when available
 
-    if (!Common::FS::Exists(system_save_dir / DbFileName)) {
-        if (!Common::FS::NewFile(system_save_dir / DbFileName)) {
-            LOG_ERROR(Service_Mii, "Failed to create mii database");
-            return ResultUnknown;
-        }
+    // Written beside the database and renamed over it once complete: a full disk or an end of the
+    // process during the write keeps the Miis there were.
+    const auto path = system_save_dir / DbFileName;
+    auto temporary = path;
+    temporary += ".tmp";
+    bool written = false;
+    {
+        const Common::FS::IOFile file{temporary, Common::FS::FileAccessMode::Write,
+                                      Common::FS::FileType::BinaryFile};
+        written = file.IsOpen() && file.WriteObject(database) && file.Commit();
     }
-
-    const auto file_size = Common::FS::GetSize(system_save_dir / DbFileName);
-    if (file_size != 0 && file_size != sizeof(NintendoFigurineDatabase)) {
-        if (!Common::FS::RemoveFile(system_save_dir / DbFileName)) {
-            LOG_ERROR(Service_Mii, "Failed to delete mii database");
-            return ResultUnknown;
-        }
-        if (!Common::FS::NewFile(system_save_dir / DbFileName)) {
-            LOG_ERROR(Service_Mii, "Failed to create mii database");
-            return ResultUnknown;
-        }
+    std::error_code error;
+    if (written) {
+        std::filesystem::rename(temporary, path, error);
     }
-
-    const Common::FS::IOFile db_file{system_save_dir / DbFileName,
-                                     Common::FS::FileAccessMode::ReadWrite,
-                                     Common::FS::FileType::BinaryFile};
-
-    if (db_file.Write(database) != 1) {
+    if (!written || error) {
         LOG_ERROR(Service_Mii, "Failed to save mii database");
+        std::filesystem::remove(temporary, error);
         return ResultUnknown;
     }
 

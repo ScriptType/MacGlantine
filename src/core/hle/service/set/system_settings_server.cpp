@@ -470,8 +470,17 @@ bool ISystemSettingsServer::StoreSettingsFile(std::filesystem::path& path, auto&
         UNREACHABLE();
     }
     file.close();
+    if (!file) {
+        LOG_ERROR(Service_SET, "Could not write {}: is the disk full?", settings_tmp_file.string());
+        return false;
+    }
 
-    std::filesystem::rename(settings_tmp_file, settings_base.replace_extension("dat"));
+    std::error_code error;
+    std::filesystem::rename(settings_tmp_file, settings_base.replace_extension("dat"), error);
+    if (error) {
+        LOG_ERROR(Service_SET, "Could not replace {}: {}", settings_base.string(), error.message());
+        return false;
+    }
 
     return true;
 }

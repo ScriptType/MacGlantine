@@ -35,8 +35,6 @@
 #include "video_core/nx2_book_door.h"
 #include "video_core/nx2_coh_book_feed.h"
 #include "video_core/nx2_coh.h"
-#include "video_core/nx2_coh_census.h"
-#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_perf_counters.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/sort_and_merge_ranges.h"
@@ -350,7 +348,6 @@ MemoryManager::DeferCacheNotices::~DeferCacheNotices() {
 
 void MemoryManager::PreserveOld(const VideoCommon::Preserve::Change& change) {
     if (!rasterizer) return;
-    const u64 generation = MappingGeneration();
     const auto record = [&] { rasterizer->PreserveImages(change); };
     auto& split = VideoCommon::GpuSplit::Get();
     if (t_defer_cache_notices && !VideoCommon::GpuSplit::IsBackThread() && split.Active()) {
@@ -358,9 +355,6 @@ void MemoryManager::PreserveOld(const VideoCommon::Preserve::Change& change) {
         split.Drain(); // only the record, never a delayed GPU completion
     } else {
         record();
-    }
-    if (generation != MappingGeneration()) {
-        VideoCommon::Preserve::LegacyFallback(VideoCommon::Preserve::Admission::Drift);
     }
 }
 
@@ -1289,7 +1283,6 @@ void MemoryManager::WriteBlockScoped(GPUVAddr gpu_dest_addr, const void* src_buf
 
 void MemoryManager::CopyRows(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std::size_t size, u32 rows,
                              s64 dest_pitch, s64 src_pitch) {
-    namespace Ingress = VideoCommon::Coh::Ingress;
     const u32 most = static_cast<u32>(
         std::clamp<std::size_t>(BytesTogether / (std::max<std::size_t>)(size, 1), 1, RowsTogether));
     for (u64 first = 0; first < rows; first += most) {
@@ -1307,30 +1300,22 @@ void MemoryManager::CopyRows(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std:
             }
             continue;
         }
-        // Row by row as CopyBlock: the source's bytes, the walk over its evidence, the read-back of
-        // the target. Only the bytes come later, for all rows at once: every wait lies before the cut.
-        ingress_copy.resize_destructive(count * size);
-        u32 late = 0;
+        // Row by row as CopyBlock: the source's bytes, the read-back of the target.
+        // Only the bytes come later, for all rows at once: every wait lies before the cut.
+        row_copy.resize_destructive(count * size);
         for (u32 row = 0; row < count; ++row) {
-            ReadBlock(src(row), ingress_copy.data() + row * size, size);
-            if (Ingress::active && Ingress::CopyGpu(*this, dest(row), src(row), size)) [[unlikely]] {
-                late |= 1U << row;
-            }
+            ReadBlock(src(row), row_copy.data() + row * size, size);
             FlushRegion(dest(row), size);
         }
         if (StoreScope store{*this, dest(0), size, VideoCommon::CacheType::All, count,
                                    static_cast<std::size_t>(dest_pitch)}) {
             for (u32 row = 0; row < count; ++row) {
                 if (WritesByPage()) {
-                    store.CopyPages(dest(row), ingress_copy.data() + row * size, size);
+                    store.CopyPages(dest(row), row_copy.data() + row * size, size);
                     continue;
                 }
-                std::memcpy(to[row], ingress_copy.data() + row * size, size);
+                std::memcpy(to[row], row_copy.data() + row * size, size);
             }
-        }
-        for (; late != 0; late &= late - 1) {
-            const u32 row = static_cast<u32>(std::countr_zero(late));
-            (void)Ingress::CopyGpu(*this, dest(row), src(row), size);
         }
     }
 }
@@ -1884,14 +1869,6 @@ LayoutRuns& ThreadLayoutRuns() {
 } // namespace
 
 size_t MemoryManager::GetMemoryLayoutSize(GPUVAddr gpu_addr, size_t max_size) const {
-    // EDEN_NX2_LAYOUT_VERIFY=1 compares every kept answer with the locked query.
-    static const bool verify = [] {
-        const char* value = std::getenv("EDEN_NX2_LAYOUT_VERIFY");
-        return value && value[0] == '1';
-    }();
-    static std::atomic<u64> checks{};
-    static std::atomic<u64> mismatches{};
-    static std::atomic<u64> misses{};
     // Read before the lookup: a run kept for this generation was the kind map's at some point
     // after the last mapping change finished.
     const u64 generation = MappingGeneration();
@@ -1908,35 +1885,13 @@ size_t MemoryManager::GetMemoryLayoutSize(GPUVAddr gpu_addr, size_t max_size) co
                 }
                 run.generation = generation;
             }
-            const size_t size = run.mapped ? run.end - gpu_addr : 0;
-            if (verify) [[unlikely]] {
-                size_t locked_size;
-                {
-                    std::unique_lock<std::mutex> lock(guard);
-                    locked_size = kind_map.GetContinuousSizeFrom(gpu_addr);
-                }
-                const u64 n = checks.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (locked_size != size && MappingGeneration() == generation &&
-                    mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    LOG_ERROR(HW_GPU, "Layout size verify mismatch: address={:#x} kept={:#x} locked={:#x}",
-                              gpu_addr, size, locked_size);
-                }
-                if ((n & ((u64{1} << 20) - 1)) == 0) {
-                    LOG_INFO(HW_GPU, "Layout size verify: {} checks {} mismatches {} misses", n,
-                             mismatches.load(std::memory_order_relaxed),
-                             misses.load(std::memory_order_relaxed));
-                }
-            }
-            return size;
+            return run.mapped ? run.end - gpu_addr : 0;
         }
     }
     std::optional<Common::RangeMap<GPUVAddr, PTEKind>::Run> run;
     {
         std::unique_lock<std::mutex> lock(guard);
         run = kind_map.GetRunAt(gpu_addr);
-    }
-    if (verify) {
-        misses.fetch_add(1, std::memory_order_relaxed);
     }
     if (!run) {
         return 0;
@@ -1975,23 +1930,11 @@ void MemoryManager::InvalidateRegion(GPUVAddr gpu_addr, size_t size,
 
 void MemoryManager::CopyBlock(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std::size_t size,
                               VideoCommon::CacheType which) {
-    if (VideoCommon::Coh::Ingress::active) [[unlikely]] {
-        // A raw copy (Coh::Ingress): capture the source (a flushed private copy: a span is live
-        // memory), then the fenced inheritance walk, then the destination write of the captured
-        // bytes, in the scoped copy's order; again after the write for pages it gave memory.
-        ingress_copy.resize_destructive(size);
-        ReadBlock(gpu_src_addr, ingress_copy.data(), size);
-        const bool late = VideoCommon::Coh::Ingress::CopyGpu(*this, gpu_dest_addr, gpu_src_addr, size);
-        FlushRegion(gpu_dest_addr, size, which);
-        WriteBlock(gpu_dest_addr, ingress_copy.data(), size);
-        if (late) [[unlikely]] {
-            (void)VideoCommon::Coh::Ingress::CopyGpu(*this, gpu_dest_addr, gpu_src_addr, size);
-        }
-        return;
-    }
-    const Tegra::Memory::GpuGuestMemory<u8, GuestMemoryFlags::SafeRead> data(*this, gpu_src_addr, size);
+    // The source first, into a copy of its own (a span is live memory, and the two may overlap).
+    row_copy.resize_destructive(size);
+    ReadBlock(gpu_src_addr, row_copy.data(), size);
     FlushRegion(gpu_dest_addr, size, which);
-    WriteBlock(gpu_dest_addr, data.data(), size);
+    WriteBlock(gpu_dest_addr, row_copy.data(), size);
 }
 
 bool MemoryManager::IsGranularRange(GPUVAddr gpu_addr, std::size_t size) const {

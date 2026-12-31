@@ -17,7 +17,7 @@
 
 /// The releases and reductions told to the GPU's views while guest memory has them only at their fence
 /// (EDEN_NX2_HELD_DONE). They are guest writes from their packet on: every cached view is told there, once, and what
-/// reads guest memory for a view lays these bytes over it, in order (formal-v3/f6-held-g9). Entered by the recording
+/// reads guest memory for a view lays these bytes over it, in order. Entered by the recording
 /// thread, taken out by the fencing thread together with the store.
 namespace VideoCommon::HeldWords {
 

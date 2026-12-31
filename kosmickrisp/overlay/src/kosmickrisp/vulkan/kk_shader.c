@@ -452,101 +452,6 @@ kk_pipe_log_state(struct kk_pipe_log *log,
    KK_PIPE_HASH(f, FEATURES, features);
 }
 
-static bool
-kk_is_possible_both_depth_clip_clamp(
-   const struct vk_graphics_pipeline_state *state, bool enabled);
-
-/* MESA_KK_MESH_PARENT: the state a mesh pipeline compiles with as an
- * unspecialized parent. In scope: a mesh pipeline with a fragment shader,
- * every color attachment a native, non-integer format without blending, no
- * logic op, identity color attachment map, no multiview, none of those
- * dynamic. The parent state has all MESA_VK_MAX_COLOR_ATTACHMENTS slots as a
- * 4-component float class format with a full write mask and no blending: the
- * fragment shader writes 4-component outputs (nothing lowered for a format or
- * a write mask), the Metal pipeline leaves pixel formats and write masks
- * unspecialized, and every attachment set of the class (formats, write
- * masks, also no attachment) shares one parent. Depth/stencil presence and
- * the sample count stay in the key. Used for both the cache key
- * (kk_hash_graphics_state) and the compile (kk_compile_shaders). */
-struct kk_parent_state {
-   struct vk_graphics_pipeline_state state;
-   struct vk_render_pass_state rp;
-   struct vk_color_blend_state cb;
-};
-
-static bool
-kk_mesh_parent_state(const struct kk_physical_device *pdev,
-                     VkShaderStageFlags stages,
-                     const struct vk_graphics_pipeline_state *state,
-                     struct kk_parent_state *out)
-{
-   if (!pdev->mesh_parent || !state || !state->rp ||
-       !(stages & VK_SHADER_STAGE_MESH_BIT_EXT) ||
-       !(stages & VK_SHADER_STAGE_FRAGMENT_BIT))
-      return false;
-
-   /* Without color attachments the runtime leaves the blend state out: the
-    * parent's is made from nothing (no blending, no logic op) */
-   static const struct vk_color_blend_state no_cb;
-   const struct vk_render_pass_state *rp = state->rp;
-   const struct vk_color_blend_state *cb = state->cb ? state->cb : &no_cb;
-   if (!state->cb) {
-      for (uint32_t i = 0; i < rp->color_attachment_count; i++) {
-         if (rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED)
-            return false;
-      }
-   }
-   if ((state->mv && state->mv->view_mask) || cb->logic_op_enable ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE) ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT) ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS) ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_WRITE_MASKS) ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP))
-      return false;
-
-   for (uint32_t i = 0; i < rp->color_attachment_count; i++) {
-      if (state->cal && state->cal->color_map[i] != i)
-         return false;
-      const VkFormat format = rp->color_attachment_formats[i];
-      if (format == VK_FORMAT_UNDEFINED)
-         continue;
-      const enum pipe_format pformat = vk_format_to_pipe_format(format);
-      const struct kk_va_format *va = kk_get_va_format(pformat);
-      if (va == NULL || !va->is_native ||
-          util_format_is_pure_integer(pformat) ||
-          util_format_is_depth_or_stencil(pformat) ||
-          cb->attachments[i].blend_enable)
-         return false;
-   }
-
-   out->rp = *rp;
-   out->rp.color_attachment_count = MESA_VK_MAX_COLOR_ATTACHMENTS;
-   for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++) {
-      out->rp.color_attachment_formats[i] = VK_FORMAT_R32G32B32A32_SFLOAT;
-      out->rp.color_attachment_samples[i] =
-         rp->color_attachment_samples[i] ? rp->color_attachment_samples[i]
-                                         : rp->color_attachment_samples[0];
-   }
-   if (vk_render_pass_state_has_attachment_info(rp))
-      out->rp.attachments |= MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
-
-   out->cb = *cb;
-   out->cb.attachment_count = MESA_VK_MAX_COLOR_ATTACHMENTS;
-   out->cb.logic_op = 0;
-   for (uint32_t i = 0; i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++) {
-      memset(&out->cb.attachments[i], 0, sizeof(out->cb.attachments[i]));
-      out->cb.attachments[i].write_mask = 0xf;
-   }
-   out->cb.color_write_enables = BITFIELD_MASK(MESA_VK_MAX_COLOR_ATTACHMENTS);
-
-   out->state = *state;
-   out->state.rp = &out->rp;
-   out->state.cb = &out->cb;
-   out->state.cal = NULL;
-   return true;
-}
-
 static void
 kk_hash_graphics_state(struct vk_physical_device *device,
                        const struct vk_graphics_pipeline_state *state,
@@ -555,11 +460,6 @@ kk_hash_graphics_state(struct vk_physical_device *device,
 {
    struct kk_physical_device *pdev =
       container_of(device, struct kk_physical_device, vk);
-
-   struct kk_parent_state parent_state;
-   const bool parent = kk_mesh_parent_state(pdev, stages, state, &parent_state);
-   if (parent)
-      state = &parent_state.state;
 
    struct mesa_blake3 blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
@@ -615,26 +515,6 @@ kk_hash_graphics_state(struct vk_physical_device *device,
    if ((stages & VK_SHADER_STAGE_GEOMETRY_BIT) && pdev->settings.gs_fold) {
       const uint8_t marker = 'G';
       _mesa_blake3_update(&blake3_ctx, &marker, sizeof(marker));
-   }
-
-   /* A parent never shares a key with an ordinary pipeline of the same
-    * (reduced) state: its Metal pipeline is unspecialized. The fs_key does
-    * not hold everything the fragment shader's lowering reads; ordinary
-    * pipelines were told apart by their formats too, parents are not. So
-    * the rest of it goes in here: the color input attachment map
-    * (framebuffer fetch) and the combined depth clip/clamp emulation. */
-   if (parent) {
-      const uint8_t marker = 'P';
-      _mesa_blake3_update(&blake3_ctx, &marker, sizeof(marker));
-      if (state->ial) {
-         _mesa_blake3_update(&blake3_ctx, state->ial->color_map,
-                             sizeof(state->ial->color_map));
-         _mesa_blake3_update(&blake3_ctx, &state->ial->color_attachment_count,
-                             sizeof(state->ial->color_attachment_count));
-      }
-      const uint8_t clip_clamp =
-         kk_is_possible_both_depth_clip_clamp(state, true);
-      _mesa_blake3_update(&blake3_ctx, &clip_clamp, sizeof(clip_clamp));
    }
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
@@ -1332,91 +1212,6 @@ kk_shader_drop_msl(struct kk_shader *shader, bool keep_fold)
       kk_msl_free(&shader->fold_vs);
 }
 
-/* One child of a mesh parent: the attachment state it is specialized for */
-struct kk_mesh_child_entry {
-   enum mtl_pixel_format formats[MAX_DRAW_BUFFERS];
-   uint8_t write_masks[MAX_DRAW_BUFFERS];
-   mtl_render_pipeline_state *child;
-   /* Reserved for a later exact-state pipeline of the same state, compiled
-    * in the background (a full compile, recorded into the archive) for a
-    * fragment shader whose work the unspecialized parent cannot drop (the
-    * alpha of a 3-channel format): once set, draws bind it instead of the
-    * child. Nothing sets it yet; kk_mesh_child() and kk_shader_destroy()
-    * already handle it. */
-   mtl_render_pipeline_state *full;
-};
-
-struct kk_mesh_children {
-   simple_mtx_t lock;
-   uint32_t count, capacity;
-   struct kk_mesh_child_entry *entries;
-};
-
-mtl_render_pipeline_state *
-kk_mesh_child(struct kk_device *dev, struct kk_shader *shader,
-              const enum mtl_pixel_format *formats,
-              const uint8_t *write_masks, VkResult *error)
-{
-   struct kk_mesh_children *c = shader->pipeline.gfx.children;
-   mtl_render_pipeline_state *result = NULL;
-   /* A refusal (child NULL) is Metal's answer for this state: kept */
-   *error = VK_ERROR_UNKNOWN;
-
-   simple_mtx_lock(&c->lock);
-   for (uint32_t i = 0; i < c->count; i++) {
-      struct kk_mesh_child_entry *e = &c->entries[i];
-      if (!memcmp(e->formats, formats, sizeof(e->formats)) &&
-          !memcmp(e->write_masks, write_masks, sizeof(e->write_masks))) {
-         result = e->full ? e->full : e->child;
-         simple_mtx_unlock(&c->lock);
-         return result;
-      }
-   }
-
-   if (c->count == c->capacity) {
-      const uint32_t capacity = c->capacity ? 2 * c->capacity : 4;
-      struct kk_mesh_child_entry *entries =
-         realloc(c->entries, capacity * sizeof(*entries));
-      if (entries == NULL) {
-         /* Not kept: the next draw tries again */
-         simple_mtx_unlock(&c->lock);
-         *error = VK_ERROR_OUT_OF_HOST_MEMORY;
-         return NULL;
-      }
-      c->entries = entries;
-      c->capacity = capacity;
-   }
-
-   const uint64_t t0 = os_time_get_nano();
-   mtl_compile_interrupted_reset();
-   result = mtl_new_mesh_render_pipeline_specialized(
-      kk_device_get_compiler(dev), shader->pipeline.gfx.render, formats,
-      write_masks, MAX_DRAW_BUFFERS,
-      shader->info.vs.has_ms ? shader->info.vs.sample_count : 0);
-   const uint64_t ns = os_time_get_nano() - t0;
-   /* A refused state is kept too (child NULL): not tried again; one the
-    * lost compiler service failed is not (the next draw tries again) */
-   if (result || !mtl_compile_interrupted()) {
-      struct kk_mesh_child_entry *e = &c->entries[c->count++];
-      memcpy(e->formats, formats, sizeof(e->formats));
-      memcpy(e->write_masks, write_masks, sizeof(e->write_masks));
-      e->child = result;
-      e->full = NULL;
-   }
-   const uint32_t count = c->count;
-   simple_mtx_unlock(&c->lock);
-
-   if (unlikely(kk_pipe_log_enabled)) {
-      fprintf(stderr,
-              "kkchild parent=%p n=%u us=%" PRIu64 " ok=%d formats=%u,%u,%u,%u"
-              " masks=%x,%x,%x,%x\n",
-              (void *)shader->pipeline.gfx.render, count, ns / 1000,
-              result != NULL, formats[0], formats[1], formats[2], formats[3],
-              write_masks[0], write_masks[1], write_masks[2], write_masks[3]);
-   }
-   return result;
-}
-
 static void kk_fold_job_cancel(struct kk_fold_job *job);
 
 static void
@@ -1440,21 +1235,6 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
          pipe->gfx.pre_render[i] = NULL;
       }
       pipe->gfx.pre_render_count = 0u;
-
-      /* Children before their parent */
-      if (pipe->gfx.children) {
-         struct kk_mesh_children *c = pipe->gfx.children;
-         for (uint32_t i = 0; i < c->count; i++) {
-            if (c->entries[i].child)
-               mtl_release(c->entries[i].child);
-            if (c->entries[i].full)
-               mtl_release(c->entries[i].full);
-         }
-         free(c->entries);
-         simple_mtx_destroy(&c->lock);
-         free(c);
-         pipe->gfx.children = NULL;
-      }
 
       /* Graphics pipeline. */
       mtl_release(pipe->gfx.render);
@@ -3033,10 +2813,7 @@ kk_compile_mesh_pipeline(struct kk_device *device, struct kk_shader *first)
       payload_length);
 
    for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
-      if (info->mesh.parent)
-         mtl_render_pipeline_descriptor_set_color_attachment_unspecialized(desc,
-                                                                           i);
-      else if (info->vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+      if (info->vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
          mtl_render_pipeline_descriptor_set_color_attachment_format(
             desc, i, info->vs.rt_formats[i]);
    }
@@ -3083,13 +2860,6 @@ kk_compile_mesh_pipeline(struct kk_device *device, struct kk_shader *first)
    }
    if (pipe->gfx.render == NULL)
       result = kk_compile_failure();
-   else if (info->mesh.parent) {
-      pipe->gfx.children = calloc(1, sizeof(*pipe->gfx.children));
-      if (pipe->gfx.children == NULL)
-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      else
-         simple_mtx_init(&pipe->gfx.children->lock, mtx_plain);
-   }
 
    mtl_release(desc);
 out:
@@ -3663,7 +3433,8 @@ move_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                            .io_semantics.location = fwd->slot)
             : nir_load_input(b, 1, 32, nir_imm_int(b, 0),
                              .dest_type = nir_type_uint32,
-                             .io_semantics.location = fwd->slot);
+                             .io_semantics.location = fwd->slot,
+                             .io_semantics.num_slots = 1);
       nir_def_replace(&intr->def, id);
       return true;
    }
@@ -3722,6 +3493,31 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
       gs->info.per_primitive_outputs &= ~VARYING_BIT_PRIMITIVE_ID;
       gs->info.per_primitive_outputs |= BITFIELD64_BIT(slot);
    }
+}
+
+/* The rasterizer numbers the triangles, not the patches that produced
+ * them. Use a dedicated flat varying, even if all user slots are taken.
+ * Poly lowers the TES system value to the patch index before VS emission. */
+static void
+kk_forward_patch_id(nir_shader *tes, nir_shader *fs)
+{
+   struct kk_primitive_id_forward fwd = {
+      .slot = VARYING_SLOT_PRIMITIVE_ID,
+   };
+   if (!nir_shader_intrinsics_pass(fs, move_primitive_id,
+                                   nir_metadata_control_flow, &fwd))
+      return;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(tes);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                    .src_type = nir_type_uint32,
+                    .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                    .io_semantics.num_slots = 1);
+   nir_progress(true, impl, nir_metadata_control_flow);
+   nir_shader_gather_info(tes, impl);
+   BITSET_CLEAR(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+   fs->info.inputs_read |= VARYING_BIT_PRIMITIVE_ID;
 }
 
 /* Size of a stage after KK's lowering and the cross-stage optimizations,
@@ -3795,15 +3591,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
 
    kk_pipe_log_src(KK_PIPE_SRC_COMPILE);
 
-   /* MESA_KK_MESH_PARENT: compile the parent state, as hashed */
-   VkShaderStageFlags stages = 0;
-   for (uint32_t i = 0u; i < shader_count; ++i)
-      stages |= mesa_to_vk_shader_stage(infos[i].stage);
-   struct kk_parent_state parent_state;
-   const bool parent = kk_mesh_parent_state(pdev, stages, state, &parent_state);
-   if (parent)
-      state = &parent_state.state;
-
    /* Vulkan doesn't enforce a fragment shader to build pipelines. We may need
     * to create one. */
    nir_shader *nir_shaders[shader_count + 1u];
@@ -3858,14 +3645,16 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    const bool apply_wa19 =
       !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
 
-   /* nir_opt_varyings_bulk removes a GS or mesh shader primitive ID output
-    * that the FS does not read as an input. The FS is last and the GS or mesh
-    * shader right before it. */
+   /* Forward the last stage's ID before linking can remove unused outputs. */
    if (total_shaders >= 2u &&
-       (nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_GEOMETRY ||
-        nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_MESH)) {
-      kk_forward_gs_primitive_id(nir_shaders[total_shaders - 2u],
-                                 nir_shaders[total_shaders - 1u]);
+       nir_shaders[total_shaders - 1u]->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_shader *last = nir_shaders[total_shaders - 2u];
+      nir_shader *fs = nir_shaders[total_shaders - 1u];
+      if (last->info.stage == MESA_SHADER_TESS_EVAL)
+         kk_forward_patch_id(last, fs);
+      else if (last->info.stage == MESA_SHADER_GEOMETRY ||
+               last->info.stage == MESA_SHADER_MESH)
+         kk_forward_gs_primitive_id(last, fs);
    }
 
    for (unsigned pass = 0; pass < 2; pass++) {
@@ -3990,7 +3779,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
                                      local_size_threads, &s->pipeline.cs);
    } else {
       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
-      shaders[0]->info.mesh.parent = parent;
       shaders[0]->info.fold = fold_info;
       shaders[0]->fold_vs = fold_vs;
       result = kk_compile_graphics_pipeline(dev, shaders[0]);

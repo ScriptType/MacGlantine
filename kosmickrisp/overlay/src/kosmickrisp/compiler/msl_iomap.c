@@ -63,7 +63,7 @@ static const struct {
 } VARYING_SLOT_INFO[NUM_TOTAL_VARYING_SLOTS] = {
    [VARYING_SLOT_POS] = {"position"},
    [VARYING_SLOT_PSIZ] = {"point_size"},
-   [VARYING_SLOT_PRIMITIVE_ID] = {"primitive_id"},
+   [VARYING_SLOT_PRIMITIVE_ID] = {"kk_patch_id", .user = true},
    [VARYING_SLOT_LAYER] = {"render_target_array_index"},
    [VARYING_SLOT_VIEWPORT] = {"viewport_array_index"},
    [VARYING_SLOT_CLIP_DIST0] = {"clip_0", .user = true, .scalarized = true},
@@ -409,6 +409,8 @@ msl_mesh_output_name(struct nir_to_msl_ctx *ctx, unsigned location)
 {
    if (location == VARYING_SLOT_CULL_PRIMITIVE)
       P(ctx, "primitive_culled")
+   else if (location == VARYING_SLOT_PRIMITIVE_ID)
+      P(ctx, "primitive_id")
    else
       P(ctx, "%s", VARYING_SLOT_INFO[location].name);
 }
@@ -441,7 +443,11 @@ mesh_output_member(struct nir_to_msl_ctx *ctx, unsigned location)
    }
    msl_mesh_output_name(ctx, location);
    P(ctx, " ");
-   varying_slot_semantic(ctx, location, 0);
+   if (location == VARYING_SLOT_PRIMITIVE_ID) {
+      P(ctx, "[[primitive_id]]");
+   } else {
+      varying_slot_semantic(ctx, location, 0);
+   }
    P(ctx, ";\n");
 }
 

@@ -388,6 +388,9 @@ public:
     /// ... rescued copies under a forced opening. `mode` 0: the rule, 1: no forced opening, 2: one without the rule.
     virtual void GateSelfTestRescue([[maybe_unused]] Core::Memory::Memory& memory, [[maybe_unused]] u64 address,
                                     [[maybe_unused]] u32 mode) {}
+    /// Every diagnosis boot, once: a macro's write and its reduction (PrepChannel::MmeStore) on a page of the test's own,
+    /// each as it is and once untold. The book must hear the first and its check must find the second.
+    virtual void MmeStoreSelfTest([[maybe_unused]] Core::Memory::Memory& memory, [[maybe_unused]] u64 address) {}
 #endif
 
     /// A guest CPU write to GPU-written memory, held back until now (InvalidateGPUCache, on the
@@ -423,8 +426,8 @@ public:
     virtual bool OnCPUWrite(PAddr addr, u64 size) = 0;
 
     /// A guest CPU store or read fault on a page the GPU caches protect (hypervisor): gives the
-    /// page to the CPU if that needs no wait (BufferCache::TransferGpuOwnership). False changes
-    /// nothing. `cpu_read`: the fault is a read, noted like a flushed read (GetFlushArea).
+    /// page to the CPU if that needs no wait (RasterizerVulkan::OpenForBook). False changes
+    /// nothing. `cpu_read`: the fault is a read, not a store.
     virtual bool TryTransferGpuOwnership(DAddr addr, u64 size, const std::function<bool(u64&)>& cpu_chunks, u8* predicted, bool cpu_read) {
         return false;
     }

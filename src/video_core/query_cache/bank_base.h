@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <optional>
 #include <utility>
 
 #include "common/assert.h"
@@ -57,16 +58,7 @@ public:
         references.fetch_sub(how_many, std::memory_order_release);
     }
 
-    /// Only the recording thread writes bank_size; the fencing thread reads it (Size) for the
-    /// flushes handed over after the first close. A closed bank reserves no slot, so a later
-    /// close (PushUnsyncedQueries at every flush) would store the same value while a flush is
-    /// read: it only reads the field then.
-    void Close() {
-        if (bank_size != current_slot) {
-            bank_size = current_slot;
-        }
-    }
-
+    /// Full. A bank goes on over the fences until then: what a fence reads are slots of its own.
     bool IsClosed() const {
         return current_slot >= bank_size;
     }
@@ -101,6 +93,19 @@ public:
         builder(bank_pool, new_index);
         bank_indices.push_back(new_index);
         return new_index;
+    }
+
+    /// When no new one can be made: any bank that nobody needs, not only the one longest in the line.
+    std::optional<size_t> ReuseAnyBank() {
+        const auto it = std::ranges::find_if(bank_indices, [this](size_t index) { return bank_pool[index].IsDead(); });
+        if (it == bank_indices.end()) {
+            return std::nullopt;
+        }
+        const size_t index = *it;
+        bank_indices.erase(it);
+        bank_pool[index].Reset();
+        bank_indices.push_back(index);
+        return index;
     }
 
     // Get a reference to a bank using its index

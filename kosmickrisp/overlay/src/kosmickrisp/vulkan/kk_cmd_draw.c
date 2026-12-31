@@ -920,6 +920,9 @@ kk_rast_prim(struct kk_cmd_buffer *cmd)
    if (cmd->state.shaders[MESA_SHADER_MESH])
       return cmd->state.shaders[MESA_SHADER_MESH]->info.mesh.prim;
 
+   if (cmd->state.shaders[MESA_SHADER_TESS_EVAL])
+      return cmd->state.gfx.tess.prim;
+
    return vk_topology_to_mesa(
       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
 }
@@ -1088,48 +1091,19 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    /* The provoking vertex picks between the pipelines of a VS with a
     * KK_FLAT_LAST_VARIANT */
    struct kk_shader *vs = kk_pipeline_shader(cmd);
-   /* A mesh parent's child follows the attachment formats (a new render
-    * pass dirties the write masks too) and the write masks */
-   const bool parent = vs && vs->pipeline.gfx.children;
    if (vs && (IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(TASK) ||
               IS_SHADER_DIRTY(MESH) ||
               (vs->pipeline.gfx.render_flat_last &&
-               IS_DIRTY(RS_PROVOKING_VERTEX)) ||
-              (parent && IS_DIRTY(CB_WRITE_MASKS)))) {
+               IS_DIRTY(RS_PROVOKING_VERTEX)))) {
       bool last = dyn->rs.provoking_vertex ==
                   VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
       mtl_render_pipeline_state *pso =
          last && vs->pipeline.gfx.render_flat_last
             ? vs->pipeline.gfx.render_flat_last
             : vs->pipeline.gfx.render;
-      if (parent) {
-         const struct kk_rendering_state *render = &gfx->render;
-         enum mtl_pixel_format formats[MAX_DRAW_BUFFERS];
-         uint8_t write_masks[MAX_DRAW_BUFFERS];
-         for (uint32_t i = 0; i < MAX_DRAW_BUFFERS; i++) {
-            formats[i] = MTL_PIXEL_FORMAT_INVALID;
-            write_masks[i] = 0xf;
-         }
-         /* The parent's color attachment map is the identity */
-         for (uint32_t i = 0; i < render->color_att_count && i < MAX_DRAW_BUFFERS;
-              i++) {
-            const VkFormat format = render->color_att[i].vk_format;
-            /* Absent attachments keep 0xf: one child per effective state */
-            if (render->color_att[i].iview && format != VK_FORMAT_UNDEFINED) {
-               formats[i] = vk_format_to_mtl_pixel_format(format);
-               if (i < dyn->cb.attachment_count)
-                  write_masks[i] = dyn->cb.attachments[i].write_mask;
-            }
-         }
-         VkResult error;
-         pso = kk_mesh_child(device, vs, formats, write_masks, &error);
-         if (pso == NULL)
-            vk_command_buffer_set_error(&cmd->vk, error);
-      }
-      /* Without a child the draws are skipped (kk_draw_mesh_tasks) */
-      gfx->mesh_child_missing = parent && pso == NULL;
       if (pso)
          mtl_render_set_pipeline_state(enc, pso);
+      kk_record_note_pipe(&cmd->record, kk_gputime_shader_hash(vs));
       gfx->fold_bound = false;
       if (gfx->depth_stencil_state)
          kk_enc_set_depth_stencil_state(cmd, gfx->depth_stencil_state);
@@ -1164,7 +1138,9 @@ kk_init_heap(const void *data)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    size_t size = 128 * 1024 * 1024;
-   kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
+   dev->heap_init_result = kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
+   if (unlikely(dev->heap_init_result != VK_SUCCESS))
+      return;
 
    struct poly_heap *map = (struct poly_heap *)dev->heap->cpu;
 
@@ -1181,6 +1157,12 @@ kk_heap(struct kk_cmd_buffer *cmd)
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    util_call_once_data(&dev->heap_init_once, kk_init_heap, cmd);
+   /* The once flag publishes failures too. Every dependent command buffer
+    * must report the original error without touching an absent heap. */
+   if (unlikely(dev->heap_init_result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, dev->heap_init_result);
+      return 0;
+   }
 
    /* MESA_KK_DEP_FENCES: the device heap is shared by every draw that
     * allocates from it */
@@ -1229,6 +1211,8 @@ kk_heap_indices(struct kk_cmd_buffer *cmd)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    uint64_t heap = kk_heap(cmd);
+   if (unlikely(!heap))
+      return (struct kk_addr_range){0};
 
    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
    return (struct kk_addr_range){
@@ -1316,8 +1300,15 @@ kk_upload_vertex_params(struct kk_cmd_buffer *cmd,
 
    if (!indirect) {
       uint32_t verts = data->grid.size.x, instances = data->grid.size.y;
-      unsigned vb_size =
-         poly_tcs_in_size(verts * instances, vs->info.outputs_written);
+      /* Poly indexes vertices with 32 bits and returns a 32-bit byte size.
+       * Ask it for one vertex, then size the full allocation here. */
+      const uint64_t vertices = (uint64_t)verts * instances;
+      if (unlikely(vertices > UINT32_MAX)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
+      }
+      const uint64_t vb_size =
+         vertices * poly_tcs_in_size(1, vs->info.outputs_written);
 
       /* Allocate if there are any outputs, or use the null sink to trap
        * reads if there aren't. Those reads are undefined but should not
@@ -1374,26 +1365,32 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
    uint32_t draw_stride_el = 5;
    size_t draw_stride_B = draw_stride_el * sizeof(uint32_t);
 
-   /* heap is allocated by kk_heap */
+   if (unlikely(!args.heap))
+      return;
    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
    args.patch_coord_buffer = dev->heap->gpu + sizeof(struct poly_heap);
 
    if (!kk_grid_is_indirect(draw->grid)) {
       unsigned in_patches = draw->grid.size.x / args.input_patch_size;
-      unsigned unrolled_patches = in_patches * draw->grid.size.y;
+      const uint64_t unrolled_patches = (uint64_t)in_patches * draw->grid.size.y;
+      /* nr_patches in the shader argument block is a 32-bit count. */
+      if (unlikely(unrolled_patches > UINT32_MAX)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
 
-      uint32_t alloc = 0;
-      uint32_t tcs_out_offs = alloc;
+      uint64_t alloc = 0;
+      uint64_t tcs_out_offs = alloc;
       alloc += unrolled_patches * args.tcs_stride_el * sizeof(uint32_t);
 
-      uint32_t patch_coord_offs = alloc;
+      uint64_t patch_coord_offs = alloc;
       alloc += unrolled_patches * sizeof(uint32_t);
 
-      uint32_t count_offs = alloc;
+      uint64_t count_offs = alloc;
       alloc += unrolled_patches * sizeof(uint32_t);
 
       /* Single API draw */
-      uint32_t draw_offs = alloc;
+      uint64_t draw_offs = alloc;
       alloc += draw_stride_B;
 
       struct kk_ptr ptr = kk_pool_alloc(cmd, alloc, 4);
@@ -1455,6 +1452,17 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
       if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
          gfx->gs.index = kk_heap_indices(cmd);
    } else {
+      /* The draw and primitive counters in Poly's ABI cannot be widened. */
+      const uint64_t prims = u_decomposed_prims_for_vertices(mode, draw->grid.size.x);
+      const uint64_t total = prims * draw->grid.size.y;
+      if (unlikely(total > UINT32_MAX ||
+                   (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED &&
+                    total * max_indices > UINT32_MAX) ||
+                   (shape == POLY_GS_SHAPE_STATIC_PER_INSTANCE &&
+                    prims * max_indices > UINT32_MAX))) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
+      }
       poly_geometry_params_set_draw(&params, mode, shape, max_indices,
                                     draw->grid.size.x, draw->grid.size.y);
 
@@ -1462,7 +1470,7 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
       gfx->gs.instance_count = params.draw.instance_count;
 
       if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         uint32_t size_B = gfx->gs.index_count * sizeof(uint32_t);
+         uint64_t size_B = gfx->gs.index_count * sizeof(uint32_t);
          params.output_index_buffer = kk_pool_alloc(cmd, size_B, 4).gpu;
          gfx->gs.index.addr = params.output_index_buffer;
          gfx->gs.index.range = size_B;
@@ -1531,6 +1539,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
+       IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL) ||
        IS_SHADER_DIRTY(GEOMETRY) || IS_SHADER_DIRTY(MESH)) {
       /* Only disable rendering if primitive type is culled. */
       gfx->is_cull_front_and_back =
@@ -1763,7 +1772,7 @@ kk_convert_to_indirect_draw(struct kk_cmd_buffer *cmd,
    uint32_t draw_stride = data->indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                         : sizeof(VkDrawIndirectCommand);
    struct kk_ptr indirect_draw =
-      kk_pool_upload(cmd, &data->draws[0], data->draw_count * draw_stride, 4u);
+      kk_pool_upload(cmd, &data->draws[0], (uint64_t)data->draw_count * draw_stride, 4u);
 
    if (unlikely(!indirect_draw.gpu))
       return false;
@@ -1790,7 +1799,7 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    uint32_t out_stride = data->indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                        : sizeof(VkDrawIndirectCommand);
    struct kk_ptr patched =
-      kk_pool_alloc(cmd, out_stride * data->draw_count, 4u);
+      kk_pool_alloc(cmd, (uint64_t)out_stride * data->draw_count, 4u);
    if (unlikely(!patched.gpu))
       return false;
 
@@ -1909,6 +1918,8 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       .mode = data->prim,
    };
 
+   if (unlikely(!info.heap))
+      return false;
    kk_precomp_origin(cmd, KK_ORIGIN_DRAW_UNROLL);
    libkk_unroll_geometry_struct(cmd, kk_grid_1d(1024 * data->draw_count), true,
                                 info);
@@ -1953,6 +1964,8 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       .mode = data->prim,
    };
 
+   if (unlikely(!info.heap))
+      return false;
    kk_precomp_origin(cmd, KK_ORIGIN_DRAW_UNROLL);
    libkk_unroll_adjacency_struct(cmd, kk_grid_1d(1024 * data->draw_count), true,
                                  info);
@@ -2576,6 +2589,8 @@ kk_draw_without_restart(struct kk_cmd_buffer *cmd,
       .flatshade_first = data->flatshade_first,
       .mode = data->prim,
    };
+   if (unlikely(!args.heap || !out_draw.gpu))
+      return (struct kk_draw_data){.grid = kk_grid_1d(0u)};
    kk_precomp_origin(cmd, KK_ORIGIN_DRAW_UNROLL);
    libkk_unroll_restart_struct(cmd, kk_grid_1d(1024u), true, args);
 
@@ -2608,6 +2623,8 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
 
    if (restart) {
       draw = kk_draw_without_restart(cmd, data, draw);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return draw;
       mode = u_decomposed_prim(mode);
 
       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
@@ -2634,6 +2651,8 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
             draw.index.gpu.range / draw.index.el_size_B;
       }
 
+      if (unlikely(!args.heap))
+         return (struct kk_draw_data){.grid = kk_grid_1d(0u)};
       kk_precomp_origin(cmd, KK_ORIGIN_DRAW_UNROLL);
       libkk_gs_setup_indirect_struct(cmd, kk_grid_1d(1u), true, args);
 
@@ -2804,7 +2823,7 @@ kk_rotate_flat_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    const bool strip = data->prim == MESA_PRIM_TRIANGLE_STRIP;
    const uint32_t tris = strip ? (draw.vertexCount > 2 ? draw.vertexCount - 2 : 0)
                                : draw.vertexCount / 3;
-   if (tris == 0)
+   if (tris == 0 || tris > UINT32_MAX / 3u)
       return false;
 
    const uint32_t count = tris * 3u;
@@ -2815,7 +2834,7 @@ kk_rotate_flat_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    uint32_t *cached = &gfx->flat_rotate[kind].count;
    if (*cached < count) {
       /* Grow geometrically; the old buffer stays with the command buffer */
-      uint32_t new_tris = MAX2(tris, *cached / 3u * 2u);
+      uint32_t new_tris = MAX2(tris, MIN2(*cached / 3u * 2u, UINT32_MAX / 3u));
       struct kk_ptr ib =
          kk_pool_alloc(cmd, new_tris * 3u * sizeof(uint32_t), 4u);
       if (unlikely(!ib.gpu))
@@ -2918,6 +2937,10 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    kk_diag_draw(diag_gs ? kk_gputime_shader_hash(diag_gs) : 0);
 #endif
    kk_flush_gfx_state(cmd);
+
+   cmd->record.draws++;
+   if (data->indirect)
+      kk_record_note_indirect(&cmd->record, data->indirect_command.addr);
 
    data->restart = dyn->ia.primitive_restart_enable;
    data->restart_index = dyn->ia.primitive_restart_index;
@@ -3047,6 +3070,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       if (data->upload_mask)
          kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data,
                                  gs_restart, fold);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
 
       if (tess)
          draw_data = kk_launch_tess(cmd, draw_data);
@@ -3054,6 +3079,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
          draw_data = kk_fold_draw_data(cmd, &draw_data);
       else if (geom)
          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
+      if (geom && vk_command_buffer_has_error(&cmd->vk))
+         return;
 
       if (tess || (geom && !fold)) {
          mtl_compute_encoder *enc = cs_get_compute(cmd, KK_ORIGIN_DRAW_UNROLL);
@@ -3411,12 +3438,12 @@ kk_draw_mesh_tasks(struct kk_cmd_buffer *cmd, const uint32_t *group_count,
    if (first == NULL || !mesa_shader_stage_is_mesh(first->info.stage))
       return;
 
+   cmd->record.draws++;
+   if (!group_count)
+      kk_record_note_indirect(&cmd->record, indirect_addr);
+
    kk_stat_inc(KK_STAT_DRAWS);
    kk_flush_gfx_state(cmd);
-   /* A mesh parent whose child Metal refused: drawing with the parent would
-    * write every channel */
-   if (unlikely(cmd->state.gfx.mesh_child_missing))
-      return;
 
    const struct kk_conditional_rendering_state *cond = &cmd->state.cond_render;
    if (cond->enabled || count_addr) {
@@ -3431,7 +3458,7 @@ kk_draw_mesh_tasks(struct kk_cmd_buffer *cmd, const uint32_t *group_count,
       }
 
       struct kk_ptr patched =
-         kk_pool_alloc(cmd, KK_MESH_TASKS_STRIDE * draw_count, 4u);
+         kk_pool_alloc(cmd, (uint64_t)KK_MESH_TASKS_STRIDE * draw_count, 4u);
       if (unlikely(!patched.gpu))
          return;
 

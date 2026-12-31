@@ -220,8 +220,10 @@ Result SM::GetServiceImpl(Kernel::KClientSession** out_client_session, HLEReques
     // An application's access control lists bsd:u, not the system or admin socket services. The
     // Switch 2 socket client tries bsd:s first and, given it, opens one session by default, so a
     // Poll that waits holds up every other socket call of the game (Mario Kart World's gRPC).
+    // The TLS client tries ssl:s first in the same way and, given its stubs, reads a count of
+    // certificates nobody wrote: it ran over the game's heap (The Duskbloods Network Test).
     const auto* const requester = ctx.GetThread().GetOwnerProcess();
-    if ((name == "bsd:s" || name == "bsd:a") && requester != nullptr &&
+    if ((name == "bsd:s" || name == "bsd:a" || name == "ssl:s") && requester != nullptr &&
         requester->IsApplication()) {
         LOG_INFO(Service_SM, "Refusing {} to the application, as its access control does", name);
         return ResultNotAllowed;

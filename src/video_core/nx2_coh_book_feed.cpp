@@ -49,7 +49,6 @@
 #include "video_core/nx2_book_dropped.h"
 #include "video_core/nx2_coh.h"
 #include "common/nx2_mem_census.h"
-#include "video_core/nx2_coh_ingress.h"
 #include "video_core/nx2_coh_book.h"
 #include "video_core/texture_cache/nx2_move_check.h"
 #include <memory_resource>

@@ -10,9 +10,11 @@
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
 #include "kk_device_memory.h"
+#include "kk_diag.h"
 #include "kk_image.h"
 #include "kk_entrypoints.h"
 #include "kk_physical_device.h"
+#include "kk_record.h"
 #include "kk_stats.h"
 #include "kk_sync.h"
 
@@ -102,6 +104,7 @@ struct kk_commit_feedback {
    void *user_data;
    struct kk_gputime *gputime;
    struct kk_cmd_allocator *allocator;
+   struct kk_record_row *row;
    /* MESA_KK_STATS: kk_stats_host_ns() just before the commit, and whether
     * no other timed commit was in flight then */
    uint64_t commit_ns;
@@ -112,6 +115,7 @@ static void
 kk_commit_feedback(struct mtl_feedback_data *data)
 {
    struct kk_commit_feedback fb = *(struct kk_commit_feedback *)data->user_data;
+   kk_record_done(fb.row, data);
    const uint64_t handler_ns = fb.commit_ns ? kk_stats_host_ns() : 0;
    if (fb.commit_ns)
       kk_stats_commit_end();
@@ -173,13 +177,18 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
                                               allocator);
    }
    cmd->gputime.batch = NULL;
+   struct kk_device *dev = kk_queue_device(queue);
+   struct kk_record_row *row =
+      kk_record_commit(&queue->record, &cmd->record, cmd->drawable != NULL,
+                       p_atomic_read(&dev->pictures));
+   if (fb)
+      fb->row = row;
 
    /* The commit reads the residency sets attached to the queue, and
     * MTLResidencySet is not thread-safe: other threads add and remove
     * allocations while this one commits. Hold the set's lock across the
     * commit, and apply pending changes first so everything allocated
     * before this point is in it. */
-   struct kk_device *dev = kk_queue_device(queue);
    simple_mtx_lock(&dev->residency_set.mutex);
    kk_device_make_resources_resident_locked(dev);
    if (unlikely(kk_stats_enabled) && fb) {
@@ -189,6 +198,7 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
    mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
                             options);
    simple_mtx_unlock(&dev->residency_set.mutex);
+   kk_record_handed(row, fb != NULL);
    mtl_release(options);
 }
 
@@ -565,7 +575,7 @@ kk_queue_submit_bind_sparse_memory(struct kk_device *device,
 }
 
 static VkResult
-kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+kk_queue_submit_work(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
    struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
    struct kk_device *dev = kk_queue_device(queue);
@@ -633,6 +643,25 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
 
    return VK_SUCCESS;
+}
+
+static VkResult
+kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+{
+   struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
+
+   /* Here for submits, sparse binds and presents alike. A submit already
+    * past this goes on as a whole. */
+   if (kk_record_closed())
+      return VK_ERROR_DEVICE_LOST;
+
+   kk_record_submit_begin(&queue->record, submit);
+#ifdef KK_DIAG
+   kk_diag_hold(queue, submit);
+#endif
+   VkResult result = kk_queue_submit_work(vk_queue, submit);
+   kk_record_submit_end(&queue->record, result != VK_SUCCESS);
+   return result;
 }
 
 VkResult
@@ -713,6 +742,7 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
          kk_device_add_buffer_to_residency_set(dev, queue->sparse_flush_texture);
    }
 
+   kk_record_queue_add(&queue->record);
    queue->vk.driver_submit = kk_queue_submit;
 
    return VK_SUCCESS;

@@ -355,6 +355,17 @@ public:
         const u64 address = low->second | (static_cast<u64>(high->second) << 32);
         return address >= (1ULL << 20) && address < (1ULL << 40);
     }
+    // An entry of a pointer table, as the emulator answered it (MakeIndirectCbufKey in
+    // shader_environment.cpp): taken for a pointer, an unmapped one would add a storage buffer.
+    bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) override {
+        const u64 key = (u64{1} << 63) | (static_cast<u64>(indirect & 0x3fffff) << 40) |
+                        (static_cast<u64>(index) << 32) | offset;
+        if (const auto it = storage_pointer_types.find(key); it != storage_pointer_types.end()) {
+            return it->second != 0;
+        }
+        ++pointer_guesses;
+        return true;
+    }
 #endif
 
     u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override {
@@ -745,6 +756,8 @@ std::string BoundText(const std::vector<u32>& program_words) {
         case Op::End: { const u32 imm = next(); text += fmt::format("end{:+}+{}", static_cast<s32>(imm), next()); break; }
         case Op::Vertex: text += "vertex"; break;
         case Op::Instance: text += "instance"; break;
+        case Op::Behind: { const u32 i = next(), o = next(); text += fmt::format("(*c{}[{:#x}])[{:#x}]", i, o, next()); break; }
+        case Op::Record: text += fmt::format("record[{:#x}]", next()); break;
         default: text += "??"; break;
         }
     }
@@ -772,7 +785,7 @@ std::string RejectText(u32 reject) {
 
 // Appends the storage warnings of a translated program to `record` ("warnings", an array of
 // objects, and "warning_count"); nothing when there are none.
-// Texture handles (OoT light tables, T03/S10): descriptors and elements, those computed by a
+// Texture handles (OoT light tables): descriptors and elements, those computed by a
 // handle program, and those whose handle word is a storage buffer's address word (the
 // emulator's HandleIsStoragePointer: such a handle binds the null view), with how many of the
 // latter sample with depth comparison (shadow maps).

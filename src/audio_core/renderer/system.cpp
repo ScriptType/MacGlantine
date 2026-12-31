@@ -815,14 +815,16 @@ u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time
                 cmd->enabled = true;
             } else if (cmd->enabled && cmd->type != CommandId::Performance) {
                 cmd->enabled = false;
-                estimated_process_time -= static_cast<u32>(
-                    drop_voice_param * static_cast<f32>(cmd->estimated_process_time));
+                // Not below zero: it would wrap to a time no voice could make up for.
+                estimated_process_time -= (std::min)(
+                    estimated_process_time,
+                    static_cast<u32>(drop_voice_param *
+                                     static_cast<f32>(cmd->estimated_process_time)));
             }
             command_list += cmd->size;
             cmd = reinterpret_cast<ICommand*>(command_list);
             i++;
         }
-        i++;
     }
     return voices_dropped;
 }

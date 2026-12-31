@@ -57,6 +57,23 @@ struct OverlapResult {
 void Depth24FromFloats(std::span<u8> rows) noexcept;
 void FloatsFromDepth24(std::span<u8> rows) noexcept;
 
+/// Depth with stencil: the game has both in one texel (24-bit integers or a float), the host image in two planes. A staging buffer has all depth
+/// as floats, then all stencils, five bytes a texel. SplitPlanes and JoinPlanes are the only crossing between the two forms: for every load
+/// (TextureCache::UploadGuestRows), every landing (SwizzleImage) and every save (BookSaves). A copy of raw bytes is refused (DmaImageId).
+[[nodiscard]] bool HoldsPlanes(VideoCore::Surface::PixelFormat format) noexcept;
+/// The texels of the rows `copies` name, of all of them together.
+[[nodiscard]] u64 PlaneTexels(VideoCore::Surface::PixelFormat format, std::span<const BufferImageCopy> copies) noexcept;
+/// Where the planes have the texel that is at `offset` in the game's rows.
+struct PlanePlace {
+    u64 depth, stencil;
+};
+[[nodiscard]] PlanePlace PlaceInPlanes(VideoCore::Surface::PixelFormat format, u64 texels, u64 offset) noexcept;
+/// The room `rows` bytes of the game's rows need in a staging buffer, in either form.
+[[nodiscard]] u64 StagingBytes(VideoCore::Surface::PixelFormat format, u64 rows) noexcept;
+/// The game's rows into planes, in place, and back.
+void SplitPlanes(VideoCore::Surface::PixelFormat format, std::span<u8> staging, u64 texels);
+[[nodiscard]] std::vector<u8> JoinPlanes(VideoCore::Surface::PixelFormat format, std::span<const u8> planes, u64 texels);
+
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
 
@@ -90,7 +107,7 @@ struct CopyPlaces {
 
 /// The stride alignment SwizzleImage and UnswizzleImage lay a level out with: from the image's
 /// block, where CalculateLevelStrideAlignment takes the level's adjusted one. A GPU pass that
-/// must give those functions' bytes takes this one (plan Stage 2C).
+/// must give those functions' bytes takes this one.
 [[nodiscard]] u32 CalculateSwizzleStrideAlignment(const ImageInfo& info, s32 level);
 
 [[nodiscard]] VideoCore::Surface::PixelFormat PixelFormatFromTIC(
@@ -106,12 +123,6 @@ struct CopyPlaces {
     const ImageInfo& src, u32 up_scale = 1, u32 down_shift = 0);
 
 [[nodiscard]] bool IsValidEntry(const Tegra::MemoryManager& gpu_memory, const TICEntry& config);
-
-/// Edge scores {native, Maxwell} of a bounded level-0 window of `guest` (the image's guest
-/// bytes from its start) decoded in both GOB orders; nullopt when the format or shape has no
-/// verdict (Coh::Ingress content check).
-[[nodiscard]] std::optional<std::array<double, 2>> HintedOrderEdges(const ImageInfo& info,
-                                                                    std::span<const u8> guest);
 
 /// With `first_level` (block-linear images), only the levels from it on: `input` starts at that
 /// level of the first layer, and the copies count levels from it (a host image that keeps only
@@ -145,7 +156,7 @@ struct ImageRowPlan {
     struct Layout {
         std::vector<Run> runs;
         u32 bpp_log2{};
-        bool native{}; ///< GOB order the runs are unswizzled in (Coh::Ingress, info.maxwell_order)
+        bool native{}; ///< GOB order the runs are unswizzled in (info.native_tiling)
         size_t bytes{};
         ~Layout();
     };
@@ -229,7 +240,7 @@ bool SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
                   const ImagePages* pages = nullptr, std::vector<std::pair<u64, u64>>* refused = nullptr,
                   bool depth24 = false);
 
-/// Plan Stage 2C, R0's private legs: SwizzleImage's and UnswizzleImage's layout code with a span
+/// SwizzleImage's and UnswizzleImage's layout code with a span
 /// in place of guest memory (the reference the GPU transfers are byte-tested against).
 /// The host-layout texels `memory` of `copies` (as a download gives them) go into `guest`, the
 /// image's guest bytes from its start. Bytes no texel covers (padding) are left as they are.

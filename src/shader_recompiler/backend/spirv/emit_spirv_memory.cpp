@@ -76,22 +76,43 @@ void WriteStorageByCasLoop(EmitContext& ctx, const IR::Value& binding, const IR:
     ctx.OpFunctionCall(ctx.TypeVoid(), ctx.write_storage_cas_loop_func, pointer, value, bit_offset,
                        bit_count);
 }
+
+/// The bits of an 8 or 16-bit global load, from the 32-bit word that holds them: such a value is
+/// aligned to its size, and every buffer the route knows starts at a multiple of 16 bytes.
+Id LoadGlobalNarrow(EmitContext& ctx, Id address, u32 bits, bool is_signed) {
+    if (!ctx.profile.support_int64) {
+        return EmitLoadGlobal32(ctx, address);
+    }
+    const Id word{EmitLoadGlobal32(
+        ctx, ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3})))};
+    const Id byte{ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpUConvert(ctx.U32[1], address), ctx.Const(3u))};
+    const Id shift{ctx.OpShiftLeftLogical(ctx.U32[1], byte, ctx.Const(3u))};
+    return is_signed ? ctx.OpBitFieldSExtract(ctx.U32[1], word, shift, ctx.Const(bits))
+                     : ctx.OpBitFieldUExtract(ctx.U32[1], word, shift, ctx.Const(bits));
+}
+
+void WriteGlobalNarrow(EmitContext& ctx, Id function, Id type, Id address, Id value) {
+    if (!Sirit::ValidId(function)) {
+        throw NotImplementedException("Global store narrower than the host's storage views");
+    }
+    ctx.OpFunctionCall(ctx.void_id, function, address, ctx.OpUConvert(type, value));
+}
 } // Anonymous namespace
 
-void EmitLoadGlobalU8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitLoadGlobalU8(EmitContext& ctx, Id address) {
+    return LoadGlobalNarrow(ctx, address, 8, false);
 }
 
-void EmitLoadGlobalS8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitLoadGlobalS8(EmitContext& ctx, Id address) {
+    return LoadGlobalNarrow(ctx, address, 8, true);
 }
 
-void EmitLoadGlobalU16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitLoadGlobalU16(EmitContext& ctx, Id address) {
+    return LoadGlobalNarrow(ctx, address, 16, false);
 }
 
-void EmitLoadGlobalS16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitLoadGlobalS16(EmitContext& ctx, Id address) {
+    return LoadGlobalNarrow(ctx, address, 16, true);
 }
 
 Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
@@ -121,20 +142,20 @@ Id EmitLoadGlobal128(EmitContext& ctx, Id address) {
     return ctx.Const(0u, 0u, 0u, 0u);
 }
 
-void EmitWriteGlobalU8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalU8(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalNarrow(ctx, ctx.write_global_func_u8, ctx.U8, address, value);
 }
 
-void EmitWriteGlobalS8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalS8(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalNarrow(ctx, ctx.write_global_func_u8, ctx.U8, address, value);
 }
 
-void EmitWriteGlobalU16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalU16(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalNarrow(ctx, ctx.write_global_func_u16, ctx.U16, address, value);
 }
 
-void EmitWriteGlobalS16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalS16(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalNarrow(ctx, ctx.write_global_func_u16, ctx.U16, address, value);
 }
 
 void EmitWriteGlobal32(EmitContext& ctx, Id address, Id value) {

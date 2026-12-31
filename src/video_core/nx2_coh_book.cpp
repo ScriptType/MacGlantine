@@ -601,6 +601,7 @@ u64 Book::Change(u64 lo, u64 hi, u64& left, F&& change) {
 template <class F>
 u64 Book::Over(Iter& it, u64 at, u64 hi, u64& left, F&& change) {
     const u64 lo = at;
+    [[maybe_unused]] u64 passed_to = ~u64{0}; ///< Where the last stretch ends that was passed (Asking)
     bool erased = false;
     const auto join = [&](Iter one, Iter other) { // the right one goes into the left one
         one->second.end = other->second.end;
@@ -623,6 +624,18 @@ u64 Book::Over(Iter& it, u64 at, u64 hi, u64& left, F&& change) {
         }
         if (there && it->second.end < hi) OneState(it, hi);
         const u64 end = there ? it->second.end : it != stretches.end() ? (std::min)(hi, it->first) : hi;
+        if constexpr (requires { change.passes; }) {
+            if (there && change.passes(end - at, it->second)) { // nothing to change: no copy, no comparison with itself, and it is never memory's alone
+#ifdef NX2_COH_DIAG
+                ++counts.held_passed;
+#endif
+                // The one before says the same only if it was changed or cut just now: between two that were passed OneState has asked.
+                if (passed_to != at && it != stretches.begin()) if (const auto prior = std::prev(it); prior->second.end == at && prior->second.Same(it->second)) join(prior, it), it = prior;
+                ++it;
+                at = passed_to = end;
+                continue;
+            }
+        }
         bool plain;
         if (there) { // changed where it lies: `change` knows nothing of the tree
             const Stretch was = it->second;
@@ -700,10 +713,20 @@ struct Shaped {
 };
 template <class H, class F>
 Shaped(H*, F) -> Shaped<H, F>;
+/// The same, for a change that mostly finds nothing to do: passes(bytes, stretch) says so beforehand, and then the change is not asked (Over).
+template <class H, class F, class P>
+struct Asking {
+    H* held;
+    F change;
+    P passes;
+    void operator()(u64 a, u64 b, Stretch& s) const { change(a, b, s); }
+};
+template <class H, class F, class P>
+Asking(H*, F, P) -> Asking<H, F, P>;
 
 /// change for the bytes of `rows` (none: all) in [at, end), which is one entry whole (`it`) or a hole before it. Every state there is asked once, and one form is
 /// written back. The sums of a block change class by class, all in the direction of this one rule (a write takes from memory, a landing gives to it), so `lacking`
-/// never passes a false 0 on the way (f10-book-band). `end` comes down to where the walk has come over too many stretches, counted row by row: what lies behind is asked anew (Thin). Leaves `it` at the entry that begins at `at`, else as it was. False: the periods do not fit, too many runs, or bytes nobody has: nothing is done.
+/// never passes a false 0 on the way. `end` comes down to where the walk has come over too many stretches, counted row by row: what lies behind is asked anew (Thin). Leaves `it` at the entry that begins at `at`, else as it was. False: the periods do not fit, too many runs, or bytes nobody has: nothing is done.
 template <class F>
 [[gnu::noinline]] bool Book::OverMotif(Held& held, Iter& it, u64 at, u64& end, const Rows* rows, F&& change) {
     const bool there = it != stretches.end() && it->first == at;
@@ -908,7 +931,7 @@ size_t Book::RowByRow(Held& held, Name v, Reach rows, F&& change, bool names) {
     return rows.size();
 }
 
-/// How many parts from the first on are rows of one width, one pitch and one edge. (After the draft of band-astra.)
+/// How many parts from the first on are rows of one width, one pitch and one edge.
 static size_t RowsOf(Reach rows, u64 width, u64 pitch) {
     const auto& first = rows.front();
     size_t i = 1;
@@ -1242,7 +1265,7 @@ u64 Book::LossNumber(Name v) const noexcept {
 bool Book::KeepSole(Name v, u64 version, u64 a, u64 b, Reach reach) {
     Entry* const e = Find(v);
     if (!e || reach.empty() || version != e->placement.load(std::memory_order_acquire)) return false;
-    const u64 number = PartNumber(v); // BEFORE the look (f10-book-part, "n-late")
+    const u64 number = PartNumber(v); // BEFORE the look (else a loss in between stays unseen)
     bool sole = true;
     VisitParts(v, reach, [&](u64, u64, const Stretch& s, Key k) { return sole = s.hold.count == 1 && s.hold.Has(k) && s.due.size() == 0; });
     if (!sole) return false;
@@ -1359,7 +1382,7 @@ bool Book::KeepMarked(Name v, u64 version, u64 begin, u64 end, Reach reach, Mark
         left -= p.hi - p.lo;
     }
     if (left) return false;
-    const u64 losses = e->losses.load(std::memory_order_acquire); // BEFORE the first mark (f10-book-loss)
+    const u64 losses = e->losses.load(std::memory_order_acquire); // BEFORE the first mark (else a loss in between stays unseen)
     auto& kept = e->kept;
     if (looks) {
         Lent<Part> rest;
@@ -1708,12 +1731,14 @@ u64 Book::Take(Name v, Reach reach, std::vector<Move>& plan, bool memory_only) n
         else plan.push_back({Memory, k, a, b}), ++counts.moves;
         counts.moved_bytes += b - a;
     };
+    const auto passes = [&](u64 bytes_, const Stretch& s, Key k) { // (the whole key: through another edge it lacks them)
+        if (s.hold.Has(k)) return true;
+        if (!memory_only || s.hold.Has(Memory)) return false;
+        counts.guessed_skipped += bytes_;
+        return true;
+    };
     const auto each = [&](u64 a, u64 b, Stretch& s, Key k) {
-        if (s.hold.Has(k)) return;
-        if (memory_only && !s.hold.Has(Memory)) {
-            counts.guessed_skipped += b - a;
-            return;
-        }
+        if (passes(b - a, s, k)) return;
         // Memory first, then a view, then a save (its bytes lie apart); v's own other edge only if nobody else has the
         // bytes: its move may be in this very plan, and be refused.
         const auto worth = [&](Key x) {
@@ -1741,7 +1766,7 @@ u64 Book::Take(Name v, Reach reach, std::vector<Move>& plan, bool memory_only) n
                 // Split retains no table across this pause and reads the next word afresh.
                 held.Breathe((last - first + plan.size() - before) / 8 + 1);
             },
-            [&](u64 lo, u64 hi) { Walk(held, lo, hi, Shaped{&held, [&](u64 a, u64 b, Stretch& s) { each(a, b, s, k); }}); });
+            [&](u64 lo, u64 hi) { Walk(held, lo, hi, Asking{&held, [&](u64 a, u64 b, Stretch& s) { each(a, b, s, k); }, [&](u64 n_, const Stretch& s) { return passes(n_, s, k); }}); });
     }
     if (whole && late) e->stale.store(false, std::memory_order_seq_cst);
     if (whole && bytes == e->size && (e->held != e->size && e->held + FetchedHoles(*e) != e->size)) {

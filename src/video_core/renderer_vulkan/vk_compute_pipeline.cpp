@@ -312,23 +312,6 @@ ComputePipeline::ComputePipeline(const SessionStop& session_stop_, const Device&
     }
 }
 
-const VideoCommon::CohCensus::SiteTable* ComputePipeline::CohSites() noexcept {
-    namespace Census = VideoCommon::CohCensus;
-    if (!Census::on) {
-        return nullptr;
-    }
-    if (coh_sites == nullptr) {
-        try {
-            Census::SiteTable* const table = Census::NewSiteTable();
-            table->shader[5] = shader_hash;
-            Census::AppendStageSites(*table, info, 5);
-            coh_sites = table;
-        } catch (...) {
-        }
-    }
-    return coh_sites;
-}
-
 void ComputePipeline::OnBuilt(std::function<void()> callback) {
     {
         std::scoped_lock lock{build_mutex};
@@ -378,7 +361,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
                                               desc.access_size,
                                               info.storage_bases_first != ~0U,
                                               static_cast<u8>(Shader::ClassifyReadBound(desc)),
-                                              &desc.read_bound);
+                                              &desc.read_bound, desc.short_table);
         if (desc.is_written) buffer_cache.CohDeclare(5, ssbo_index, shader_hash, desc);
         ++ssbo_index;
     }
@@ -490,13 +473,11 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
 
     // From the descriptor queue on until the dispatch is recorded nothing may submit.
     texture_cache.draw_setup_in_progress = true;
-    if (VideoCommon::BookDoor::decide) {
-        buffer_cache.book_window_image = [&texture_cache, &views](DAddr addr, u64 size) {
-            return texture_cache.WindowImageOutput({views.data(), views.size()}, false, addr, size);
-        };
-    }
+    buffer_cache.book_window_image = [&texture_cache, &views](DAddr addr, u64 size) {
+        return texture_cache.WindowImageOutput({views.data(), views.size()}, false, addr, size);
+    };
     SCOPE_EXIT {
-        if (VideoCommon::BookDoor::decide) buffer_cache.book_window_image = {};
+        buffer_cache.book_window_image = {};
         texture_cache.draw_setup_in_progress = false;
     };
     // Buffer uses and writes are noted from here on; RasterizerVulkan::DispatchCompute closes
@@ -551,7 +532,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
 
     buffer_cache.UpdateComputeBuffers();
     // The proof of what its images' stores cover can need constants as the chip reads them.
-    buffer_cache.compute_image_proof = VideoCommon::BookDoor::decide && info.paper_images && std::ranges::any_of(info.image_descriptors, [](const auto& desc) { return desc.is_written; });
+    buffer_cache.compute_image_proof = info.paper_images && std::ranges::any_of(info.image_descriptors, [](const auto& desc) { return desc.is_written; });
     buffer_cache.BindHostComputeBuffers(pointer_words.words ? pointer_words.bank : ~0U);
     texture_cache.LookAgain(std::span<const VideoCommon::ImageViewInOut>{views.data(), views.size()}, false);
     if (buffer_cache.any_buffer_uploaded) {
@@ -673,11 +654,11 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
 
     if (!is_built.load(std::memory_order::acquire)) {
         // As GraphicsPipeline::ConfigureDraw: ahead of the background builds, or built by the
-        // scheduler thread itself. Ahead of the graphics builds too (BuildAdmission): a dispatch
+        // scheduler thread itself. Ahead of the graphics builds too (build admission): a dispatch
         // never skips, the GPU thread often cannot go on before its results, and compute
         // pipelines compile the longest.
         if (build_job) {
-            build_job->Promote(BuildAdmission());
+            build_job->Promote(true);
         }
         scheduler.RecordNoAccess([this](vk::CommandBuffer) {
             {

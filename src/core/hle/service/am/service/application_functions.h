@@ -32,6 +32,7 @@ Result GetApplicationDesiredLanguageCode(Core::System& system, u64 program_id,
                                          u64* out_language_code);
 
 struct Applet;
+class IMovieWriter;
 class IStorage;
 
 class IApplicationFunctions final : public ServiceFramework<IApplicationFunctions> {
@@ -95,6 +96,7 @@ private:
     Result GetHealthWarningDisappearedSystemEvent(OutCopyHandle<Kernel::KReadableEvent> out_event);
     Result CreateApplicationAndRequestToStart(u64 application_id);
     Result GetOperationModeRefreshEvent(OutCopyHandle<Kernel::KReadableEvent> out_event);
+    Result CreateMovieWriter(Out<SharedPointer<IMovieWriter>> out_movie_writer);
     Result GetScreenShotAndContinuousRecordingInitiallyEnabled(
         Out<bool> out_screenshot_enabled, Out<bool> out_recording_enabled);
     Result Unknown321(Out<u8> out);

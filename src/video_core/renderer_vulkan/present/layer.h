@@ -60,6 +60,7 @@ public:
 
     /// Prepares layer descriptors and push constants. The layer is converted to the frame's
     /// encoding (output); an HDR frame bypasses anti-aliasing, post-processing and upscaling.
+    /// False: the device is lost. True with no descriptor set: the layer has nothing to show.
     bool ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
                        VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                        VkSampler sampler, size_t image_index,
@@ -85,7 +86,7 @@ private:
     void SetMatrixData(const Device& device, PresentPushConstants& data, const Layout::FramebufferLayout& layout) const;
     void SetVertexData(const Device& device, PresentPushConstants& data, const Layout::FramebufferLayout& layout, const Common::Rectangle<f32>& crop) const;
     void UpdateDescriptorSet(const Device& device, VkImageView image_view, VkSampler sampler, size_t image_index);
-    void UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t image_index);
+    [[nodiscard]] bool UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t image_index);
 
 private:
     MemoryAllocator& memory_allocator;

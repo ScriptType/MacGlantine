@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 MacGlantine contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// What can be done with a game: the context menu (design-fable.md "Library") and the actions
+// What can be done with a game: the context menu and the actions
 // behind it and the inspector. Destructive actions say exactly what is deleted and what is kept.
 
 import AppKit

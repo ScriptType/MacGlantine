@@ -48,10 +48,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(BreakReason::Count)
 /// Bumped at each change of what a storage binding's direct resolve depends on: pages marked
 /// direct or demoted (Nx2Direct::Pages), CPU-hot granules and pages (DirectMemory::NoteCpuHot,
 /// ExpireCpuHot), windows created or retired, GPU mappings (MemoryManager::BumpMappingGeneration).
-/// EDEN_NX2_SSBO_BIND_MEMO reuses a direct decision only while it is unchanged
-/// (BufferCache::TryDirectStorageMemo); EDEN_NX2_DRAWPREP_STATS counts with it
-/// (ssbo_bind_*_valid). Always counted: the events are rare, and an `ab` run's phase 0 must keep
-/// it current for phase 1. Bumped after the change (release): a resolve that read the new value
+/// Nothing in the normal program reads it: a diagnosis build compares it to count how often the
+/// route of a storage binding is asked again although nothing changed (Feed::CountRoute).
+/// Always counted: the events are rare.
+/// Bumped after the change (release): a resolve that read the new value
 /// sees it.
 inline std::atomic<u64> direct_state_gen{1};
 inline void BumpDirectStateGen() {
@@ -99,7 +99,7 @@ inline thread_local u64 t_read_wait_tick{};
 
 /// EDEN_NX2_AB_PERIOD=<presents> with the perf trigger: in-run A/B phases. Inside the window
 /// Nx2PerfOnPresent flips this every that many presents and tags each `nx2perf frame` line with
-/// `ab=0|1` (tools/ab_phases.py compares them). A switch under test set to `ab` is on in phase 1
+/// `ab=0|1` (for comparing the two). A switch under test set to `ab` is on in phase 1
 /// only (AbOn): both phases then see the same scene and camera, which alternating runs at a
 /// moving-camera spot can't give. 0 outside the window and without the variable.
 inline std::atomic<u32> ab_phase{};
@@ -240,13 +240,7 @@ inline const u64 rp_keep_hold = [] {
 /// Acquire forwarding: draw prep's front keeps a value chain for the fenced reductions it queues
 /// (the value each leaves in its word, checked by the back) and resumes a parked acquire gated
 /// on such a reduction at once when the chain value meets it (Puller::CanResumeAcquire, resume
-/// source 3). Counters: acqfwd_*. EDEN_NX2_ACQ_FORWARD=verify (diagnostic, with
-/// EDEN_NX2_ACQ_FORWARD_HOLDOFF=0 the gate checker): keeps the chain and counts the decisions
-/// without acting on them.
-inline const bool acq_forward_verify = [] {
-    const char* const value = std::getenv("EDEN_NX2_ACQ_FORWARD");
-    return value != nullptr && std::string_view{value} == "verify";
-}();
+/// source 3). Counters: acqfwd_*.
 
 /// EDEN_NX2_ACQ_FORWARD_HOLDOFF=N (default 2; 0 turns the rule off): no forward while the GPU
 /// thread popped a guest read within the last N presents: a guest core waits on such a read,
@@ -262,12 +256,6 @@ inline const u64 acq_forward_holdoff = [] {
     // Decimal digits only and in range, else the default.
     return error == std::errc{} && end == text.data() + text.size() && !text.empty() ? presents
                                                                                       : u64{2};
-}();
-/// EDEN_NX2_ACQ_FORWARD_QUEUE_FIRST=0|1 (default 1): no forward while the GPU thread's command
-/// queue holds commands; the acquire stays parked and is decided again after they are served.
-inline const bool acq_forward_queue_first = [] {
-    const char* const value = std::getenv("EDEN_NX2_ACQ_FORWARD_QUEUE_FIRST");
-    return value == nullptr || std::string_view{value} != "0";
 }();
 /// GPU thread: the present count (Core::g_nx2_present_count) + 1 at its last pop of a guest read
 /// (CpuReadCommand); 0 none yet.
@@ -374,19 +362,6 @@ inline bool HvTlbiRequested() {
 inline bool IndexWriteEnds() {
     static const bool on = [] {
         const char* const value = std::getenv("EDEN_NX2_INDEX_WRITE_ENDS");
-        return value == nullptr || value[0] != '0';
-    }();
-    return on;
-}
-
-/// EDEN_NX2_FB_MIN_LAYERS (default on, 0 = off): a framebuffer gets the fewest layers of its
-/// attachments, not the most (Vulkan requires every attachment to have at least the framebuffer's
-/// layers; with more, a 1-layer target next to a layered one is written past its image's memory),
-/// and clears are clipped to the framebuffer's layers (an empty range is skipped). Read once:
-/// framebuffers are cached, so no `ab`.
-inline bool FbMinLayers() {
-    static const bool on = [] {
-        const char* const value = std::getenv("EDEN_NX2_FB_MIN_LAYERS");
         return value == nullptr || value[0] != '0';
     }();
     return on;

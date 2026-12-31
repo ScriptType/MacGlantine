@@ -43,7 +43,7 @@ constexpr std::array<const char*, NumBarriers> barrier_names{
     "free",    "exact",    "unproven",   "image",   "guess",
 };
 
-/// The driver's per-site fields (KK patch 0164, enum kk_census_field).
+/// The driver's per-site fields (KosmicKrisp, enum kk_census_field).
 enum Field : u32 {
     Opens, CopyOpens, FirstOpens, Cmds, Bytes, Dispatches, Pairs, PairOther, PairNoBarrier,
     PairBarrier, PairMultiBar, BarrierPairs, NumFields,
@@ -165,7 +165,7 @@ constexpr size_t MaxQmdEntries = 64;
 constexpr std::array<const char*, static_cast<size_t>(DrainBound::Count)> bound_names{
     "bounded", "guessed", "wildcard"};
 
-/// A GPU write mark site that queued download ranges (NoteDownloadMark).
+/// A GPU write mark site that queued download ranges.
 struct MarkSite {
     const char* file;
     u32 line;
@@ -188,7 +188,6 @@ struct Mark {
     u32 site;
 };
 std::vector<Mark> commit_marks;
-constexpr size_t MaxCommitMarks = 1024;
 
 /// Readback ranges since the previous summary (under mark_mutex), by device address range.
 struct ReadbackRange {
@@ -198,7 +197,7 @@ struct ReadbackRange {
 std::vector<ReadbackRange> readback_ranges;
 constexpr size_t MaxReadbackRanges = 256;
 
-/// Step 8a: the marks made through the CPU-read rule (cpu_read_ranges) since the previous
+/// Step 8a: the marks made through the CPU-read rule since the previous
 /// summary (under mark_mutex), by stage and shader: marks, bytes queued, marks per 4 KiB device
 /// page.
 struct CpuReadMarks {
@@ -207,9 +206,6 @@ struct CpuReadMarks {
     std::unordered_map<u64, u64> pages;
 };
 std::vector<CpuReadMarks> cpu_read_marks;
-constexpr size_t MaxCpuReadMarks = 256;
-constexpr size_t MaxCpuReadPages = 256;    ///< pages counted per entry
-constexpr u64 MaxCpuReadPagesPerMark = 64; ///< pages counted per mark
 
 /// Legacy compute writers' marks since the previous summary (under mark_mutex), by shader, slot
 /// and extent source (NoteWriterMark).
@@ -223,7 +219,7 @@ std::vector<WriterMarks> writer_marks;
 constexpr size_t MaxWriterMarks = 256;
 u64 writer_marks_dropped_bytes{}; ///< Marks of writers past MaxWriterMarks (under mark_mutex)
 
-/// The dlpages tripwire's gap pages (GapPagesSet): a bit per 4 KiB page of the 36-bit device
+/// The dlpages tripwire's gap pages: a bit per 4 KiB page of the 36-bit device
 /// address space (2 MiB, untouched until used).
 constexpr u64 GapPageBits = 12;
 constexpr u64 GapPageCount = u64{1} << (36 - GapPageBits);
@@ -819,60 +815,6 @@ Common::SpinRecursiveMutex::WaitStats& FenceWaitStats() {
     return fence_wait_stats;
 }
 
-void NoteDownloadMark(std::source_location location, u32 stage, bool cpu_read, u64 addr,
-                      u64 size, u64 bytes, u64 cs_hash) {
-    const MarkSite key{
-        .file = location.file_name(),
-        .line = location.line(),
-        .stage = stage,
-        .cpu_read = cpu_read,
-    };
-    std::scoped_lock lock{mark_mutex};
-    thread_local MarkSite last_key{};
-    thread_local u32 last_id = ~0U;
-    if (last_id == ~0U || !(key == last_key)) {
-        const u32 count = mark_site_count.load(std::memory_order_relaxed);
-        u32 id = 0;
-        while (id < count && !(mark_sites[id] == key)) {
-            ++id;
-        }
-        if (id == count && count < MaxMarkSites) {
-            mark_sites[id] = key;
-            mark_site_count.store(count + 1, std::memory_order_release);
-        }
-        last_key = key;
-        last_id = id; // MaxMarkSites when the table is full: "other"
-    }
-    mark_bytes[last_id].fetch_add(bytes, std::memory_order_relaxed);
-    Add(Key::MarkedBytes, bytes);
-    if (commit_marks.size() < MaxCommitMarks) {
-        commit_marks.push_back({addr, addr + size, cs_hash, last_id});
-    }
-    if (cpu_read) {
-        auto it = std::ranges::find_if(cpu_read_marks, [&](const CpuReadMarks& entry) {
-            return entry.stage == stage && entry.cs_hash == cs_hash;
-        });
-        if (it == cpu_read_marks.end()) {
-            if (cpu_read_marks.size() == MaxCpuReadMarks) {
-                return;
-            }
-            cpu_read_marks.push_back({stage, cs_hash, 0, 0, {}});
-            it = std::prev(cpu_read_marks.end());
-        }
-        ++it->count;
-        it->bytes += bytes;
-        constexpr u64 PageBits = 12;
-        const u64 first = addr >> PageBits;
-        const u64 last = size != 0 ? (addr + size - 1) >> PageBits : first;
-        for (u64 page = first; page <= last && page - first < MaxCpuReadPagesPerMark; ++page) {
-            const u64 page_addr = page << PageBits;
-            if (it->pages.size() < MaxCpuReadPages || it->pages.contains(page_addr)) {
-                ++it->pages[page_addr];
-            }
-        }
-    }
-}
-
 void NoteWriterMark(u64 cs_hash, u32 slot, u8 source, u64 written, u64 binding_size) {
     std::scoped_lock lock{mark_mutex};
     auto it = std::ranges::find_if(writer_marks, [&](const WriterMarks& entry) {
@@ -889,22 +831,6 @@ void NoteWriterMark(u64 cs_hash, u32 slot, u8 source, u64 written, u64 binding_s
     ++it->count;
     it->bytes += written;
     it->binding_bytes += binding_size;
-}
-
-void GapPagesSet(u64 addr, u64 size) {
-    if (size == 0) {
-        return;
-    }
-    u64 added = 0;
-    ForGapWords(addr >> GapPageBits, ((addr + size - 1) >> GapPageBits) + 1,
-                [&](std::atomic<u64>& word, u64 mask) {
-                    if ((word.load(std::memory_order_relaxed) & mask) != mask) {
-                        added += std::popcount(mask & ~word.fetch_or(mask, std::memory_order_relaxed));
-                    }
-                });
-    if (added != 0) {
-        Add(Key::DlpGapSetPages, added);
-    }
 }
 
 void GapPagesClear(u64 addr, u64 size, bool whole_pages) {

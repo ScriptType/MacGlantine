@@ -1260,36 +1260,90 @@ VirtualDir NupContainer::MergeShadowDirs(const VirtualDir& base, const VirtualDi
                                                 base->GetName());
 }
 
-std::vector<u8> NupContainer::ReadExtentRaw(const FileNode& node) const {
-    return file->ReadBytes(static_cast<std::size_t>(node.extent_size),
-                           static_cast<std::size_t>(node.extent_offset));
-}
-
 Loader::ResultStatus NupContainer::VerifyIntegrity(
     std::function<bool(std::size_t, std::size_t)> progress_callback) const {
-    const std::size_t total = files.size();
-    for (std::size_t i = 0; i < total; ++i) {
-        const FileNode& node = files[i];
-        std::vector<u8> content;
-        if (node.size == 0) {
-            content = ReadExtentRaw(node);
-        } else if (node.codec == CodecRaw) {
-            content = ReadExtentRaw(node);
-        } else {
-            NupVfsFile view(file, node.extent_offset, node.extent_size, node.size, node.name,
-                            cache, i);
-            content = view.ReadAllBytes();
+    // Every member is read from its extent in pieces and hashed on the way, a compressed one
+    // through a decoder as DecompressToTempFile's: a whole member can be 15 GB, and a damaged
+    // record can name any size.
+    using Failure = std::string_view;
+    std::vector<u8> in(1_MiB);
+    std::vector<u8> decoded(1_MiB);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash{EVP_MD_CTX_new(),
+                                                                 &EVP_MD_CTX_free};
+    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx{ZSTD_createDCtx(), &ZSTD_freeDCtx};
+    if (!hash || !dctx) {
+        return Loader::ResultStatus::ErrorIntegrityVerificationFailed;
+    }
+    ZSTD_DCtx_setParameter(dctx.get(), ZSTD_d_windowLogMax,
+                           ZSTD_dParam_getBounds(ZSTD_d_windowLogMax).upperBound);
+
+    // Progress counts the bytes of the extents, which lie in the file (Parse).
+    u64 total = 0;
+    for (const FileNode& node : files) {
+        total += node.extent_size;
+    }
+    u64 done = 0;
+    bool cancelled = false;
+    // Also called for output: a small extent can decode to gigabytes.
+    const auto go_on = [&] {
+        cancelled = progress_callback && total != 0 && !progress_callback(done, total);
+        return !cancelled;
+    };
+
+    const auto verify = [&](const FileNode& node) -> Failure {
+        const bool compressed = node.codec != CodecRaw && node.size != 0;
+        EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr);
+        ZSTD_DCtx_reset(dctx.get(), ZSTD_reset_session_only);
+        u64 produced = 0;
+        std::size_t remaining = 0; // ZSTD_decompressStream's "frame not finished" hint
+        for (u64 consumed = 0; consumed < node.extent_size;) {
+            const std::size_t chunk =
+                static_cast<std::size_t>(std::min<u64>(in.size(), node.extent_size - consumed));
+            if (file->Read(in.data(), chunk,
+                           static_cast<std::size_t>(node.extent_offset + consumed)) != chunk) {
+                return "short read";
+            }
+            consumed += chunk;
+            done += chunk;
+            if (!compressed) {
+                EVP_DigestUpdate(hash.get(), in.data(), chunk);
+                produced += chunk;
+                if (!go_on()) {
+                    return "canceled";
+                }
+                continue;
+            }
+            ZSTD_inBuffer input{in.data(), chunk, 0};
+            ZSTD_outBuffer output{};
+            do { // Until the input is used and the decoder holds no more output for it.
+                output = {decoded.data(), decoded.size(), 0};
+                remaining = ZSTD_decompressStream(dctx.get(), &output, &input);
+                if (ZSTD_isError(remaining)) {
+                    return ZSTD_getErrorName(remaining);
+                }
+                produced += output.pos;
+                if (produced > node.size) {
+                    return "more data than its size";
+                }
+                EVP_DigestUpdate(hash.get(), decoded.data(), output.pos);
+                if (!go_on()) {
+                    return "canceled";
+                }
+            } while (input.pos < input.size || (remaining != 0 && output.pos == output.size));
         }
-        if (content.size() != node.size) {
-            LOG_ERROR(Loader, "NUP integrity check failed for {}: short read", node.name);
-            return Loader::ResultStatus::ErrorIntegrityVerificationFailed;
+        if (produced != node.size || remaining != 0) {
+            return "the data does not end at its size";
         }
-        std::array<u8, 0x20> hash{};
-        if (!Sha256(content.data(), content.size(), hash) || hash != node.sha256) {
-            LOG_ERROR(Loader, "NUP integrity check failed for {}: SHA-256 mismatch", node.name);
-            return Loader::ResultStatus::ErrorIntegrityVerificationFailed;
-        }
-        if (progress_callback && !progress_callback(i + 1, total)) {
+        std::array<u8, 0x20> digest{};
+        unsigned int length = 0;
+        EVP_DigestFinal_ex(hash.get(), digest.data(), &length);
+        return length == digest.size() && digest == node.sha256 ? "" : "SHA-256 mismatch";
+    };
+    for (const FileNode& node : files) {
+        if (const Failure failure = verify(node); !failure.empty()) {
+            if (!cancelled) {
+                LOG_ERROR(Loader, "NUP integrity check failed for {}: {}", node.name, failure);
+            }
             return Loader::ResultStatus::ErrorIntegrityVerificationFailed;
         }
     }

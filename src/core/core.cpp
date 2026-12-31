@@ -74,6 +74,7 @@
 #include "core/hle/service/services.h"
 #include "core/hle/service/set/system_settings_server.h"
 #include "core/hle/service/sm/sm.h"
+#include "core/internal_network/closed_network_host.h"
 #include "core/internal_network/network.h"
 #include "core/loader/loader.h"
 #include "core/loader/nup.h"
@@ -91,7 +92,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/draw_prep.h"
 #include "video_core/nx2.h"
-#include "video_core/nx2_coh_ingress.h"
+#include "video_core/nx2_tile_order.h"
 #include "video_core/nx2_direct.h"
 #include "video_core/nx2_env.h"
 #include "video_core/renderer_base.h"
@@ -287,19 +288,24 @@ struct System::Impl {
         // are not up yet, the refresh is replayed when time:a registers (ReplayTimeSettings):
         // the time manager may already have read the settings from before this change.
         time_refresh_pending = true;
-        auto& service_manager = system.ServiceManager();
+        auto& manager = system.ServiceManager();
         auto settings_service =
-            service_manager.GetService<Service::Set::ISystemSettingsServer>("set:sys");
+            manager.GetService<Service::Set::ISystemSettingsServer>("set:sys");
         auto static_service_a =
-            service_manager.GetService<Service::Glue::Time::StaticService>("time:a");
+            manager.GetService<Service::Glue::Time::StaticService>("time:a");
         auto static_service_s =
-            service_manager.GetService<Service::PSC::Time::StaticService>("time:s");
+            manager.GetService<Service::PSC::Time::StaticService>("time:s");
         if (!settings_service || !static_service_a || !static_service_s) {
             LOG_INFO(Core, "Time services not started yet, the time settings are applied when "
                            "they are");
             return;
         }
         time_refresh_pending = false;
+
+        // First the clock the three below count from: set against one that is still behind (the Mac
+        // slept, the player moved the offset), they would get the difference a second time with
+        // its next update.
+        static_service_a->PublishHostTime();
 
         std::shared_ptr<Service::PSC::Time::SystemClock> user_clock;
         static_service_a->GetStandardUserSystemClock(&user_clock);
@@ -343,6 +349,9 @@ struct System::Impl {
     void Run() {
         std::unique_lock<std::mutex> lk(suspend_guard);
 
+        if (Common::HostFault::Standstill()) {
+            return; // the guest was stopped for good
+        }
         kernel.SuspendEmulation(false);
         core_timing.SyncPause(false);
         is_paused.store(false, std::memory_order_relaxed);
@@ -396,7 +405,6 @@ struct System::Impl {
 
     SystemResultStatus SetupForApplicationProcess(System& system, Frontend::EmuWindow& emu_window) {
         host1x_core.emplace(system);
-        VideoCommon::Coh::Ingress::Bind(host1x_core->MemoryManager());
         VideoCore::CreateGPU(gpu_core, emu_window, system);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
@@ -560,6 +568,7 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        system.EnterClosedNetwork(params.program_id);
         // The GPU threads' hot waits, before the GPU is set up below. The frontend applied the
         // per-game config before Load (MainWindow::BootGame).
         VideoCommon::Nx2Perf::ResolveHotWaits(Settings::values.gpu_hot_waits.GetValue());
@@ -568,6 +577,13 @@ struct System::Impl {
         // own. Set before the GPU (and the Vulkan device) is created below; overwritten when the
         // frontend loads another game in the same process.
         setenv("MESA_KK_PSO_NAMESPACE", fmt::format("{:016X}", params.program_id).c_str(), 1);
+        // KosmicKrisp's record of the last commits, in case the graphics chip stands still. Not
+        // over a value set by hand (empty: no record, and no watchdog that reads it).
+        setenv("MESA_KK_RECORD",
+               Common::FS::PathToUTF8String(
+                   Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "gpu_record.bin")
+                   .c_str(),
+               0);
         // Low memory profile: KosmicKrisp compacts its PSO archives only when the game ends (no
         // replay, serializer or verification load while it runs: 0.2-0.5 GB). Not over a value
         // set by hand; taken back for a later Standard game in the same process.
@@ -613,13 +629,7 @@ struct System::Impl {
                 return OpenPrecacheGameFiles(process_id);
             });
 
-        // Armed per game, before any producer, independent of container or Edition. Start
-        // resets the evidence: a new process's guest pages are cleared by its kernel, so no
-        // emulator-written bytes of an earlier game survive into its memory.
-        const bool ingress = switch2_program &&
-            Settings::values.hinted_texture_layout.GetValue() == Settings::HintedTextureLayout::Auto &&
-            Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan;
-        VideoCommon::Coh::Ingress::Start(ingress);
+        Tegra::TileOrder::Reset(); // (before the process runs)
 
         // Set up the rest of the system.
         SystemResultStatus init_result{SetupForApplicationProcess(system, emu_window)};
@@ -728,6 +738,15 @@ struct System::Impl {
     }
 
     void ShutdownMainProcess() {
+        if (Common::HostFault::Standstill()) {
+            // The graphics chip finishes nothing any more: joining the GPU's threads or tearing
+            // the device down could wait for ever. The guest and its sound stop, all else stays
+            // as it is until the process ends (the frontend's quit).
+            LOG_CRITICAL(Core, "Not shut down: the graphics chip stands still");
+            SetShuttingDown(true);
+            Pause();
+            return;
+        }
         // A stop just as the guest started (a stop during loading ends the load and releases the
         // cores): AM's start runs on a guest core and holds the applet manager's lock while it
         // sets up its window system. Ended there, the lock stays held and the window system
@@ -764,7 +783,10 @@ struct System::Impl {
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
         kernel.CloseServices();
-        applet_manager->StopLoop();
+        applet_manager->StopLoop(); // Before the wait: AM's own thread is one of them.
+        if (cpu_manager.GuestReleased()) {
+            kernel.WaitGuestServiceExits();
+        }
         kernel.ShutdownCores();
         // Join the guest core threads: ShutdownCores only makes each core's shutdown thread
         // runnable, and service processes (psc, glue, sm, ... on RunOnGuestCoreProcess) are not
@@ -786,16 +808,17 @@ struct System::Impl {
         // psc's time:m) could still call into them. Not later: their handlers' destructors use sm (NFC's unmount
         // flush reads time:u) and the subsystems reset below (audio, GPU, host1x, fs).
         kernel.DestroyServices();
+        closed_network_host.reset();
+        Network::ClosedNetwork::Leave();
         // AM's loop objects are torn down here, with the cores joined and the servers freed (a
         // stop can end AM's thread before it unwinds), and an application AM never took is
         // dropped while its kernel exists. A guest thread the shutdown ended inside
         // AppletManager::SetWindowSystem anyway (AM's start took over 5 s) left the lock held or
         // its start half made: nothing of this system is used again. The manager is replaced (the frontend's calls into it must
-        // not block on the dead lock; the old one is leaked) and every further boot is refused.
+        // not block on the dead lock; the old one is leaked). Nothing refuses a further boot: the log only asks for a restart.
         if (!applet_manager->EndSession()) {
             LOG_CRITICAL(Core, "AM was ended during its start: the emulator must be restarted "
                                "before another game");
-            restart_required = true;
             (void)applet_manager.release();
             applet_manager = std::make_unique<Service::AM::AppletManager>(kernel.System());
         }
@@ -809,7 +832,7 @@ struct System::Impl {
         save_program_id = 0;
         audio_core.reset();
         gpu_core.reset();
-        VideoCommon::Coh::Ingress::Stop();
+        Tegra::TileOrder::Report();
         host1x_core.reset();
         perf_stats.reset();
         debugger.reset();
@@ -865,7 +888,6 @@ struct System::Impl {
     Reporter reporter;
     /// Applets
     std::unique_ptr<Service::AM::AppletManager> applet_manager;
-    bool restart_required{}; ///< A session's end left AM unusable (ShutdownMainProcess)
     Service::AM::Frontend::FrontendAppletHolder frontend_applets;
     /// APM (Performance) services
     Service::APM::Controller apm_controller{core_timing};
@@ -880,6 +902,7 @@ struct System::Impl {
     GuestErrorCallback guest_error_callback;
     ApplicationChangedCallback application_changed_callback;
 
+    std::optional<Network::ClosedNetwork::Host> closed_network_host;
     std::optional<Service::Services> services;
     std::optional<Core::Debugger> debugger;
     std::optional<Service::KernelHelpers::ServiceContext> general_channel_context;
@@ -939,7 +962,10 @@ struct System::Impl {
 
 System::System() : impl{std::make_unique<Impl>(*this)} {}
 
-System::~System() = default;
+System::~System() {
+    // Its thread registers with the kernel as it starts, and the kernel goes before it.
+    impl->core_timing.Reset();
+}
 
 CpuManager& System::GetCpuManager() {
     return impl->cpu_manager;
@@ -1240,10 +1266,6 @@ const Service::AM::Frontend::FrontendAppletHolder& System::GetFrontendAppletHold
     return impl->frontend_applets;
 }
 
-bool System::RestartRequired() const {
-    return impl->restart_required;
-}
-
 Service::AM::AppletManager& System::GetAppletManager() {
     return *impl->applet_manager;
 }
@@ -1299,6 +1321,19 @@ Service::APM::Controller& System::GetAPMController() {
 
 const Service::APM::Controller& System::GetAPMController() const {
     return impl->apm_controller;
+}
+
+Network::ClosedNetwork::Host* System::GetClosedNetworkHost() {
+    return impl->closed_network_host ? &*impl->closed_network_host : nullptr;
+}
+
+void System::EnterClosedNetwork(u64 program_id) {
+    // The servers first: whoever sees that the network is closed may ask for them. They stay until the services are gone,
+    // for sockets that outlive their application.
+    if (Network::ClosedNetwork::IsFor(program_id) && !impl->closed_network_host) {
+        impl->closed_network_host.emplace();
+    }
+    Network::ClosedNetwork::Enter(program_id);
 }
 
 Service::Account::ProfileManager& System::GetProfileManager() {

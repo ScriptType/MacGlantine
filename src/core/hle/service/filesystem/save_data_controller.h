@@ -28,6 +28,8 @@ public:
     FileSys::SaveDataSize ReadSaveDataSize(FileSys::SaveDataType type, u64 title_id, u128 user_id);
     void WriteSaveDataSize(FileSys::SaveDataType type, u64 title_id, u128 user_id,
                            FileSys::SaveDataSize new_value);
+    /// How much an application may keep in its cache storage, by its control data.
+    FileSys::SaveDataSize GetCacheStorageSize(u64 program_id) const;
     void SetAutoCreate(bool state);
 
 private:

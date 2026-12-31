@@ -11,6 +11,7 @@
 namespace Common::HostFault {
 
 std::atomic<bool> gpu_unfinished{};
+std::atomic<const std::atomic<u32>*> standstill{};
 
 namespace {
 std::atomic<Kind> latched{Kind::None};
@@ -64,6 +65,8 @@ const char* Name(Kind kind) noexcept {
         return "out of graphics memory";
     case Kind::DriverError:
         return "driver error";
+    case Kind::Standstill:
+        return "the graphics chip stands still";
     case Kind::None:
         break;
     }
@@ -74,6 +77,9 @@ void Report(Kind kind, std::string_view detail) noexcept {
     if (kind == Kind::None) {
         return;
     }
+    if (Standstill()) {
+        kind = Kind::Standstill; // what a call failed with now follows from it
+    }
     Kind expected = Kind::None;
     if (!latched.compare_exchange_strong(expected, kind, std::memory_order_acq_rel)) {
         if (later_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -82,8 +88,14 @@ void Report(Kind kind, std::string_view detail) noexcept {
         return;
     }
     try {
-        LOG_CRITICAL(Render, "Host graphics fault: {}; the session is stopped. {}", Name(kind),
-                     detail);
+        // With a chip that stands still the waits and the game come first: a log may block.
+        const auto say = [&] {
+            LOG_CRITICAL(Render, "Host graphics fault: {}; the session is stopped. {}", Name(kind),
+                         detail);
+        };
+        if (kind != Kind::Standstill) {
+            say();
+        }
         Handler call;
         {
             std::scoped_lock release_lock{release_mutex};
@@ -97,15 +109,20 @@ void Report(Kind kind, std::string_view detail) noexcept {
             }
             if (free_waits && !free_waits()) {
                 gpu_unfinished.store(true, std::memory_order_relaxed);
-                LOG_ERROR(Render, "The GPU did not finish its submitted work after the fault: "
-                                  "the memory it may still use is kept until the device is torn "
-                                  "down");
+                if (kind != Kind::Standstill) {
+                    LOG_ERROR(Render, "The GPU did not finish its submitted work after the fault: "
+                                      "the memory it may still use is kept until the device is "
+                                      "torn down");
+                }
             }
         }
         if (call) {
             call(kind, std::string{detail});
         } else {
             LOG_ERROR(Render, "No frontend handler yet for the host graphics fault");
+        }
+        if (kind == Kind::Standstill) {
+            say();
         }
     } catch (...) {
     }
@@ -131,10 +148,6 @@ bool ReportText(std::string_view text) noexcept {
 
 bool Latched() noexcept {
     return latched.load(std::memory_order_relaxed) != Kind::None;
-}
-
-Kind LatchedKind() noexcept {
-    return latched.load(std::memory_order_acquire);
 }
 
 } // namespace Common::HostFault

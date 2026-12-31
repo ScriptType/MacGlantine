@@ -456,6 +456,8 @@ namespace Kernel {
             m_signaled = true;
             KSynchronizationObject::NotifyAvailable(kernel);
         }
+        // Off its core and not freed yet.
+        kernel.NoteThreadExited(this);
 
         // Close the thread after releasing the scheduler lock: the last reference destroys it,
         // and Finalize/PostDestroy take KLightLocks (process list, page table, resource limit). A
@@ -1354,11 +1356,10 @@ namespace Kernel {
         ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         ASSERT(this->IsDummyThread());
 
-        // Wake up the waiting thread.
-        {
-            std::scoped_lock lock{m_dummy_thread_mutex};
-            m_dummy_thread_runnable = true;
-        }
+        // Wake up the waiting thread. Notified under the lock: the thread may see the flag by
+        // itself, return, end and take this object with it.
+        std::scoped_lock lock{m_dummy_thread_mutex};
+        m_dummy_thread_runnable = true;
         m_dummy_thread_cv.notify_one();
     }
 

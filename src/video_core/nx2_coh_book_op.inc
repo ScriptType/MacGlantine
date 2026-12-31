@@ -65,7 +65,7 @@ struct Operating {
     bool merge_due{};                   ///< Accepted: to be put together behind it
     u64 all_alone{}, alone_looked{}, alone_wrong{}; ///< Operations whose outputs cannot lie over each other, by their flags alone; one in 256 looked at; ... and wrong (0 expected)
     u64 overlaps{}, overlap_bytes{}, merged{}, merge_refused{}, merge_uneven{}, merge_failed{}, merge_failed_bytes{};
-    const bool all{BookDoor::decide};   ///< The book decides: no operation is left out, and none is given up for an open page
+    const bool all{true};   ///< The book decides: no operation is left out, and none is given up for an open page
     u64 every{64}, asked{}, tries{};
     u64 untaken{}, thrown{}; ///< (decide) Accepted without having been taken; exceptions
     bool due{};
@@ -101,8 +101,6 @@ struct Operating {
     u64 batches{}, most_batches{};
     std::array<std::array<Volume, 2>, static_cast<size_t>(Demand::Count)> demand{}; ///< Bindings of buffers, by kind: elsewhere, to the copy
     std::map<std::string_view, u64> uncovered; ///< Outputs that are not proved, by reason
-    std::vector<std::pair<u64, const char*>> answers; ///< Of the operation `answers_of`, by view
-    u32 answers_of{~u32{0}};
     u64 covered{}, parts_covered{}, proven{}, uncertain_ops{};
     bool uncertain{}; ///< The one about to be accepted may not run
     u64 part_kept_read{}; ///< ... by the number alone
@@ -133,7 +131,7 @@ bool SideOf(Key key, u64 place, u64& end, OpSide& side) {
     }
     if (Book::IsSave(key)) {
         std::scoped_lock lock{saves.mutex};
-        return SaveSide(key, place, end, side); // (one of the operation's own; those of the old rules have no rows we know)
+        return SaveSide(key, place, end, side); // (one of the operation's own; those of the caches have no rows we know)
     }
     const auto it = by_name.find(Book::NameOf(key));
     const Entry* const e = it == by_name.end() ? nullptr : Find(it->second);
@@ -281,19 +279,6 @@ std::vector<Part> PlacesOf(Name view) {
     const auto it = by_name.find(view);
     const Entry* const e = it == by_name.end() ? nullptr : Find(it->second);
     return e ? Places(e->shows) : std::vector<Part>{};
-}
-/// The device ranges where planned moves go to
-void DevicesOf(std::span<const Move> plan, std::vector<std::pair<u64, u64>>& out) {
-    std::scoped_lock lock{names_mutex};
-    for (const Move& m : plan) {
-        for (u64 lo = m.lo; lo < m.hi;) {
-            u64 end = m.hi;
-            OpSide side{};
-            if (!SideOf(m.to, lo, end, side)) break;
-            out.emplace_back(side.device, side.device + (end - lo));
-            lo = end;
-        }
-    }
 }
 #ifdef NX2_COH_DIAG
 constexpr u64 NotedOneIn = 16;
@@ -599,7 +584,7 @@ u64 OneLayer(u64 handle, u64 offset, u64 end) {
     return (std::min)(at, end);
 }
 
-/// W4, in front of the work. Without it the operation is accepted as the old rules leave it: nobody has all of the bytes.
+/// W4, in front of the work. Without it the operation is accepted without a merge: nobody has all of the bytes.
 static void KeepForMerge(OpCarrier& carrier) {
     Operating& o = *operating;
     // Who is `alone` is the only holder of every byte it shows, so two of them show no byte in common, and none shows one twice: no W4. Asked after all
@@ -1161,7 +1146,7 @@ void OpQuietClear(LongWay why) noexcept {
     ++(why == LongWay::Shared ? decided.clears_shared : why == LongWay::StaleAlone ? decided.clears_stale : decided.clears_other);
 }
 bool QuietUnderWay() noexcept {
-    return BookDoor::decide && pthread_equal(recorder_thread.load(std::memory_order_relaxed), pthread_self()) &&
+    return pthread_equal(recorder_thread.load(std::memory_order_relaxed), pthread_self()) &&
            operating && operating->silent && operating->UnderWay();
 }
 
@@ -1565,32 +1550,24 @@ void OpDemand(Demand kind, bool bound, u64 size) noexcept {
     if constexpr (!CohBook::Counting) return;
     if (operating) operating->demand[static_cast<size_t>(kind)][bound].Add(size);
 }
-void OpLayout(std::string shapes, u64 size, u64 place) {
+void OpLayout(std::string shapes, u64 size, u64 place, const std::string& where) {
     if constexpr (!CohBook::Counting) return;
     if (!operating) return;
     auto& layouts = operating->layouts;
     if (layouts.size() >= 64 && !layouts.contains(shapes)) shapes = "other";
     auto& v = layouts[shapes];
     v.Add(size);
-    if (v.calls == 1) LOG_INFO(HW_GPU, "coh_op layout first picture={} place={:#x} bytes={} {}", pictures.load(), place, size, shapes);
+    if (v.calls <= 8) LOG_INFO(HW_GPU, "coh_op layout {} picture={} place={:#x} bytes={} {} {}", v.calls == 1 ? "first" : "again", pictures.load(), place, size, where, shapes);
 }
-void OpCovered(u64 handle, const char* why) noexcept {
-    if (!operating) return;
-    if (operating->answers_of != Coh::g_op.gen) operating->answers.clear();
-    operating->answers_of = Coh::g_op.gen;
-    operating->answers.emplace_back(handle, why);
+void OpCovered(u64, const char* why) noexcept {
     if constexpr (!Counting) return;
+    if (!operating) return;
     if (why) ++operating->uncovered[why];
     else ++operating->covered;
 }
 void OpLeft(Demand kind, Today today, u64 size) noexcept {
     if constexpr (!CohBook::Counting) return;
     if (operating) operating->left_by[static_cast<size_t>(kind)][static_cast<size_t>(today)].Add(size);
-}
-const char* OpCovers(u64 handle) noexcept {
-    if (!operating || operating->answers_of != Coh::g_op.gen) return "not_asked";
-    const auto it = std::ranges::find(operating->answers, handle, &std::pair<u64, const char*>::first);
-    return it == operating->answers.end() ? "not_asked" : it->second;
 }
 void OpUncertain() noexcept {
     if (operating) operating->uncertain = true;
@@ -1732,6 +1709,13 @@ static void ReportOperating() {
     LOG_INFO(HW_GPU, "coh_op reads a report: {} kinds of readers, further ones not named={}", report_readers.size(), report_readers_more);
 #endif
     LOG_INFO(HW_GPU, "coh_op made (calls,bytes):{}; refused:{}; NOT_EXERCISED:{}", made.empty() ? " none" : made, refused.empty() ? " none" : refused, never.empty() ? " none" : never);
+#ifdef NX2_COH_DIAG
+    { // (a menu passes over a few pages: that is no proof)
+        const Counts b = The().Read();
+        LOG_INFO(HW_GPU, "coh_op passed over {}: named pages with the mark={}, marked but a store had come={}, gone through={}; looked at={} WRONG={}; stretches between them left as they were={}",
+                 b.pass_wrong ? "WRONG" : b.pass_looked >= 1000 ? "RIGHT" : "NOT_EXERCISED", b.passed, b.pass_stored, b.mixed_taken, b.pass_looked, b.pass_wrong, b.held_passed);
+    }
+#endif
     LOG_INFO(HW_GPU, "coh_op acceptance: reach_equal={} reach_full={}", o.reach_equal, o.reach_full);
     LOG_INFO(HW_GPU, "coh_op outputs over each other, answered by: enclosing ranges={} pieces side by side={}; sorted: something lies over={} too many runs={}",
              Operation::looked.by_ranges, Operation::looked.by_pieces, Operation::looked.over, Operation::looked.many_runs);

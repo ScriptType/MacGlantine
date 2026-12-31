@@ -186,7 +186,7 @@ u32 PerformanceManagerImpl<PerformanceVersion::Version1, PerformanceFrameHeaderV
             frame_offset += sizeof(PerformanceFrameHeaderVersion1);
             history_entries = {reinterpret_cast<PerformanceEntryVersion1*>(frame_offset),
                                history_header->entry_count};
-            frame_offset += entries_per_frame * sizeof(PerformanceFrameHeaderVersion1);
+            frame_offset += entries_per_frame * sizeof(PerformanceEntryVersion1);
             history_details = {reinterpret_cast<PerformanceDetailVersion1*>(frame_offset),
                                history_header->detail_count};
         } else {
@@ -445,7 +445,7 @@ u32 PerformanceManagerImpl<PerformanceVersion::Version2, PerformanceFrameHeaderV
             frame_offset += sizeof(PerformanceFrameHeaderVersion2);
             history_entries = {reinterpret_cast<PerformanceEntryVersion2*>(frame_offset),
                                history_header->entry_count};
-            frame_offset += entries_per_frame * sizeof(PerformanceFrameHeaderVersion2);
+            frame_offset += entries_per_frame * sizeof(PerformanceEntryVersion2);
             history_details = {reinterpret_cast<PerformanceDetailVersion2*>(frame_offset),
                                history_header->detail_count};
         } else {

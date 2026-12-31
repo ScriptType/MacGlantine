@@ -306,16 +306,8 @@ public:
     /// RasterizerInterface::WaitReadTick.
     bool WaitReadTick(u64 tick);
 
-    /// ORs into `mask` the 64-byte chunks of the 4 KiB device page `page` holding guest CPU
-    /// writes collected but not known applied, over all cores (GPUDirtyMemoryManager::
-    /// CollectedChunks). Always answers. `page_locked`: the caller holds the page's
-    /// CachedWriteLock, so managers with nothing collected may be skipped (AnyCollected).
-    void CollectedCpuChunks(DAddr page, u64& mask, bool page_locked);
     /// Any collected CPU write no gather took yet (one load per core, no lock).
     [[nodiscard]] bool AnyCollectedCpuWrites();
-
-    /// CachedWriteLock held. A busy manager or gather is not a negative answer.
-    [[nodiscard]] bool TryNoCpuChunks(DAddr page);
 
     /// Runs `action` on the GPU thread between its commands and waits for it (debug checks).
     void RunSynchronized(std::function<void()>&& action);

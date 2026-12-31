@@ -33,6 +33,7 @@ private:
     std::optional<Clock::time_point> probe_until;
     std::optional<Clock::time_point> next_probe;
     std::optional<Clock::time_point> deficit_since;
+    Clock::duration burst_duration{};
     f32 smoothed_interval{};
     f32 output_credit{};
     f32 probe_base_rate{};

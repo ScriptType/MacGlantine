@@ -32,10 +32,10 @@ TEST_CASE("Ampere Ocarina high effective address negates the register base",
     }
 }
 
-TEST_CASE("Ampere surface reductions preserve every U32 atomic operation",
+TEST_CASE("Ampere surface reductions preserve every U32 and S32 atomic operation",
           "[video_core][ampere]") {
     for (u32 op = 0; op < 8; ++op) {
-        for (const u32 dimension : {1U, 3U, 5U}) {
+        for (const u32 dimension : {1U, 3U, 4U, 5U}) {
             for (const u32 guard : {1U, 7U, 9U}) {
                 const Instruction instruction{{0x0400059fU | (guard << 12),
                     0x00008400U | (dimension << 29), 0x0010e000U | (op << 23), 0}};
@@ -45,9 +45,20 @@ TEST_CASE("Ampere surface reductions preserve every U32 atomic operation",
                 REQUIRE(lowered.required_texture_buffer == 0);
                 CHECK(lowered.instructions[0] == (0xeb48000000000400ULL | (u64{guard} << 16) |
                     (u64{op} << 24) | (u64{dimension} << 33) | (0x84ULL << 36)));
-                auto invalid = instruction;
-                invalid.words[2] |= 1U << 9;
-                CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
+                // S32 exists for ADD, MIN and MAX.
+                auto signed_word = instruction;
+                signed_word.words[2] |= 1U << 9;
+                const auto signed_lowered = LowerToMaxwell(std::array{signed_word, Exit});
+                REQUIRE(static_cast<bool>(signed_lowered) == (op <= 2));
+                if (signed_lowered) {
+                    CHECK(signed_lowered.instructions[0] ==
+                          (lowered.instructions[0] | (1ULL << 20)));
+                }
+                for (u32 size = 2; size < 8; ++size) {
+                    auto invalid = instruction;
+                    invalid.words[2] |= size << 9;
+                    CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
+                }
             }
         }
     }

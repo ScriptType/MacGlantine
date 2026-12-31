@@ -128,12 +128,17 @@ void eg_tools_verify_game(const char* path) {
             TaskEvent(VerifyKind, "done", 1.0, "Game file verified",
                       "Integrity check passed.");
         } else if (result == GameVerificationResult::Failed) {
-            TaskEvent(VerifyKind, "failed", 1.0, "Game file is damaged",
+            TaskEvent(VerifyKind, "failed", 1.0, "Game file is incomplete or damaged",
                       "Integrity check failed. The file may be incomplete—try dumping or copying "
                       "it again.");
+        } else if (result == GameVerificationResult::MissingKeys) {
+            TaskEvent(VerifyKind, "failed", 1.0, "Cannot verify this file",
+                      "Console keys are missing or outdated. Install current keys in File > Install "
+                      "Keys, then verify again. The file itself may be fine.");
         } else {
             TaskEvent(VerifyKind, "failed", 1.0, "Cannot verify this file",
-                      "This file format doesn't include checksums to verify.");
+                      "This file has no checksums, or is packed in a form that cannot be checked. "
+                      "The file itself may be fine.");
         }
     });
 }

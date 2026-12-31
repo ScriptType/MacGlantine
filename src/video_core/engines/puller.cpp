@@ -193,8 +193,8 @@ bool Puller::ForwardGated(DmaPusher& dma_pusher) {
     if (outcome == Counter::AcqFwdForwards) {
         // Hold-offs, each counted once per gate. EDEN_NX2_ACQ_FORWARD_HOLDOFF: a guest read the
         // GPU thread served in the last presents (its core waits on the next one, which a
-        // forwarded front serves late). EDEN_NX2_ACQ_FORWARD_QUEUE_FIRST: queued GPU thread
-        // commands go first. The sample in ResumeAcquire's check, the one that commits, is the
+        // forwarded front serves late). Queued GPU thread
+        // commands go first: the acquire stays parked and is decided again after they are served. The sample in ResumeAcquire's check, the one that commits, is the
         // linearization point: a command pushed after it runs after the forwarded commands, as one
         // pushed after a latch or gate resume would (the probe's sample only decides to try).
         const u64 reader = Perf::acq_forward_reader_stamp.load(std::memory_order_relaxed);
@@ -202,8 +202,7 @@ bool Puller::ForwardGated(DmaPusher& dma_pusher) {
             Perf::acq_forward_holdoff != 0 && reader != 0 &&
             Core::g_nx2_present_count.load(std::memory_order_relaxed) - (reader - 1) <
                 Perf::acq_forward_holdoff;
-        const bool queued = !readers && Perf::acq_forward_queue_first &&
-                            Perf::acq_forward_commands_queued &&
+        const bool queued = !readers && Perf::acq_forward_commands_queued &&
                             Perf::acq_forward_commands_queued();
         if (readers || queued) {
             const u8 bit = readers ? 1 : 2;
@@ -214,12 +213,9 @@ bool Puller::ForwardGated(DmaPusher& dma_pusher) {
             }
             return false;
         }
-        if (!Perf::acq_forward_verify) {
-            forward_device = *device; // for CommitForward, right after this call's yes
-            return true;              // counted when it commits
-        }
+        forward_device = *device; // for CommitForward, right after this call's yes
+        return true;              // counted when it commits
     }
-    // A no, or EDEN_NX2_ACQ_FORWARD=verify (counted only).
     Perf::Add(outcome);
     pending_acquire->forward = 2;
     return false;
@@ -732,6 +728,13 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         LOG_TRACE(HW_GPU, "Memory Operation C,D");
         break;
     }
+    case BufferMethods::SemaphoreAddrLo:
+    case BufferMethods::SemaphoreAddrHi:
+    case BufferMethods::SemaphorePayloadLo:
+        if (!g_nx2_ampere) {
+            LOG_ERROR(HW_GPU, "Special puller engine method {:X} not implemented", method);
+        }
+        break;
     case BufferMethods::SemaphoreAcquire: {
         // On Ampere host classes 0x17..0x1A are SEM_ADDR_LO/HI and SEM_PAYLOAD_LO/HI.
         if (!g_nx2_ampere) {

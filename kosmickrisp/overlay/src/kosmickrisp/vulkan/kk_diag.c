@@ -10,17 +10,23 @@
 #include "kk_cmd_buffer.h"
 #include "kk_image_view.h"
 #include "kk_nir_fold_gs.h"
+#include "kk_queue.h"
+
+#include "kosmickrisp/bridge/mtl_bridge.h"
 
 #include "compiler/shader_enums.h"
 #include "util/mesa-blake3.h"
+#include "util/os_misc.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 enum { KK_DIAG_FLAT, KK_DIAG_GS, KK_DIAG_OTHER, KK_DIAG_REASONS };
 static const char *const kk_diag_reason_names[KK_DIAG_REASONS] = {"flat", "gs", "other"};
@@ -423,4 +429,192 @@ kk_diag_present(void)
    kk_diag_place_dropped = 0;
    memset(kk_diag_places, 0, sizeof(kk_diag_places));
    simple_mtx_unlock(&kk_diag_mtx);
+}
+
+/* kk_diag_hold (one queue, its submits come one at a time) */
+#define KK_DIAG_HOLD_MAX_MS   16000u
+#define KK_DIAG_HOLD_EVENT_MS 3500u
+/* Withholding: from when until when the queue waits too */
+#define KK_DIAG_HOLD_INSIDE_MS  8000u
+#define KK_DIAG_HOLD_OUTSIDE_MS 11500u
+
+static struct {
+   mtl_shared_event *event;
+   /* The start, and the ends counted from it: a thread that is late makes
+    * nothing longer */
+   uint64_t start_ns;
+   unsigned ms, event_ms;
+   /* The first submit whose end is not told */
+   uint32_t submit;
+   uint64_t seen[KK_RECORD_EVENTS];
+} kk_diag_held;
+/* While news is withheld; changed under the lock, so that none is lost when it
+ * is told */
+static bool kk_diag_withheld;
+static pthread_mutex_t kk_diag_withheld_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+bool
+kk_diag_withhold_done(struct kk_record_row *row)
+{
+   if (likely(!p_atomic_read(&kk_diag_withheld)))
+      return false;
+   pthread_mutex_lock(&kk_diag_withheld_mtx);
+   const bool withheld =
+      kk_diag_withheld && row->submit >= kk_diag_held.submit;
+   if (withheld)
+      row->pad = 1u;
+   pthread_mutex_unlock(&kk_diag_withheld_mtx);
+   return withheld;
+}
+
+bool
+kk_diag_withhold_seen(uint16_t event, uint64_t value)
+{
+   if (likely(!p_atomic_read(&kk_diag_withheld)))
+      return false;
+   pthread_mutex_lock(&kk_diag_withheld_mtx);
+   const bool withheld = kk_diag_withheld;
+   if (withheld)
+      kk_diag_held.seen[event] = MAX2(kk_diag_held.seen[event], value);
+   pthread_mutex_unlock(&kk_diag_withheld_mtx);
+   return withheld;
+}
+
+static void
+kk_diag_sleep_until(unsigned ms)
+{
+   const uint64_t end = kk_diag_held.start_ns + ms * 1000000ull;
+   for (uint64_t now; (now = kk_stats_host_ns()) < end;) {
+      const uint64_t left = end - now;
+      nanosleep(&(struct timespec){left / 1000000000u, left % 1000000000u},
+                NULL);
+   }
+}
+
+static void
+kk_diag_tell(void)
+{
+   unsigned count = 0;
+   pthread_mutex_lock(&kk_diag_withheld_mtx);
+   p_atomic_set(&kk_diag_withheld, false);
+   struct kk_record_row *rows =
+      (struct kk_record_row *)((char *)kk_record + KK_RECORD_HEAD);
+   for (uint32_t i = 0; kk_record && i < KK_RECORD_ROWS; i++) {
+      if (rows[i].pad) {
+         rows[i].pad = 0u;
+         p_atomic_set(&rows[i].done_ns, kk_stats_host_ns());
+         count++;
+      }
+   }
+   pthread_mutex_unlock(&kk_diag_withheld_mtx);
+   for (uint32_t i = 1; kk_record && i < KK_RECORD_EVENTS; i++)
+      kk_record_seen(i, kk_diag_held.seen[i]);
+   fprintf(stderr, "kkhold: told again after %u ms, %u commits\n",
+           kk_diag_held.ms, count);
+}
+
+static void *
+kk_diag_tell_later(UNUSED void *data)
+{
+   kk_diag_sleep_until(kk_diag_held.ms);
+   kk_diag_tell();
+   return NULL;
+}
+
+static void *
+kk_diag_release(UNUSED void *data)
+{
+   kk_diag_sleep_until(kk_diag_held.event_ms);
+   mtl_shared_event_set_signaled_value(kk_diag_held.event, 1u);
+   fprintf(stderr, "kkhold: released %u ms after the start\n",
+           kk_diag_held.event_ms);
+   return NULL;
+}
+
+static bool
+kk_diag_start(void *(*run)(void *))
+{
+   pthread_t thread;
+   if (pthread_create(&thread, NULL, run, NULL) != 0) {
+      fprintf(stderr, "kkhold: no timer, nothing is held\n");
+      return false;
+   }
+   pthread_detach(thread);
+   return true;
+}
+
+/* Once per process, until ms after the start */
+static void
+kk_diag_wait(struct kk_queue *queue, unsigned ms)
+{
+   kk_diag_held.event = mtl_new_shared_event(kk_queue_device(queue)->mtl_handle);
+   kk_diag_held.event_ms = ms;
+   if (!kk_diag_held.event || !kk_diag_start(kk_diag_release))
+      return;
+   mtl_wait_for_event(queue->mtl_handle, (mtl_event *)kk_diag_held.event, 1u);
+   fprintf(stderr, "kkhold: the queue waits until %u ms from submit %u\n", ms,
+           queue->record.submit);
+}
+
+void
+kk_diag_hold(struct kk_queue *queue, const struct vk_queue_submit *submit)
+{
+   static bool read, over, inside;
+   static unsigned picture;
+   if (!read) {
+      const char *value = os_get_option("MESA_KK_DIAG_HOLD");
+      read = true;
+      over = !value ||
+             sscanf(value, "%u@%u", &kk_diag_held.ms, &picture) != 2 ||
+             !kk_diag_held.ms;
+      if (value && over)
+         fprintf(stderr, "kkhold: MESA_KK_DIAG_HOLD=%s is not MS@PICTURE\n",
+                 value);
+      kk_diag_held.ms = MIN2(kk_diag_held.ms, KK_DIAG_HOLD_MAX_MS);
+   }
+   struct kk_device *dev = kk_queue_device(queue);
+   if (over || p_atomic_read(&dev->pictures) < picture ||
+       (inside && kk_stats_host_ns() - kk_diag_held.start_ns <
+                     KK_DIAG_HOLD_INSIDE_MS * 1000000ull))
+      return;
+
+   bool work = false;
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      const struct kk_cmd_buffer *cmd =
+         container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+      /* A picture on its way to the display is not held */
+      if (cmd->drawable)
+         return;
+      work |= cmd->metal.cmd_buf != NULL;
+   }
+   if (!work)
+      return;
+
+   if (inside) {
+      /* A wait that comes too late finds its event signalled */
+      over = true;
+      if (kk_stats_host_ns() - kk_diag_held.start_ns <
+          KK_DIAG_HOLD_OUTSIDE_MS * 1000000ull)
+         kk_diag_wait(queue, KK_DIAG_HOLD_OUTSIDE_MS);
+      return;
+   }
+   kk_diag_held.start_ns = kk_stats_host_ns();
+   if (kk_diag_held.ms <= KK_DIAG_HOLD_EVENT_MS) {
+      over = true;
+      kk_diag_wait(queue, kk_diag_held.ms);
+      return;
+   }
+   inside = kk_diag_held.ms >= KK_DIAG_HOLD_OUTSIDE_MS;
+   over = !inside;
+   kk_diag_held.submit = queue->record.submit;
+   /* Before its end can come */
+   p_atomic_set(&kk_diag_withheld, true);
+   fprintf(stderr,
+           "kkhold: the chip works on, its news is withheld for %u ms from "
+           "submit %u, picture %u\n",
+           kk_diag_held.ms, kk_diag_held.submit, p_atomic_read(&dev->pictures));
+   if (!kk_diag_start(kk_diag_tell_later)) {
+      over = true;
+      kk_diag_tell();
+   }
 }

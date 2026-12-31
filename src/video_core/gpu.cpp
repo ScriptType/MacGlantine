@@ -104,6 +104,16 @@ struct GPU::Impl {
         UNIMPLEMENTED();
     }
 
+    /// The channels end with this object, before the renderer, which still submits while it
+    /// closes: the rasterizer lets go of each here. The threads that bind channels have stopped.
+    void EndChannels() {
+        for (const auto& [id, channel] : channels) {
+            if (channel->initialized) {
+                renderer->ReadRasterizer()->ReleaseChannel(id);
+            }
+        }
+    }
+
     /// Binds a renderer to the GPU.
     void BindRenderer(std::unique_ptr<VideoCore::RendererBase> renderer_) {
         renderer = std::move(renderer_);
@@ -295,7 +305,7 @@ struct GPU::Impl {
         if (gpu_thread.IsCurrentThread() || VideoCommon::GpuSplit::IsBackThread()) {
             // Guest read faults never arrive here; flush and invalidate in place.
             auto area = OnCPURead(addr, size);
-            // EDEN_NX2_COH: a read fault's invalidation is an unprotect, not a guest write
+            // Coh: a read fault's invalidation is an unprotect, not a guest write
             // (OnCacheInvalidation takes the flag)
             VideoCommon::Coh::t_read_fault = addr;
             renderer->ReadRasterizer()->OnCacheInvalidation(addr, size);
@@ -502,6 +512,7 @@ GPU::~GPU() {
     // unique_ptr clears `impl` before Impl goes, so the thread is ended before that.
     if (impl->renderer) {
         impl->renderer->ReadRasterizer()->StopFencing();
+        impl->EndChannels();
     }
 }
 
@@ -572,8 +583,6 @@ void GPU::WaitForSyncOperation(u64 fence) {
 }
 
 void GPU::TickWork() {
-    // Also service a deferred release whose nonblocking fence wake met a full queue.
-    Host1x().MemoryManager().preserves.Drain();
     impl->TickWork();
 }
 
@@ -759,25 +768,6 @@ VideoCore::QueryReadEarly GPU::EarlyQueryRead(DAddr addr, u64 size) {
 
 bool GPU::WaitReadTick(u64 tick) {
     return impl->renderer->ReadRasterizer()->WaitReadTick(tick);
-}
-
-bool GPU::TryNoCpuChunks(DAddr page) {
-    u64 mask = 0;
-    for (auto& manager : impl->system.GetGPUDirtyMemoryManager()) {
-        if (manager.AnyCollected() && (!manager.PendingChunks(page, mask) || mask)) return false;
-    }
-    return true;
-}
-
-void GPU::CollectedCpuChunks(DAddr page, u64& mask, bool page_locked) {
-    for (auto& manager : impl->system.GetGPUDirtyMemoryManager()) {
-        // The lookup takes the manager's lock and walks its buffers: skipped when it has nothing
-        // collected, which is only conclusive with the page's CachedWriteLock held
-        // (AnyCollected).
-        if (!page_locked || manager.AnyCollected()) {
-            manager.CollectedChunks(page, mask);
-        }
-    }
 }
 
 bool GPU::AnyCollectedCpuWrites() {

@@ -164,6 +164,8 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    struct mtl_size local_size = cs->info.cs.local_size;
 
    mtl_compute_encoder *encoder = kk_dispatch_encoder(cmd);
+   cmd->record.dispatches++;
+   kk_record_note_pipe(&cmd->record, kk_gputime_shader_hash(cs));
    kk_gputime_pipe(cmd, KK_GPUTIME_STAGE_CS, kk_gputime_shader_hash(cs),
                    (const uint32_t[]){groupCountX, groupCountY, groupCountZ},
                    local_size);
@@ -222,6 +224,9 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    struct mtl_size local_size = cs->info.cs.local_size;
 
    mtl_compute_encoder *encoder = kk_dispatch_encoder(cmd);
+   cmd->record.dispatches++;
+   kk_record_note_pipe(&cmd->record, kk_gputime_shader_hash(cs));
+   kk_record_note_indirect(&cmd->record, pInfo->addressRange.address);
    kk_gputime_pipe(cmd, KK_GPUTIME_STAGE_CS, kk_gputime_shader_hash(cs), NULL,
                    local_size);
    if (cmd->state.cond_render.enabled) {

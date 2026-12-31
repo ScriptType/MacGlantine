@@ -15,7 +15,7 @@
 
 namespace VideoCommon {
 
-/// The guest memory of an image that is not one device range (formal-v3/scatter-page.tla): made once, before the image
+/// The guest memory of an image that is not one device range: made once, before the image
 /// is first counted, and never edited. A change of the mapping under a live image makes a new list (Remapped), which
 /// shares with the old one all but what differs: it costs by what differs, not by the length, and whoever holds the old
 /// list keeps it as it was.
@@ -178,20 +178,6 @@ struct ImagePages {
         });
     }
 
-    /// ... for the spans with a byte in [begin, end)
-    template <typename Func>
-    void ForSpans(DAddr begin, DAddr end, Func&& func) const {
-        ForSpansFrom(begin >> PageBits, [&](const Span& span) {
-            if (span.device >= end) {
-                return false;
-            }
-            if (span.device + span.size > begin) {
-                func(span);
-            }
-            return true;
-        }, end);
-    }
-
     [[nodiscard]] bool Touches(DAddr begin, DAddr end) const noexcept {
         bool touches = false;
         u64 page = 0;
@@ -206,19 +192,6 @@ struct ImagePages {
             return !touches && page << PageBits < end;
         });
         return touches;
-    }
-
-    /// func(begin, end) for each range of image offsets that lies on the bytes [begin, end) of `span`.
-    template <typename Func>
-    void ForOffsets(const Span& span, DAddr begin, DAddr end, Func&& func) const {
-        ForPlaces(span.device >> PageBits, [&](const Run& run) {
-            const DAddr low = (std::max)(begin, run.device);
-            const DAddr high = (std::min)(end, run.device + run.size);
-            if (low < high) {
-                func(run.offset + (low - run.device), run.offset + (high - run.device));
-            }
-            return true;
-        });
     }
 
 private:

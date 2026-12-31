@@ -98,6 +98,7 @@ enum class AppletId : u32 {
     // Switch 2 SDK ids for the same applets (found by 0x2593/Eden-NS2).
     SoftwareKeyboardNx2 = 0x01020011,
     ControllerNx2 = 0x0100000C,
+    WebNx2 = 0x01000032, // A game's own pages, such as its agreement
 };
 
 enum class AppletProgramId : u64 {

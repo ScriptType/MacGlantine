@@ -11,6 +11,7 @@
 #include "kk_private.h"
 
 #include "kk_cmd_pool.h"
+#include "kk_record.h"
 
 #include "kosmickrisp/bridge/mtl_types.h"
 
@@ -43,6 +44,8 @@ struct kk_queue {
    /* The current bind submission unmapped texture tiles / buffer pages */
    bool sparse_unmapped_texture;
    bool sparse_unmapped_buffer;
+
+   struct kk_record_place record;
 };
 
 static inline struct kk_device *

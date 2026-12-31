@@ -186,7 +186,7 @@ add_library(
 
 # Built with -fprofile-use (dist.profdata, clang -O2 and up), the bundled ZBIC decoder reports "Data
 # corruption detected" on Ocarina of Time's main NSO, which decodes without the profile. The
-# instrumented build (-fprofile-generate, pgo/pgogen-dist.sh) fails the same way, so it is neither
+# instrumented build (-fprofile-generate) fails the same way, so it is neither
 # instrumented nor optimized with the profile.
 set_source_files_properties(zbic_compression.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${ZBIC_INCLUDE_DIR}"

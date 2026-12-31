@@ -314,20 +314,28 @@ struct ShaderHUD: View {
     }
 }
 
-/// Transient notices: screenshot saved (a click shows it), controller connected.
+/// Transient notices: screenshot saved (a click shows it), controller connected, game bar hint.
 struct NoticeView: View {
     let state: GameState
     let hud: HUDModel
+    var hintOnly = false
 
     var body: some View {
         let s = hud.scale
         VStack(alignment: hud.noticesAnchor.column < 0 ? .leading : (hud.noticesAnchor.column > 0 ? .trailing : .center),
                spacing: 6) {
-            ForEach(state.notices) { notice in
+            ForEach(state.notices.filter { ($0.kind == .gameBarHint) == hintOnly }) { notice in
                 let pill = HUDGround(scale: s, radius: 15) {
                     HStack(spacing: 8 * s) {
-                        Image(systemName: notice.symbol).font(.system(size: 11.5 * s, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
+                        HStack(spacing: 4 * s) {
+                            Image(systemName: notice.symbol)
+                            if let second = notice.secondSymbol {
+                                Image(systemName: second)
+                            }
+                        }
+                        .font(.system(size: 11.5 * s, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .accessibilityHidden(true)
                         Text(notice.text).font(.system(size: 12 * s, weight: .medium)).lineLimit(1)
                     }
                 }

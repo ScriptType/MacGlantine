@@ -47,8 +47,8 @@ struct CircularBufferSinkCommand : ICommand {
     std::array<s16, MaxChannels> inputs;
     /// Circular buffer address
     CpuAddr address;
-    /// Circular buffer size
-    u32 size;
+    /// Circular buffer size (`size` is the command's own, by which the list is walked)
+    u32 buffer_size;
     /// Current buffer offset
     u32 pos;
 };

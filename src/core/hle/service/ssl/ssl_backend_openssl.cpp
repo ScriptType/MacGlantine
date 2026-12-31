@@ -4,10 +4,12 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <map>
+#include <memory>
 #include <mutex>
-
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -15,6 +17,9 @@
 #include "common/hex_util.h"
 #include "common/string_util.h"
 
+#ifdef __APPLE__
+#include "core/hle/service/ssl/mac_roots.h"
+#endif
 #include "core/hle/service/ssl/ssl_backend.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/sockets.h"
@@ -40,6 +45,10 @@ SSL_CTX* ssl_ctx;
 IOFile key_log_file; // only open if SSLKEYLOGFILE set in environment
 BIO_METHOD* bio_meth;
 
+using CertificatePtr = std::unique_ptr<X509, decltype([](X509* x) { X509_free(x); })>;
+using StorePtr = std::unique_ptr<X509_STORE, decltype([](X509_STORE* x) { X509_STORE_free(x); })>;
+
+StorePtr MakeTrustedStore(const std::map<u64, ServerPki>& imported);
 Result CheckOpenSSLErrors();
 void OneTimeInit();
 void OneTimeInitLogFile();
@@ -158,12 +167,7 @@ public:
     }
 
     Result SetHostName(const char* hostname) override {
-        if (!skip_cert_verification) {
-            if (!SSL_set1_host(ssl, hostname)) {
-                LOG_ERROR(Service_SSL, "SSL_set1_host({}) failed", hostname);
-                return CheckOpenSSLErrors();
-            }
-        }
+        host_name = hostname;
         if (!SSL_set_tlsext_host_name(ssl, hostname)) { // hostname for SNI
             LOG_ERROR(Service_SSL, "SSL_set_tlsext_host_name({}) failed", hostname);
             return CheckOpenSSLErrors();
@@ -183,19 +187,37 @@ public:
         R_SUCCEED();
     }
 
-    void SetVerifyOption(u32 option) override {
-        skip_cert_verification = (option == 0);
-        LOG_WARNING(Service_SSL, "option={} skip_verification={}", option,
-                    skip_cert_verification);
+    Result SetVerification(u32 option, const std::map<u64, ServerPki>& imported) override {
+        skip_cert_verification = option == 0;
         if (skip_cert_verification) {
             SSL_set_verify(ssl, SSL_VERIFY_NONE, nullptr);
-            SSL_set1_host(ssl, nullptr);
-            SSL_set_hostflags(ssl, 0);
-        } else {
-            SSL_set_verify(ssl, SSL_VERIFY_PEER, nullptr);
+            R_SUCCEED();
         }
+        // Whatever is asked for, the certificate has to come from an authority we trust: a name or a date in one that
+        // anybody can make says nothing.
+        SSL_set_verify(ssl, SSL_VERIFY_PEER, nullptr);
+        const StorePtr store = MakeTrustedStore(imported);
+        if (!store || SSL_set1_verify_cert_store(ssl, store.get()) != 1) {
+            LOG_ERROR(Service_SSL, "no certificates to check a server with");
+            return CheckOpenSSLErrors();
+        }
+        if ((option & VerifyDateCheck) == 0) {
+            X509_VERIFY_PARAM_set_flags(SSL_get0_param(ssl), X509_V_FLAG_NO_CHECK_TIME);
+        }
+        if ((option & VerifyHostName) != 0) {
+            // The name may be an address; the first call takes nothing else.
+            auto* const param = SSL_get0_param(ssl);
+            if (host_name.empty() || (X509_VERIFY_PARAM_set1_ip_asc(param, host_name.c_str()) != 1 &&
+                                      X509_VERIFY_PARAM_set1_host(param, host_name.c_str(), 0) != 1)) {
+                LOG_ERROR(Service_SSL, "the server's name is to be checked, but there is none");
+                return CheckOpenSSLErrors();
+            }
+        }
+        if ((option & ~(VerifyDefault | VerifyDateCheck)) != 0) {
+            LOG_WARNING(Service_SSL, "option={:#x}: extended validation is not checked", option);
+        }
+        R_SUCCEED();
     }
-
     Result DoHandshake() override {
         SSL_set_verify_result(ssl, X509_V_OK);
         const int ret = SSL_do_handshake(ssl);
@@ -203,9 +225,10 @@ public:
         if (!skip_cert_verification) {
             const long verify_result = SSL_get_verify_result(ssl);
             if (verify_result != X509_V_OK) {
-                LOG_ERROR(Service_SSL, "SSL cert verification failed because: {}",
+                LOG_ERROR(Service_SSL, "the certificate of '{}' is refused: {}", host_name,
                           X509_verify_cert_error_string(verify_result));
-                return CheckOpenSSLErrors();
+                ERR_clear_error();
+                return ResultInternalError;
             }
         }
 
@@ -385,7 +408,7 @@ public:
     BIO* bio = nullptr;
     bool got_read_eof = false;
     bool skip_cert_verification = false;
-
+    std::string host_name;
     std::shared_ptr<Network::SocketBase> socket;
 };
 
@@ -430,6 +453,55 @@ Result CheckOpenSSLErrors() {
     return ResultInternalError;
 }
 
+CertificatePtr FromDer(std::span<const u8> der) {
+    const unsigned char* data = der.data();
+    return CertificatePtr{d2i_X509(nullptr, &data, static_cast<long>(der.size()))};
+}
+
+/// The system's root certificates and those the program imported.
+StorePtr MakeTrustedStore(const std::map<u64, ServerPki>& imported) {
+    StorePtr store{X509_STORE_new()};
+    if (!store) {
+        return store;
+    }
+#ifdef __APPLE__
+    // Not OpenSSL's default folder: it lies in Homebrew, which a Mac need not have and any program may write to.
+    static const std::vector<CertificatePtr> roots = [] {
+        std::vector<CertificatePtr> result;
+        for (const auto& der : MacRootCertificates()) {
+            if (auto certificate = FromDer(der)) {
+                result.push_back(std::move(certificate));
+            }
+        }
+        LOG_INFO(Service_SSL, "{} root certificates of macOS", result.size());
+        return result;
+    }();
+    for (const auto& root : roots) {
+        X509_STORE_add_cert(store.get(), root.get());
+    }
+#else
+    X509_STORE_set_default_paths(store.get());
+#endif
+    for (const auto& [id, pki] : imported) {
+        int added = 0;
+        if (pki.is_pem) {
+            const std::unique_ptr<BIO, decltype([](BIO* x) { BIO_free(x); })> text{
+                BIO_new_mem_buf(pki.data.data(), static_cast<int>(pki.data.size()))};
+            while (const CertificatePtr certificate{
+                PEM_read_bio_X509(text.get(), nullptr, nullptr, nullptr)}) {
+                added += X509_STORE_add_cert(store.get(), certificate.get());
+            }
+        } else if (const auto certificate = FromDer(pki.data)) {
+            added = X509_STORE_add_cert(store.get(), certificate.get());
+        }
+        if (added == 0) {
+            LOG_WARNING(Service_SSL, "imported certificate {} is not readable and not trusted", id);
+        }
+    }
+    ERR_clear_error(); // the end of a PEM text is one
+    return store;
+}
+
 void OneTimeInit() {
     ssl_ctx = SSL_CTX_new(TLS_client_method());
     if (!ssl_ctx) {
@@ -439,13 +511,6 @@ void OneTimeInit() {
     }
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, nullptr);
-
-    if (!SSL_CTX_set_default_verify_paths(ssl_ctx)) {
-        LOG_ERROR(Service_SSL, "SSL_CTX_set_default_verify_paths failed");
-        CheckOpenSSLErrors();
-        return;
-    }
-
     OneTimeInitLogFile();
 
     if (!OneTimeInitBIO()) {
